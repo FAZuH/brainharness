@@ -709,6 +709,7 @@ pub struct CallUsage {
     pub cache_read_tokens: Option<f64>,
     pub cache_write_tokens: Option<f64>,
     pub cache_write1h_tokens: Option<f64>,
+    pub cache_write1h_present: bool,
     pub reasoning_tokens: Option<f64>,
 }
 
@@ -718,7 +719,10 @@ pub fn CallUsage.to_json(r: CallUsage) -> std.json.Value {
     match r.output_tokens { .Some { value } => entries.push(("outputTokens", json_f64(value))), .None => {} }
     match r.cache_read_tokens { .Some { value } => entries.push(("cacheReadTokens", json_f64(value))), .None => {} }
     match r.cache_write_tokens { .Some { value } => entries.push(("cacheWriteTokens", json_f64(value))), .None => {} }
-    match r.cache_write1h_tokens { .Some { value } => entries.push(("cacheWrite1hTokens", json_f64(value))), .None => {} }
+    match r.cache_write1h_tokens {
+        .Some { value } => entries.push(("cacheWrite1hTokens", json_f64(value))),
+        .None => if r.cache_write1h_present { entries.push(("cacheWrite1hTokens", json_null())) },
+    }
     match r.reasoning_tokens { .Some { value } => entries.push(("reasoningTokens", json_f64(value))), .None => {} }
     json_object(entries)
 }
@@ -731,6 +735,7 @@ pub fn parse_call_usage(v: std.json.Value) -> Option<CallUsage> {
         cache_read_tokens: obj_get_f64(v, "cacheReadTokens"),
         cache_write_tokens: obj_get_f64(v, "cacheWriteTokens"),
         cache_write1h_tokens: obj_get_f64(v, "cacheWrite1hTokens"),
+        cache_write1h_present: obj_get(v, "cacheWrite1hTokens").is_some(),
         reasoning_tokens: obj_get_f64(v, "reasoningTokens"),
     })
 }

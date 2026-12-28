@@ -1,0 +1,212 @@
+namespace core
+
+fn pricing_test_call(input: Option<f64>, output: Option<f64>, cache_read: Option<f64>, cache_write: Option<f64>, cache_write1h: Option<f64>) -> CallUsage {
+    CallUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        cache_write1h_tokens: cache_write1h,
+        cache_write1h_present: cache_write1h.is_some(),
+        reasoning_tokens: .None,
+    }
+}
+
+fn pricing_test_chat(text: str) -> ChatRecord {
+    match parse_chat(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            ChatRecord { raw: std.json.Value.Null }
+        },
+    }
+}
+
+fn pricing_test_job(text: str) -> JobRecord {
+    match parse_job(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            JobRecord { raw: std.json.Value.Null }
+        },
+    }
+}
+
+test "price catalog loads the builtin snapshot" {
+    let catalog = load_price_catalog()
+    assert catalog.models.len() == 1689u64
+    let model = match pricing_catalog_model(catalog, "openrouter:z-ai/glm-5.3-flash") {
+        .Some { value } => value,
+        .None => {
+            assert false
+            CatalogModel { rates: PriceRates { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 }, tiers: Vec.new<PriceTier>() }
+        },
+    }
+    assert model.rates.input == 0.105
+    assert model.rates.output == 0.34
+    assert model.rates.cache_read == 0.02
+    assert model.rates.cache_write == 0.0
+}
+
+test "call_cost matches old JS values and rejects unknown or invalid usage" {
+    let catalog = load_price_catalog()
+    let cost = call_cost(catalog, pricing_test_call(.Some(100000.0), .Some(20000.0), .Some(10000.0), .None, .None), "openrouter:z-ai/glm-5.3-flash")
+    match cost {
+        .Some { value } => assert value == 0.0105 + 0.0002 + 0.0068,
+        .None => assert false,
+    }
+    let sol = call_cost(catalog, pricing_test_call(.Some(10000.0), .Some(1000.0), .Some(70000.0), .None, .None), "openrouter:openai/gpt-6.1-sol")
+    match sol {
+        .Some { value } => assert value == 0.037,
+        .None => assert false,
+    }
+    assert call_cost(catalog, pricing_test_call(.Some(0.0), .Some(0.0), .None, .None, .None), "not/a-model") == .None
+    assert call_cost(catalog, pricing_test_call(.Some(0.0), .None, .None, .None, .None), "openai:gpt-5") == .None
+    assert call_cost(catalog, pricing_test_call(.Some(-1.0), .Some(0.0), .None, .None, .None), "openai:gpt-5") == .None
+    assert call_cost(catalog, pricing_test_call(.Some(0.0 / 0.0), .Some(0.0), .None, .None, .None), "openai:gpt-5") == .None
+    assert call_cost(catalog, pricing_test_call(.Some(1.0 / 0.0), .Some(0.0), .None, .None, .None), "openai:gpt-5") == .None
+    assert call_cost(catalog, pricing_test_call(.Some(0.0), .Some(0.0), .None, .None, .None), "claude-code:claude-sonnet-4-5") == .None
+    assert call_cost(catalog, pricing_test_call(.Some(0.0), .Some(0.0), .None, .None, .None), "antigravity:fixture") == .None
+    assert call_cost(catalog, pricing_test_call(.Some(0.0), .Some(0.0), .None, .None, .None), "custom:m") == .None
+    assert call_cost(catalog, pricing_test_call(.Some(0.0), .Some(0.0), .None, .None, .None), "chatgpt:gpt-5") == .None
+    assert call_cost(catalog, pricing_test_call(.Some(0.0), .Some(0.0), .None, .None, .None), "github-copilot-subscription:gpt-5") == .None
+    assert call_cost(catalog, pricing_test_call(.Some(0.0), .Some(0.0), .None, .None, .None), "xai-subscription:grok-4") == .None
+}
+
+test "cache writes price precise splits and reject unknown historical splits" {
+    let catalog = load_price_catalog()
+    let usage = pricing_test_call(.Some(1000000.0), .Some(0.0), .None, .Some(500000.0), .Some(0.0))
+    let short = call_cost(catalog, usage, "anthropic:claude-haiku-4-5")
+    match short {
+        .Some { value } => assert value == 1.625,
+        .None => assert false,
+    }
+    let long = call_cost(catalog, pricing_test_call(.Some(1000000.0), .Some(0.0), .None, .Some(500000.0), .Some(200000.0)), "anthropic:claude-haiku-4-5")
+    match long {
+        .Some { value } => assert value == 1.775,
+        .None => assert false,
+    }
+    assert call_cost(catalog, pricing_test_call(.Some(1000000.0), .Some(0.0), .None, .Some(500000.0), .None), "anthropic:claude-haiku-4-5") == .None
+    assert call_cost(catalog, pricing_test_call(.Some(0.0), .Some(0.0), .None, .Some(100.0), .Some(200.0)), "anthropic:claude-haiku-4-5") == .None
+}
+
+test "null cacheWrite1hTokens prices like old while a missing split stays unknown" {
+    let catalog = load_price_catalog()
+    let null_call = match parse_call_usage(parse_json("{\"inputTokens\":1000000,\"outputTokens\":0,\"cacheWriteTokens\":500000,\"cacheWrite1hTokens\":null}") ?? std.json.Value.Null) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            pricing_test_call(.None, .None, .None, .None, .None)
+        },
+    }
+    assert null_call.cache_write1h_present
+    assert null_call.cache_write1h_tokens == .None
+    match call_cost(catalog, null_call, "anthropic:claude-haiku-4-5") {
+        .Some { value } => assert value == 1.625,
+        .None => assert false,
+    }
+    let missing_call = match parse_call_usage(parse_json("{\"inputTokens\":1000000,\"outputTokens\":0,\"cacheWriteTokens\":500000}") ?? std.json.Value.Null) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            pricing_test_call(.None, .None, .None, .None, .None)
+        },
+    }
+    assert !missing_call.cache_write1h_present
+    assert call_cost(catalog, missing_call, "anthropic:claude-haiku-4-5") == .None
+}
+
+test "tiered models switch rates at the input threshold" {
+    let catalog = load_price_catalog()
+    let model = match pricing_catalog_model(catalog, "anthropic:claude-haiku-5-5") {
+        .Some { value } => value,
+        .None => {
+            assert false
+            CatalogModel { rates: PriceRates { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 }, tiers: Vec.new<PriceTier>() }
+        },
+    }
+    assert model.tiers.len() > 0u64
+    let threshold = model.tiers[0].input_tokens_above
+    let below = call_cost(catalog, pricing_test_call(.Some(threshold), .Some(1000.0), .None, .None, .None), "anthropic:claude-haiku-5-5")
+    let above = call_cost(catalog, pricing_test_call(.Some(threshold + 1.0), .Some(1000.0), .None, .None, .None), "anthropic:claude-haiku-5-5")
+    match below {
+        .Some { value } => assert value > 0.0,
+        .None => assert false,
+    }
+    match above {
+        .Some { value } => assert value > 0.0,
+        .None => assert false,
+    }
+    assert below != above
+}
+
+test "turn and session costs fold calls, subscriptions and unpriced turns" {
+    let catalog = load_price_catalog()
+    let turn = TurnUsage {
+        id: "t1",
+        message_id: "m1",
+        at: "x",
+        model: "openrouter:z-ai/glm-5.3-flash",
+        steps: [
+            pricing_test_call(.Some(10000.0), .Some(2000.0), .None, .None, .None),
+            pricing_test_call(.Some(12000.0), .Some(1000.0), .None, .None, .None),
+        ],
+    }
+    let turn_total = turn_cost(catalog, turn)
+    match turn_total {
+        .Some { value } => assert value > 0.0,
+        .None => assert false,
+    }
+    let empty = TurnUsage { id: "e", message_id: "m", at: "x", model: "openai:gpt-5", steps: Vec.new<CallUsage>() }
+    assert turn_cost(catalog, empty) == .None
+    let sub = TurnUsage { id: "s", message_id: "m", at: "x", model: "chatgpt:gpt-5", steps: [pricing_test_call(.Some(1.0), .Some(1.0), .None, .None, .None)] }
+    assert turn_cost(catalog, sub) == .None
+    let record = pricing_test_chat("{\"turns\":[{\"id\":\"t1\",\"messageId\":\"m1\",\"at\":\"x\",\"model\":\"openrouter:z-ai/glm-5.3-flash\",\"steps\":[{\"inputTokens\":10000,\"outputTokens\":2000},{\"inputTokens\":12000,\"outputTokens\":1000}]},{\"id\":\"t2\",\"messageId\":\"m2\",\"at\":\"x\",\"model\":\"not/a-model\",\"steps\":[{\"inputTokens\":1,\"outputTokens\":1}]},{\"id\":\"t3\",\"messageId\":\"m3\",\"at\":\"x\",\"model\":\"chatgpt:gpt-5\",\"steps\":[{\"inputTokens\":1,\"outputTokens\":1}]}]}")
+    let pricing = session_cost(catalog, record)
+    assert pricing.unpriced == 1u64
+    assert pricing.subscription == .Some(1u64)
+    match pricing.subscription_providers {
+        .Some { value } => {
+            assert value.len() == 1u64
+            std.test.assert_eq_str("provider", value[0], "ChatGPT")
+        },
+        .None => assert false,
+    }
+    match pricing.turn_costs.lookup("t1") {
+        .Some { value } => match value {
+            .Some { value: x } => match turn_total {
+                .Some { value: expected } => assert x == expected,
+                .None => assert false,
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    assert pricing.turn_costs.lookup("t2") == .Some(.None)
+    assert pricing.turn_costs.lookup("t3") == .Some(.None)
+    let json = pricing.to_json()
+    assert json.is_object()
+    assert obj_get_f64(json, "cost") == .Some(pricing.cost)
+    assert obj_get_u64(json, "unpriced") == .Some(1u64)
+    assert obj_get_u64(json, "subscription") == .Some(1u64)
+}
+
+test "job costs handle legacy aggregates, per-call tiers and subscriptions" {
+    let catalog = load_price_catalog()
+    assert job_cost(catalog, pricing_test_job("{}")) == .None
+    assert job_cost(catalog, pricing_test_job("{\"usage\":{\"model\":\"openai:gpt-5\",\"steps\":0}}")) == .None
+    let legacy = pricing_test_job("{\"usage\":{\"model\":\"openrouter:z-ai/glm-5.3-flash\",\"inputTokens\":1000000,\"outputTokens\":100000,\"cacheReadTokens\":0,\"cacheWriteTokens\":0,\"reasoningTokens\":0,\"steps\":4}}")
+    match job_cost(catalog, legacy) {
+        .Some { value } => assert value > 0.0,
+        .None => assert false,
+    }
+    let tiered = pricing_test_job("{\"usage\":{\"model\":\"anthropic:claude-haiku-5-5\",\"inputTokens\":1000000,\"outputTokens\":100000,\"steps\":2}}")
+    assert job_cost(catalog, tiered) == .None
+    let calls = pricing_test_job("{\"usage\":{\"model\":\"openrouter:z-ai/glm-5.3-flash\",\"steps\":2,\"calls\":[{\"inputTokens\":1000,\"outputTokens\":100},{\"inputTokens\":2000,\"outputTokens\":200}]}}")
+    match job_cost(catalog, calls) {
+        .Some { value } => assert value > 0.0,
+        .None => assert false,
+    }
+    let sub = pricing_test_job("{\"usage\":{\"model\":\"chatgpt:gpt-5\",\"inputTokens\":1,\"outputTokens\":1,\"steps\":1}}")
+    assert job_cost(catalog, sub) == .None
+}

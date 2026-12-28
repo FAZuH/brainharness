@@ -1,0 +1,298 @@
+namespace core
+
+@derive(Copy)
+pub struct PriceRates {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+@derive(Copy)
+pub struct PriceTier {
+    pub input_tokens_above: f64,
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+pub struct CatalogModel {
+    pub rates: PriceRates,
+    pub tiers: Vec<PriceTier>,
+}
+
+pub struct PriceCatalog {
+    pub models: std.Map<str, CatalogModel>,
+}
+
+pub struct SessionPricing {
+    pub cost: f64,
+    pub unpriced: u64,
+    pub subscription: Option<u64>,
+    pub subscription_providers: Option<Vec<str>>,
+    pub turn_costs: std.Map<str, Option<f64>>,
+}
+
+fn pricing_parse_f64(s: str) -> f64 {
+    try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => 0.0 }
+}
+
+fn pricing_parse_tiers(text: str) -> Vec<PriceTier> {
+    let tiers: Vec<PriceTier> = Vec.new()
+    if text.is_empty() { return tiers }
+    for part in text.split(";") {
+        if part.is_empty() { continue }
+        let fields = part.split(",")
+        if fields.len() < 5u64 { continue }
+        tiers.push(PriceTier {
+            input_tokens_above: pricing_parse_f64(fields[0]),
+            input: pricing_parse_f64(fields[1]),
+            output: pricing_parse_f64(fields[2]),
+            cache_read: pricing_parse_f64(fields[3]),
+            cache_write: pricing_parse_f64(fields[4]),
+        })
+    }
+    tiers
+}
+
+/// Parses the embedded pi-ai catalog into a lookup map. Costs ~2 ms and ~0.7 MB;
+/// load once at server start and pass the catalog to pricing calls.
+pub fn load_price_catalog() -> PriceCatalog {
+    let models: std.Map<str, CatalogModel> = std.Map.new<str, CatalogModel>()
+    for chunk in catalog_chunks() {
+        for line in chunk.lines() {
+            if line.is_empty() { continue }
+            let fields = line.split("\t")
+            if fields.len() < 7u64 { continue }
+            let provider = fields[0]
+            let id = fields[1]
+            let key = "$provider:$id"
+            models.insert(key, CatalogModel {
+                rates: PriceRates {
+                    input: pricing_parse_f64(fields[2]),
+                    output: pricing_parse_f64(fields[3]),
+                    cache_read: pricing_parse_f64(fields[4]),
+                    cache_write: pricing_parse_f64(fields[5]),
+                },
+                tiers: pricing_parse_tiers(fields[6]),
+            })
+        }
+    }
+    PriceCatalog { models }
+}
+
+pub fn is_chatgpt_plan(model: str) -> bool {
+    model.starts_with("chatgpt:")
+}
+
+pub fn subscription_label(model: str) -> Option<str> {
+    if is_chatgpt_plan(model) { return .Some("ChatGPT") }
+    if model.starts_with("github-copilot-subscription:") { return .Some("GitHub Copilot") }
+    if model.starts_with("xai-subscription:") { return .Some("Grok") }
+    .None
+}
+
+pub fn is_subscription_model(model: str) -> bool {
+    subscription_label(model).is_some()
+}
+
+pub fn subscription_labels(models: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for model in models {
+        match subscription_label(model) {
+            .Some { value } => if !out.contains(value) { out.push(value) },
+            .None => {},
+        }
+    }
+    out
+}
+
+fn pricing_catalog_model(catalog: PriceCatalog, model_id: str) -> Option<CatalogModel> {
+    let colon: u64 = try { model_id.find(":")? } catch { NotFound { .. } => return .None }
+    if is_subscription_model(model_id) { return .None }
+    let provider = model_id[0u64..colon]
+    if provider == "claude-code" || provider == "antigravity" || provider == "custom" { return .None }
+    let id = model_id[colon + 1u64..]
+    let key = "$provider:$id"
+    catalog.models.lookup(key)
+}
+
+fn pricing_calculate_cost(model: CatalogModel, input: f64, output: f64, cache_read: f64, cache_write: f64, cache_write1h: f64) -> f64 {
+    let input_tokens = input + cache_read + cache_write
+    let rate_input = model.rates.input
+    let rate_output = model.rates.output
+    let rate_cache_read = model.rates.cache_read
+    let rate_cache_write = model.rates.cache_write
+    let matched_threshold: f64 = -1.0
+    for tier in model.tiers {
+        if input_tokens > tier.input_tokens_above && tier.input_tokens_above > matched_threshold {
+            rate_input = tier.input
+            rate_output = tier.output
+            rate_cache_read = tier.cache_read
+            rate_cache_write = tier.cache_write
+            matched_threshold = tier.input_tokens_above
+        }
+    }
+    let long_write = cache_write1h
+    let short_write = cache_write - long_write
+    let cost_input = (rate_input / 1000000.0) * input
+    let cost_output = (rate_output * output) / 1000000.0
+    let cost_cache_read = (rate_cache_read / 1000000.0) * cache_read
+    let cost_cache_write = (rate_cache_write * short_write + rate_input * 2.0 * long_write) / 1000000.0
+    cost_input + cost_output + cost_cache_read + cost_cache_write
+}
+
+pub fn call_cost(catalog: PriceCatalog, call: CallUsage, model_id: str) -> Option<f64> {
+    let model = match pricing_catalog_model(catalog, model_id) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let input = match call.input_tokens { .Some { value } => value, .None => return .None }
+    let output = match call.output_tokens { .Some { value } => value, .None => return .None }
+    let cache_read = call.cache_read_tokens ?? 0.0
+    let cache_write = call.cache_write_tokens ?? 0.0
+    let cache_write1h = call.cache_write1h_tokens ?? 0.0
+    if !std.f64.is_finite(input) || input < 0.0 { return .None }
+    if !std.f64.is_finite(output) || output < 0.0 { return .None }
+    if !std.f64.is_finite(cache_read) || cache_read < 0.0 { return .None }
+    if !std.f64.is_finite(cache_write) || cache_write < 0.0 { return .None }
+    if !std.f64.is_finite(cache_write1h) || cache_write1h < 0.0 { return .None }
+    if cache_write1h > cache_write { return .None }
+    if cache_write > 0.0 && !call.cache_write1h_present {
+        if model.rates.cache_write != 2.0 * model.rates.input { return .None }
+        for tier in model.tiers {
+            if tier.cache_write != 2.0 * tier.input { return .None }
+        }
+    }
+    let total = pricing_calculate_cost(model, input, output, cache_read, cache_write, cache_write1h)
+    if std.f64.is_finite(total) && total >= 0.0 { .Some(total) } else { .None }
+}
+
+pub fn turn_cost(catalog: PriceCatalog, turn: TurnUsage) -> Option<f64> {
+    if is_subscription_model(turn.model) || turn.steps.len() == 0u64 { return .None }
+    let total: f64 = 0.0
+    for step in turn.steps {
+        let cost = match call_cost(catalog, step, turn.model) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        total += cost
+    }
+    .Some(total)
+}
+
+pub fn session_cost(catalog: PriceCatalog, record: ChatRecord) -> SessionPricing {
+    let turns = record.turns()
+    let cost: f64 = 0.0
+    let unpriced: u64 = 0u64
+    let subscription: u64 = 0u64
+    let turn_costs: std.Map<str, Option<f64>> = std.Map.new<str, Option<f64>>()
+    let models: Vec<str> = Vec.new()
+    for turn in turns {
+        let dollars = turn_cost(catalog, turn)
+        turn_costs.insert(turn.id.clone(), dollars)
+        models.push(turn.model.clone())
+        if is_subscription_model(turn.model) {
+            subscription += 1u64
+        } else {
+            match dollars {
+                .Some { value } => cost += value,
+                .None => unpriced += 1u64,
+            }
+        }
+    }
+    let subscription_providers: Option<Vec<str>> = if subscription > 0u64 {
+        Option.Some { value: subscription_labels(models) }
+    } else {
+        Option.None
+    }
+    SessionPricing {
+        cost,
+        unpriced,
+        subscription: if subscription > 0u64 { Option.Some { value: subscription } } else { Option.None },
+        subscription_providers,
+        turn_costs,
+    }
+}
+
+pub fn job_cost(catalog: PriceCatalog, job: JobRecord) -> Option<f64> {
+    let usage = match job.usage() {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if usage.steps < 1u64 { return .None }
+    let has_calls = match usage.calls {
+        .Some { value: calls } => calls.len() == usage.steps,
+        .None => false,
+    }
+    if !has_calls && usage.steps > 1u64 {
+        match pricing_catalog_model(catalog, usage.model) {
+            .Some { value: model } => if model.tiers.len() > 0u64 { return .None },
+            .None => {},
+        }
+    }
+    if is_subscription_model(usage.model) { return .None }
+    if has_calls {
+        let calls = match usage.calls {
+            .Some { value } => value,
+            .None => Vec.new<CallUsage>(),
+        }
+        let turn = TurnUsage {
+            id: "",
+            message_id: "",
+            at: "",
+            model: usage.model.clone(),
+            steps: calls,
+        }
+        return turn_cost(catalog, turn)
+    }
+    let call = CallUsage {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        cache_write1h_tokens: usage.cache_write1h_tokens,
+        cache_write1h_present: usage.cache_write1h_present,
+        reasoning_tokens: usage.reasoning_tokens,
+    }
+    call_cost(catalog, call, usage.model)
+}
+
+fn pricing_json_f64(x: f64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: js_number(x) } }
+}
+
+pub fn SessionPricing.to_json(p: SessionPricing) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("cost", pricing_json_f64(p.cost)))
+    entries.push(("unpriced", json_u64(p.unpriced)))
+    match p.subscription {
+        .Some { value } => entries.push(("subscription", json_u64(value))),
+        .None => {},
+    }
+    match p.subscription_providers {
+        .Some { value: providers } => {
+            let items: Vec<std.json.Value> = Vec.new()
+            for provider in providers {
+                items.push(json_str(provider))
+            }
+            entries.push(("subscriptionProviders", json_list(items)))
+        },
+        .None => {},
+    }
+    let turn_entries: Vec<(str, std.json.Value)> = Vec.new()
+    for key in p.turn_costs.keys_view() {
+        let value: Option<f64> = match p.turn_costs.lookup(key.clone()) {
+            .Some { value } => value,
+            .None => Option.None,
+        }
+        let jv = match value {
+            .Some { value: x } => pricing_json_f64(x),
+            .None => json_null(),
+        }
+        turn_entries.push((key.clone(), jv))
+    }
+    entries.push(("turnCosts", json_object(turn_entries)))
+    json_object(entries)
+}
