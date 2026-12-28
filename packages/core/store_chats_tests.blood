@@ -1,0 +1,1109 @@
+namespace core
+
+fn sc_fp() -> str {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+
+fn sc_path(data_dir: str, id: str) -> str {
+    match chat_file(data_dir, id) {
+        .Ok { value } => value,
+        .Err { .. } => "/bad",
+    }
+}
+
+fn sc_write(data_dir: str, id: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(chats_dir(data_dir))?
+    std.sys.Fs.write(sc_path(data_dir, id), std.bytes.of_str(text))?
+}
+
+fn sc_read(data_dir: str, id: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(sc_path(data_dir, id)) ?? ""
+}
+
+fn sc_json(text: str) -> std.json.Value {
+    parse_json(text) ?? std.json.Value.Null
+}
+
+fn sc_ok(r: Result<(), str>) {
+    match r {
+        .Ok { .. } => {},
+        .Err { .. } => assert false,
+    }
+}
+
+fn sc_ok_chat(r: Result<ChatRecord, str>) -> ChatRecord {
+    match r {
+        .Ok { value } => value.clone(),
+        .Err { .. } => {
+            assert false
+            ChatRecord { raw: std.json.Value.Null }
+        },
+    }
+}
+
+fn sc_resume(session: str, count: u64) -> AntigravityResume {
+    AntigravityResume { session_id: session.clone(), message_count: count, fingerprint: sc_fp() }
+}
+
+fn sc_thread(id: str, anchor: str, created: str, messages: str, resume: Option<AntigravityResume>) -> SideChatThread {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id", json_str(id)))
+    entries.push(("anchor", sc_json(anchor)))
+    entries.push(("open", json_bool(true)))
+    entries.push(("createdAt", json_str(created)))
+    entries.push(("messages", sc_json(messages)))
+    match resume {
+        .Some { value } => entries.push(("antigravityResume", value.to_json())),
+        .None => {},
+    }
+    SideChatThread { raw: json_object(entries) }
+}
+
+fn sc_chat_text(id: str, updated: str, extra: str) -> str {
+    "{\n\t\"id\": \"${id}\",\n\t\"title\": \"T\",\n\t\"createdAt\": \"2026-01-01T00:00:00.000Z\",\n\t\"updatedAt\": \"${updated}\",\n\t\"messages\": []${extra}\n}"
+}
+
+fn sc_record_text(id: str, messages: std.json.Value, record_resume: Option<AntigravityResume>, side_threads: Vec<std.json.Value>) -> str {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id", json_str(id)))
+    entries.push(("title", json_str("T")))
+    entries.push(("createdAt", json_str("2026-01-01T00:00:00.000Z")))
+    entries.push(("updatedAt", json_str("2000-01-01T00:00:00.000Z")))
+    entries.push(("messages", messages.clone()))
+    match record_resume {
+        .Some { value } => entries.push(("antigravityResume", value.to_json())),
+        .None => {},
+    }
+    if side_threads.len() > 0u64 {
+        entries.push(("sideChats", json_list(side_threads)))
+    }
+    write_json_pretty(json_object(entries))
+}
+
+fn sc_turn() -> TurnUsage {
+    TurnUsage { id: "t1", message_id: "m1", at: "a", model: "p:m", steps: Vec.new<CallUsage>() }
+}
+
+fn sc_ex() -> ExtractionRunUsage {
+    ExtractionRunUsage { started_at: 1.0f64, at: "a", duration_ms: 1.0f64, stats: .None, stages: ExtractionStages { extractor: ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() }, auditor: ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() } } }
+}
+
+fn sc_img() -> ImageSnapshot {
+    ImageSnapshot { mime_type: "image/png", data: "aGVsbG8=", width: 10.0f64, height: 20.0f64 }
+}
+
+test "chat_file validates ids and rejects escapes" {
+    assert is_valid_chat_id("abc")
+    assert is_valid_chat_id("A-b_9")
+    assert !is_valid_chat_id("")
+    assert !is_valid_chat_id("../x")
+    assert !is_valid_chat_id("a/b")
+    assert !is_valid_chat_id("a.b")
+    assert !is_valid_chat_id("a b")
+    assert !is_valid_chat_id("a\\b")
+    assert !is_valid_chat_id("é")
+    match chat_file("/data", "abc") {
+        .Ok { value } => std.test.assert_eq_str("path", value, "/data/chats/abc.json"),
+        .Err { .. } => assert false,
+    }
+    match chat_file("/data", "../x") {
+        .Ok { .. } => assert false,
+        .Err { error } => std.test.assert_eq_str("err", error, "Invalid chat id: ../x"),
+    }
+}
+
+test "get_chat reads record and strips side resumes" {
+    provide { std.sys.MemFs } {
+        let text = "{\"id\":\"c1\",\"title\":\"T\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-02T00:00:00.000Z\",\"messages\":[{\"role\":\"user\"}],\"sideChats\":[{\"id\":\"s1\",\"anchor\":{\"messageId\":\"m1\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"role\":\"user\"}],\"antigravityResume\":{\"sessionId\":\"sess\",\"messageCount\":1,\"fingerprint\":\"${sc_fp()}\"}}]}"
+        sc_write("/data", "c1", text)?
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got.id() == .Some("c1")
+        let threads = got.side_chats()
+        assert threads.len() == 1u64
+        assert obj_get(threads[0].raw, "antigravityResume") == .None
+        assert get_chat("/data", "missing").is_none()
+        assert get_chat("/data", "../x").is_none()
+        sc_write("/data", "bad", "{bad")?
+        assert get_chat("/data", "bad").is_none()
+        sc_write("/data", "arr", "[]")?
+        assert get_chat("/data", "arr").is_none()
+        sc_write("/data", "v4", "{\"id\":\"v4\",\"version\":4}")?
+        assert get_chat("/data", "v4").is_none()
+        sc_write("/data", "v3", "{\"id\":\"v3\",\"version\":3}")?
+        assert get_chat("/data", "v3").is_some()
+        sc_write("/data", "badside", "{\"id\":\"badside\",\"sideChats\":{}}")?
+        assert get_chat("/data", "badside").is_none()
+        sc_write("/data", "badside2", "{\"id\":\"badside2\",\"sideChats\":[{\"messages\":[1]}]}")?
+        assert get_chat("/data", "badside2").is_none()
+        sc_write("/data", "badside3", "{\"id\":\"badside3\",\"sideChats\":[{\"messages\":\"x\"}]}")?
+        assert get_chat("/data", "badside3").is_none()
+    }
+}
+
+test "get_chat deletes invalid resumes on read" {
+    provide { std.sys.MemFs } {
+        let text = "{\"id\":\"c1\",\"messages\":[{\"role\":\"user\"}],\"antigravityResume\":{\"sessionId\":\"s\",\"messageCount\":5,\"fingerprint\":\"${sc_fp()}\"},\"sideChats\":[{\"id\":\"s1\",\"messages\":[{\"role\":\"user\"}],\"antigravityResume\":{\"sessionId\":\"s\",\"messageCount\":2,\"fingerprint\":\"${sc_fp()}\"}}]}"
+        sc_write("/data", "c1", text)?
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert obj_get(got.raw, "antigravityResume") == .None
+        let threads = got.side_chats()
+        assert threads.len() == 1u64
+        assert obj_get(threads[0].raw, "antigravityResume") == .None
+    }
+}
+
+test "list_chats returns summaries sorted by updatedAt desc and skips bad files" {
+    provide { std.sys.MemFs } {
+        assert list_chats("/data").len() == 0u64
+        assert std.sys.Fs.exists("/data/chats")?
+        sc_write("/data", "old", sc_chat_text("old", "2026-01-01T00:00:00.000Z", ""))?
+        sc_write("/data", "new", sc_chat_text("new", "2026-01-03T00:00:00.000Z", ",\"kind\":\"practice\",\"settings\":{\"model\":\"m\"},\"tree\":{\"a\":1},\"turns\":[],\"extractions\":[],\"imageSnapshots\":{},\"sideChats\":[],\"sessionKindBinding\":{\"shape\":\"teaching\"},\"antigravityResume\":{\"sessionId\":\"s\",\"messageCount\":1,\"fingerprint\":\"${sc_fp()}\"},\"hasRecord\":true,\"unknown\":7"))?
+        sc_write("/data", "mid", "{\"id\":\"mid\",\"title\":\"T\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-02T00:00:00.000Z\",\"messages\":[{\"role\":\"user\"},{\"role\":\"assistant\"}]}")?
+        sc_write("/data", "badtime", "{\"id\":\"badtime\",\"updatedAt\":5,\"messages\":[]}")?
+        sc_write("/data", "badjson", "{bad")?
+        sc_write("/data", "v4", "{\"id\":\"v4\",\"version\":4,\"updatedAt\":\"2026-01-04T00:00:00.000Z\",\"messages\":[]}")?
+        sc_write("/data", "badside", "{\"id\":\"badside\",\"updatedAt\":\"2026-01-04T00:00:00.000Z\",\"messages\":[],\"sideChats\":{}}")?
+        std.sys.Fs.write("/data/chats/notes.txt", std.bytes.of_str("x"))?
+        let list = list_chats("/data")
+        assert list.len() == 3u64
+        assert list[0].id() == .Some("new")
+        assert list[1].id() == .Some("mid")
+        assert list[2].id() == .Some("old")
+        let n = list[0]
+        assert n.kind() == .Some("practice")
+        assert obj_get(n.raw, "messageCount") == .Some(json_u64(0u64))
+        assert obj_get(n.raw, "messages") == .None
+        assert obj_get(n.raw, "tree") == .None
+        assert obj_get(n.raw, "turns") == .None
+        assert obj_get(n.raw, "extractions") == .None
+        assert obj_get(n.raw, "imageSnapshots") == .None
+        assert obj_get(n.raw, "sideChats") == .None
+        assert obj_get(n.raw, "sessionKindBinding") == .None
+        assert obj_get(n.raw, "antigravityResume") == .None
+        assert obj_get(n.raw, "hasRecord") == .None
+        assert obj_get(n.raw, "settings") != .None
+        assert obj_get(n.raw, "unknown") != .None
+        assert obj_get(n.raw, "messageCount") == .Some(json_u64(0u64))
+        let m = list[1]
+        assert m.kind() == .Some("teach")
+        assert obj_get(m.raw, "messageCount") == .Some(json_u64(2u64))
+        let o = list[2]
+        assert o.kind() == .Some("teach")
+        assert obj_get(o.raw, "messageCount") == .Some(json_u64(0u64))
+    }
+}
+
+test "list_chats marks plugin binding without recordKindId as hasRecord false" {
+    provide { std.sys.MemFs } {
+        let text = "{\"id\":\"p1\",\"title\":\"P\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[],\"kind\":\"plug:local\",\"version\":3,\"sessionKindBinding\":{\"shape\":\"teaching\"}}"
+        sc_write("/data", "p1", text)?
+        let list = list_chats("/data")
+        assert list.len() == 1u64
+        assert obj_get(list[0].raw, "hasRecord") == .Some(json_bool(false))
+        let text2 = "{\"id\":\"p2\",\"title\":\"P\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[],\"kind\":\"plug:local\",\"version\":3,\"sessionKindBinding\":{\"shape\":\"teaching\",\"recordKindId\":\"graph\"}}"
+        sc_write("/data", "p2", text2)?
+        let list2 = list_chats("/data")
+        assert list2.len() == 2u64
+        let p2 = if list2[0].id() == .Some("p2") { list2[0] } else { list2[1] }
+        assert obj_get(p2.raw, "hasRecord") == .None
+    }
+}
+
+test "create_chat writes native record with version 2 and emits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bus = new(8u64)
+        let sub = subscribe(bus)
+        let created = sc_ok_chat(create_chat("/data", bus, "  Hi  ", .None, .None))
+        assert created.id() == .Some("chat_0_e220a839")
+        assert created.title() == .Some("Hi")
+        assert created.created_at() == .Some("1970-01-01T00:00:00.000Z")
+        assert created.updated_at() == .Some("1970-01-01T00:00:00.000Z")
+        assert created.version() == .Some(2.0f64)
+        let expected = "{\n\t\"id\": \"chat_0_e220a839\",\n\t\"title\": \"Hi\",\n\t\"createdAt\": \"1970-01-01T00:00:00.000Z\",\n\t\"updatedAt\": \"1970-01-01T00:00:00.000Z\",\n\t\"messages\": [],\n\t\"version\": 2\n}"
+        std.test.assert_eq_str("wire", sc_read("/data", "chat_0_e220a839"), expected)
+        assert pending(bus, sub) == 1u64
+        let ev = poll(bus, sub)
+        assert ev.len() == 1u64
+        match ev.get_view(0u64) {
+            .Some { value } => {
+                std.test.assert_eq_str("kind", value.kind, "chats-changed")
+                std.test.assert_eq_str("data", value.data, "{}")
+            },
+            .None => assert false,
+        }
+        close(move bus)
+    }
+}
+
+test "create_chat defaults blank title and keeps practice marker" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bus = new(8u64)
+        let blank = sc_ok_chat(create_chat("/data", bus, " \u{00A0}\u{FEFF} ", .None, .None))
+        assert blank.title() == .Some("Untitled session")
+        let practice = sc_ok_chat(create_chat("/data", bus, "P", .Some("practice"), .None))
+        assert practice.kind() == .Some("practice")
+        assert practice.version() == .Some(2.0f64)
+        let text = sc_read("/data", "chat_0_e220a839")
+        assert text.contains("\"kind\": \"practice\"")
+        assert text.contains("\"version\": 2")
+        close(move bus)
+    }
+}
+
+test "create_chat plugin binding validates and stamps version 3" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bus = new(8u64)
+        let sub = subscribe(bus)
+        let binding = ChatSessionKindBinding { shape: "teaching", record_kind_id: .Some("graph"), lifecycle: .Some("selected") }
+        let created = sc_ok_chat(create_chat("/data", bus, "P", .Some("plug:local"), .Some(binding)))
+        assert created.version() == .Some(3.0f64)
+        assert created.kind() == .Some("plug:local")
+        let expected = "{\n\t\"id\": \"chat_0_e220a839\",\n\t\"title\": \"P\",\n\t\"createdAt\": \"1970-01-01T00:00:00.000Z\",\n\t\"updatedAt\": \"1970-01-01T00:00:00.000Z\",\n\t\"messages\": [],\n\t\"kind\": \"plug:local\",\n\t\"sessionKindBinding\": {\n\t\t\"shape\": \"teaching\",\n\t\t\"recordKindId\": \"graph\",\n\t\t\"lifecycle\": \"selected\"\n\t},\n\t\"version\": 3\n}"
+        std.test.assert_eq_str("wire", sc_read("/data", "chat_0_e220a839"), expected)
+        assert pending(bus, sub) == 1u64
+        let _ = poll(bus, sub)
+        let free = ChatSessionKindBinding { shape: "free", record_kind_id: .None, lifecycle: .None }
+        let ok_free = sc_ok_chat(create_chat("/data", bus, "F", .Some("plug:local"), .Some(free)))
+        assert ok_free.version() == .Some(3.0f64)
+        let _ = poll(bus, sub)
+        let plugin_record = ChatSessionKindBinding { shape: "practice", record_kind_id: .Some("other:kind"), lifecycle: .None }
+        let ok_plugin = sc_ok_chat(create_chat("/data", bus, "R", .Some("plug:local"), .Some(plugin_record)))
+        assert ok_plugin.version() == .Some(3.0f64)
+        close(move bus)
+    }
+}
+
+test "create_chat rejects invalid plugin bindings without writing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bus = new(8u64)
+        let sub = subscribe(bus)
+        let no_binding = create_chat("/data", bus, "P", .Some("plug:local"), .None)
+        match no_binding {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("err", error, "Plugin chat creation requires a valid session binding"),
+        }
+        let bad_shape = ChatSessionKindBinding { shape: "bad", record_kind_id: .None, lifecycle: .None }
+        assert create_chat("/data", bus, "P", .Some("plug:local"), .Some(bad_shape)).is_err()
+        let free_lifecycle = ChatSessionKindBinding { shape: "free", record_kind_id: .None, lifecycle: .Some("selected") }
+        assert create_chat("/data", bus, "P", .Some("plug:local"), .Some(free_lifecycle)).is_err()
+        let bad_lifecycle = ChatSessionKindBinding { shape: "teaching", record_kind_id: .None, lifecycle: .Some("other") }
+        assert create_chat("/data", bus, "P", .Some("plug:local"), .Some(bad_lifecycle)).is_err()
+        let bad_record = ChatSessionKindBinding { shape: "teaching", record_kind_id: .Some("bad"), lifecycle: .None }
+        assert create_chat("/data", bus, "P", .Some("plug:local"), .Some(bad_record)).is_err()
+        let good = ChatSessionKindBinding { shape: "teaching", record_kind_id: .None, lifecycle: .None }
+        assert create_chat("/data", bus, "P", .Some("Plug:local"), .Some(good.clone())).is_err()
+        assert create_chat("/data", bus, "P", .Some("plug:"), .Some(good.clone())).is_err()
+        assert create_chat("/data", bus, "P", .Some(":local"), .Some(good.clone())).is_err()
+        assert create_chat("/data", bus, "P", .Some("a--b:c"), .Some(good.clone())).is_err()
+        assert create_chat("/data", bus, "P", .Some("teach"), .Some(good.clone())).is_err()
+        assert pending(bus, sub) == 0u64
+        let exists = std.sys.Fs.exists("/data/chats/chat_0_e220a839.json") ?? true
+        assert !exists
+        close(move bus)
+    }
+}
+
+test "write_chat stamps native version 2 and keeps plugin stamps" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<(str, str, str)> = Vec.new()
+        cases.push(("n1", "{\"id\":\"n1\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\",\"messages\":[]}", "\"version\": 2"))
+        cases.push(("n2", "{\"id\":\"n2\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\",\"messages\":[],\"kind\":\"teach\",\"version\":1}", "\"version\": 2"))
+        cases.push(("n3", "{\"id\":\"n3\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\",\"messages\":[],\"kind\":\"practice\",\"version\":1}", "\"version\": 2"))
+        cases.push(("p1", "{\"id\":\"p1\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\",\"messages\":[],\"kind\":\"plug:local\",\"version\":3}", "\"version\": 3"))
+        cases.push(("p2", "{\"id\":\"p2\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\",\"messages\":[],\"kind\":\"plug:local\"}", "\"version\""))
+        cases.push(("p3", "{\"id\":\"p3\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\",\"messages\":[],\"kind\":\"plug:local\",\"version\":1}", "\"version\": 1"))
+        cases.push(("o1", "{\"id\":\"o1\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\",\"messages\":[],\"kind\":\"other\"}", "\"version\""))
+        for c in cases {
+            sc_write("/data", c.0, c.1)?
+            sc_ok(save_settings("/data", c.0, json_object(Vec.new<(str, std.json.Value)>())))
+            let text = sc_read("/data", c.0)
+            if c.0 == "p2" || c.0 == "o1" {
+                assert !text.contains(c.2)
+            } else {
+                assert text.contains(c.2)
+            }
+        }
+    }
+}
+
+fn sc_chat_with_resumes(id: str, updated: str, messages: str, record_resume: Option<AntigravityResume>, side_resume: Option<AntigravityResume>) -> str {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id", json_str(id)))
+    entries.push(("title", json_str("T")))
+    entries.push(("createdAt", json_str("2026-01-01T00:00:00.000Z")))
+    entries.push(("updatedAt", json_str(updated)))
+    entries.push(("messages", sc_json(messages)))
+    match record_resume {
+        .Some { value } => entries.push(("antigravityResume", value.to_json())),
+        .None => {},
+    }
+    let threads: Vec<std.json.Value> = Vec.new()
+    let t_entries: Vec<(str, std.json.Value)> = Vec.new()
+    t_entries.push(("id", json_str("s1")))
+    t_entries.push(("anchor", sc_json("{\"messageId\":\"m1\"}")))
+    t_entries.push(("open", json_bool(true)))
+    t_entries.push(("createdAt", json_str("2026-01-01T00:00:00.000Z")))
+    t_entries.push(("messages", sc_json(messages)))
+    match side_resume {
+        .Some { value } => t_entries.push(("antigravityResume", value.to_json())),
+        .None => {},
+    }
+    threads.push(json_object(t_entries))
+    entries.push(("sideChats", json_list(threads)))
+    write_json_pretty(json_object(entries))
+}
+
+fn sc_has_record_resume(data_dir: str, id: str) -> bool needs { std.sys.Fs } {
+    match get_chat(data_dir, id) {
+        .Some { value } => obj_get(value.raw, "antigravityResume").is_some(),
+        .None => false,
+    }
+}
+
+fn sc_has_side_resume(data_dir: str, id: str) -> bool needs { std.sys.Fs } {
+    match read_stored_chat(data_dir, id) {
+        .Some { value } => {
+            let threads = value.side_chats()
+            if threads.len() == 0u64 { return false }
+            obj_get(threads[0].raw, "antigravityResume").is_some()
+        },
+        .None => false,
+    }
+}
+
+test "save_messages append preserves resumes and bumps updatedAt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let msgs = "[{\"role\":\"user\",\"id\":\"m1\"},{\"role\":\"assistant\",\"id\":\"m2\"}]"
+        sc_write("/data", "c1", sc_chat_with_resumes("c1", "2000-01-01T00:00:00.000Z", msgs, .Some(sc_resume("s", 2u64)), .Some(sc_resume("s2", 2u64))))?
+        sc_ok(save_messages("/data", "c1", sc_json("[{\"role\":\"user\",\"id\":\"m1\"},{\"role\":\"assistant\",\"id\":\"m2\"},{\"role\":\"user\",\"id\":\"m3\"}]"), false))
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got.updated_at() == .Some("1970-01-01T00:00:00.000Z")
+        assert got.message_count() == 3u64
+        assert sc_has_record_resume("/data", "c1")
+        assert sc_has_side_resume("/data", "c1")
+        assert obj_get(got.side_chats()[0].raw, "antigravityResume").is_none()
+    }
+}
+
+test "save_messages invalidates resumes on truncation, prefix change and compaction" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let msgs = "[{\"role\":\"user\",\"id\":\"m1\"},{\"role\":\"assistant\",\"id\":\"m2\"}]"
+        sc_write("/data", "c1", sc_chat_with_resumes("c1", "2000-01-01T00:00:00.000Z", msgs, .Some(sc_resume("s", 2u64)), .Some(sc_resume("s2", 2u64))))?
+        sc_ok(save_messages("/data", "c1", sc_json("[{\"role\":\"user\",\"id\":\"m1\"}]"), false))
+        assert !sc_has_record_resume("/data", "c1")
+        assert !sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", sc_chat_with_resumes("c1", "2000-01-01T00:00:00.000Z", msgs, .Some(sc_resume("s", 2u64)), .Some(sc_resume("s2", 2u64))))?
+        sc_ok(save_messages("/data", "c1", sc_json("[{\"role\":\"user\",\"id\":\"m1x\"},{\"role\":\"assistant\",\"id\":\"m2\"}]"), false))
+        assert !sc_has_record_resume("/data", "c1")
+        assert !sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", sc_chat_with_resumes("c1", "2000-01-01T00:00:00.000Z", msgs, .Some(sc_resume("s", 2u64)), .Some(sc_resume("s2", 2u64))))?
+        sc_ok(save_messages("/data", "c1", sc_json("[{\"role\":\"user\",\"id\":\"m1\"},{\"role\":\"assistant\",\"id\":\"m2\"},{\"role\":\"custom\",\"customType\":\"compaction\"}]"), false))
+        assert !sc_has_record_resume("/data", "c1")
+        assert !sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", sc_chat_with_resumes("c1", "2000-01-01T00:00:00.000Z", msgs, .Some(sc_resume("s", 2u64)), .Some(sc_resume("s2", 2u64))))?
+        sc_ok(save_messages("/data", "c1", sc_json("[{\"role\":\"user\",\"id\":\"m1\"},{\"role\":\"assistant\",\"id\":\"m2\"},{\"role\":\"custom\",\"customType\":\"other\"}]"), false))
+        assert sc_has_record_resume("/data", "c1")
+        assert sc_has_side_resume("/data", "c1")
+        let compacted = "[{\"role\":\"user\",\"id\":\"m1\"},{\"role\":\"custom\",\"customType\":\"compaction\"}]"
+        sc_write("/data", "c1", sc_chat_with_resumes("c1", "2000-01-01T00:00:00.000Z", compacted, .Some(sc_resume("s", 2u64)), .Some(sc_resume("s2", 2u64))))?
+        sc_ok(save_messages("/data", "c1", sc_json("[{\"role\":\"user\",\"id\":\"m1\"},{\"role\":\"custom\",\"customType\":\"compaction\"},{\"role\":\"user\",\"id\":\"m3\"}]"), false))
+        assert sc_has_record_resume("/data", "c1")
+        assert sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", sc_chat_with_resumes("c1", "2000-01-01T00:00:00.000Z", msgs, .None, .Some(sc_resume("s2", 2u64))))?
+        sc_ok(save_messages("/data", "c1", sc_json("[{\"role\":\"user\",\"id\":\"m1\"}]"), false))
+        assert !sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", sc_chat_with_resumes("c1", "2000-01-01T00:00:00.000Z", msgs, .Some(sc_resume("s", 2u64)), .None))?
+        sc_ok(save_messages("/data", "c1", sc_json("[{\"role\":\"user\",\"id\":\"m1\"}]"), false))
+        assert !sc_has_record_resume("/data", "c1")
+    }
+}
+
+test "save_messages errors on missing or invalid chat and accepts native settlement" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        match save_messages("/data", "missing", sc_json("[]"), false) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("missing", error, "Chat not found: missing"),
+        }
+        match save_messages("/data", "../x", sc_json("[]"), false) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("invalid", error, "Chat not found: ../x"),
+        }
+        sc_write("/data", "c1", sc_chat_text("c1", "2000-01-01T00:00:00.000Z", ""))?
+        sc_ok(save_messages("/data", "c1", sc_json("[{\"role\":\"user\"}]"), true))
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got.message_count() == 1u64
+    }
+}
+
+test "save_antigravity_resume validates, stores three fields and removes" {
+    provide { std.sys.MemFs } {
+        let msgs = "[{\"role\":\"user\"},{\"role\":\"assistant\"}]"
+        sc_write("/data", "c1", "{\"id\":\"c1\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"2000-01-01T00:00:00.000Z\",\"messages\":${msgs},\"version\":1}")?
+        sc_ok(save_antigravity_resume("/data", "c1", .Some(sc_resume("sess", 2u64))))
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got.updated_at() == .Some("2000-01-01T00:00:00.000Z")
+        assert got.version() == .Some(2.0f64)
+        let resume = obj_get(got.raw, "antigravityResume") ?? std.json.Value.Null
+        std.test.assert_eq_str("resume", write_json_compact(resume), "{\"sessionId\":\"sess\",\"messageCount\":2,\"fingerprint\":\"${sc_fp()}\"}")
+        sc_ok(save_antigravity_resume("/data", "c1", .None))
+        let removed = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert obj_get(removed.raw, "antigravityResume").is_none()
+        assert removed.updated_at() == .Some("2000-01-01T00:00:00.000Z")
+        let before = "{\"id\":\"c2\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"2000-01-01T00:00:00.000Z\",\"messages\":${msgs},\"version\":1}"
+        sc_write("/data", "c2", before)?
+        sc_ok(save_antigravity_resume("/data", "c2", .None))
+        std.test.assert_eq_str("noop", sc_read("/data", "c2"), before)
+        let bad_count = save_antigravity_resume("/data", "c1", .Some(sc_resume("sess", 3u64)))
+        match bad_count {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("count", error, "Invalid Antigravity resume reference"),
+        }
+        let bad_fp = AntigravityResume { session_id: "sess", message_count: 1u64, fingerprint: "zz" }
+        assert save_antigravity_resume("/data", "c1", .Some(bad_fp)).is_err()
+        let empty_sid = AntigravityResume { session_id: "", message_count: 1u64, fingerprint: sc_fp() }
+        assert save_antigravity_resume("/data", "c1", .Some(empty_sid)).is_err()
+        let ctrl_sid = AntigravityResume { session_id: "a\u{0001}", message_count: 1u64, fingerprint: sc_fp() }
+        assert save_antigravity_resume("/data", "c1", .Some(ctrl_sid)).is_err()
+        let zero_count = AntigravityResume { session_id: "sess", message_count: 0u64, fingerprint: sc_fp() }
+        assert save_antigravity_resume("/data", "c1", .Some(zero_count)).is_err()
+        match save_antigravity_resume("/data", "missing", .None) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("missing", error, "Chat not found: missing"),
+        }
+    }
+}
+
+test "save_image_snapshot verifies sha256 and is idempotent" {
+    provide { std.sys.MemFs } {
+        let sid = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        sc_write("/data", "c1", sc_chat_text("c1", "2000-01-01T00:00:00.000Z", ""))?
+        let img = ImageSnapshot { mime_type: "image/png", data: "aGVsbG8=", width: 10.0f64, height: 20.0f64 }
+        sc_ok(save_image_snapshot("/data", "c1", sid, img))
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got.updated_at() == .Some("2000-01-01T00:00:00.000Z")
+        let snaps = obj_get(got.raw, "imageSnapshots") ?? std.json.Value.Null
+        let snap = obj_get(snaps, sid) ?? std.json.Value.Null
+        std.test.assert_eq_str("snap", write_json_compact(snap), "{\"mimeType\":\"image/png\",\"data\":\"aGVsbG8=\",\"width\":10,\"height\":20}")
+        let img2 = ImageSnapshot { mime_type: "image/jpeg", data: "aGVsbG8=", width: 99.0f64, height: 99.0f64 }
+        sc_ok(save_image_snapshot("/data", "c1", sid, img2))
+        let got2 = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        let snaps2 = obj_get(got2.raw, "imageSnapshots") ?? std.json.Value.Null
+        let snap2 = obj_get(snaps2, sid) ?? std.json.Value.Null
+        std.test.assert_eq_str("idempotent", write_json_compact(snap2), "{\"mimeType\":\"image/png\",\"data\":\"aGVsbG8=\",\"width\":10,\"height\":20}")
+        let upper = "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824"
+        match save_image_snapshot("/data", "c1", upper, img) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("upper", error, "Invalid image snapshot identity"),
+        }
+        assert save_image_snapshot("/data", "c1", "abc", img).is_err()
+        assert save_image_snapshot("/data", "c1", "0000000000000000000000000000000000000000000000000000000000000000", img).is_err()
+        match save_image_snapshot("/data", "missing", sid, img) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("missing", error, "Chat not found: missing"),
+        }
+    }
+}
+
+test "append_turn_usage and append_extraction_usage are idempotent" {
+    provide { std.sys.MemFs } {
+        sc_write("/data", "c1", sc_chat_text("c1", "2000-01-01T00:00:00.000Z", ""))?
+        let t1 = TurnUsage { id: "t1", message_id: "m1", at: "2026-01-01T00:00:00.000Z", model: "p:m", steps: Vec.new<CallUsage>() }
+        sc_ok(append_turn_usage("/data", "c1", t1, false))
+        let t1b = TurnUsage { id: "t1", message_id: "m1", at: "2026-01-01T00:00:00.000Z", model: "other", steps: Vec.new<CallUsage>() }
+        sc_ok(append_turn_usage("/data", "c1", t1b, true))
+        let t2 = TurnUsage { id: "t2", message_id: "m2", at: "2026-01-01T00:00:01.000Z", model: "p:m", steps: Vec.new<CallUsage>() }
+        sc_ok(append_turn_usage("/data", "c1", t2, false))
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got.updated_at() == .Some("2000-01-01T00:00:00.000Z")
+        let turns = obj_get(got.raw, "turns") ?? std.json.Value.Null
+        assert list_len(turns) == 2u64
+        let first = list_at(turns, 0u64) ?? std.json.Value.Null
+        assert obj_get_str(first, "id") == .Some("t1")
+        assert obj_get_str(first, "model") == .Some("p:m")
+        let e1 = ExtractionRunUsage { started_at: 100.0f64, at: "a", duration_ms: 5.0f64, stats: .None, stages: ExtractionStages { extractor: ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() }, auditor: ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() } } }
+        sc_ok(append_extraction_usage("/data", "c1", e1))
+        let e1b = ExtractionRunUsage { started_at: 100.0f64, at: "b", duration_ms: 9.0f64, stats: .None, stages: ExtractionStages { extractor: ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() }, auditor: ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() } } }
+        sc_ok(append_extraction_usage("/data", "c1", e1b))
+        let e2 = ExtractionRunUsage { started_at: 200.0f64, at: "c", duration_ms: 1.0f64, stats: .None, stages: ExtractionStages { extractor: ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() }, auditor: ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() } } }
+        sc_ok(append_extraction_usage("/data", "c1", e2))
+        let got2 = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        let ex = obj_get(got2.raw, "extractions") ?? std.json.Value.Null
+        assert list_len(ex) == 2u64
+        let first_ex = list_at(ex, 0u64) ?? std.json.Value.Null
+        assert obj_get_str(first_ex, "at") == .Some("a")
+        match append_turn_usage("/data", "missing", t1, false) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("turn missing", error, "Chat not found: missing"),
+        }
+        match append_extraction_usage("/data", "missing", e1) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("extraction missing", error, "Chat not found: missing"),
+        }
+    }
+}
+
+test "save_settings and save_tree replace without bumping updatedAt" {
+    provide { std.sys.MemFs } {
+        sc_write("/data", "c1", "{\"id\":\"c1\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"2000-01-01T00:00:00.000Z\",\"messages\":[],\"settings\":{\"a\":1,\"b\":2}}")?
+        sc_ok(save_settings("/data", "c1", sc_json("{\"c\":3}")))
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got.updated_at() == .Some("2000-01-01T00:00:00.000Z")
+        std.test.assert_eq_str("settings", write_json_compact(obj_get(got.raw, "settings") ?? std.json.Value.Null), "{\"c\":3}")
+        sc_ok(save_tree("/data", "c1", sc_json("{\"root\":true}")))
+        let got2 = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got2.updated_at() == .Some("2000-01-01T00:00:00.000Z")
+        std.test.assert_eq_str("tree", write_json_compact(obj_get(got2.raw, "tree") ?? std.json.Value.Null), "{\"root\":true}")
+        match save_settings("/data", "missing", sc_json("{}")) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("settings missing", error, "Chat not found: missing"),
+        }
+        match save_tree("/data", "missing", sc_json("{}")) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("tree missing", error, "Chat not found: missing"),
+        }
+    }
+}
+
+test "rename_chat trims title, keeps updatedAt, emits and returns public record" {
+    provide { std.sys.MemFs } {
+        let msgs = "[{\"role\":\"user\"},{\"role\":\"assistant\"}]"
+        sc_write("/data", "c1", sc_chat_with_resumes("c1", "2000-01-01T00:00:00.000Z", msgs, .None, .Some(sc_resume("s2", 2u64))))?
+        let bus = new(8u64)
+        let sub = subscribe(bus)
+        let renamed = sc_ok_chat(rename_chat("/data", bus, "c1", "  New  "))
+        assert renamed.title() == .Some("New")
+        assert renamed.updated_at() == .Some("2000-01-01T00:00:00.000Z")
+        assert renamed.version().is_none()
+        assert obj_get(renamed.side_chats()[0].raw, "antigravityResume").is_none()
+        let disk = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert disk.title() == .Some("New")
+        assert disk.version() == .Some(2.0f64)
+        assert sc_has_side_resume("/data", "c1")
+        assert pending(bus, sub) == 1u64
+        let ev = poll(bus, sub)
+        assert ev.len() == 1u64
+        match ev.get_view(0u64) {
+            .Some { value } => std.test.assert_eq_str("kind", value.kind, "chats-changed"),
+            .None => assert false,
+        }
+        let blank = sc_ok_chat(rename_chat("/data", bus, "c1", "   "))
+        assert blank.title() == .Some("Untitled session")
+        let _ = poll(bus, sub)
+        match rename_chat("/data", bus, "missing", "X") {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("missing", error, "Chat not found: missing"),
+        }
+        assert pending(bus, sub) == 0u64
+        close(move bus)
+    }
+}
+
+test "delete_chat removes file and leftover temps and emits only on real removal" {
+    provide { std.sys.MemFs } {
+        sc_write("/data", "c1", sc_chat_text("c1", "2026-01-01T00:00:00.000Z", ""))?
+        std.sys.Fs.write("/data/chats/c1.json.tmp-abc", std.bytes.of_str("old"))?
+        std.sys.Fs.write("/data/chats/.c1.json.blood-tmp-1-2", std.bytes.of_str("blood"))?
+        std.sys.Fs.write("/data/chats/c2.json.tmp-abc", std.bytes.of_str("other"))?
+        let bus = new(8u64)
+        let sub = subscribe(bus)
+        assert delete_chat("/data", bus, "c1")
+        assert !(std.sys.Fs.exists("/data/chats/c1.json") ?? true)
+        assert !(std.sys.Fs.exists("/data/chats/c1.json.tmp-abc") ?? true)
+        assert !(std.sys.Fs.exists("/data/chats/.c1.json.blood-tmp-1-2") ?? true)
+        assert std.sys.Fs.exists("/data/chats/c2.json.tmp-abc") ?? false
+        assert pending(bus, sub) == 1u64
+        let _ = poll(bus, sub)
+        assert !delete_chat("/data", bus, "c1")
+        assert pending(bus, sub) == 0u64
+        assert !delete_chat("/data", bus, "../x")
+        assert pending(bus, sub) == 0u64
+        assert !delete_chat("/data", bus, "missing")
+        assert pending(bus, sub) == 0u64
+        close(move bus)
+    }
+}
+
+test "update_side_chats preserves resume only when anchor, createdAt and prefix match" {
+    provide { std.sys.MemFs } {
+        let anchor = "{\"messageId\":\"m1\",\"partId\":\"p1\",\"blockIndex\":0,\"text\":\"x\"}"
+        let msgs = "[{\"role\":\"user\",\"id\":\"m1\"},{\"role\":\"assistant\",\"id\":\"m2\"}]"
+        let thread = sc_thread("s1", anchor, "2026-01-01T00:00:00.000Z", msgs, .Some(sc_resume("sess", 2u64)))
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("id", json_str("c1")))
+        entries.push(("title", json_str("T")))
+        entries.push(("createdAt", json_str("a")))
+        entries.push(("updatedAt", json_str("2000-01-01T00:00:00.000Z")))
+        entries.push(("messages", sc_json(msgs)))
+        let threads: Vec<std.json.Value> = Vec.new()
+        threads.push(thread.raw.clone())
+        entries.push(("sideChats", json_list(threads)))
+        let base = write_json_pretty(json_object(entries))
+        sc_write("/data", "c1", base)?
+        let appended = sc_thread("s1", anchor, "2026-01-01T00:00:00.000Z", "[{\"role\":\"user\",\"id\":\"m1\"},{\"role\":\"assistant\",\"id\":\"m2\"},{\"role\":\"user\",\"id\":\"m3\"}]", .None)
+        let next = match update_side_chats("/data", "c1", { _threads => { let v: Vec<SideChatThread> = Vec.new(); v.push(appended.clone()); v } }, false) {
+            .Ok { value } => match value {
+                .Some { value: v } => v,
+                .None => Vec.new<SideChatThread>(),
+            },
+            .Err { .. } => Vec.new<SideChatThread>(),
+        }
+        assert next.len() == 1u64
+        assert obj_get(next[0].raw, "antigravityResume").is_none()
+        assert sc_has_side_resume("/data", "c1")
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got.updated_at() == .Some("2000-01-01T00:00:00.000Z")
+        sc_write("/data", "c1", base)?
+        let changed_anchor = sc_thread("s1", "{\"messageId\":\"m2\"}", "2026-01-01T00:00:00.000Z", msgs, .None)
+        let _ = update_side_chats("/data", "c1", { _threads => { let v: Vec<SideChatThread> = Vec.new(); v.push(changed_anchor.clone()); v } }, false)
+        assert !sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", base)?
+        let changed_created = sc_thread("s1", anchor, "2026-01-02T00:00:00.000Z", msgs, .None)
+        let _ = update_side_chats("/data", "c1", { _threads => { let v: Vec<SideChatThread> = Vec.new(); v.push(changed_created.clone()); v } }, false)
+        assert !sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", base)?
+        let changed_prefix = sc_thread("s1", anchor, "2026-01-01T00:00:00.000Z", "[{\"role\":\"user\",\"id\":\"m1x\"},{\"role\":\"assistant\",\"id\":\"m2\"}]", .None)
+        let _ = update_side_chats("/data", "c1", { _threads => { let v: Vec<SideChatThread> = Vec.new(); v.push(changed_prefix.clone()); v } }, false)
+        assert !sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", base)?
+        let _ = update_side_chats("/data", "c1", { _threads => Vec.new<SideChatThread>() }, false)
+        let empty = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert obj_get(empty.raw, "sideChats").is_none()
+        match update_side_chats("/data", "missing", { _threads => Vec.new<SideChatThread>() }, false) {
+            .Ok { value } => assert value.is_none(),
+            .Err { .. } => assert false,
+        }
+    }
+}
+
+fn sc_side_chat_text(id: str, thread: SideChatThread) -> str {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id", json_str(id)))
+    entries.push(("title", json_str("T")))
+    entries.push(("createdAt", json_str("a")))
+    entries.push(("updatedAt", json_str("2000-01-01T00:00:00.000Z")))
+    entries.push(("messages", sc_json("[]")))
+    let threads: Vec<std.json.Value> = Vec.new()
+    threads.push(thread.raw.clone())
+    entries.push(("sideChats", json_list(threads)))
+    write_json_pretty(json_object(entries))
+}
+
+test "get_side_antigravity_resume reads stored thread resume" {
+    provide { std.sys.MemFs } {
+        let anchor = "{\"messageId\":\"m1\"}"
+        let msgs = "[{\"role\":\"user\"},{\"role\":\"assistant\"}]"
+        let thread = sc_thread("s1", anchor, "2026-01-01T00:00:00.000Z", msgs, .Some(sc_resume("sess", 2u64)))
+        sc_write("/data", "c1", sc_side_chat_text("c1", thread))?
+        let got = get_side_antigravity_resume("/data", "c1", "s1")
+        match got {
+            .Some { value } => {
+                std.test.assert_eq_str("sid", value.session_id, "sess")
+                assert value.message_count == 2u64
+                std.test.assert_eq_str("fp", value.fingerprint, sc_fp())
+            },
+            .None => assert false,
+        }
+        assert get_side_antigravity_resume("/data", "c1", "s2").is_none()
+        assert get_side_antigravity_resume("/data", "missing", "s1").is_none()
+        assert get_side_antigravity_resume("/data", "../x", "s1").is_none()
+        let no_resume = sc_thread("s1", anchor, "2026-01-01T00:00:00.000Z", msgs, .None)
+        sc_write("/data", "c2", sc_side_chat_text("c2", no_resume))?
+        assert get_side_antigravity_resume("/data", "c2", "s1").is_none()
+    }
+}
+
+test "save_side_antigravity_resume compare-and-save barrier and updates" {
+    provide { std.sys.MemFs } {
+        let anchor = "{\"messageId\":\"m1\"}"
+        let msgs = "[{\"role\":\"user\"},{\"role\":\"assistant\"}]"
+        let thread = sc_thread("s1", anchor, "2026-01-01T00:00:00.000Z", msgs, .Some(sc_resume("sess", 2u64)))
+        let base = sc_side_chat_text("c1", thread)
+        sc_write("/data", "c1", base)?
+        let expected: Option<AntigravityResume> = .Some(sc_resume("sess", 2u64))
+        let wrong_created = sc_thread("s1", anchor, "2026-01-02T00:00:00.000Z", msgs, .Some(sc_resume("sess", 2u64)))
+        match save_side_antigravity_resume("/data", "c1", wrong_created, expected, .Some(sc_resume("sess2", 2u64)), .None) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("created", error, "Native side thread or reference changed or was removed"),
+        }
+        let wrong_anchor = sc_thread("s1", "{\"messageId\":\"m2\"}", "2026-01-01T00:00:00.000Z", msgs, .Some(sc_resume("sess", 2u64)))
+        assert save_side_antigravity_resume("/data", "c1", wrong_anchor, expected, .Some(sc_resume("sess2", 2u64)), .None).is_err()
+        let wrong_msgs = sc_thread("s1", anchor, "2026-01-01T00:00:00.000Z", "[{\"role\":\"user\"}]", .Some(sc_resume("sess", 2u64)))
+        assert save_side_antigravity_resume("/data", "c1", wrong_msgs, expected, .Some(sc_resume("sess2", 2u64)), .None).is_err()
+        assert save_side_antigravity_resume("/data", "c1", thread, .None, .Some(sc_resume("sess2", 2u64)), .None).is_err()
+        assert save_side_antigravity_resume("/data", "c1", thread, .Some(sc_resume("other", 2u64)), .Some(sc_resume("sess2", 2u64)), .None).is_err()
+        assert save_side_antigravity_resume("/data", "missing", thread, expected, .Some(sc_resume("sess2", 2u64)), .None).is_err()
+        std.test.assert_eq_str("unchanged", sc_read("/data", "c1"), base)
+        sc_ok(save_side_antigravity_resume("/data", "c1", thread, expected, .Some(sc_resume("sess2", 2u64)), .None))
+        let got = get_side_antigravity_resume("/data", "c1", "s1")
+        match got {
+            .Some { value } => std.test.assert_eq_str("sid", value.session_id, "sess2"),
+            .None => assert false,
+        }
+        let stored = read_stored_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert stored.updated_at() == .Some("2000-01-01T00:00:00.000Z")
+        assert stored.version() == .Some(2.0f64)
+        let stored_thread = stored.side_chats()[0]
+        assert obj_get_bool(stored_thread.raw, "open") == .Some(true)
+        let expected2: Option<AntigravityResume> = .Some(sc_resume("sess2", 2u64))
+        sc_ok(save_side_antigravity_resume("/data", "c1", thread, expected2, .None, .None))
+        assert get_side_antigravity_resume("/data", "c1", "s1").is_none()
+        let stored2 = read_stored_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert obj_get(stored2.side_chats()[0].raw, "antigravityResume").is_none()
+    }
+}
+
+test "save_side_antigravity_resume optional messages replacement and validation" {
+    provide { std.sys.MemFs } {
+        let anchor = "{\"messageId\":\"m1\"}"
+        let msgs = "[{\"role\":\"user\"},{\"role\":\"assistant\"}]"
+        let thread = sc_thread("s1", anchor, "2026-01-01T00:00:00.000Z", msgs, .Some(sc_resume("sess", 2u64)))
+        let base = sc_side_chat_text("c1", thread)
+        sc_write("/data", "c1", base)?
+        let expected: Option<AntigravityResume> = .Some(sc_resume("sess", 2u64))
+        let longer = sc_json("[{\"role\":\"user\"},{\"role\":\"assistant\"},{\"role\":\"user\"}]")
+        sc_ok(save_side_antigravity_resume("/data", "c1", thread, expected, .Some(sc_resume("sess", 3u64)), .Some(longer)))
+        let stored = read_stored_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        let t = stored.side_chats()[0]
+        assert list_len(obj_get(t.raw, "messages") ?? std.json.Value.Null) == 3u64
+        assert get_side_antigravity_resume("/data", "c1", "s1").is_some()
+        sc_write("/data", "c1", base)?
+        let too_long: Option<AntigravityResume> = .Some(sc_resume("sess", 3u64))
+        match save_side_antigravity_resume("/data", "c1", thread, expected, too_long, .None) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("count", error, "Invalid Antigravity resume reference"),
+        }
+        sc_write("/data", "c1", base)?
+        let falsy_null = std.json.Value.Null
+        sc_ok(save_side_antigravity_resume("/data", "c1", thread, expected, .Some(sc_resume("sess", 2u64)), .Some(falsy_null)))
+        let stored2 = read_stored_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert list_len(obj_get(stored2.side_chats()[0].raw, "messages") ?? std.json.Value.Null) == 2u64
+        sc_write("/data", "c1", base)?
+        let falsy_str = json_str("")
+        sc_ok(save_side_antigravity_resume("/data", "c1", thread, expected, .Some(sc_resume("sess", 2u64)), .Some(falsy_str)))
+        let stored3 = read_stored_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert list_len(obj_get(stored3.side_chats()[0].raw, "messages") ?? std.json.Value.Null) == 2u64
+        sc_write("/data", "c1", base)?
+        let empty_list = json_list(Vec.new<std.json.Value>())
+        sc_ok(save_side_antigravity_resume("/data", "c1", thread, expected, .None, .Some(empty_list)))
+        let stored4 = read_stored_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert list_len(obj_get(stored4.side_chats()[0].raw, "messages") ?? std.json.Value.Null) == 0u64
+        assert get_side_antigravity_resume("/data", "c1", "s1").is_none()
+    }
+}
+
+test "content writes are silent and only create, rename, delete emit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bus = new(16u64)
+        let sub = subscribe(bus)
+        let created = sc_ok_chat(create_chat("/data", bus, "T", .None, .None))
+        let id = match created.id() {
+            .Some { value } => value,
+            .None => "missing",
+        }
+        assert pending(bus, sub) == 1u64
+        let _ = poll(bus, sub)
+        sc_ok(save_messages("/data", id, sc_json("[{\"role\":\"user\"}]"), false))
+        assert pending(bus, sub) == 0u64
+        sc_ok(save_antigravity_resume("/data", id, .Some(sc_resume("sess", 1u64))))
+        assert pending(bus, sub) == 0u64
+        let sid = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        let img = ImageSnapshot { mime_type: "image/png", data: "aGVsbG8=", width: 1.0f64, height: 1.0f64 }
+        sc_ok(save_image_snapshot("/data", id, sid, img))
+        assert pending(bus, sub) == 0u64
+        let turn = TurnUsage { id: "t1", message_id: "m1", at: "a", model: "p:m", steps: Vec.new<CallUsage>() }
+        sc_ok(append_turn_usage("/data", id, turn, false))
+        assert pending(bus, sub) == 0u64
+        let ex = ExtractionRunUsage { started_at: 1.0f64, at: "a", duration_ms: 1.0f64, stats: .None, stages: ExtractionStages { extractor: ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() }, auditor: ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() } } }
+        sc_ok(append_extraction_usage("/data", id, ex))
+        assert pending(bus, sub) == 0u64
+        sc_ok(save_settings("/data", id, sc_json("{}")))
+        assert pending(bus, sub) == 0u64
+        sc_ok(save_tree("/data", id, sc_json("{}")))
+        assert pending(bus, sub) == 0u64
+        let thread = sc_thread("s1", "{\"messageId\":\"m1\"}", "2026-01-01T00:00:00.000Z", "[{\"role\":\"user\"}]", .None)
+        let _ = update_side_chats("/data", id, { _threads => { let v: Vec<SideChatThread> = Vec.new(); v.push(thread.clone()); v } }, false)
+        assert pending(bus, sub) == 0u64
+        let stored = read_stored_chat("/data", id) ?? ChatRecord { raw: std.json.Value.Null }
+        let stored_thread = stored.side_chats()[0]
+        sc_ok(save_side_antigravity_resume("/data", id, stored_thread, .None, .Some(sc_resume("sess", 1u64)), .None))
+        assert pending(bus, sub) == 0u64
+        let _ = sc_ok_chat(rename_chat("/data", bus, id, "New"))
+        assert pending(bus, sub) == 1u64
+        let _ = poll(bus, sub)
+        assert delete_chat("/data", bus, id)
+        assert pending(bus, sub) == 1u64
+        let _ = poll(bus, sub)
+        assert !delete_chat("/data", bus, id)
+        assert pending(bus, sub) == 0u64
+        close(move bus)
+    }
+}
+
+test "save_messages compares non-list string messages like JS slice" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let text = sc_record_text("c1", sc_json("\"abcdef\""), .Some(sc_resume("s", 3u64)), Vec.new<std.json.Value>())
+        sc_write("/data", "c1", text)?
+        sc_ok(save_messages("/data", "c1", sc_json("\"xyz\""), false))
+        assert !sc_has_record_resume("/data", "c1")
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert obj_get_str(got.raw, "messages") == .Some("xyz")
+        sc_write("/data", "c1", text)?
+        match save_messages("/data", "c1", sc_json("\"abcxyz\""), false) {
+            .Ok { .. } => assert false,
+            .Err { .. } => {},
+        }
+        assert sc_has_record_resume("/data", "c1")
+        assert sc_read("/data", "c1") == text
+    }
+}
+
+test "save_messages side resume handles string messages and missing messages" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let thread = sc_thread("s1", "{\"messageId\":\"m1\"}", "2026-01-01T00:00:00.000Z", "[{\"role\":\"user\"}]", .Some(sc_resume("s2", 1u64)))
+        let threads: Vec<std.json.Value> = Vec.new()
+        threads.push(thread.raw.clone())
+        let text = sc_record_text("c1", sc_json("\"abcdef\""), .None, threads)
+        sc_write("/data", "c1", text)?
+        sc_ok(save_messages("/data", "c1", sc_json("\"xyz\""), false))
+        assert !sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", text)?
+        match save_messages("/data", "c1", sc_json("\"abcdef\""), false) {
+            .Ok { .. } => assert false,
+            .Err { .. } => {},
+        }
+        assert sc_has_side_resume("/data", "c1")
+        let null_text = sc_record_text("c1", std.json.Value.Null, .None, threads)
+        sc_write("/data", "c1", null_text)?
+        match save_messages("/data", "c1", sc_json("[{\"role\":\"user\"}]"), false) {
+            .Ok { .. } => assert false,
+            .Err { .. } => {},
+        }
+        assert sc_read("/data", "c1") == null_text
+        let absent_text = "{\"id\":\"c1\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\",\"sideChats\":[{\"id\":\"s1\",\"anchor\":{\"messageId\":\"m1\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"role\":\"user\"}],\"antigravityResume\":{\"sessionId\":\"s2\",\"messageCount\":1,\"fingerprint\":\"${sc_fp()}\"}}]}"
+        sc_write("/data", "c1", absent_text)?
+        match save_messages("/data", "c1", sc_json("[{\"role\":\"user\"}]"), false) {
+            .Ok { .. } => assert false,
+            .Err { .. } => {},
+        }
+        assert sc_read("/data", "c1") == absent_text
+    }
+}
+
+test "save_messages rejects non-sliceable new messages when resumes exist" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let msgs = "[{\"role\":\"user\",\"id\":\"m1\"}]"
+        let text = sc_record_text("c1", sc_json(msgs), .Some(sc_resume("s", 1u64)), Vec.new<std.json.Value>())
+        sc_write("/data", "c1", text)?
+        match save_messages("/data", "c1", std.json.Value.Null, false) { .Ok { .. } => assert false, .Err { .. } => {} }
+        assert sc_read("/data", "c1") == text
+        match save_messages("/data", "c1", sc_json("5"), false) { .Ok { .. } => assert false, .Err { .. } => {} }
+        assert sc_read("/data", "c1") == text
+        match save_messages("/data", "c1", sc_json("{\"length\":5}"), false) { .Ok { .. } => assert false, .Err { .. } => {} }
+        assert sc_read("/data", "c1") == text
+        sc_ok(save_messages("/data", "c1", sc_json("{\"length\":0}"), false))
+        assert !sc_has_record_resume("/data", "c1")
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert write_json_compact(obj_get(got.raw, "messages") ?? std.json.Value.Null) == "{\"length\":0}"
+        sc_write("/data", "c1", text)?
+        match save_messages("/data", "c1", sc_json("[{\"role\":\"user\",\"id\":\"m1\"},null]"), false) { .Ok { .. } => assert false, .Err { .. } => {} }
+        assert sc_read("/data", "c1") == text
+        sc_ok(save_messages("/data", "c1", sc_json("[{\"role\":\"user\",\"id\":\"m1\"},5]"), false))
+        assert sc_has_record_resume("/data", "c1")
+    }
+}
+
+test "save_messages slices string messages by UTF-16 code units" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let text = sc_record_text("c1", sc_json("\"😀x\""), .Some(sc_resume("s", 2u64)), Vec.new<std.json.Value>())
+        sc_write("/data", "c1", text)?
+        sc_ok(save_messages("/data", "c1", sc_json("\"😁y\""), false))
+        assert !sc_has_record_resume("/data", "c1")
+        let lone = sc_record_text("c1", sc_json("\"\\ud800x\""), .Some(sc_resume("s", 1u64)), Vec.new<std.json.Value>())
+        sc_write("/data", "c1", lone)?
+        sc_ok(save_messages("/data", "c1", sc_json("\"\\ud801y\""), false))
+        assert !sc_has_record_resume("/data", "c1")
+    }
+}
+
+test "update_side_chats compares raw anchors and slices non-list messages" {
+    provide { std.sys.MemFs } {
+        let thread = sc_thread("s1", "null", "2026-01-01T00:00:00.000Z", "[{\"role\":\"user\"}]", .Some(sc_resume("s", 1u64)))
+        let text = sc_side_chat_text("c1", thread)
+        sc_write("/data", "c1", text)?
+        let changed = SideChatThread { raw: object_set(thread.raw, "anchor", json_str("x")) }
+        let _ = update_side_chats("/data", "c1", { _threads => { let v: Vec<SideChatThread> = Vec.new(); v.push(changed.clone()); v } }, false)
+        assert !sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", text)?
+        let bad_msgs = SideChatThread { raw: object_set(changed.raw, "messages", std.json.Value.Null) }
+        match update_side_chats("/data", "c1", { _threads => { let v: Vec<SideChatThread> = Vec.new(); v.push(bad_msgs.clone()); v } }, false) {
+            .Ok { .. } => {},
+            .Err { .. } => assert false,
+        }
+        assert !sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", text)?
+        let str_msgs = SideChatThread { raw: object_set(thread.raw, "messages", sc_json("\"abcdef\"")) }
+        match update_side_chats("/data", "c1", { _threads => { let v: Vec<SideChatThread> = Vec.new(); v.push(str_msgs.clone()); v } }, false) {
+            .Ok { .. } => {},
+            .Err { .. } => assert false,
+        }
+        assert !sc_has_side_resume("/data", "c1")
+        sc_write("/data", "c1", text)?
+        let null_msgs = SideChatThread { raw: object_set(thread.raw, "messages", std.json.Value.Null) }
+        match update_side_chats("/data", "c1", { _threads => { let v: Vec<SideChatThread> = Vec.new(); v.push(null_msgs.clone()); v } }, false) {
+            .Ok { .. } => assert false,
+            .Err { .. } => {},
+        }
+        assert sc_read("/data", "c1") == text
+    }
+}
+
+test "save_side_antigravity_resume compares raw anchors" {
+    provide { std.sys.MemFs } {
+        let thread = sc_thread("s1", "null", "2026-01-01T00:00:00.000Z", "[{\"role\":\"user\"}]", .Some(sc_resume("s", 1u64)))
+        let text = sc_side_chat_text("c1", thread)
+        sc_write("/data", "c1", text)?
+        let changed = SideChatThread { raw: object_set(thread.raw, "anchor", json_str("x")) }
+        match save_side_antigravity_resume("/data", "c1", changed, .Some(sc_resume("s", 1u64)), .None, .None) {
+            .Ok { .. } => assert false,
+            .Err { .. } => {},
+        }
+        assert sc_read("/data", "c1") == text
+        let same = SideChatThread { raw: object_without(thread.raw, "antigravityResume") }
+        sc_ok(save_side_antigravity_resume("/data", "c1", same, .Some(sc_resume("s", 1u64)), .None, .None))
+        assert !sc_has_side_resume("/data", "c1")
+    }
+}
+
+test "append usage refuses non-list logs and null elements" {
+    provide { std.sys.MemFs } {
+        let base = "{\"id\":\"c1\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\",\"messages\":[]"
+        let turns_str = "${base},\"turns\":\"abc\"}"
+        sc_write("/data", "c1", turns_str)?
+        match append_turn_usage("/data", "c1", sc_turn(), false) { .Ok { .. } => assert false, .Err { .. } => {} }
+        assert sc_read("/data", "c1") == turns_str
+        let turns_obj = "${base},\"turns\":{}}"
+        sc_write("/data", "c1", turns_obj)?
+        match append_turn_usage("/data", "c1", sc_turn(), false) { .Ok { .. } => assert false, .Err { .. } => {} }
+        assert sc_read("/data", "c1") == turns_obj
+        let turns_null = "${base},\"turns\":null}"
+        sc_write("/data", "c1", turns_null)?
+        sc_ok(append_turn_usage("/data", "c1", sc_turn(), false))
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got.turns().len() == 1u64
+        let turns_null_el = "${base},\"turns\":[null]}"
+        sc_write("/data", "c1", turns_null_el)?
+        match append_turn_usage("/data", "c1", sc_turn(), false) { .Ok { .. } => assert false, .Err { .. } => {} }
+        assert sc_read("/data", "c1") == turns_null_el
+        let turns_match_null = "${base},\"turns\":[{\"id\":\"t1\"},null]}"
+        sc_write("/data", "c1", turns_match_null)?
+        sc_ok(append_turn_usage("/data", "c1", sc_turn(), false))
+        assert sc_read("/data", "c1") != turns_match_null
+        let ex_str = "${base},\"extractions\":\"abc\"}"
+        sc_write("/data", "c1", ex_str)?
+        match append_extraction_usage("/data", "c1", sc_ex()) { .Ok { .. } => assert false, .Err { .. } => {} }
+        assert sc_read("/data", "c1") == ex_str
+        let ex_null = "${base},\"extractions\":null}"
+        sc_write("/data", "c1", ex_null)?
+        sc_ok(append_extraction_usage("/data", "c1", sc_ex()))
+        let got2 = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got2.extractions().len() == 1u64
+        let ex_null_el = "${base},\"extractions\":[null]}"
+        sc_write("/data", "c1", ex_null_el)?
+        match append_extraction_usage("/data", "c1", sc_ex()) { .Ok { .. } => assert false, .Err { .. } => {} }
+        assert sc_read("/data", "c1") == ex_null_el
+    }
+}
+
+test "save_image_snapshot spreads non-object imageSnapshots like JS" {
+    provide { std.sys.MemFs } {
+        let sid = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        let base = "{\"id\":\"c1\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\",\"messages\":[]"
+        sc_write("/data", "c1", "${base},\"imageSnapshots\":\"ab\"}")?
+        sc_ok(save_image_snapshot("/data", "c1", sid, sc_img()))
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        let snaps = obj_get(got.raw, "imageSnapshots") ?? std.json.Value.Null
+        assert obj_get_str(snaps, "0") == .Some("a")
+        assert obj_get_str(snaps, "1") == .Some("b")
+        assert obj_get(snaps, sid).is_some()
+        sc_write("/data", "c1", "${base},\"imageSnapshots\":[1,2]}")?
+        sc_ok(save_image_snapshot("/data", "c1", sid, sc_img()))
+        let got2 = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        let snaps2 = obj_get(got2.raw, "imageSnapshots") ?? std.json.Value.Null
+        assert obj_get_f64(snaps2, "0") == .Some(1.0f64)
+        assert obj_get_f64(snaps2, "1") == .Some(2.0f64)
+        assert obj_get(snaps2, sid).is_some()
+        sc_write("/data", "c1", "${base},\"imageSnapshots\":5}")?
+        sc_ok(save_image_snapshot("/data", "c1", sid, sc_img()))
+        let got3 = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        let snaps3 = obj_get(got3.raw, "imageSnapshots") ?? std.json.Value.Null
+        assert obj_get(snaps3, "0").is_none()
+        assert obj_get(snaps3, sid).is_some()
+        sc_write("/data", "c1", "${base},\"imageSnapshots\":null}")?
+        sc_ok(save_image_snapshot("/data", "c1", sid, sc_img()))
+        let got4 = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        let snaps4 = obj_get(got4.raw, "imageSnapshots") ?? std.json.Value.Null
+        assert obj_get(snaps4, sid).is_some()
+    }
+}
+
+test "save_antigravity_resume reads non-list messages like JS length" {
+    provide { std.sys.MemFs } {
+        let base = "{\"id\":\"c1\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\""
+        let absent = "${base}}"
+        sc_write("/data", "c1", absent)?
+        match save_antigravity_resume("/data", "c1", .Some(sc_resume("s", 1u64))) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("err", error, "Cannot read properties of undefined (reading 'length')"),
+        }
+        assert sc_read("/data", "c1") == absent
+        let null_msgs = "${base},\"messages\":null}"
+        sc_write("/data", "c1", null_msgs)?
+        match save_antigravity_resume("/data", "c1", .Some(sc_resume("s", 1u64))) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("err", error, "Cannot read properties of null (reading 'length')"),
+        }
+        assert sc_read("/data", "c1") == null_msgs
+        let num_msgs = "${base},\"messages\":5}"
+        sc_write("/data", "c1", num_msgs)?
+        match save_antigravity_resume("/data", "c1", .Some(sc_resume("s", 1u64))) {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("err", error, "Invalid Antigravity resume reference"),
+        }
+        assert sc_read("/data", "c1") == num_msgs
+        let str_msgs = "${base},\"messages\":\"abcdef\"}"
+        sc_write("/data", "c1", str_msgs)?
+        sc_ok(save_antigravity_resume("/data", "c1", .Some(sc_resume("s", 3u64))))
+        assert sc_has_record_resume("/data", "c1")
+        let obj_msgs = "${base},\"messages\":{\"length\":3}}"
+        sc_write("/data", "c1", obj_msgs)?
+        sc_ok(save_antigravity_resume("/data", "c1", .Some(sc_resume("s", 3u64))))
+        assert sc_has_record_resume("/data", "c1")
+    }
+}
+
+test "save_side_antigravity_resume validates non-list replacement messages" {
+    provide { std.sys.MemFs } {
+        let thread = sc_thread("s1", "{\"messageId\":\"m1\"}", "2026-01-01T00:00:00.000Z", "[{\"role\":\"user\"}]", .Some(sc_resume("s", 1u64)))
+        let text = sc_side_chat_text("c1", thread)
+        sc_write("/data", "c1", text)?
+        let same = SideChatThread { raw: object_without(thread.raw, "antigravityResume") }
+        match save_side_antigravity_resume("/data", "c1", same, .Some(sc_resume("s", 1u64)), .Some(sc_resume("s2", 2u64)), .Some(sc_json("5"))) {
+            .Ok { .. } => assert false,
+            .Err { .. } => {},
+        }
+        assert sc_read("/data", "c1") == text
+        sc_ok(save_side_antigravity_resume("/data", "c1", same, .Some(sc_resume("s", 1u64)), .Some(sc_resume("s2", 2u64)), .Some(sc_json("\"ab\""))))
+        let got = sc_json(sc_read("/data", "c1"))
+        let threads = match obj_get(got, "sideChats") { .Some { value } => value, .None => std.json.Value.Null }
+        let t0 = list_at(threads, 0u64) ?? std.json.Value.Null
+        assert obj_get_str(t0, "messages") == .Some("ab")
+        assert obj_get(t0, "antigravityResume").is_some()
+        sc_write("/data", "c1", text)?
+        sc_ok(save_side_antigravity_resume("/data", "c1", same, .Some(sc_resume("s", 1u64)), .Some(sc_resume("s2", 1u64)), .Some(std.json.Value.Null)))
+        let got2 = sc_json(sc_read("/data", "c1"))
+        let threads2 = match obj_get(got2, "sideChats") { .Some { value } => value, .None => std.json.Value.Null }
+        let t1 = list_at(threads2, 0u64) ?? std.json.Value.Null
+        assert list_len(obj_get(t1, "messages") ?? std.json.Value.Null) == 1u64
+        assert obj_get(t1, "antigravityResume").is_some()
+    }
+}

@@ -1,0 +1,975 @@
+namespace core
+
+// Chat store over data/chats/<id>.json. No function takes a lock: the server
+// holds one data lock around each read-modify-write (create_chat, save_*,
+// append_*, rename_chat, delete_chat, update_side_chats) and around
+// list_chats (it creates the chats directory). Pure reads (get_chat,
+// get_side_antigravity_resume) need no lock.
+
+pub struct ChatSessionKindBinding {
+    pub shape: str,
+    pub record_kind_id: Option<str>,
+    pub lifecycle: Option<str>,
+}
+
+pub struct ImageSnapshot {
+    pub mime_type: str,
+    pub data: str,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn chats_dir(data_dir: str) -> str {
+    std.path.join(data_dir, "chats")
+}
+
+fn is_chat_id_char(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8) ||
+    (b >= 0x30u8 && b <= 0x39u8) || b == 0x5fu8 || b == 0x2du8
+}
+
+pub fn is_valid_chat_id(id: str) -> bool {
+    if id.len() == 0u64 { return false }
+    let bytes: [u8] = id
+    for i in 0..bytes.len {
+        if !is_chat_id_char(bytes[i]) { return false }
+    }
+    true
+}
+
+pub fn chat_file(data_dir: str, id: str) -> Result<str, str> {
+    if !is_valid_chat_id(id) {
+        return .Err("Invalid chat id: ${id}")
+    }
+    .Ok(std.path.join(chats_dir(data_dir), "${id}.json"))
+}
+
+fn read_stored_chat(data_dir: str, id: str) -> Option<ChatRecord> needs { std.sys.Fs } {
+    let file = match chat_file(data_dir, id) {
+        .Ok { value } => value,
+        .Err { .. } => return .None,
+    }
+    let text = match read_text_file(file) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    parse_chat(text)
+}
+
+fn public_side(thread: SideChatThread) -> SideChatThread {
+    SideChatThread { raw: object_without(thread.raw, "antigravityResume") }
+}
+
+fn public_chat(record: ChatRecord) -> ChatRecord {
+    match obj_get(record.raw, "sideChats") {
+        .Some { value } => match value {
+            .List { items } => {
+                let out: Vec<std.json.Value> = Vec.new()
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    if item.is_object() {
+                        out.push(object_without(item, "antigravityResume"))
+                    } else {
+                        out.push(item.clone())
+                    }
+                }
+                ChatRecord { raw: object_set(record.raw, "sideChats", json_list(out)) }
+            },
+            _ => record,
+        },
+        .None => record,
+    }
+}
+
+pub fn get_chat(data_dir: str, id: str) -> Option<ChatRecord> needs { std.sys.Fs } {
+    match read_stored_chat(data_dir, id) {
+        .Some { value } => .Some(public_chat(value)),
+        .None => .None,
+    }
+}
+
+fn is_plugin_kind_segment(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let bytes: [u8] = s
+    let prev_dash = true
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        let lower = b >= 0x61u8 && b <= 0x7au8
+        let digit = b >= 0x30u8 && b <= 0x39u8
+        if lower || digit {
+            prev_dash = false
+        } else if b == 0x2du8 && !prev_dash {
+            prev_dash = true
+        } else {
+            return false
+        }
+    }
+    !prev_dash
+}
+
+fn is_plugin_session_kind_id(kind: str) -> bool {
+    let bytes: [u8] = kind
+    let colon: i64 = -1i64
+    for i in 0..bytes.len {
+        if bytes[i] == 0x3au8 {
+            if colon >= 0i64 { return false }
+            colon = i.to_i64()
+        }
+    }
+    if colon <= 0i64 { return false }
+    let c = colon.to_u64()
+    is_plugin_kind_segment(kind[0u64..c]) && is_plugin_kind_segment(kind[c + 1u64..])
+}
+
+fn is_plugin_session_shape(shape: str) -> bool {
+    shape == "teaching" || shape == "practice" || shape == "free"
+}
+
+fn is_record_kind_ref(id: str) -> bool {
+    id == "graph" || is_plugin_session_kind_id(id)
+}
+
+fn saved_session_kind_binding(record: ChatRecord) -> Option<std.json.Value> {
+    let version = match record.version() {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if version != 3.0f64 { return .None }
+    let kind = match record.kind() {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !is_plugin_session_kind_id(kind) { return .None }
+    let binding = match record.session_kind_binding() {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let shape = match obj_get_str(binding, "shape") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !is_plugin_session_shape(shape) { return .None }
+    match obj_get(binding, "lifecycle") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: lc } => {
+                if lc != "selected" || shape == "free" { return .None }
+            },
+            .None => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(binding, "recordKindId") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: rk } => if !is_record_kind_ref(rk) { return .None },
+            .None => return .None,
+        },
+        .None => {},
+    }
+    .Some(binding)
+}
+
+pub fn chat_summary(record: ChatRecord) -> ChatRecord {
+    let stripped = object_without(record.raw, "messages")
+    stripped = object_without(stripped, "tree")
+    stripped = object_without(stripped, "turns")
+    stripped = object_without(stripped, "extractions")
+    stripped = object_without(stripped, "imageSnapshots")
+    stripped = object_without(stripped, "sideChats")
+    stripped = object_without(stripped, "sessionKindBinding")
+    stripped = object_without(stripped, "antigravityResume")
+    stripped = object_without(stripped, "hasRecord")
+    match obj_get(stripped, "kind") {
+        .Some { value } => match value {
+            .Null => stripped = object_set(stripped, "kind", json_str("teach")),
+            _ => {},
+        },
+        .None => stripped = object_set(stripped, "kind", json_str("teach")),
+    }
+    match saved_session_kind_binding(record) {
+        .Some { value: binding } => match obj_get(binding, "recordKindId") {
+            .None => stripped = object_set(stripped, "hasRecord", json_bool(false)),
+            .Some { .. } => {},
+        },
+        .None => {},
+    }
+    stripped = object_set(stripped, "messageCount", json_u64(record.message_count()))
+    ChatRecord { raw: stripped }
+}
+
+pub fn list_chats(data_dir: str) -> Vec<ChatRecord> needs { std.sys.Fs } {
+    let out: Vec<ChatRecord> = Vec.new()
+    let dir = chats_dir(data_dir)
+    let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return out }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    let pairs: Vec<(str, ChatRecord)> = Vec.new()
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let id = entry.name[0u64..entry.name.len - 5u64]
+        let record = match get_chat(data_dir, id) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let updated = match record.updated_at() {
+            .Some { value } => value,
+            .None => continue,
+        }
+        match record.messages_json() {
+            .Some { value } => match value {
+                .List { .. } => {},
+                .Str { .. } => {},
+                _ => continue,
+            },
+            .None => continue,
+        }
+        let summary = chat_summary(record)
+        pairs.push((updated, summary))
+    }
+    pairs.sort_by { a, b => std.text.cmp(b.0, a.0) }
+    for pair in pairs {
+        out.push(pair.1.clone())
+    }
+    out
+}
+
+fn write_chat(data_dir: str, record: ChatRecord, _require_atomic: bool) -> Result<ChatRecord, str> needs { std.sys.Fs } {
+    let saved = chat_stamp_version(record)
+    let id = match saved.id() {
+        .Some { value } => value,
+        .None => return .Err("Invalid chat id: "),
+    }
+    let file = match chat_file(data_dir, id) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let wire = serialize_chat(saved)
+    let _ = try { write_file_atomic(file, wire)?; true } catch { std.sys.IoError { kind, .. } => return .Err(kind.message()) }
+    .Ok(saved)
+}
+
+fn binding_to_json(b: ChatSessionKindBinding) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("shape", json_str(b.shape)))
+    match b.record_kind_id {
+        .Some { value } => entries.push(("recordKindId", json_str(value))),
+        .None => {},
+    }
+    match b.lifecycle {
+        .Some { value } => entries.push(("lifecycle", json_str(value))),
+        .None => {},
+    }
+    json_object(entries)
+}
+
+pub fn create_chat(data_dir: str, bus: EventBus, title: str, kind: Option<str>, binding: Option<ChatSessionKindBinding>) -> Result<ChatRecord, str> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let now = iso_now()
+    let id = try { new_chat_id()? } catch { std.os.Errno { code } => return .Err(std.sys.io_of(code, "").kind.message()) }
+    let trimmed = js_trim(title)
+    let final_title = if trimmed.is_empty() { "Untitled session" } else { trimmed }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id", json_str(id)))
+    entries.push(("title", json_str(final_title)))
+    entries.push(("createdAt", json_str(now)))
+    entries.push(("updatedAt", json_str(now)))
+    entries.push(("messages", json_list(Vec.new<std.json.Value>())))
+    let plugin = false
+    match kind {
+        .Some { value } => {
+            plugin = value != "practice"
+            entries.push(("kind", json_str(value)))
+        },
+        .None => {},
+    }
+    if plugin {
+        let b = match binding {
+            .Some { value } => value,
+            .None => return .Err("Plugin chat creation requires a valid session binding"),
+        }
+        entries.push(("sessionKindBinding", binding_to_json(b)))
+        entries.push(("version", json_u64(BOUND_PLUGIN_CHAT_VERSION)))
+    }
+    let record = ChatRecord { raw: json_object(entries) }
+    if plugin {
+        match saved_session_kind_binding(record) {
+            .Some { .. } => {},
+            .None => return .Err("Plugin chat creation requires a valid session binding"),
+        }
+    }
+    let _ = try { std.sys.Fs.make_dir_all(chats_dir(data_dir))?; true } catch { std.sys.IoError { kind: io_kind, .. } => return .Err(io_kind.message()) }
+    let saved = write_chat(data_dir, record, false)?
+    let _ = emit(bus, EVENT_CHATS_CHANGED, "{}")
+    .Ok(saved)
+}
+
+fn internal_from_utf16_units(units: Vec<u16>, start: u64, end: u64) -> str {
+    let out: str = ""
+    let n = units.len()
+    let stop = if end < n { end } else { n }
+    let i = start
+    while i < stop {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < stop {
+            let lo = units[i + 1u64]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                let cp = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
+                std.text.push_scalar(mut out, cp)
+                i += 2u64
+                continue
+            }
+        }
+        if u >= 0xD800u16 && u <= 0xDFFFu16 {
+            std.text.push_scalar(mut out, 0xE000u32)
+            std.text.push_scalar(mut out, 0xE001u32 + (u.to_u32() - 0xD800u32))
+        } else if u == 0xE000u16 {
+            std.text.push_scalar(mut out, 0xE000u32)
+            std.text.push_scalar(mut out, 0xE000u32)
+        } else {
+            std.text.push_scalar(mut out, u.to_u32())
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn js_slice_prefix_compact(v: std.json.Value, count: u64) -> Result<str, str> {
+    match v {
+        .List { items } => {
+            let n = std.num.min<u64>(count, items.len())
+            let out: Vec<std.json.Value> = Vec.new()
+            for i in 0..n {
+                out.push(items.get(i).clone())
+            }
+            .Ok(write_json_compact(json_list(out)))
+        },
+        .Str { value } => {
+            let units = ids_utf16_units(value)
+            let n = std.num.min<u64>(count, units.len())
+            let sub = internal_from_utf16_units(units, 0u64, n)
+            .Ok(write_json_compact(std.json.Value.Str { value: sub }))
+        },
+        _ => .Err("messages.slice is not a function"),
+    }
+}
+
+fn js_slice_has_compaction(v: std.json.Value, from: u64) -> Result<bool, str> {
+    match v {
+        .List { .. } => {
+            let n = list_len(v)
+            let i = from
+            while i < n {
+                match list_at(v, i) {
+                    .Some { value } => match value {
+                        .Null => return .Err("Cannot read properties of null (reading 'role')"),
+                        .Object { .. } => {
+                            if obj_get_str(value, "role") == .Some("custom") && obj_get_str(value, "customType") == .Some("compaction") {
+                                return .Ok(true)
+                            }
+                        },
+                        _ => {},
+                    },
+                    .None => {},
+                }
+                i += 1u64
+            }
+            .Ok(false)
+        },
+        .Str { .. } => .Err("messages.slice(...).some is not a function"),
+        _ => .Err("messages.slice is not a function"),
+    }
+}
+
+fn js_primitive_string(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some { value: value.clone() },
+        .List { .. } => .Some { value: js_to_string(v) },
+        .Object { .. } => .Some { value: js_to_string(v) },
+        _ => .None,
+    }
+}
+
+fn js_less_than(a: std.json.Value, b: std.json.Value) -> bool {
+    match js_primitive_string(a) {
+        .Some { value: sa } => match js_primitive_string(b) {
+            .Some { value: sb } => utf16_cmp(sa, sb) == .Less,
+            .None => {
+                let x = js_to_number(a)
+                let y = js_to_number(b)
+                if std.f64.is_nan(x) || std.f64.is_nan(y) { false } else { x < y }
+            },
+        },
+        .None => {
+            let x = js_to_number(a)
+            let y = js_to_number(b)
+            if std.f64.is_nan(x) || std.f64.is_nan(y) { false } else { x < y }
+        },
+    }
+}
+
+fn js_length_prop(v: std.json.Value) -> Result<Option<std.json.Value>, str> {
+    match v {
+        .List { items } => .Ok(.Some { value: json_u64(items.len()) }),
+        .Str { value } => .Ok(.Some { value: json_u64(utf16_len(value)) }),
+        .Object { .. } => .Ok(obj_get(v, "length")),
+        .Number { .. } => .Ok(.None),
+        .Bool { .. } => .Ok(.None),
+        .Null => .Err("Cannot read properties of null (reading 'length')"),
+    }
+}
+
+fn js_length_less(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match a {
+        .Some { value: av } => match b {
+            .Some { value: bv } => js_less_than(av, bv),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+fn side_chats_have_resume(record: ChatRecord) -> bool {
+    let threads = record.side_chats()
+    for i in 0..threads.len() {
+        match obj_get(threads[i].raw, "antigravityResume") {
+            .Some { .. } => return true,
+            .None => {},
+        }
+    }
+    false
+}
+
+fn clear_side_resumes(record: ChatRecord) -> ChatRecord {
+    let threads = record.side_chats()
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..threads.len() {
+        out.push(object_without(threads[i].raw, "antigravityResume"))
+    }
+    ChatRecord { raw: object_set(record.raw, "sideChats", json_list(out)) }
+}
+
+pub fn save_messages(data_dir: str, id: str, messages: std.json.Value, native_settlement: bool) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs } {
+    let record = match read_stored_chat(data_dir, id) {
+        .Some { value } => value,
+        .None => return .Err("Chat not found: ${id}"),
+    }
+    let old_messages_opt = record.messages_json()
+    match record.antigravity_resume() {
+        .Some { value: resume } => {
+            let count = resume.message_count
+            let new_len = js_length_prop(messages)?
+            let count_val = json_u64(count)
+            if js_length_less(new_len, .Some { value: count_val }) {
+                record = chat_without_antigravity_resume(record)
+            } else {
+                let new_prefix = js_slice_prefix_compact(messages, count)?
+                let old_messages = match old_messages_opt.clone() {
+                    .Some { value } => value,
+                    .None => return .Err("Cannot read properties of undefined (reading 'slice')"),
+                }
+                let old_prefix = js_slice_prefix_compact(old_messages, count)?
+                if new_prefix != old_prefix {
+                    record = chat_without_antigravity_resume(record)
+                } else {
+                    if js_slice_has_compaction(messages, count)? {
+                        record = chat_without_antigravity_resume(record)
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    if side_chats_have_resume(record) {
+        let new_len = js_length_prop(messages)?
+        let old_messages = match old_messages_opt.clone() {
+            .Some { value } => value,
+            .None => return .Err("Cannot read properties of undefined (reading 'length')"),
+        }
+        let old_len = js_length_prop(old_messages)?
+        if js_length_less(new_len, old_len) {
+            record = clear_side_resumes(record)
+        } else {
+            match old_messages.clone() {
+                .List { .. } => {
+                    let old_count = list_len(old_messages)
+                    let new_prefix = js_slice_prefix_compact(messages, old_count)?
+                    if new_prefix != write_json_compact(old_messages) {
+                        record = clear_side_resumes(record)
+                    } else {
+                        if js_slice_has_compaction(messages, old_count)? {
+                            record = clear_side_resumes(record)
+                        }
+                    }
+                },
+                .Str { value } => {
+                    let old_count = utf16_len(value)
+                    let new_prefix = js_slice_prefix_compact(messages, old_count)?
+                    if new_prefix != write_json_compact(old_messages) {
+                        record = clear_side_resumes(record)
+                    } else {
+                        if js_slice_has_compaction(messages, old_count)? {
+                            record = clear_side_resumes(record)
+                        }
+                    }
+                },
+                _ => {
+                    match messages {
+                        .List { .. } => record = clear_side_resumes(record),
+                        .Str { .. } => record = clear_side_resumes(record),
+                        _ => return .Err("messages.slice is not a function"),
+                    }
+                },
+            }
+        }
+    }
+    record = ChatRecord { raw: object_set(record.raw, "messages", messages) }
+    record = ChatRecord { raw: object_set(record.raw, "updatedAt", json_str(iso_now())) }
+    let _ = write_chat(data_dir, record, native_settlement)?
+    .Ok(())
+}
+
+pub fn save_antigravity_resume(data_dir: str, id: str, reference: Option<AntigravityResume>) -> Result<(), str> needs { std.sys.Fs } {
+    let record = match read_stored_chat(data_dir, id) {
+        .Some { value } => value,
+        .None => return .Err("Chat not found: ${id}"),
+    }
+    match reference {
+        .Some { value: resume } => {
+            let msgs = match obj_get(record.raw, "messages") {
+                .Some { value } => value,
+                .None => return .Err("Cannot read properties of undefined (reading 'length')"),
+            }
+            let count = match msgs {
+                .Null => return .Err("Cannot read properties of null (reading 'length')"),
+                _ => js_length_f64(msgs),
+            }
+            if !valid_antigravity_resume(resume.to_json(), count) {
+                return .Err("Invalid Antigravity resume reference")
+            }
+            record = chat_with_antigravity_resume(record, resume)
+        },
+        .None => {
+            match obj_get(record.raw, "antigravityResume") {
+                .Some { .. } => record = chat_without_antigravity_resume(record),
+                .None => return .Ok(()),
+            }
+        },
+    }
+    let _ = write_chat(data_dir, record, true)?
+    .Ok(())
+}
+
+fn js_length_f64(v: std.json.Value) -> f64 {
+    match v {
+        .Null => 0.0,
+        .Str { value } => utf16_len(value).to_f64(),
+        .List { items } => items.len().to_f64(),
+        .Object { .. } => match obj_get(v, "length") {
+            .Some { value: lv } => js_to_number(lv),
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+fn json_f64_value(x: f64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: js_number(x) } }
+}
+
+fn is_lower_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    let bytes: [u8] = s
+    for i in 0..64u64 {
+        let b = bytes[i]
+        if !((b >= 0x30u8 && b <= 0x39u8) || (b >= 0x61u8 && b <= 0x66u8)) { return false }
+    }
+    true
+}
+
+fn js_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => {
+            let x = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 / 0.0 }
+            x != 0.0 && !std.f64.is_nan(x)
+        },
+        .Str { value } => value.len() > 0u64,
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+fn spread_to_object(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { .. } => v.clone(),
+        .List { items } => {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            for i in 0..items.len() {
+                entries.push(("${i}", items.get(i).clone()))
+            }
+            json_object(entries)
+        },
+        .Str { value } => {
+            let units = ids_utf16_units(value)
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            for i in 0..units.len() {
+                let one = internal_from_utf16_units(units, i, i + 1u64)
+                entries.push(("${i}", std.json.Value.Str { value: one }))
+            }
+            json_object(entries)
+        },
+        _ => json_object(Vec.new<(str, std.json.Value)>()),
+    }
+}
+
+pub fn save_image_snapshot(data_dir: str, id: str, snapshot_id: str, image: ImageSnapshot) -> Result<(), str> needs { std.sys.Fs } {
+    if !is_lower_hex64(snapshot_id) || image_snapshot_id(image.data) != snapshot_id {
+        return .Err("Invalid image snapshot identity")
+    }
+    let record = match read_stored_chat(data_dir, id) {
+        .Some { value } => value,
+        .None => return .Err("Chat not found: ${id}"),
+    }
+    let existing = match obj_get(record.raw, "imageSnapshots") {
+        .Some { value } => spread_to_object(value),
+        .None => json_object(Vec.new<(str, std.json.Value)>()),
+    }
+    match obj_get(existing, snapshot_id) {
+        .Some { value } => if js_truthy(value) { return .Ok(()) },
+        .None => {},
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("mimeType", json_str(image.mime_type)))
+    entries.push(("data", json_str(image.data)))
+    entries.push(("width", json_f64_value(image.width)))
+    entries.push(("height", json_f64_value(image.height)))
+    let snap = json_object(entries)
+    let updated = object_set(existing, snapshot_id, snap)
+    record = ChatRecord { raw: object_set(record.raw, "imageSnapshots", updated) }
+    let _ = write_chat(data_dir, record, false)?
+    .Ok(())
+}
+
+pub fn append_turn_usage(data_dir: str, id: str, entry: TurnUsage, native_settlement: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let record = match read_stored_chat(data_dir, id) {
+        .Some { value } => value,
+        .None => return .Err("Chat not found: ${id}"),
+    }
+    let existing_list: Vec<std.json.Value> = Vec.new()
+    let found = false
+    match obj_get(record.raw, "turns") {
+        .None => {},
+        .Some { value } => match value {
+            .Null => {},
+            .List { items } => {
+                let i = 0u64
+                while i < items.len() {
+                    let item = items.get(i)
+                    match item {
+                        .Null => return .Err("Cannot read properties of null (reading 'id')"),
+                        .Object { .. } => {
+                            match obj_get_str(item, "id") {
+                                .Some { value: tid } => if tid == entry.id { found = true; break },
+                                .None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                    i += 1u64
+                }
+                for j in 0..items.len() {
+                    existing_list.push(items.get(j).clone())
+                }
+            },
+            _ => return .Err("record.turns?.some is not a function"),
+        },
+    }
+    if !found {
+        existing_list.push(entry.to_json())
+        record = ChatRecord { raw: object_set(record.raw, "turns", json_list(existing_list)) }
+    }
+    let _ = write_chat(data_dir, record, native_settlement)?
+    .Ok(())
+}
+
+pub fn append_extraction_usage(data_dir: str, id: str, entry: ExtractionRunUsage) -> Result<(), str> needs { std.sys.Fs } {
+    let record = match read_stored_chat(data_dir, id) {
+        .Some { value } => value,
+        .None => return .Err("Chat not found: ${id}"),
+    }
+    let existing_list: Vec<std.json.Value> = Vec.new()
+    let found = false
+    match obj_get(record.raw, "extractions") {
+        .None => {},
+        .Some { value } => match value {
+            .Null => {},
+            .List { items } => {
+                let i = 0u64
+                while i < items.len() {
+                    let item = items.get(i)
+                    match item {
+                        .Null => return .Err("Cannot read properties of null (reading 'startedAt')"),
+                        .Object { .. } => {
+                            match obj_get_f64(item, "startedAt") {
+                                .Some { value: started } => if started == entry.started_at { found = true; break },
+                                .None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                    i += 1u64
+                }
+                for j in 0..items.len() {
+                    existing_list.push(items.get(j).clone())
+                }
+            },
+            _ => return .Err("record.extractions?.some is not a function"),
+        },
+    }
+    if !found {
+        existing_list.push(entry.to_json())
+        record = ChatRecord { raw: object_set(record.raw, "extractions", json_list(existing_list)) }
+    }
+    let _ = write_chat(data_dir, record, false)?
+    .Ok(())
+}
+
+pub fn save_settings(data_dir: str, id: str, settings: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    let record = match read_stored_chat(data_dir, id) {
+        .Some { value } => value,
+        .None => return .Err("Chat not found: ${id}"),
+    }
+    record = ChatRecord { raw: object_set(record.raw, "settings", settings) }
+    let _ = write_chat(data_dir, record, false)?
+    .Ok(())
+}
+
+pub fn rename_chat(data_dir: str, bus: EventBus, id: str, title: str) -> Result<ChatRecord, str> needs { std.sys.Fs } {
+    let record = match read_stored_chat(data_dir, id) {
+        .Some { value } => value,
+        .None => return .Err("Chat not found: ${id}"),
+    }
+    let trimmed = js_trim(title)
+    let final_title = if trimmed.is_empty() { "Untitled session" } else { trimmed }
+    record = ChatRecord { raw: object_set(record.raw, "title", json_str(final_title)) }
+    let _ = write_chat(data_dir, record, false)?
+    let _ = emit(bus, EVENT_CHATS_CHANGED, "{}")
+    .Ok(public_chat(record))
+}
+
+pub fn delete_chat(data_dir: str, bus: EventBus, id: str) -> bool needs { std.sys.Fs } {
+    let file = match chat_file(data_dir, id) {
+        .Ok { value } => value,
+        .Err { .. } => return false,
+    }
+    let removed = try { std.sys.Fs.remove(file)?; true } catch { std.sys.IoError { .. } => false }
+    if !removed { return false }
+    let _ = remove_leftover_temps(file)
+    let _ = emit(bus, EVENT_CHATS_CHANGED, "{}")
+    true
+}
+
+pub fn save_tree(data_dir: str, id: str, tree: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    let record = match read_stored_chat(data_dir, id) {
+        .Some { value } => value,
+        .None => return .Err("Chat not found: ${id}"),
+    }
+    record = ChatRecord { raw: object_set(record.raw, "tree", tree) }
+    let _ = write_chat(data_dir, record, false)?
+    .Ok(())
+}
+
+fn js_strict_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => match b { .Null => true, _ => false },
+        .Bool { value: av } => match b { .Bool { value: bv } => av == bv, _ => false },
+        .Number { value: av } => match b {
+            .Number { value: bv } => {
+                let x = try { std.num.parse_f64(av.text)? } catch { std.Malformed { .. } => 0.0 / 0.0 }
+                let y = try { std.num.parse_f64(bv.text)? } catch { std.Malformed { .. } => 0.0 / 0.0 }
+                x == y
+            },
+            _ => false,
+        },
+        .Str { value: av } => match b { .Str { value: bv } => av == bv, _ => false },
+        .List { .. } => false,
+        .Object { .. } => false,
+    }
+}
+
+fn option_strict_equal(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match a {
+        .None => match b { .None => true, .Some { .. } => false },
+        .Some { value: av } => match b {
+            .None => false,
+            .Some { value: bv } => js_strict_equal(av, bv),
+        },
+    }
+}
+
+fn find_thread(threads: Vec<SideChatThread>, target: SideChatThread) -> Option<SideChatThread> {
+    let target_id = obj_get(target.raw, "id")
+    for i in 0..threads.len() {
+        let t = threads[i]
+        if option_strict_equal(obj_get(t.raw, "id"), target_id) {
+            return .Some(SideChatThread { raw: t.raw.clone() })
+        }
+    }
+    .None
+}
+
+fn json_stringify_equal(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match a {
+        .None => match b {
+            .None => true,
+            .Some { .. } => false,
+        },
+        .Some { value: av } => match b {
+            .None => false,
+            .Some { value: bv } => write_json_compact(av) == write_json_compact(bv),
+        },
+    }
+}
+
+pub fn update_side_chats(data_dir: str, id: str, update: (Vec<SideChatThread>) -> Vec<SideChatThread>, native_settlement: bool) -> Result<Option<Vec<SideChatThread>>, str> needs { std.sys.Fs } {
+    let record = match read_stored_chat(data_dir, id) {
+        .Some { value } => value,
+        .None => return .Ok(.None),
+    }
+    let previous = record.side_chats()
+    let public_previous: Vec<SideChatThread> = Vec.new()
+    for i in 0..previous.len() {
+        public_previous.push(public_side(previous[i]))
+    }
+    let updated = update(public_previous)
+    let next: Vec<SideChatThread> = Vec.new()
+    for i in 0..updated.len() {
+        next.push(public_side(updated[i]))
+    }
+    let stored: Vec<std.json.Value> = Vec.new()
+    for i in 0..next.len() {
+        let thread = next[i]
+        let old = find_thread(previous, thread)
+        let keep = false
+        let ref_raw: Option<std.json.Value> = .None
+        match old {
+            .Some { value: old_thread } => {
+                match old_thread.antigravity_resume() {
+                    .Some { value: resume } => {
+                        let anchor_same = json_stringify_equal(obj_get(thread.raw, "anchor"), obj_get(old_thread.raw, "anchor"))
+                        let created_same = option_strict_equal(obj_get(thread.raw, "createdAt"), obj_get(old_thread.raw, "createdAt"))
+                        if anchor_same && created_same {
+                            let new_msgs = match obj_get(thread.raw, "messages") {
+                                .Some { value } => value,
+                                .None => return .Err("Cannot read properties of undefined (reading 'slice')"),
+                            }
+                            let old_msgs = match obj_get(old_thread.raw, "messages") {
+                                .Some { value } => value,
+                                .None => return .Err("Cannot read properties of undefined (reading 'slice')"),
+                            }
+                            let new_prefix = js_slice_prefix_compact(new_msgs, resume.message_count)?
+                            let old_prefix = js_slice_prefix_compact(old_msgs, resume.message_count)?
+                            if new_prefix == old_prefix {
+                                keep = true
+                                ref_raw = obj_get(old_thread.raw, "antigravityResume")
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        if keep {
+            match ref_raw {
+                .Some { value: rv } => stored.push(object_set(thread.raw, "antigravityResume", rv)),
+                .None => stored.push(thread.raw.clone()),
+            }
+        } else {
+            stored.push(thread.raw.clone())
+        }
+    }
+    if stored.len() > 0u64 {
+        record = ChatRecord { raw: object_set(record.raw, "sideChats", json_list(stored)) }
+    } else {
+        record = ChatRecord { raw: object_without(record.raw, "sideChats") }
+    }
+    let _ = write_chat(data_dir, record, native_settlement)?
+    .Ok(.Some(next))
+}
+
+pub fn get_side_antigravity_resume(data_dir: str, id: str, thread_id: str) -> Option<AntigravityResume> needs { std.sys.Fs } {
+    let record = match read_stored_chat(data_dir, id) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let threads = record.side_chats()
+    for i in 0..threads.len() {
+        let t = threads[i]
+        match t.id() {
+            .Some { value } => if value == thread_id { return t.antigravity_resume() },
+            .None => {},
+        }
+    }
+    .None
+}
+
+pub fn save_side_antigravity_resume(data_dir: str, id: str, thread: SideChatThread, expected: Option<AntigravityResume>, reference: Option<AntigravityResume>, messages: Option<std.json.Value>) -> Result<(), str> needs { std.sys.Fs } {
+    let record = match read_stored_chat(data_dir, id) {
+        .Some { value } => value,
+        .None => return .Err("Native side thread or reference changed or was removed"),
+    }
+    let threads = record.side_chats()
+    let found_idx: Option<u64> = .None
+    let target_id = obj_get(thread.raw, "id")
+    for i in 0..threads.len() {
+        let t = threads[i]
+        if option_strict_equal(obj_get(t.raw, "id"), target_id) {
+            found_idx = .Some { value: i }
+            break
+        }
+    }
+    let idx = match found_idx {
+        .Some { value } => value,
+        .None => return .Err("Native side thread or reference changed or was removed"),
+    }
+    let stored = threads[idx]
+    let created_same = option_strict_equal(obj_get(stored.raw, "createdAt"), obj_get(thread.raw, "createdAt"))
+    let anchor_same = json_stringify_equal(obj_get(stored.raw, "anchor"), obj_get(thread.raw, "anchor"))
+    let messages_same = json_stringify_equal(obj_get(stored.raw, "messages"), obj_get(thread.raw, "messages"))
+    let ref_same = same_antigravity_resume(stored.antigravity_resume(), expected)
+    if !created_same || !anchor_same || !messages_same || !ref_same {
+        return .Err("Native side thread or reference changed or was removed")
+    }
+    let mut_stored = SideChatThread { raw: stored.raw.clone() }
+    match messages {
+        .Some { value: msgs } => {
+            if js_truthy(msgs) {
+                mut_stored = SideChatThread { raw: object_set(mut_stored.raw, "messages", msgs) }
+            }
+        },
+        .None => {},
+    }
+    match reference {
+        .Some { value: resume } => {
+            let count_f = js_length_f64(obj_get(mut_stored.raw, "messages") ?? std.json.Value.Null)
+            if !valid_antigravity_resume(resume.to_json(), count_f) {
+                return .Err("Invalid Antigravity resume reference")
+            }
+            mut_stored = SideChatThread { raw: object_set(mut_stored.raw, "antigravityResume", resume.to_json()) }
+        },
+        .None => {
+            mut_stored = SideChatThread { raw: object_without(mut_stored.raw, "antigravityResume") }
+        },
+    }
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..threads.len() {
+        if i == idx {
+            out.push(mut_stored.raw.clone())
+        } else {
+            out.push(threads[i].raw.clone())
+        }
+    }
+    record = ChatRecord { raw: object_set(record.raw, "sideChats", json_list(out)) }
+    let _ = write_chat(data_dir, record, true)?
+    .Ok(())
+}
