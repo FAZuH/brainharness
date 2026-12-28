@@ -51,6 +51,9 @@ function parseArgs(argv) {
 	let baseUrl = (process.env.CONTRACT_BASE_URL ?? "").trim();
 	let serverCmd = (process.env.CONTRACT_SERVER_CMD ?? "").trim();
 	let serverKind = (process.env.CONTRACT_SERVER_KIND ?? "ts").trim().toLowerCase();
+	const concurrencyRaw = (process.env.CONTRACT_TEST_CONCURRENCY ?? "4").trim();
+	const concurrency = Number(concurrencyRaw);
+	if (!Number.isInteger(concurrency) || concurrency < 1) fail(`CONTRACT_TEST_CONCURRENCY must be a positive integer, got "${concurrencyRaw}"`);
 	let baseUrlFlag = false;
 	let serverCmdFlag = false;
 
@@ -103,7 +106,7 @@ function parseArgs(argv) {
 		);
 	}
 
-	return { baseUrl: baseUrl.replace(/\/+$/, ""), serverCmd, serverKind };
+	return { baseUrl: baseUrl.replace(/\/+$/, ""), serverCmd, serverKind, concurrency };
 }
 
 async function maybeReexecInSandbox(args) {
@@ -185,9 +188,9 @@ exec "$0" "$@"
 	process.exit(code);
 }
 
-function runTests(testFiles, env) {
+function runTests(testFiles, env, concurrency) {
 	return new Promise((resolve, reject) => {
-		const child = spawn(process.execPath, ["--test", ...testFiles], {
+		const child = spawn(process.execPath, ["--test", `--test-concurrency=${concurrency}`, ...testFiles], {
 			cwd: path.resolve(CONTRACT_DIR, "..", ".."),
 			env,
 			detached: true,
@@ -308,7 +311,7 @@ try {
 		};
 	}
 
-	const code = await runTests(testFiles, testEnv);
+	const code = await runTests(testFiles, testEnv, args.concurrency);
 	if (!shuttingDown) {
 		if (code !== 0) exitCode = code;
 

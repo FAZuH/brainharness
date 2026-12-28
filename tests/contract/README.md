@@ -43,6 +43,8 @@ against that server. Access-guard and static-SPA cases run only if
 does not clear them. Mutating cases and dropped-route cases are skipped in
 external mode because they need fresh golden-data copies.
 
+Test files run with `--test-concurrency=4` by default; override with `CONTRACT_TEST_CONCURRENCY=<n>`.
+
 ## Server kind
 
 `--server ts|blood` (or `CONTRACT_SERVER_KIND=ts|blood`, default `ts`)
