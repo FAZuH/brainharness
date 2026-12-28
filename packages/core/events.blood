@@ -1,0 +1,220 @@
+namespace core
+
+pub const EVENT_TURN_STARTED: str = "turn-started"
+pub const EVENT_TURN_SETTLED: str = "turn-settled"
+pub const EVENT_JOBS_CHANGED: str = "jobs-changed"
+pub const EVENT_ACTIVITY_CHANGED: str = "activity-changed"
+pub const EVENT_CHATS_CHANGED: str = "chats-changed"
+pub const EVENT_SOURCES_CHANGED: str = "sources-changed"
+pub const EVENT_SUBSCRIPTIONS_CHANGED: str = "subscriptions-changed"
+pub const EVENT_RECORD_CHANGED: str = "record-changed"
+pub const EVENT_COMPACTION_CHANGED: str = "compaction-changed"
+pub const EVENT_SIDE_CHATS_CHANGED: str = "side-chats-changed"
+pub const EVENT_PLUGINS_CHANGED: str = "plugins-changed"
+pub const EVENT_PLUGIN_MESSAGE: str = "plugin-message"
+pub const SUBSCRIBER_CAPACITY: u64 = 4096u64
+
+pub struct Event {
+    pub kind: str,
+    pub data: str,
+}
+
+struct Subscriber {
+    id: u64,
+    queue: Vec<Event>,
+    coalesced: u64,
+    lost: bool,
+}
+
+struct BusState {
+    capacity: u64,
+    next_id: u64,
+    subs: Vec<Subscriber>,
+}
+
+pub struct EventBus {
+    state: std.sync.Mutex<BusState>,
+}
+
+pub fn new(capacity: u64) -> EventBus {
+    let cap = if capacity == 0u64 { SUBSCRIBER_CAPACITY } else { capacity }
+    EventBus {
+        state: std.sync.Mutex.new(BusState { capacity: cap, next_id: 1u64, subs: Vec.new<Subscriber>() }),
+    }
+}
+
+pub fn close(move bus: EventBus) {
+    let _ = std.sync.Mutex.into_inner(move bus.state)
+}
+
+pub fn subscribe(bus: EventBus) -> u64 {
+    bus.state.with { mut st =>
+        let id = st.next_id
+        st.next_id = id + 1u64
+        st.subs.push(Subscriber { id, queue: Vec.new<Event>(), coalesced: 0u64, lost: false })
+        id
+    }
+}
+
+pub fn unsubscribe(bus: EventBus, id: u64) -> bool {
+    bus.state.with { mut st =>
+        let idx = st.subs.len()
+        let i = 0u64
+        while i < st.subs.len() {
+            match st.subs.get_view(i) {
+                .Some { value } => if value.id == id { idx = i; break },
+                .None => {},
+            }
+            i += 1u64
+        }
+        if idx < st.subs.len() {
+            let _ = st.subs.try_remove(idx)
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn emit(bus: EventBus, kind: str, data: str) -> u64 {
+    bus.state.with { mut st =>
+        let n = 0u64
+        let cap = st.capacity
+        for s in mut st.subs {
+            if s.lost { continue }
+            let found = s.queue.len()
+            let i = 0u64
+            while i < s.queue.len() {
+                match s.queue.get_view(i) {
+                    .Some { value } => if value.kind == kind && value.data == data { found = i; break },
+                    .None => {},
+                }
+                i += 1u64
+            }
+            if found < s.queue.len() {
+                let _ = s.queue.try_remove(found)
+                s.queue.push(Event { kind: kind.clone(), data: data.clone() })
+                s.coalesced += 1u64
+            } else if s.queue.len() >= cap {
+                s.lost = true
+                s.queue.clear()
+            } else {
+                s.queue.push(Event { kind: kind.clone(), data: data.clone() })
+            }
+            n += 1u64
+        }
+        n
+    }
+}
+
+pub fn poll(bus: EventBus, id: u64) -> Vec<Event> {
+    bus.state.with { mut st =>
+        let i = 0u64
+        while i < st.subs.len() {
+            match st.subs.get_view(i) {
+                .Some { value } => if value.id == id {
+                    let out = value.queue.clone()
+                    let s = st.subs.slice_mut(i, i + 1u64)
+                    s[0].queue.clear()
+                    return out
+                },
+                .None => {},
+            }
+            i += 1u64
+        }
+        Vec.new<Event>()
+    }
+}
+
+pub fn pending(bus: EventBus, id: u64) -> u64 {
+    bus.state.with { mut st =>
+        let i = 0u64
+        while i < st.subs.len() {
+            match st.subs.get_view(i) {
+                .Some { value } => if value.id == id { return value.queue.len() },
+                .None => {},
+            }
+            i += 1u64
+        }
+        0u64
+    }
+}
+
+pub fn coalesced(bus: EventBus, id: u64) -> u64 {
+    bus.state.with { mut st =>
+        let i = 0u64
+        while i < st.subs.len() {
+            match st.subs.get_view(i) {
+                .Some { value } => if value.id == id { return value.coalesced },
+                .None => {},
+            }
+            i += 1u64
+        }
+        0u64
+    }
+}
+
+pub fn dropped(bus: EventBus, id: u64) -> u64 {
+    coalesced(bus, id)
+}
+
+pub fn is_lost(bus: EventBus, id: u64) -> bool {
+    bus.state.with { mut st =>
+        let i = 0u64
+        while i < st.subs.len() {
+            match st.subs.get_view(i) {
+                .Some { value } => if value.id == id { return value.lost },
+                .None => {},
+            }
+            i += 1u64
+        }
+        false
+    }
+}
+
+pub fn subscriber_count(bus: EventBus) -> u64 {
+    bus.state.with { mut st => st.subs.len() }
+}
+
+pub fn sse_frame(kind: str, data: str) -> str {
+    let out: str = "event: "
+    for c in std.text.chars(kind) {
+        if c != 10u32 && c != 13u32 { std.text.push_scalar(mut out, c) }
+    }
+    out.push("\n")
+    let line: str = ""
+    let prev_cr = false
+    for c in std.text.chars(data) {
+        if c == 13u32 {
+            out.push("data: ")
+            out.push(line)
+            out.push("\n")
+            line = ""
+            prev_cr = true
+        } else if c == 10u32 {
+            if prev_cr {
+                prev_cr = false
+            } else {
+                out.push("data: ")
+                out.push(line)
+                out.push("\n")
+                line = ""
+            }
+        } else {
+            prev_cr = false
+            std.text.push_scalar(mut line, c)
+        }
+    }
+    out.push("data: ")
+    out.push(line)
+    out.push("\n\n")
+    out
+}
+
+pub fn event_sse_frame(event: Event) -> str {
+    sse_frame(event.kind, event.data)
+}
+
+pub fn ping_frame() -> str {
+    ": ping\n\n"
+}

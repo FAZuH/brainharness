@@ -1,0 +1,202 @@
+namespace core
+
+test "base36 vectors match JS Number.toString(36)" {
+    std.test.assert_eq_str("0", base36_u64(0u64), "0")
+    std.test.assert_eq_str("1", base36_u64(1u64), "1")
+    std.test.assert_eq_str("loyw3v28", base36_u64(1700000000000u64), "loyw3v28")
+    std.test.assert_eq_str("mjqy6dxc", base36_u64(1767000000000u64), "mjqy6dxc")
+}
+
+test "hex_u64 pads lowercase and handles width over 16" {
+    std.test.assert_eq_str("16", hex_u64(0x0123456789abcdefu64, 16u64), "0123456789abcdef")
+    std.test.assert_eq_str("17", hex_u64(0x0123456789abcdefu64, 17u64), "00123456789abcdef")
+    std.test.assert_eq_str("20", hex_u64(0x0123456789abcdefu64, 20u64), "00000123456789abcdef")
+    std.test.assert_eq_str("8", hex_u64(15u64, 8u64), "0000000f")
+    std.test.assert_eq_str("0", hex_u64(15u64, 0u64), "")
+}
+
+test "sha256 vectors" {
+    std.test.assert_eq_str("hello", sha256_hex_str("hello"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+    std.test.assert_eq_str("empty", sha256_hex_str(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+}
+
+test "base64 decode matches Node Buffer.from(x, base64)" {
+    std.test.assert_eq_str("std", std.enc.hex_str(base64_decode("aGVsbG8=")), "68656c6c6f")
+    std.test.assert_eq_str("space", std.enc.hex_str(base64_decode("aGVs bG8=")), "68656c6c6f")
+    std.test.assert_eq_str("tab_nl_space", std.enc.hex_str(base64_decode("aGVsbG8\t\n ")), "68656c6c6f")
+    std.test.assert_eq_str("no_pad", std.enc.hex_str(base64_decode("aGVsbG8")), "68656c6c6f")
+    std.test.assert_eq_str("urlsafe", std.enc.hex_str(base64_decode("aGVsbG8-_")), "68656c6c6f3e")
+    std.test.assert_eq_str("std_plus_slash", std.enc.hex_str(base64_decode("aGVsbG8+/")), "68656c6c6f3e")
+    std.test.assert_eq_str("dash", std.enc.hex_str(base64_decode("aGVsbG8-")), "68656c6c6f3e")
+    std.test.assert_eq_str("underscore", std.enc.hex_str(base64_decode("aGVsbG8_")), "68656c6c6f3f")
+    std.test.assert_eq_str("extra_after_pad", std.enc.hex_str(base64_decode("aGVsbG8=AAAA")), "68656c6c6f")
+    std.test.assert_eq_str("many_pads", std.enc.hex_str(base64_decode("aGVsbG8=AAAA====")), "68656c6c6f")
+    std.test.assert_eq_str("star", std.enc.hex_str(base64_decode("aGVsbG8*")), "68656c6c6f")
+    std.test.assert_eq_str("bang", std.enc.hex_str(base64_decode("!!!!")), "")
+    std.test.assert_eq_str("nul", std.enc.hex_str(base64_decode("aGVsbG8\u{0000}")), "68656c6c6f")
+    std.test.assert_eq_str("utf8_e_acute", std.enc.hex_str(base64_decode("aGVsbG8\u{00E9}")), "68656c6c6f")
+    std.test.assert_eq_str("utf8_emoji", std.enc.hex_str(base64_decode("aGVsbG8\u{1F600}")), "68656c6c6f")
+    std.test.assert_eq_str("one_char", std.enc.hex_str(base64_decode("a")), "")
+    std.test.assert_eq_str("two_chars", std.enc.hex_str(base64_decode("aG")), "68")
+    std.test.assert_eq_str("three_chars", std.enc.hex_str(base64_decode("aGV")), "6865")
+    std.test.assert_eq_str("four_chars", std.enc.hex_str(base64_decode("aGVs")), "68656c")
+    std.test.assert_eq_str("seven_chars", std.enc.hex_str(base64_decode("aGVsbG8")), "68656c6c6f")
+    std.test.assert_eq_str("eight_chars", std.enc.hex_str(base64_decode("aGVsbG8A")), "68656c6c6f00")
+}
+
+test "image snapshot id hashes decoded bytes leniently" {
+    std.test.assert_eq_str("hello", image_snapshot_id("aGVsbG8="), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+    std.test.assert_eq_str("hello_no_pad", image_snapshot_id("aGVsbG8"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+    std.test.assert_eq_str("hello_space", image_snapshot_id("aGVs bG8="), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+    std.test.assert_eq_str("hello_extra", image_snapshot_id("aGVsbG8=AAAA"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+    std.test.assert_eq_str("hello_gt", image_snapshot_id("aGVsbG8-_"), "13e795b8ac80c66771828052ce4328b9e6e226f95cef7b860f17771378c6b69e")
+    std.test.assert_eq_str("empty", image_snapshot_id("!!!!"), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+}
+
+test "id format vectors" {
+    std.test.assert_eq_str("chat", chat_id_at(1700000000000u64, "a1b2c3d4"), "chat_loyw3v28_a1b2c3d4")
+    std.test.assert_eq_str("job", job_id_at(1700000000000u64, "a1b2c3d4"), "job_loyw3v28_a1b2c3d4")
+    std.test.assert_eq_str("msg", message_id_at(1700000000000u64, "a1b2c3d4"), "msg_loyw3v28_a1b2c3d4")
+    std.test.assert_eq_str("side", side_thread_id_at(1700000000000u64, "a1b2c3d4"), "side_loyw3v28_a1b2c3d4")
+    std.test.assert_eq_str("anchor", side_anchor_thread_id("msg_abc"), "side_msg_abc")
+    std.test.assert_eq_str("node", graph_node_id_at("0123456789ab"), "n_0123456789ab")
+    std.test.assert_eq_str("chain", graph_chain_id_at("0123456789ab"), "arg_0123456789ab")
+    std.test.assert_eq_str("folder", folder_id_at("123e4567-e89b-42d3-a456-426614174000"), "folder_123e4567-e89b-42d3-a456-426614174000")
+}
+
+test "new ids use full random bytes and no process counter" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.test.assert_eq_str("random4", random_hex(4u64)?, "e220a839")
+        std.test.assert_eq_str("random6", random_hex(6u64)?, "e220a8397b1d")
+        std.test.assert_eq_str("uuid", uuid_v4()?, "e220a839-7b1d-4daf-ae78-9e6aa1b965f4")
+        std.test.assert_eq_str("chat", new_chat_id()?, "chat_0_e220a839")
+        std.test.assert_eq_str("chat_again", new_chat_id()?, "chat_0_e220a839")
+        std.test.assert_eq_str("job", new_job_id()?, "job_0_e220a839")
+        std.test.assert_eq_str("msg", new_message_id()?, "msg_0_e220a839")
+        std.test.assert_eq_str("side", new_side_thread_id()?, "side_0_e220a839")
+        std.test.assert_eq_str("node", new_graph_node_id()?, "n_e220a8397b1d")
+        std.test.assert_eq_str("chain", new_graph_chain_id()?, "arg_e220a8397b1d")
+        std.test.assert_eq_str("folder", new_folder_id()?, "folder_e220a839-7b1d-4daf-ae78-9e6aa1b965f4")
+    }
+}
+
+test "source id vectors" {
+    std.test.assert_eq_str("src1", source_id("/notes/a.md"), "src_67d00b7b3b4d")
+    std.test.assert_eq_str("src2", source_id("notes/ü.md"), "src_00ddf28a02b6")
+}
+
+test "chain key sorts by UTF-16 code units" {
+    let p1: Vec<str> = Vec.new()
+    p1.push("\u{1F600}")
+    p1.push("\u{FFFF}")
+    std.test.assert_eq_str("emoji_before_ffff", chain_key(p1, "c"), "\u{1F600}+\u{FFFF}>c")
+    let p2: Vec<str> = Vec.new()
+    p2.push("\u{00E9}")
+    p2.push("z")
+    std.test.assert_eq_str("z_before_eacute", chain_key(p2, "c"), "z+\u{00E9}>c")
+    let p3: Vec<str> = Vec.new()
+    p3.push("b")
+    p3.push("a")
+    std.test.assert_eq_str("ascii", chain_key(p3, "c"), "a+b>c")
+    let p4: Vec<str> = Vec.new()
+    p4.push("\u{1F600}")
+    p4.push("\u{E000}")
+    std.test.assert_eq_str("emoji_before_e000", chain_key(p4, "c"), "\u{1F600}+\u{E000}>c")
+}
+
+test "json quote matches JSON.stringify" {
+    std.test.assert_eq_str("plain", json_quote("hi"), "\"hi\"")
+    std.test.assert_eq_str("esc", json_quote("quote \" and \\ and \t tab"), "\"quote \\\" and \\\\ and \\t tab\"")
+    std.test.assert_eq_str("ctrl", json_quote("\u{0001}"), "\"\\u0001\"")
+}
+
+test "coverage fingerprints match old vectors" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("hello")
+    lines.push("line\n2")
+    std.test.assert_eq_str("fp1", message_fingerprint("assistant", lines), "283da0ac48e6d3d1c47797839357df1a3c09be4383aabbbc249424c8dd800aa4")
+    let lines2: Vec<str> = Vec.new()
+    lines2.push("quote \" and \\ and \t tab")
+    std.test.assert_eq_str("fp2", message_fingerprint("assistant", lines2), "dd15a5d6f0ba99b3a9ffd3c48bd43b816997245df85eace9c811a608de5ccd15")
+    std.test.assert_eq_str("raw", raw_coverage_fingerprint("msg_1", "user", "{\"text\":\"hi\"}"), "36927748434ae6627b9f7d0aa2db03454adc650bc12418992ff3b910da0532b7")
+    let fps: Vec<str> = Vec.new()
+    fps.push("aa")
+    fps.push("bb")
+    std.test.assert_eq_str("batch", batch_tag(fps), "486b34250bd4")
+}
+
+test "view and raw tokens count UTF-16 code units" {
+    let l1: Vec<str> = Vec.new()
+    l1.push("\u{1F600}")
+    assert view_tokens(l1) == 1u64
+    let l2: Vec<str> = Vec.new()
+    l2.push("\u{1F600}\u{1F600}")
+    assert view_tokens(l2) == 1u64
+    let l3: Vec<str> = Vec.new()
+    l3.push("\u{1F600}\u{1F600}\u{1F600}")
+    assert view_tokens(l3) == 2u64
+    let l4: Vec<str> = Vec.new()
+    l4.push("a")
+    l4.push("b")
+    assert view_tokens(l4) == 1u64
+    let l5: Vec<str> = Vec.new()
+    l5.push("abcde")
+    assert view_tokens(l5) == 2u64
+    assert raw_tokens("\"\u{1F600}\u{1F600}\"") == 2u64
+    assert raw_tokens("\"\u{1F600}\"") == 1u64
+    assert raw_tokens("") == 1u64
+}
+
+test "iso millisecond timestamps match JS toISOString across full Date range" {
+    std.test.assert_eq_str("epoch", iso_from_ms(0i64)?, "1970-01-01T00:00:00.000Z")
+    std.test.assert_eq_str("minus_one", iso_from_ms(-1i64)?, "1969-12-31T23:59:59.999Z")
+    std.test.assert_eq_str("ms", iso_from_ms(1700000000123i64)?, "2023-11-14T22:13:20.123Z")
+    std.test.assert_eq_str("whole", iso_from_ms(1767000000000i64)?, "2025-12-29T09:20:00.000Z")
+    std.test.assert_eq_str("year_9999", iso_from_ms(253402300799999i64)?, "9999-12-31T23:59:59.999Z")
+    std.test.assert_eq_str("year_10000", iso_from_ms(253402300800000i64)?, "+010000-01-01T00:00:00.000Z")
+    std.test.assert_eq_str("year_0", iso_from_ms(-62167219200000i64)?, "0000-01-01T00:00:00.000Z")
+    std.test.assert_eq_str("year_minus_1", iso_from_ms(-62167219200001i64)?, "-000001-12-31T23:59:59.999Z")
+    std.test.assert_eq_str("max", iso_from_ms(8640000000000000i64)?, "+275760-09-13T00:00:00.000Z")
+    std.test.assert_eq_str("min", iso_from_ms(-8640000000000000i64)?, "-271821-04-20T00:00:00.000Z")
+    let oor = iso_from_ms(8640000000000001i64) ?? "bad"
+    std.test.assert_eq_str("out_of_range", oor, "bad")
+}
+
+test "iso_from_ns floors to milliseconds" {
+    std.test.assert_eq_str("pos", iso_from_ns(1700000000123000000i64), "2023-11-14T22:13:20.123Z")
+    std.test.assert_eq_str("neg", iso_from_ns(-1i64), "1969-12-31T23:59:59.999Z")
+    std.test.assert_eq_str("zero", iso_from_ns(0i64), "1970-01-01T00:00:00.000Z")
+}
+
+test "iso_now uses wall clock" {
+    provide { std.sys.Clock.Fixed } {
+        std.test.assert_eq_str("now", iso_now(), "1970-01-01T00:00:00.000Z")
+    }
+}
+
+test "parse stored timestamps matches Date.parse forms" {
+    std.test.assert_eq("utc_ms", parse_iso_ms("2023-11-14T22:13:20.123Z")?, 1700000000123i64)
+    std.test.assert_eq("utc_no_ms", parse_iso_ms("2023-11-14T22:13:20Z")?, 1700000000000i64)
+    std.test.assert_eq("neg_subms", parse_iso_ms("1969-12-31T23:59:59.9999Z")?, -1i64)
+    std.test.assert_eq("neg_subms2", parse_iso_ms("1969-12-31T23:59:59.0001Z")?, -1000i64)
+    std.test.assert_eq("neg_ms", parse_iso_ms("1969-12-31T23:59:59.999Z")?, -1i64)
+    std.test.assert_eq("epoch", parse_iso_ms("1970-01-01T00:00:00.000Z")?, 0i64)
+    std.test.assert_eq("year_0", parse_iso_ms("0000-01-01T00:00:00.000Z")?, -62167219200000i64)
+    std.test.assert_eq("year_9999", parse_iso_ms("9999-12-31T23:59:59.999Z")?, 253402300799999i64)
+    std.test.assert_eq("frac1", parse_iso_ms("2023-11-14T22:13:20.1Z")?, 1700000000100i64)
+    std.test.assert_eq("frac2", parse_iso_ms("2023-11-14T22:13:20.12Z")?, 1700000000120i64)
+    std.test.assert_eq("frac9", parse_iso_ms("2023-11-14T22:13:20.123456789Z")?, 1700000000123i64)
+    std.test.assert_eq("frac4", parse_iso_ms("2023-11-14T22:13:20.1239Z")?, 1700000000123i64)
+    let offset = parse_iso_ms("2023-11-14T23:13:20.123+01:00") ?? -999i64
+    std.test.assert_eq("offset_rejected", offset, -999i64)
+    let lower = parse_iso_ms("2023-11-14T22:13:20.123z") ?? -999i64
+    std.test.assert_eq("lower_z_rejected", lower, -999i64)
+    let date_only = parse_iso_ms("2023-11-14") ?? -999i64
+    std.test.assert_eq("date_only_rejected", date_only, -999i64)
+    let bad_day = parse_iso_ms("2023-02-30T00:00:00Z") ?? -999i64
+    std.test.assert_eq("bad_day_rejected", bad_day, -999i64)
+    let trailing = parse_iso_ms("2023-11-14T22:13:20.123Zx") ?? -999i64
+    std.test.assert_eq("trailing_rejected", trailing, -999i64)
+    let empty_frac = parse_iso_ms("2023-11-14T22:13:20.Z") ?? -999i64
+    std.test.assert_eq("empty_frac_rejected", empty_frac, -999i64)
+}

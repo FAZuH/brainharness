@@ -1,0 +1,222 @@
+namespace core
+
+test "event bus delivers in order to each subscriber" {
+    let bus = new(12u64)
+    let a = subscribe(bus)
+    let b = subscribe(bus)
+    assert subscriber_count(bus) == 2u64
+    assert emit(bus, EVENT_CHATS_CHANGED, "{}") == 2u64
+    assert emit(bus, EVENT_TURN_STARTED, "{\"chatId\":\"c1\"}") == 2u64
+    let ea = poll(bus, a)
+    let eb = poll(bus, b)
+    assert ea.len() == 2u64
+    assert eb.len() == 2u64
+    match ea.get_view(0u64) {
+        .Some { value } => {
+            std.test.assert_eq_str("a0kind", value.kind, "chats-changed")
+            std.test.assert_eq_str("a0data", value.data, "{}")
+        },
+        .None => assert false,
+    }
+    match ea.get_view(1u64) {
+        .Some { value } => {
+            std.test.assert_eq_str("a1kind", value.kind, "turn-started")
+            std.test.assert_eq_str("a1data", value.data, "{\"chatId\":\"c1\"}")
+        },
+        .None => assert false,
+    }
+    match eb.get_view(0u64) {
+        .Some { value } => std.test.assert_eq_str("b0kind", value.kind, "chats-changed"),
+        .None => assert false,
+    }
+    assert pending(bus, a) == 0u64
+    close(move bus)
+}
+
+test "two chats turn-settled both delivered" {
+    let bus = new(12u64)
+    let id = subscribe(bus)
+    assert emit(bus, EVENT_TURN_SETTLED, "{\"chatId\":\"c1\"}") == 1u64
+    assert emit(bus, EVENT_TURN_SETTLED, "{\"chatId\":\"c2\"}") == 1u64
+    assert pending(bus, id) == 2u64
+    assert coalesced(bus, id) == 0u64
+    let got = poll(bus, id)
+    assert got.len() == 2u64
+    match got.get_view(0u64) {
+        .Some { value } => std.test.assert_eq_str("c1", value.data, "{\"chatId\":\"c1\"}"),
+        .None => assert false,
+    }
+    match got.get_view(1u64) {
+        .Some { value } => std.test.assert_eq_str("c2", value.data, "{\"chatId\":\"c2\"}"),
+        .None => assert false,
+    }
+    close(move bus)
+}
+
+test "duplicate merged and moved to the end" {
+    let bus = new(12u64)
+    let id = subscribe(bus)
+    assert emit(bus, EVENT_CHATS_CHANGED, "{}") == 1u64
+    assert emit(bus, EVENT_SOURCES_CHANGED, "{}") == 1u64
+    assert emit(bus, EVENT_CHATS_CHANGED, "{}") == 1u64
+    assert pending(bus, id) == 2u64
+    assert coalesced(bus, id) == 1u64
+    let got = poll(bus, id)
+    assert got.len() == 2u64
+    match got.get_view(0u64) {
+        .Some { value } => std.test.assert_eq_str("first", value.kind, "sources-changed"),
+        .None => assert false,
+    }
+    match got.get_view(1u64) {
+        .Some { value } => std.test.assert_eq_str("last", value.kind, "chats-changed"),
+        .None => assert false,
+    }
+    close(move bus)
+}
+
+test "true false true ends true" {
+    let bus = new(12u64)
+    let id = subscribe(bus)
+    assert emit(bus, EVENT_COMPACTION_CHANGED, "{\"chatId\":\"c1\",\"running\":true}") == 1u64
+    assert emit(bus, EVENT_COMPACTION_CHANGED, "{\"chatId\":\"c1\",\"running\":false}") == 1u64
+    assert emit(bus, EVENT_COMPACTION_CHANGED, "{\"chatId\":\"c1\",\"running\":true}") == 1u64
+    assert pending(bus, id) == 2u64
+    assert coalesced(bus, id) == 1u64
+    let got = poll(bus, id)
+    assert got.len() == 2u64
+    match got.get_view(0u64) {
+        .Some { value } => std.test.assert_eq_str("false", value.data, "{\"chatId\":\"c1\",\"running\":false}"),
+        .None => assert false,
+    }
+    match got.get_view(1u64) {
+        .Some { value } => std.test.assert_eq_str("true", value.data, "{\"chatId\":\"c1\",\"running\":true}"),
+        .None => assert false,
+    }
+    close(move bus)
+}
+
+test "all twelve event kinds survive" {
+    let bus = new(0u64)
+    let id = subscribe(bus)
+    let kinds: Vec<str> = Vec.new()
+    kinds.push(EVENT_TURN_STARTED.clone())
+    kinds.push(EVENT_TURN_SETTLED.clone())
+    kinds.push(EVENT_JOBS_CHANGED.clone())
+    kinds.push(EVENT_ACTIVITY_CHANGED.clone())
+    kinds.push(EVENT_CHATS_CHANGED.clone())
+    kinds.push(EVENT_SOURCES_CHANGED.clone())
+    kinds.push(EVENT_SUBSCRIPTIONS_CHANGED.clone())
+    kinds.push(EVENT_RECORD_CHANGED.clone())
+    kinds.push(EVENT_COMPACTION_CHANGED.clone())
+    kinds.push(EVENT_SIDE_CHATS_CHANGED.clone())
+    kinds.push(EVENT_PLUGINS_CHANGED.clone())
+    kinds.push(EVENT_PLUGIN_MESSAGE.clone())
+    for k in kinds.clone() {
+        assert emit(bus, k, "{\"v\":0}") == 1u64
+    }
+    assert pending(bus, id) == 12u64
+    assert coalesced(bus, id) == 0u64
+    assert !is_lost(bus, id)
+    for k in kinds.clone() {
+        assert emit(bus, k, "{\"v\":0}") == 1u64
+    }
+    assert pending(bus, id) == 12u64
+    assert coalesced(bus, id) == 12u64
+    assert !is_lost(bus, id)
+    let got = poll(bus, id)
+    assert got.len() == 12u64
+    let i = 0u64
+    for k in kinds {
+        match got.get_view(i) {
+            .Some { value } => {
+                std.test.assert_eq_str("kind", value.kind, k)
+                std.test.assert_eq_str("data", value.data, "{\"v\":0}")
+            },
+            .None => assert false,
+        }
+        i += 1u64
+    }
+    close(move bus)
+}
+
+test "overflow marks lost and clears" {
+    let bus = new(3u64)
+    let id = subscribe(bus)
+    assert emit(bus, EVENT_ACTIVITY_CHANGED, "{\"n\":0}") == 1u64
+    assert emit(bus, EVENT_ACTIVITY_CHANGED, "{\"n\":1}") == 1u64
+    assert emit(bus, EVENT_ACTIVITY_CHANGED, "{\"n\":2}") == 1u64
+    assert pending(bus, id) == 3u64
+    assert !is_lost(bus, id)
+    assert emit(bus, EVENT_ACTIVITY_CHANGED, "{\"n\":3}") == 1u64
+    assert is_lost(bus, id)
+    assert pending(bus, id) == 0u64
+    assert poll(bus, id).len() == 0u64
+    assert emit(bus, EVENT_ACTIVITY_CHANGED, "{\"n\":4}") == 0u64
+    assert pending(bus, id) == 0u64
+    assert unsubscribe(bus, id)
+    assert subscriber_count(bus) == 0u64
+    close(move bus)
+}
+
+test "default subscriber cap is 4096" {
+    assert SUBSCRIBER_CAPACITY == 4096u64
+    let bus = new(0u64)
+    let id = subscribe(bus)
+    for i in 0..4096u64 {
+        let data = "{\"n\":${i}}"
+        assert emit(bus, EVENT_ACTIVITY_CHANGED, data) == 1u64
+    }
+    assert pending(bus, id) == 4096u64
+    assert !is_lost(bus, id)
+    assert emit(bus, EVENT_ACTIVITY_CHANGED, "{\"n\":4096}") == 1u64
+    assert is_lost(bus, id)
+    assert pending(bus, id) == 0u64
+    close(move bus)
+}
+
+test "gone subscriber is removed and receives nothing" {
+    let bus = new(4u64)
+    let a = subscribe(bus)
+    let b = subscribe(bus)
+    assert unsubscribe(bus, a)
+    assert !unsubscribe(bus, a)
+    assert subscriber_count(bus) == 1u64
+    assert emit(bus, EVENT_SOURCES_CHANGED, "{}") == 1u64
+    assert poll(bus, a).len() == 0u64
+    assert poll(bus, b).len() == 1u64
+    close(move bus)
+}
+
+test "many subscribers each get their own copy" {
+    let bus = new(12u64)
+    let ids: Vec<u64> = Vec.new()
+    for _ in 0..64u64 { ids.push(subscribe(bus)) }
+    assert subscriber_count(bus) == 64u64
+    assert emit(bus, EVENT_ACTIVITY_CHANGED, "{}") == 64u64
+    assert emit(bus, EVENT_ACTIVITY_CHANGED, "{}") == 64u64
+    for id in ids {
+        let got = poll(bus, id)
+        assert got.len() == 1u64
+        match got.get_view(0u64) {
+            .Some { value } => {
+                std.test.assert_eq_str("kind", value.kind, "activity-changed")
+                std.test.assert_eq_str("data", value.data, "{}")
+            },
+            .None => assert false,
+        }
+    }
+    close(move bus)
+}
+
+test "sse frames match old wire dialect and escape newlines" {
+    std.test.assert_eq_str("frame", sse_frame("chats-changed", "{}"), "event: chats-changed\ndata: {}\n\n")
+    std.test.assert_eq_str("ping", ping_frame(), ": ping\n\n")
+    let ev = Event { kind: "turn-settled", data: "{\"chatId\":\"c1\"}" }
+    std.test.assert_eq_str("event_frame", event_sse_frame(ev), "event: turn-settled\ndata: {\"chatId\":\"c1\"}\n\n")
+    std.test.assert_eq_str("lf", sse_frame("x", "a\nb"), "event: x\ndata: a\ndata: b\n\n")
+    std.test.assert_eq_str("crlf", sse_frame("x", "a\r\nb"), "event: x\ndata: a\ndata: b\n\n")
+    std.test.assert_eq_str("cr", sse_frame("x", "a\rb"), "event: x\ndata: a\ndata: b\n\n")
+    std.test.assert_eq_str("trailing_lf", sse_frame("x", "a\n"), "event: x\ndata: a\ndata: \n\n")
+    std.test.assert_eq_str("empty", sse_frame("x", ""), "event: x\ndata: \n\n")
+    std.test.assert_eq_str("kind_newline", sse_frame("a\nb", "{}"), "event: ab\ndata: {}\n\n")
+}
