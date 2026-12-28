@@ -484,16 +484,22 @@ fn internal_error_response() -> StaticResponse {
     StaticResponse { status: 500u16, headers, body: std.bytes.of_str("{\"error\":\"Internal Server Error\"}") }
 }
 
-pub fn handle(req: StaticRequest, config: StaticConfig, boot: BootData) -> Option<StaticResponse> needs { std.sys.Fs } {
+pub enum StaticOutcome {
+    NotHandled,
+    Response { value: StaticResponse },
+    Index,
+}
+
+pub fn handle_pre(req: StaticRequest, config: StaticConfig) -> StaticOutcome needs { std.sys.Fs } {
     let pathname = normalize_request_path(req.path)
-    if is_api_or_openapi(pathname) { return .None }
-    if config.static_dir.len() == 0u64 { return .None }
+    if is_api_or_openapi(pathname) { return .NotHandled }
+    if config.static_dir.len() == 0u64 { return .NotHandled }
     let method = ascii_upper(req.method)
     if method != "GET" && method != "HEAD" {
         let headers: Vec<(str, str)> = Vec.new()
         headers.push(("Content-Type", "text/plain; charset=utf-8"))
         headers.push(("Allow", "GET, HEAD"))
-        return .Some(StaticResponse { status: 405u16, headers, body: std.bytes.of_str("Method Not Allowed") })
+        return .Response { value: StaticResponse { status: 405u16, headers, body: std.bytes.of_str("Method Not Allowed") } }
     }
 
     if pathname != "/" {
@@ -505,14 +511,14 @@ pub fn handle(req: StaticRequest, config: StaticConfig, boot: BootData) -> Optio
         for root in roots {
             let candidate = match safe_resolve(root, pathname) {
                 .Some { value } => value,
-                .None => return .Some(plain_response(400u16, "Bad Request", .None)),
+                .None => return .Response { value: plain_response(400u16, "Bad Request", .None) },
             }
             match resolve_file_within(root, candidate) {
                 .Some { value } => {
                     let ext = extension_of(candidate)
                     let immutable = pathname.starts_with("/assets/")
                     match serve_file(ext, immutable, value, method, req.if_none_match) {
-                        .Some { value } => return .Some(value),
+                        .Some { value } => return .Response { value },
                         .None => {},
                     }
                 },
@@ -520,26 +526,31 @@ pub fn handle(req: StaticRequest, config: StaticConfig, boot: BootData) -> Optio
             }
         }
         if is_static_asset_prefix(pathname) {
-            return .Some(plain_response(404u16, "Not Found", .Some("no-store")))
+            return .Response { value: plain_response(404u16, "Not Found", .Some("no-store")) }
         }
         let base = basename_of(pathname)
         if base.contains(".") && !pathname.starts_with("/chat/") && !pathname.starts_with("/plugins/") {
-            return .Some(plain_response(404u16, "Not Found", .Some("no-store")))
+            return .Response { value: plain_response(404u16, "Not Found", .Some("no-store")) }
         }
     }
 
+    .Index
+}
+
+pub fn serve_index(req: StaticRequest, config: StaticConfig, boot: BootData) -> StaticResponse needs { std.sys.Fs } {
+    let method = ascii_upper(req.method)
     let index_path = std.path.join(config.static_dir, "index.html")
     let real_index = match resolve_file_within(config.static_dir, index_path) {
         .Some { value } => value,
         .None => {
-            let st = try { std.sys.Fs.lstat(index_path)? } catch { std.sys.IoError { .. } => return .Some(plain_response(503u16, "SPA bundle not built yet (missing index.html)", .Some("no-store"))) }
+            let st = try { std.sys.Fs.lstat(index_path)? } catch { std.sys.IoError { .. } => return plain_response(503u16, "SPA bundle not built yet (missing index.html)", .Some("no-store")) }
             if st.kind is std.sys.FileKind.Dir {
-                return .Some(internal_error_response())
+                return internal_error_response()
             }
-            return .Some(plain_response(503u16, "SPA bundle not built yet (missing index.html)", .Some("no-store")))
+            return plain_response(503u16, "SPA bundle not built yet (missing index.html)", .Some("no-store"))
         },
     }
-    let index_bytes = try { std.sys.Fs.read(real_index)? } catch { std.sys.IoError { .. } => return .Some(internal_error_response()) }
+    let index_bytes = try { std.sys.Fs.read(real_index)? } catch { std.sys.IoError { .. } => return internal_error_response() }
     let template = std.text.from_utf8_lossy(index_bytes)
     let html = inject_boot(template, boot)
     let headers: Vec<(str, str)> = Vec.new()
@@ -547,5 +558,13 @@ pub fn handle(req: StaticRequest, config: StaticConfig, boot: BootData) -> Optio
     headers.push(("Cache-Control", "no-store"))
     headers.push(("X-Content-Type-Options", "nosniff"))
     let body = if method == "HEAD" { Vec.new() } else { std.bytes.of_str(html) }
-    .Some(StaticResponse { status: 200u16, headers, body })
+    StaticResponse { status: 200u16, headers, body }
+}
+
+pub fn handle(req: StaticRequest, config: StaticConfig, boot: BootData) -> Option<StaticResponse> needs { std.sys.Fs } {
+    match handle_pre(req, config) {
+        .NotHandled => .None,
+        .Response { value } => .Some(value),
+        .Index => .Some(serve_index(req, config, boot)),
+    }
 }

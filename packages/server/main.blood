@@ -412,27 +412,96 @@ priv fn static_to_http(move res: StaticResponse) -> http.Response {
     out
 }
 
-priv fn serve_static(req: StaticRequest, config: StaticConfig, boot: BootData) -> Option<http.Response> needs { std.sys.Fs } {
-    match handle(req, config, boot) {
-        .Some { value } => .Some(static_to_http(value)),
-        .None => .None,
-    }
+priv fn method_name(method: http.Method) -> str {
+    if method is http.Method.Get { "GET" } else if method is http.Method.Head { "HEAD" } else if method is http.Method.Post { "POST" } else if method is http.Method.Put { "PUT" } else if method is http.Method.Delete { "DELETE" } else if method is http.Method.Patch { "PATCH" } else if method is http.Method.Options { "OPTIONS" } else if method is http.Method.Connect { "CONNECT" } else if method is http.Method.Trace { "TRACE" } else if method is http.Method.Query { "QUERY" } else { "OTHER" }
 }
 
-priv fn respond(paths: core.Paths, raw_path: str, method: http.Method, if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+priv fn headers_from_head(head: http.RequestHead, rx: [u8]) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new()
+    let off: u64 = head.headers.off.to_u64()
+    let end: u64 = off + head.headers.len.to_u64()
+    if end > rx.len { return out }
+    let saw_host = false
+    let start: u64 = off
+    let i: u64 = off
+    while i <= end {
+        let at_end = i == end
+        let crlf = i + 1u64 < end && rx[i] == 13u8 && rx[i + 1u64] == 10u8
+        if at_end || crlf {
+            let line = rx[start..i]
+            let colon: Option<u64> = .None
+            let j: u64 = 0u64
+            while j < line.len {
+                if line[j] == 58u8 { colon = .Some(j); break }
+                j += 1u64
+            }
+            match colon {
+                .Some { value: c } => {
+                    let name = std.text.from_utf8_lossy(line[0..c])
+                    if name.eq_ignore_ascii_case("host") { saw_host = true }
+                    let value = std.text.from_utf8_lossy(line[c + 1u64..line.len])
+                    out.push(Header { name, value })
+                },
+                .None => {},
+            }
+            if at_end { break }
+            start = i + 2u64
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    if head.authority.len != 0 && !saw_host {
+        let aoff: u64 = head.authority.off.to_u64()
+        let aend: u64 = aoff + head.authority.len.to_u64()
+        if aend <= rx.len {
+            out.push(Header { name: "host", value: std.text.from_utf8_lossy(rx[aoff..aend]) })
+        }
+    }
+    out
+}
+
+priv fn request_scheme(head: http.RequestHead, rx: [u8]) -> str {
+    if head.authority.len == 0 { return "http" }
+    let off: u64 = head.target.off.to_u64()
+    let end: u64 = off + head.target.len.to_u64()
+    if end <= rx.len && end - off >= 8u64 && std.bytes.eq_ignore_ascii_case(rx, off, off + 8u64, "https://") {
+        return "https"
+    }
+    "http"
+}
+
+priv fn request_headers(wire: http.WireRequest, rx: [u8]) -> Vec<Header> {
+    headers_from_head(wire.head, rx)
+}
+
+priv fn refusal_response(refusal: AccessRefusal) -> http.Response {
+    http.Response.text(refusal.status.to_u16(), refusal.body.clone())
+        .with_content_type(refusal.content_type)
+        .with_header("Cache-Control", refusal.cache_control)
+}
+
+priv fn respond(paths: core.Paths, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let path = normalize_api_path(raw_path)
     let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
     if !is_api {
-        let method_name = if method is http.Method.Get { "GET" } else if method is http.Method.Head { "HEAD" } else { "OTHER" }
         let sreq = StaticRequest {
-            method: method_name,
+            method: method_name(method),
             path: raw_path.clone(),
             if_none_match: if_none_match.clone(),
         }
-        return match serve_static(sreq, resolve_config(paths.root), boot_data(paths)) {
-            .Some { value } => value,
-            .None => http.Response.empty(404u16),
+        return match handle_pre(sreq, static_config) {
+            .Response { value } => static_to_http(value),
+            .Index => static_to_http(serve_index(sreq, static_config, boot_data(paths))),
+            .NotHandled => http.Response.empty(404u16),
         }
+    }
+    let config = config_from_env()
+    config.url_host = url_host.clone()
+    config.scheme = scheme.clone()
+    match check(method_name(method), path, headers, config) {
+        .Some { value } => return refusal_response(value),
+        .None => {},
     }
     if !(method is http.Method.Get) && !(method is http.Method.Head) {
         return http.Response.empty(404u16)
@@ -455,38 +524,57 @@ priv fn respond(paths: core.Paths, raw_path: str, method: http.Method, if_none_m
     }
 }
 
-priv layer ServerHandler: http.ConnHandler needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv layer ServerHandler(move url_host: str, move static_config: StaticConfig): http.ConnHandler needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let paths: core.Paths = core.resolve_paths()
 
     fn check_head(head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
-        let _ = head
-        let _ = rx
-        let _ = date
-        let _ = tx
-        true
+        let raw_path = std.bytes.to_str(http.path_bytes(rx, head)) ?? ""
+        let path = normalize_api_path(raw_path)
+        let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
+        if !is_api { return true }
+        let headers = headers_from_head(head, rx)
+        let config = config_from_env()
+        config.url_host = url_host.clone()
+        config.scheme = request_scheme(head, rx)
+        match check(method_name(head.method), path, headers, config) {
+            .Some { value } => {
+                let response = refusal_response(value)
+                let mode = if head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+                http.write_response(mut tx, response, date, true, mode)
+                false
+            },
+            .None => true,
+        }
     }
 
     fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
         let raw_path = std.bytes.to_str(http.path_bytes(rx, req.head)) ?? ""
-        let response = respond(paths, raw_path, req.head.method, http.request_header(req, rx, "if-none-match"))
+        let headers = request_headers(req, rx)
+        let scheme = request_scheme(req.head, rx)
+        let response = respond(paths, static_config, url_host, scheme, raw_path, req.head.method, headers, http.request_header(req, rx, "if-none-match"))
         let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
         http.write_response(mut tx, response, date, close, mode)
     }
 }
 
-priv layer ServerExchange: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let paths: core.Paths = core.resolve_paths()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/api/*rest", 1u32)?
+        b.add(http.Method.Post, "/api/*rest", 2u32)?
         b.add(http.Method.Get, "/openapi.json", 5u32)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let _ = meta
         let _ = body
-        let raw_path = std.bytes.to_str(http.Request.path(req)) ?? ""
-        let response = respond(paths, raw_path, http.Request.method(req), http.Request.header(req, "if-none-match"))
+        let wire = http.Request.wire(req)
+        let rx = req.rx.view_of()
+        let raw_path = std.bytes.to_str(http.path_bytes(rx, wire.head)) ?? ""
+        let headers = request_headers(wire, rx)
+        let scheme = request_scheme(wire.head, rx)
+        let response = respond(paths, static_config, "", scheme, raw_path, wire.head.method, headers, http.Request.header(req, "if-none-match"))
         http.Outcome.Reply(response)
     }
 }
@@ -538,10 +626,13 @@ priv fn resolve_host(host: str) -> Result<u32, str> needs { std.sys.Dns } {
     .Err("invalid HOSTNAME: $host")
 }
 
-priv fn run_server(watcher: std.sys.SignalWatcher) -> Result<u8, str>
-    needs { std.sys.Host, http.ConnHandler }
-    fails { std.sys.IoError }
-{
+priv struct Bound {
+    listener: std.os.Fd,
+    addr: u32,
+    url_host: str,
+}
+
+priv fn bind_server() -> Result<Bound, str> needs { std.sys.Env, std.sys.Net, std.sys.Dns } {
     let host = match std.sys.Env.var("HOSTNAME") {
         .Some { value } => if value.len > 0u64 { value } else { "127.0.0.1" },
         .None => "127.0.0.1",
@@ -557,14 +648,17 @@ priv fn run_server(watcher: std.sys.SignalWatcher) -> Result<u8, str>
     let listener = try { http.listen_on(addr, port)? } catch {
         std.sys.IoError { kind, .. } => return .Err("could not listen on $host:$port: $kind"),
     }
-    defer std.sys.Net.close_quiet(move listener)
     let actual_port: u16 = try { std.sys.Net.local_port(listener)? } catch {
         std.sys.IoError { .. } => port,
     }
-    let url_host = if host.contains(":") { "[$host]" } else { host }
-    let _ = std.sys.Stdio.write_out_or_broken_pipe("[brainharness-server] Listening on http://$url_host:$actual_port\n") catch {
-        std.sys.IoError { .. } => false,
-    }
+    let url_host = if host.contains(":") { "[$host]:$actual_port" } else { "$host:$actual_port" }
+    .Ok(Bound { listener, addr, url_host })
+}
+
+priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32) -> Result<u8, str>
+    needs { std.sys.Host, http.ConnHandler }
+    fails { std.sys.IoError }
+{
     let options = http.ServeOptions { addr, tick_ms: .None, drain_ms: 500u64 }
     let (cycle, reactor, transport) = http.SignalCycle.open(listener, watcher, options)?
     defer {
@@ -589,9 +683,22 @@ pub fn main() -> u8 needs { std.sys.Host } {
         },
     }
     defer close_watch_quiet(move watcher)
+    let bound = match bind_server() {
+        .Ok { value } => value,
+        .Err { error } => {
+            std.sys.Stdio.eprintln("[brainharness-server] $error")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move bound.listener)
+    let _ = std.sys.Stdio.write_out_or_broken_pipe("[brainharness-server] Listening on http://${bound.url_host}\n") catch {
+        std.sys.IoError { .. } => false,
+    }
+    let paths = core.resolve_paths()
+    let static_config = resolve_config(paths.root)
     let outcome: Result<u8, str> = try {
-        provide { ServerHandler } {
-            run_server(watcher)?
+        provide { ServerHandler(bound.url_host, static_config) } {
+            serve_loop(bound.listener, watcher, bound.addr)?
         }
     } catch {
         std.sys.IoError { kind, .. } => .Err("$kind"),
@@ -693,12 +800,15 @@ test "settings route preserves lone surrogate and literal U+E000" {
         std.sys.Env.Test.set("LH_DATA_DIR", "/data")
         std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
-        provide { std.sys.Process.Test, std.sys.MemFs, ServerExchange } {
+        provide { std.sys.Process.Test, std.sys.MemFs } {
             std.sys.Fs.make_dir_all("/data")?
             std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"general\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}}"))?
-            let res = http.call_exchange(http.TestReq.get("/api/settings"))
-            let body = res.body_text()?
-            std.test.assert_eq_str("body", body, "{\"settings\":{\"version\":1,\"general\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}},\"dictationEngine\":null}")
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let res = http.call_exchange(http.TestReq.get("/api/settings"))
+                let body = res.body_text()?
+                std.test.assert_eq_str("body", body, "{\"settings\":{\"version\":1,\"general\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}},\"dictationEngine\":null}")
+            }
         }
     }
 }
@@ -709,18 +819,21 @@ test "themes and boot routes preserve lone surrogate in theme names" {
         std.sys.Env.Test.set("LH_DATA_DIR", "/data")
         std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
-        provide { std.sys.Process.Test, std.sys.MemFs, ServerExchange } {
+        provide { std.sys.Process.Test, std.sys.MemFs } {
             std.sys.Fs.make_dir_all("/data/themes")?
             std.sys.Fs.write("/data/themes/a-b.json", std.bytes.of_str("{\"name\":\"A\\ud800B\",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}"))?
             std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"appearance\":{\"theme\":\"a-b\"}}"))?
-            let themes = http.call_exchange(http.TestReq.get("/api/themes"))
-            let themes_body = themes.body_text()?
-            assert themes_body.contains("\"name\":\"A\\ud800B\"")
-            assert !themes_body.contains("\u{E000}")
-            let boot = http.call_exchange(http.TestReq.get("/api/boot"))
-            let boot_body = boot.body_text()?
-            assert boot_body.contains("\"name\":\"A\\ud800B\"")
-            assert !boot_body.contains("\u{E000}")
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let themes = http.call_exchange(http.TestReq.get("/api/themes"))
+                let themes_body = themes.body_text()?
+                assert themes_body.contains("\"name\":\"A\\ud800B\"")
+                assert !themes_body.contains("\u{E000}")
+                let boot = http.call_exchange(http.TestReq.get("/api/boot"))
+                let boot_body = boot.body_text()?
+                assert boot_body.contains("\"name\":\"A\\ud800B\"")
+                assert !boot_body.contains("\u{E000}")
+            }
         }
     }
 }
@@ -732,17 +845,58 @@ test "static boot injection preserves lone surrogate and escapes script content"
         std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
         std.sys.Env.Test.set("LH_STATIC_DIR", "/static")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
-        provide { std.sys.Process.Test, std.sys.MemFs, ServerExchange } {
+        provide { std.sys.Process.Test, std.sys.MemFs } {
             std.sys.Fs.make_dir_all("/data/themes")?
             std.sys.Fs.make_dir_all("/static")?
             std.sys.Fs.write("/static/index.html", std.bytes.of_str("<html><head></head><body></body></html>"))?
             std.sys.Fs.write("/data/themes/a-b.json", std.bytes.of_str("{\"name\":\"A</script>\\u2028\\ud800B\",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}"))?
             std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"appearance\":{\"theme\":\"a-b\"}}"))?
-            let res = http.call_exchange(http.TestReq.get("/"))
-            let body = res.body_text()?
-            assert body.contains("\"name\":\"A\\u003c/script\\u003e\\u2028\\ud800B\"")
-            assert !body.contains("\u{E000}")
-            assert !body.contains("\u{2028}")
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let res = http.call_exchange(http.TestReq.get("/"))
+                let body = res.body_text()?
+                assert body.contains("\"name\":\"A\\u003c/script\\u003e\\u2028\\ud800B\"")
+                assert !body.contains("\u{E000}")
+                assert !body.contains("\u{2028}")
+            }
+        }
+    }
+}
+
+test "absolute-form target uses Host header for browser host check" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let res = http.call_exchange(http.TestReq.get("http://localhost/api/settings").header("Host", "evil.com"))
+                assert res.status == 403u16
+                let body = res.body_text()?
+                assert body.contains("This host name is not allowed")
+            }
+        }
+    }
+}
+
+test "absolute-form https target sets origin scheme" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let res = http.call_exchange(http.TestReq.post("https://localhost/api/settings").header("Host", "localhost").header("Origin", "http://localhost"))
+                assert res.status == 403u16
+                let body = res.body_text()?
+                assert body.contains("Cross-site requests")
+            }
         }
     }
 }

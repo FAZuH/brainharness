@@ -37,19 +37,8 @@ fn ascii_lower(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
 }
 
-fn access_ascii_upper(b: u8) -> u8 {
-    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
-}
-
 fn is_digit(b: u8) -> bool {
     b >= 48u8 && b <= 57u8
-}
-
-fn access_hex_val(b: u8) -> Option<u8> {
-    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
-    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
-    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
-    .None
 }
 
 fn ascii_eq_ci(a: str, b: str) -> bool {
@@ -279,8 +268,8 @@ fn percent_decode_host(s: str) -> Option<str> {
         let c = b[i]
         if c == 37u8 {
             if i + 2u64 < b.len {
-                let hi = access_hex_val(b[i + 1u64])
-                let lo = access_hex_val(b[i + 2u64])
+                let hi = hex_val(b[i + 1u64])
+                let lo = hex_val(b[i + 2u64])
                 match hi {
                     .Some { value: h } => match lo {
                         .Some { value: l } => {
@@ -335,7 +324,7 @@ fn parse_ipv4_number(s: str) -> Option<u64> {
     let value: u64 = 0u64
     let i = start
     while i < b.len {
-        let d = match access_hex_val(b[i]) {
+        let d = match hex_val(b[i]) {
             .Some { value } => value.to_u64(),
             .None => return .None,
         }
@@ -467,7 +456,7 @@ fn parse_hex_group(s: str) -> Option<u16> {
     if b.len == 0u64 || b.len > 4u64 { return .None }
     let v: u64 = 0u64
     for i in 0..b.len {
-        let d = match access_hex_val(b[i]) {
+        let d = match hex_val(b[i]) {
             .Some { value } => value.to_u64(),
             .None => return .None,
         }
@@ -880,7 +869,7 @@ fn is_read_method(method: str) -> bool {
     let b: [u8] = method
     let upper = std.bytes.Bytes.new()
     for i in 0..b.len {
-        upper.push_byte(access_ascii_upper(b[i]))
+        upper.push_byte(ascii_upper_byte(b[i]))
     }
     let u = upper.into_str_lossy()
     u == "GET" || u == "HEAD" || u == "OPTIONS"
