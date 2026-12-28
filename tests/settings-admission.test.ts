@@ -23,9 +23,9 @@ const initial = {
 	futureSection: { preserved: true },
 };
 fs.writeFileSync(settingsFile, JSON.stringify(initial));
-const { PUT } = await import("../app/api/settings/[section]/route.ts");
-const { effectiveSettings } = await import("../src/server/stores.ts");
-const { configureWorkerRequestAdmission, workerRequestStream } = await import("../src/agent/worker-request-admission.ts");
+const { PUT } = await import("../packages/server/src/handlers/routes/settings/[section]/route.ts");
+const { effectiveSettings } = await import("../packages/server/src/runtime/stores.ts");
+const { configureWorkerRequestAdmission, workerRequestStream } = await import("@brainharness/core/agent/worker-request-admission");
 const { AssistantMessageEventStream } = await import("@earendil-works/pi-ai/utils/event-stream");
 const { normalizeContext } = await import("@earendil-works/pi-ai");
 after(() => fs.rmSync(directory, { recursive: true, force: true }));

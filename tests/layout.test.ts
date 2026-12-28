@@ -6,9 +6,9 @@
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createGraphSimulation, incrementalLayout, inferenceDepths } from "../src/core/layout.ts";
-import { settleGraphLayout } from "../src/core/layout-settle.ts";
-import type { GraphChain, GraphNode, Position } from "../src/core/contracts.ts";
+import { createGraphSimulation, incrementalLayout, inferenceDepths } from "@brainharness/util/layout";
+import { settleGraphLayout } from "@brainharness/core/layout-settle";
+import type { GraphChain, GraphNode, Position } from "@brainharness/schema/contracts";
 
 const node = (id: string): GraphNode => ({
 	id,

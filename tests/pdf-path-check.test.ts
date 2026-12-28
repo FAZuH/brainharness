@@ -3,9 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, it } from "node:test";
-import { jobTools } from "../src/agent/tools/jobs.ts";
-import type { JobStore } from "../src/core/ports.ts";
-import type { JobRecord } from "../src/core/contracts.ts";
+import { jobTools } from "@brainharness/core/agent/tools/jobs";
+import type { JobStore } from "@brainharness/schema/ports";
+import type { JobRecord } from "@brainharness/schema/contracts";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lh-pdf-path-"));
 const pdf = path.join(dir, "notes.pdf");

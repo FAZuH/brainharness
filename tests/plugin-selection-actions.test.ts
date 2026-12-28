@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseHTML } from "linkedom";
-import { PluginFrontendManager } from "../components/plugin-manager.ts";
-import { selectionActionsFor } from "../components/selection-action-registry.ts";
-import { createInteractionLayers } from "../components/interaction-layers.tsx";
-import { registerSurfaceBoundary } from "../components/plugin-surface-targets.ts";
-import { createCiteAction } from "../components/citation-actions.ts";
-import { createSideQuestionActions } from "../components/side-thread.tsx";
-import type { CapturedSelection } from "../components/selection-text.ts";
-import type { ChatKind, PluginFrontendContext, PluginInfo, PluginSelection, PluginSelectionAction, PluginSessionShape } from "../src/core/plugins.ts";
+import { PluginFrontendManager } from "../packages/app/src/components/plugin-manager.ts";
+import { selectionActionsFor } from "../packages/app/src/components/selection-action-registry.ts";
+import { createInteractionLayers } from "../packages/app/src/components/interaction-layers.tsx";
+import { registerSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";
+import { createCiteAction } from "../packages/app/src/components/citation-actions.ts";
+import { createSideQuestionActions } from "../packages/app/src/components/side-thread.tsx";
+import type { CapturedSelection } from "../packages/app/src/components/selection-text.ts";
+import type { ChatKind, PluginFrontendContext, PluginInfo, PluginSelection, PluginSelectionAction, PluginSessionShape } from "@brainharness/schema/plugins";
 
 const tick = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); };
 const info = (id: string): PluginInfo => ({ id, enabled: true, status: "active", origin: "community", revision: "1", manifest: {

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseHTML } from "linkedom";
-import { PluginFrontendManager } from "../components/plugin-manager.ts";
-import { SessionModel } from "../components/session-core.ts";
-import type { PluginFrontendContext, PluginInfo, PluginProblemSnapshot, LhMessage } from "../src/core/index.ts";
+import { PluginFrontendManager } from "../packages/app/src/components/plugin-manager.ts";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
+import type { PluginFrontendContext, PluginInfo } from "@brainharness/schema/plugins";
+import type { PluginProblemSnapshot } from "@brainharness/schema/plugin-problems";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
 
 const snapshot: PluginProblemSnapshot = { protocolVersion: 1, problemId: "p", pluginId: "fixture", typeId: "code", label: "Code", contractVersion: 1,
   input: { statement: "Code", mode: "composition", modelSolution: "solution", payload: {} }, problemSchema: { type: "object" }, submissionSchema: { type: "string" }, requiresProcessing: false, requiresSubmissionRefinement: false };

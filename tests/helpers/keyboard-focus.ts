@@ -1,4 +1,4 @@
-import { trackFocusOrigin } from "../../components/focus-origin.ts";
+import { trackFocusOrigin } from "../../packages/app/src/components/focus-origin.ts";
 
 /** linkedom emits no focus events of its own: report that a navigation key
  * moved focus to this element, as a browser would. The record outlives the

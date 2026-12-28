@@ -5,26 +5,26 @@ import { it } from "node:test";
 import { parseHTML } from "linkedom";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
-import { InteractionLayersProvider, useInteractionLayer, useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
-import { SurfaceRegion, usePageSurfaceBoundary, useSurfaceChromeStyle } from "../components/plugin-surfaces.tsx";
-import { findCurrentSurfaceBoundary, findSurfaceBoundary } from "../components/plugin-surface-targets.ts";
-import { isInteractionScopeEligible } from "../components/plugin-input-focus.ts";
-import { HostDialog } from "../components/host-dialog.tsx";
-import { SideThreadBody, SideThreadPanel, SideThreadPopover, type SideThreadHandlers } from "../components/side-thread.tsx";
-import { RightPanelRegion, RightPanelRevealButton } from "../components/right-panel.tsx";
-import { panelChromeMinimum, panelMinimumFrame, panelWidth, fitRightPanelTabs } from "../components/right-panel-state.ts";
-import { capturePluginQuestionKey, ownPluginQuestionKeys } from "../components/plugin-question-keys.ts";
+import { InteractionLayersProvider, useInteractionLayer, useInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
+import { SurfaceRegion, usePageSurfaceBoundary, useSurfaceChromeStyle } from "../packages/app/src/components/plugin-surfaces.tsx";
+import { findCurrentSurfaceBoundary, findSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";
+import { isInteractionScopeEligible } from "../packages/app/src/components/plugin-input-focus.ts";
+import { HostDialog } from "../packages/app/src/components/host-dialog.tsx";
+import { SideThreadBody, SideThreadPanel, SideThreadPopover, type SideThreadHandlers } from "../packages/app/src/components/side-thread.tsx";
+import { RightPanelRegion, RightPanelRevealButton } from "../packages/app/src/components/right-panel.tsx";
+import { panelChromeMinimum, panelMinimumFrame, panelWidth, fitRightPanelTabs } from "../packages/app/src/components/right-panel-state.ts";
+import { capturePluginQuestionKey, ownPluginQuestionKeys } from "../packages/app/src/components/plugin-question-keys.ts";
 import { installModalDom } from "./modal-dom.ts";
-import type { PluginSidePanelProps, PluginSurfaceProps, PluginSurfaceTarget, PluginUi, PluginUiContent, PluginWidgetHandle } from "../src/core/plugin-ui.ts";
+import type { PluginSidePanelProps, PluginSurfaceProps, PluginSurfaceTarget, PluginUi, PluginUiContent, PluginWidgetHandle } from "@brainharness/schema/plugin-ui";
 
 // Popper/Presence choose their browser layout effect at import time.
 const bootstrap = parseHTML("<!doctype html><html><body></body></html>");
 Object.defineProperty(bootstrap.document, "compatMode", { value: "CSS1Compat" });
 const bootstrapGlobals = new Map(["window", "document"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
 Object.assign(globalThis, { window: bootstrap.window, document: bootstrap.document });
-const { createPluginUiStore, PluginUiHost } = await import("../components/plugin-ui-host.tsx");
-const { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } = await import("../components/ui/tooltip.tsx");
-const { PlanPopup } = await import("../components/plan-block.tsx");
+const { createPluginUiStore, PluginUiHost } = await import("../packages/app/src/components/plugin-ui-host.tsx");
+const { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } = await import("../packages/app/src/components/ui/tooltip.tsx");
+const { PlanPopup } = await import("../packages/app/src/components/plan-block.tsx");
 for (const [key, descriptor] of bootstrapGlobals) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
 
 type Handle = PluginWidgetHandle<PluginSurfaceProps>;

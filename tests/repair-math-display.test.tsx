@@ -7,17 +7,18 @@ import { describe, it } from "node:test";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
 import { parseHTML } from "linkedom";
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import { problemInputObject } from "../src/agent/tools/practice.ts";
-import { PracticeDock } from "../components/practice-dock.tsx";
-import { QuestionDock } from "../components/question-dock.tsx";
-import { LatexGlyph } from "../components/latex-glyph.tsx";
-import { ProblemCard, ConcludeCard } from "../components/practice-cards.tsx";
-import { MessageResponse, ToolContentResponse } from "../components/ai-elements/message.tsx";
-import {
-	repairMathForDisplay, healOverescapedCommands, restoreMathEscapes,
-	parseQuizInput, parseAskInput, parseExplainInput, activeProblemOf, projectView,
-	toLlmMessages, type LhMessage, type ArtifactPartProps,
-} from "../src/core/index.ts";
+import { problemInputObject } from "@brainharness/core/agent/tools/practice";
+import { PracticeDock } from "../packages/app/src/components/practice-dock.tsx";
+import { QuestionDock } from "../packages/app/src/components/question-dock.tsx";
+import { LatexGlyph } from "../packages/app/src/components/latex-glyph.tsx";
+import { ProblemCard, ConcludeCard } from "../packages/app/src/components/practice-cards.tsx";
+import { MessageResponse, ToolContentResponse } from "../packages/app/src/components/ai-elements/message.tsx";
+import { repairMathForDisplay, healOverescapedCommands, restoreMathEscapes } from "@brainharness/util/math-delims";
+import { parseQuizInput, parseAskInput, parseExplainInput } from "@brainharness/util/tool-parts";
+import { activeProblemOf, toLlmMessages } from "@brainharness/util/native-messages";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+import type { ArtifactPartProps } from "@brainharness/schema/contracts/chat";
 
 const tex = String.raw`\nabla f(x) \in \mathbb{R}^{m \times n}`;
 const clean = `$${tex}$`;

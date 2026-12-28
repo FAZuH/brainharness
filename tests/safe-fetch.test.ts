@@ -11,9 +11,9 @@ import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { createPdfReadTools } from "../src/agent/tools/pdf-read.ts";
-import { createAddressCheckedAgent, isPublicAddress, safeFetch } from "../src/agent/tools/safe-fetch.ts";
-import { createWebTools } from "../src/agent/tools/web.ts";
+import { createPdfReadTools } from "@brainharness/core/agent/tools/pdf-read";
+import { createAddressCheckedAgent, isPublicAddress, safeFetch } from "@brainharness/core/agent/tools/safe-fetch";
+import { createWebTools } from "@brainharness/core/agent/tools/web";
 
 function server(host: string, handler: http.RequestListener) {
 	const state = { hits: 0, port: 0, close: () => {} };

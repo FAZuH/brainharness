@@ -2,9 +2,9 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, type JsonObject } from "@earendil-works/pi-ai";
-import { Chat } from "../components/chat.tsx";
-import { KeyboardShortcuts } from "../components/keyboard-shortcuts.tsx";
-import type { LhMessage } from "../src/core/index.ts";
+import { Chat } from "../packages/app/src/components/chat.tsx";
+import { KeyboardShortcuts } from "../packages/app/src/components/keyboard-shortcuts.tsx";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 
 const explanation = { ...fauxAssistantMessage("A short synthetic lesson."), id: "explanation" };

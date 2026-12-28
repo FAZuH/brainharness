@@ -5,9 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { createProvider, createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, normalizeContext, type CacheRetention, type SimpleStreamOptions, type StreamFunction } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { CACHE_RETENTIONS, sanitizeUserSettings, ROLE_SLOT, type UserSettings } from "../src/core/settings.ts";
-import { resolveSettings, resolveConversationSpec, resolveRoleSpec } from "../src/core/settings-resolution.ts";
-import { parseModelsSettingsBody, parseAgentSettingsBody, parseSettingsBody } from "../src/server/settings-body.ts";
+import { CACHE_RETENTIONS, sanitizeUserSettings, ROLE_SLOT, type UserSettings } from "@brainharness/schema/settings";
+import { resolveSettings, resolveConversationSpec, resolveRoleSpec } from "@brainharness/schema/settings-resolution";
+import { parseModelsSettingsBody, parseAgentSettingsBody, parseSettingsBody } from "../packages/server/src/runtime/settings-body.ts";
 
 // All runtime/store imports follow isolation. No ambient auth, profiles, models,
 // data, provider/CLI calls or network: real adapters stop at payload capture.
@@ -16,14 +16,14 @@ const originalEnv = process.env, originalFetch = globalThis.fetch;
 process.env = { PATH: originalEnv.PATH, HOME: directory, NODE_ENV: "test", NODE_TEST_CONTEXT: originalEnv.NODE_TEST_CONTEXT, LH_DATA_DIR: directory, LH_AUTH_FILE: path.join(directory, "auth.json"), ANTHROPIC_API_KEY: "fixture", OPENAI_API_KEY: "fixture", OPENROUTER_API_KEY: "fixture" };
 fs.writeFileSync(process.env.LH_AUTH_FILE!, "{}");
 globalThis.fetch = async () => { throw new Error("CLOSED: unexpected network request"); };
-const { piModels, piEngineForSpec, configureProviderSource } = await import("../src/agent/models.ts");
-const { clampModelsLevels, catalogSlots } = await import("../src/server/model-catalog.ts");
-const { readSettings, writeSettings } = await import("../src/store/settings.ts");
-const { PUT } = await import("../app/api/settings/[section]/route.ts");
-const { handleChatInput } = await import("../src/server/chat-handler.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
-const { runningTurn } = await import("../src/server/turn-runs.ts");
+const { piModels, piEngineForSpec, configureProviderSource } = await import("@brainharness/core/agent/models");
+const { clampModelsLevels, catalogSlots } = await import("../packages/server/src/runtime/model-catalog.ts");
+const { readSettings, writeSettings } = await import("@brainharness/core/store/settings");
+const { PUT } = await import("../packages/server/src/handlers/routes/settings/[section]/route.ts");
+const { handleChatInput } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { createTeacherAgent } = await import("@brainharness/core/agent/teacher-agent");
+const { runningTurn } = await import("../packages/server/src/runtime/turn-runs.ts");
 after(() => { process.env = originalEnv; globalThis.fetch = originalFetch; fs.rmSync(directory, { recursive: true, force: true }); });
 const model = { provider: "anthropic", id: "claude-sonnet-4-6" };
 const context = normalizeContext({ systemPrompt: "Stable instructions", messages: [{ role: "user", content: "offline", timestamp: 1 }] });

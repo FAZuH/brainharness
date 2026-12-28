@@ -8,13 +8,13 @@ import React from "react";
 import { Type } from "typebox";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { definition as codingDefinition } from "../plugins/coding-questions/src/contract.ts";
-import type { JobRecord } from "../src/core/contracts/jobs.ts";
-import type { PluginBackgroundResult } from "../src/core/plugin-workers.ts";
-import type { PluginBackendContext, PluginRecordBatch } from "../src/core/plugins.ts";
-import type { PluginQuestionSnapshot } from "../src/core/plugin-questions.ts";
-import type { AntigravityResumeReference } from "../src/core/antigravity-resume.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import { ANTIGRAVITY_POSE_UNSYNCHRONIZED, antigravityPoseErrorId } from "../src/core/contracts/antigravity.ts";
+import type { JobRecord } from "@brainharness/schema/contracts/jobs";
+import type { PluginBackgroundResult } from "@brainharness/schema/plugin-workers";
+import type { PluginBackendContext, PluginRecordBatch } from "@brainharness/schema/plugins";
+import type { PluginQuestionSnapshot } from "@brainharness/schema/plugin-questions";
+import type { AntigravityResumeReference } from "@brainharness/schema/antigravity-resume";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import { ANTIGRAVITY_POSE_UNSYNCHRONIZED, antigravityPoseErrorId } from "@brainharness/schema/contracts/antigravity";
 import { withHeldChatRename } from "./helpers/held-chat-rename.ts";
 
 // An actual Community registration, using the shipped Coding Questions
@@ -222,35 +222,36 @@ rl.on('line', async line => {
 });`);
 writeFileSync(join(bin, "agy"), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} "$@"\n`, { mode: 0o700 });
 process.env.PATH = `${bin}:${oldPath}`;
-const { subscribe } = await import("../src/core/events.ts");
-const { pluginWorkerActivities } = await import("../src/server/plugin-worker-activity.ts");
-const { settingsStore } = await import("../src/store/settings.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { getPluginHost } = await import("../src/server/plugins.ts");
-const { classifyChatSessionKind, createBoundPluginSession, sessionKindStillCurrent } = await import("../src/server/session-kinds.ts");
-const { isJobLive, registerJobAbort, unregisterJobAbort } = await import("../src/agent/subagents/aborts.ts");
-const { extraction, handleChatInput } = await import("../src/server/chat-handler.ts");
-const { buildJobFailureSteer, buildProbeHandoffSteer, buildSubagentSteer } = await import("../src/core/contracts/jobs.ts");
-const { abortJob, deliverJobResult, discardChatDeliveries, steerLiveChat } = await import("../src/server/jobs.ts");
-const { endsInFailedTurn } = await import("../src/core/input-events.ts");
-const { jobStore } = await import("../src/store/jobs.ts");
-const { deleteChatSession } = await import("../src/server/chat-deletion.ts");
-const { chatDeletionReserved, reserveChatDeletion } = await import("../src/server/chat-deletion-reservation.ts");
-const { createPluginTaskRecordStore } = await import("../src/store/plugin-task-records.ts");
-const { clearTurnFailure, rememberTurnFailure, runningTurn, turnFailure } = await import("../src/server/turn-runs.ts");
-const { activeProblemOf, activeProblemOccurrenceOf, nativePoseSources, newUserMessage, newUserSteer, pendingPluginQuestionOf, pluginQuestionCallsOf, problemInputForConclude, questionCallsOf, selectedPracticeHistoryOf, toLlmMessages } = await import("../src/core/native-messages.ts");
-const { fingerprintRecordMessage } = await import("../src/core/record-extraction-plan.ts");
-const { projectView } = await import("../src/core/view.ts");
-const { sideChatLessonDocument } = await import("../src/core/side-chat.ts");
-const { readPluginQuestionAnswer, readPluginQuestionCancellation, pluginQuestionCancellationText } = await import("../src/core/plugin-questions.ts");
-const { closeLiveAcpSession, commitLiveAcpSession, hasEphemeralAcpResume, createAcpFrontendAgent, verifyAcpResumePrefix } = await import("../src/agent/antigravity/acp-agent.ts");
+const { subscribe } = await import("@brainharness/schema/events");
+const { pluginWorkerActivities } = await import("../packages/server/src/runtime/plugin-worker-activity.ts");
+const { settingsStore } = await import("@brainharness/core/store/settings");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { getPluginHost } = await import("../packages/server/src/runtime/plugins.ts");
+const { classifyChatSessionKind, createBoundPluginSession, sessionKindStillCurrent } = await import("../packages/server/src/runtime/session-kinds.ts");
+const { isJobLive, registerJobAbort, unregisterJobAbort } = await import("@brainharness/core/agent/subagents/aborts");
+const { extraction, handleChatInput } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { buildJobFailureSteer, buildSubagentSteer } = await import("@brainharness/schema/contracts/jobs");
+const { buildProbeHandoffSteer } = await import("@brainharness/util/job-steers");
+const { abortJob, deliverJobResult, discardChatDeliveries, steerLiveChat } = await import("../packages/server/src/runtime/jobs.ts");
+const { endsInFailedTurn } = await import("@brainharness/util/input-events");
+const { jobStore } = await import("@brainharness/core/store/jobs");
+const { deleteChatSession } = await import("../packages/server/src/runtime/chat-deletion.ts");
+const { chatDeletionReserved, reserveChatDeletion } = await import("../packages/server/src/runtime/chat-deletion-reservation.ts");
+const { createPluginTaskRecordStore } = await import("@brainharness/core/store/plugin-task-records");
+const { clearTurnFailure, rememberTurnFailure, runningTurn, turnFailure } = await import("../packages/server/src/runtime/turn-runs.ts");
+const { activeProblemOf, activeProblemOccurrenceOf, nativePoseSources, newUserMessage, newUserSteer, pendingPluginQuestionOf, pluginQuestionCallsOf, problemInputForConclude, questionCallsOf, selectedPracticeHistoryOf, toLlmMessages } = await import("@brainharness/util/native-messages");
+const { fingerprintRecordMessage } = await import("@brainharness/core/record-extraction-plan");
+const { projectView } = await import("../packages/app/src/lib/view.ts");
+const { sideChatLessonDocument } = await import("@brainharness/util/side-chat");
+const { readPluginQuestionAnswer, readPluginQuestionCancellation, pluginQuestionCancellationText } = await import("@brainharness/schema/plugin-questions");
+const { closeLiveAcpSession, commitLiveAcpSession, hasEphemeralAcpResume, createAcpFrontendAgent, verifyAcpResumePrefix } = await import("@brainharness/core/agent/antigravity/acp-agent");
 const { Agent } = await import("@earendil-works/pi-agent-core");
-const { AcpClient } = await import("../src/agent/antigravity/acp-client.ts");
-const { rejectAntigravityStream } = await import("../src/agent/antigravity/provider.ts");
-const { antigravityModels } = await import("../src/agent/antigravity/catalog.ts");
-const { refreshAntigravityCatalog } = await import("../src/server/antigravity-config.ts");
-const { GET: getChat } = await import("../app/api/chats/[id]/route.ts");
-const { POST: dismiss } = await import("../app/api/chats/[id]/dismiss/route.ts");
+const { AcpClient } = await import("@brainharness/core/agent/antigravity/acp-client");
+const { rejectAntigravityStream } = await import("@brainharness/core/agent/antigravity/provider");
+const { antigravityModels } = await import("@brainharness/core/agent/antigravity/catalog");
+const { refreshAntigravityCatalog } = await import("../packages/server/src/runtime/antigravity-config.ts");
+const { GET: getChat } = await import("../packages/server/src/handlers/routes/chats/[id]/route.ts");
+const { POST: dismiss } = await import("../packages/server/src/handlers/routes/chats/[id]/dismiss/route.ts");
 const host = await getPluginHost();
 await host.setCommunityEnabled(true);
 await host.setEnabled(pluginId, true);
@@ -684,8 +685,8 @@ test("a replacement binding cannot deliver a pending ACP job after foreground se
 		// leave the terminal job alone, without in-memory revocation state.
 		const restart = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
 			import assert from 'node:assert/strict';
-			const { stores } = await import('./src/server/stores.ts');
-			const { registerLiveAgent, recoverStaleJobs, setTurnRunner } = await import('./src/server/jobs.ts');
+			const { stores } = await import('./packages/server/src/runtime/stores.ts');
+			const { registerLiveAgent, recoverStaleJobs, setTurnRunner } = await import('./packages/server/src/runtime/jobs.ts');
 			const [chatId, jobId] = process.argv.slice(1);
 			setTurnRunner(async () => assert.fail('unexpected recovery wake'));
 			recoverStaleJobs();
@@ -778,11 +779,11 @@ for (const scenario of ["revoked", "authorized", "revoked and restarted", "revok
 		if (scenario === "revoked and restarted") {
 			const restart = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
 				import assert from 'node:assert/strict';
-				import { chatStore } from './src/store/chats.ts';
-				import { getPluginHost } from './src/server/plugins.ts';
-				import { handleChatInput } from './src/server/chat-handler.ts';
-				import { runningTurn } from './src/server/turn-runs.ts';
-				import { endsInFailedTurn } from './src/core/input-events.ts';
+				import { chatStore } from './packages/core/src/store/chats.ts';
+				import { getPluginHost } from './packages/server/src/runtime/plugins.ts';
+				import { handleChatInput } from './packages/server/src/runtime/chat-handler.ts';
+				import { runningTurn } from './packages/server/src/runtime/turn-runs.ts';
+				import { endsInFailedTurn } from '@brainharness/util/input-events';
 				const [id, pluginId, kind] = process.argv.slice(1);
 				const host = await getPluginHost();
 				await host.setEnabled(pluginId, true);
@@ -908,10 +909,10 @@ for (const action of ["Answer", "Dismiss"] as const) test(`a held crossed pose o
 
 		const restarted = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
 			import assert from 'node:assert/strict';
-			import { getPluginHost } from './src/server/plugins.ts';
-			import { pendingPluginQuestionOf } from './src/core/native-messages.ts';
-			import { handleChatInput } from './src/server/chat-handler.ts';
-			import { GET } from './app/api/chats/[id]/route.ts';
+			import { getPluginHost } from './packages/server/src/runtime/plugins.ts';
+			import { pendingPluginQuestionOf } from '@brainharness/util/native-messages';
+			import { handleChatInput } from './packages/server/src/runtime/chat-handler.ts';
+			import { GET } from './packages/server/src/handlers/routes/chats/[id]/route.ts';
 			const [id, pluginId, kind, definition] = process.argv.slice(1);
 			const host = await getPluginHost();
 			await host.setEnabled(pluginId, true);
@@ -936,10 +937,10 @@ for (const action of ["Answer", "Dismiss"] as const) test(`a held crossed pose o
 		const postDismiss = (init: RequestInit) => dismiss(new Request(`http://localhost${dismissPath}`, init), { params: Promise.resolve({ id }) });
 		const React = (await import("react")).default;
 		const { mountPluginChrome, pluginInfo } = await import("./helpers/plugin-chrome.tsx");
-		const { Chat } = await import("../components/chat.tsx");
-		const { ServerEventsProvider } = await import("../components/server-events.tsx");
-		const { POST: postChat } = await import("../app/api/chat/route.ts");
-		const { GET: getStream } = await import("../app/api/chats/[id]/stream/route.ts");
+		const { Chat } = await import("../packages/app/src/components/chat.tsx");
+		const { ServerEventsProvider } = await import("../packages/app/src/components/server-events.tsx");
+		const { POST: postChat } = await import("../packages/server/src/handlers/routes/chat/route.ts");
+		const { GET: getStream } = await import("../packages/server/src/handlers/routes/chats/[id]/stream/route.ts");
 		const beforeAction = entries().length;
 		const { typeId: questionType, contractVersion } = pending;
 		const previousReact = Object.getOwnPropertyDescriptor(globalThis, "React");
@@ -1126,7 +1127,7 @@ for (const crossedBlocker of [false, true]) test(crossedBlocker
 	assert.deepEqual(pluginQuestionCallsOf(chatStore.getChat(id)!.messages).map(call => call.status), ["answerable", "answerable"]);
 	rememberTurnFailure(id, ANTIGRAVITY_POSE_UNSYNCHRONIZED, (crossedBlocker ? [earlier, target] : [earlier]).map(({ id: messageId }) => ({ messageId, pose: true, errorMessage: ANTIGRAVITY_POSE_UNSYNCHRONIZED })));
 	try {
-		const { projectNativePoseMessages } = await import("../src/server/antigravity-pose.ts");
+		const { projectNativePoseMessages } = await import("../packages/server/src/runtime/antigravity-pose.ts");
 		assert.equal(projectNativePoseMessages(chatStore.getChat(id)!).some(message => message.id === antigravityPoseErrorId(target.id)), crossedBlocker, "only the second control supplies a synthetic blocker for the crossed occurrence");
 		const view = await get(id);
 		assert.equal(view.sessionKind.available, true);
@@ -1147,21 +1148,20 @@ for (const crossedBlocker of [false, true]) test(crossedBlocker
 });
 
 async function pageSeed(id: string) {
-	const { default: ChatPage } = await import("../app/chat/[id]/page.tsx");
-	const { parseSessionSeed } = await import("../components/session-seed.ts");
-	const previousReact = Object.getOwnPropertyDescriptor(globalThis, "React");
-	Object.assign(globalThis, { React });
-	try {
-		const { props } = await ChatPage({ params: Promise.resolve({ id }), searchParams: Promise.resolve({}) });
-		return { props, data: parseSessionSeed(props.seedJson) };
-	} finally {
-		if (previousReact) Object.defineProperty(globalThis, "React", previousReact); else Reflect.deleteProperty(globalThis, "React");
-	}
+	const view = await get(id);
+	return {
+		props: {
+			kind: view.kind ?? "teach",
+			initialKindUnavailable: view.sessionKind?.available === false ? view.sessionKind.reason : undefined,
+			initiallyInFlight: view.turnInFlight,
+		},
+		data: { messages: view.messages },
+	};
 }
 
 async function sessionFromPageSeed(id: string, messages: LhMessage[]) {
-	const { SessionModel } = await import("../components/session-core.ts");
-	const { GET: getStream } = await import("../app/api/chats/[id]/stream/route.ts");
+	const { SessionModel } = await import("../packages/app/src/components/session-core.ts");
+	const { GET: getStream } = await import("../packages/server/src/handlers/routes/chats/[id]/stream/route.ts");
 	const record = `/api/chats/${id}`, stream = `${record}/stream`, requests: string[] = [];
 	const session = new SessionModel({ chatId: id, initialMessages: messages, fetch: async input => {
 		const url = String(input);
@@ -1181,8 +1181,8 @@ async function attachFromPageSeed(id: string, messages: LhMessage[]) {
 }
 
 async function attachToBusyProjection(id: string, settled: LhMessage[]) {
-	const { beginTurn, endTurn } = await import("../src/server/turn-liveness.ts");
-	const { nativeTurnFailure, registerTurn, unregisterTurn } = await import("../src/server/turn-runs.ts");
+	const { beginTurn, endTurn } = await import("../packages/server/src/runtime/turn-liveness.ts");
+	const { nativeTurnFailure, registerTurn, unregisterTurn } = await import("../packages/server/src/runtime/turn-runs.ts");
 	const { setImmediate } = await import("node:timers/promises");
 	const subscribed = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
 	const handle = { subscribe: () => new ReadableStream<Uint8Array>({ start: subscribed.resolve }), abort() { assert.fail("reattach does not abort the writer"); } };
@@ -1626,7 +1626,7 @@ for (const mode of ["revokes record", "current", "native", "throws"] as const) t
 		chatStore.saveSettings(id, { model: { provider: "antigravity", id: "fixture-model" }, thinkingLevel: "off" });
 		t.after(() => closeLiveAcpSession(id));
 	}
-	const { PATHS } = await import("../config.ts");
+	const { PATHS } = await import("@brainharness/core/config");
 	const file = join(PATHS.chats, `${id}.json`);
 	const original = chatStore.getChat(id)!;
 	const session = classifyChatSessionKind(original, host);
@@ -2154,12 +2154,12 @@ for (const mode of ["revoked", "compatible", "generic already committed", "unbou
 			import assert from 'node:assert/strict';
 			import { setTimeout as delay } from 'node:timers/promises';
 			import { Type } from 'typebox';
-			import { getPluginHost } from './src/server/plugins.ts';
-			import { classifyChatSessionKind } from './src/server/session-kinds.ts';
-			import { stores } from './src/server/stores.ts';
-			import { recoverStaleJobs } from './src/server/jobs.ts';
-			import { closeLiveAcpSession } from './src/agent/antigravity/acp-agent.ts';
-			import './src/server/chat-handler.ts'; // wire the real ACP turn runner
+			import { getPluginHost } from './packages/server/src/runtime/plugins.ts';
+			import { classifyChatSessionKind } from './packages/server/src/runtime/session-kinds.ts';
+			import { stores } from './packages/server/src/runtime/stores.ts';
+			import { recoverStaleJobs } from './packages/server/src/runtime/jobs.ts';
+			import { closeLiveAcpSession } from './packages/core/src/agent/antigravity/acp-agent.ts';
+			import './packages/server/src/runtime/chat-handler.ts'; // wire the real ACP turn runner
 			const [id, jobId, pluginId, kind, mode] = process.argv.slice(1);
 			const host = await getPluginHost();
 			await host.setCommunityEnabled(true);

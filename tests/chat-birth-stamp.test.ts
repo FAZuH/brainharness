@@ -22,9 +22,9 @@ import { after, describe, it } from "node:test";
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-birth-stamp-"));
 process.env.LH_DATA_DIR = TMP_DATA;
 
-const { POST } = await import("../app/api/chats/route.ts");
-const { readSettings, writeSettings } = await import("../src/store/settings.ts");
-const { chatStore } = await import("../src/store/chats.ts");
+const { POST } = await import("../packages/server/src/handlers/routes/chats/route.ts");
+const { readSettings, writeSettings } = await import("@brainharness/core/store/settings");
+const { chatStore } = await import("@brainharness/core/store/chats");
 
 after(() => {
 	fs.rmSync(TMP_DATA, { recursive: true, force: true });

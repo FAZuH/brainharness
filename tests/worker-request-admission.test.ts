@@ -4,8 +4,8 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 import { normalizeContext, type AssistantMessage, type AssistantMessageEvent, type Model, type Api, type StreamFunction } from "@earendil-works/pi-ai";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
-import { acquireNativeWorkerRequest, configureWorkerRequestAdmission, createWorkerRequestScope, refreshWorkerRequestAdmission, workerRequestStream } from "../src/agent/worker-request-admission.ts";
-import { usageWasAdmitted } from "../src/agent/subscription-request-cycle.ts";
+import { acquireNativeWorkerRequest, configureWorkerRequestAdmission, createWorkerRequestScope, refreshWorkerRequestAdmission, workerRequestStream } from "@brainharness/core/agent/worker-request-admission";
+import { usageWasAdmitted } from "@brainharness/core/agent/subscription-request-cycle";
 
 const key = Symbol.for("lh.worker-request-admission.pool.v1");
 const globals = globalThis as typeof globalThis & { [key]?: { active: number; limit: number; queue: unknown[] } };
@@ -375,7 +375,7 @@ test("abort listeners are removed after successful completion", async () => {
 });
 
 test("duplicated modules share the same pool/configuration and wrapper metadata", async () => {
-	const duplicate = await import(new URL("../src/agent/worker-request-admission.ts?duplicate", import.meta.url).href) as typeof import("../src/agent/worker-request-admission.ts");
+	const duplicate = await import(new URL("../packages/core/src/agent/worker-request-admission.ts?duplicate", import.meta.url).href) as typeof import("@brainharness/core/agent/worker-request-admission");
 	configureWorkerRequestAdmission(() => 1);
 	const f = fixture();
 	const first = f.call(), result = first.result();

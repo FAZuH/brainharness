@@ -3,8 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, beforeEach, describe, it } from "node:test";
-import { chainSourceDirectory, folderDeletionScope, type GraphNode } from "../src/core/index.ts";
-import type { PluginBackendContext } from "../src/core/plugins.ts";
+import { chainSourceDirectory } from "@brainharness/schema/source-organization";
+import { folderDeletionScope } from "@brainharness/util/session-folders";
+import type { GraphNode } from "@brainharness/schema/contracts/graph";
+import type { PluginBackendContext } from "@brainharness/schema/plugins";
 
 // The sidebar's folder Delete (owner, 2026-11-18): the folder, its
 // subfolders and every session inside go; imported notes inside move to the
@@ -19,16 +21,16 @@ const PLUGIN = "kinds-fixture", LESSON = "kinds-fixture:lesson";
 const fixtureDist = path.join(root, "plugins", PLUGIN, "dist");
 fs.cpSync(path.resolve("tests/fixtures/session-kinds-plugin"), fixtureDist, { recursive: true });
 const KEEP = new Set(["plugins", "plugins-state.json"]);
-const { DELETE } = await import("../app/api/graph/sources/folders/[id]/route.ts");
-const { stores } = await import("../src/server/stores.ts");
-const { sourceDirectory } = await import("../src/server/source-organization.ts");
-const { deleteFolderWithSessions } = await import("../src/server/source-deletion.ts");
-const { POST: changeSources, DELETE: deleteSources } = await import("../app/api/graph/sources/route.ts");
-const { runRecordExtraction } = await import("../src/server/record-extraction.ts");
-const { resolveChatRecord } = await import("../src/server/record-kinds.ts");
-const { newUserMessage } = await import("../src/core/native-messages.ts");
-const { beginTurn, endTurn } = await import("../src/server/turn-liveness.ts");
-const { getPluginHost } = await import("../src/server/plugins.ts");
+const { DELETE } = await import("../packages/server/src/handlers/routes/graph/sources/folders/[id]/route.ts");
+const { stores } = await import("../packages/server/src/runtime/stores.ts");
+const { sourceDirectory } = await import("../packages/server/src/runtime/source-organization.ts");
+const { deleteFolderWithSessions } = await import("../packages/server/src/runtime/source-deletion.ts");
+const { POST: changeSources, DELETE: deleteSources } = await import("../packages/server/src/handlers/routes/graph/sources/route.ts");
+const { runRecordExtraction } = await import("../packages/server/src/runtime/record-extraction.ts");
+const { resolveChatRecord } = await import("../packages/server/src/runtime/record-kinds.ts");
+const { newUserMessage } = await import("@brainharness/util/native-messages");
+const { beginTurn, endTurn } = await import("../packages/server/src/runtime/turn-liveness.ts");
+const { getPluginHost } = await import("../packages/server/src/runtime/plugins.ts");
 beforeEach(() => {
 	for (const entry of fs.readdirSync(root)) if (!KEEP.has(entry)) fs.rmSync(path.join(root, entry), { recursive: true, force: true });
 	fs.writeFileSync(process.env.LH_AUTH_FILE!, "{}\n");

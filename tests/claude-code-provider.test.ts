@@ -9,8 +9,8 @@ import test from "node:test";
 
 import { clampThinkingLevel, createAssistantMessageEventStream, createModels, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 
-import { CLAUDE_CODE_PROVIDER } from "../src/agent/claude-code/constants.ts";
-import { createClaudeCodeProvider } from "../src/agent/claude-code/provider.ts";
+import { CLAUDE_CODE_PROVIDER } from "@brainharness/core/agent/claude-code/constants";
+import { createClaudeCodeProvider } from "@brainharness/core/agent/claude-code/provider";
 
 function createCollection() {
 	const collection = createModels();

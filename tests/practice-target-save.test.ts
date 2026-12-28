@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { createFauxCore, createProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import type { PluginBackendContext } from "../src/core/plugins.ts";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import type { PluginBackendContext } from "@brainharness/schema/plugins";
 
 const root = mkdtempSync(join(tmpdir(), "lh-practice-target-save-"));
 const data = join(root, "data");
@@ -22,13 +22,13 @@ writeFileSync(join(dist, "manifest.json"), JSON.stringify({
 }));
 writeFileSync(join(dist, "backend.cjs"), "exports.activate = ctx => ctx.handle('context', () => ctx);");
 
-const { piModels } = await import("../src/agent/models.ts");
-const { handleChatInput } = await import("../src/server/chat-handler.ts");
-const { getPluginHost } = await import("../src/server/plugins.ts");
-const { stores: { chatStore, graphStore } } = await import("../src/server/stores.ts");
-const { runningTurn, turnFailure } = await import("../src/server/turn-runs.ts");
-const { observeChatWrites } = await import("../src/store/chats.ts");
-const { activeProblemOccurrenceOf } = await import("../src/core/native-messages.ts");
+const { piModels } = await import("@brainharness/core/agent/models");
+const { handleChatInput } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { getPluginHost } = await import("../packages/server/src/runtime/plugins.ts");
+const { stores: { chatStore, graphStore } } = await import("../packages/server/src/runtime/stores.ts");
+const { runningTurn, turnFailure } = await import("../packages/server/src/runtime/turn-runs.ts");
+const { observeChatWrites } = await import("@brainharness/core/store/chats");
+const { activeProblemOccurrenceOf } = await import("@brainharness/util/native-messages");
 
 const host = await getPluginHost();
 await host.setCommunityEnabled(true);

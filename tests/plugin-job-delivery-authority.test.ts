@@ -5,9 +5,9 @@ import * as path from "node:path";
 import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Type } from "typebox";
-import type { JobRecord } from "../src/core/contracts/jobs.ts";
-import type { PluginBackendContext } from "../src/core/plugins.ts";
-import type { PluginBackgroundResult } from "../src/core/plugin-workers.ts";
+import type { JobRecord } from "@brainharness/schema/contracts/jobs";
+import type { PluginBackendContext } from "@brainharness/schema/plugins";
+import type { PluginBackgroundResult } from "@brainharness/schema/plugin-workers";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-plugin-job-authority-"));
 const data = path.join(root, "data");
@@ -36,14 +36,14 @@ globalThis.fetch = async (input, init) => {
 	return new Response(`${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
 };
 
-const { stores: { chatStore, jobStore } } = await import("../src/server/stores.ts");
-const { getPluginAgentContributions, getPluginHost } = await import("../src/server/plugins.ts");
-const { resolveChatSessionKind, sessionKindStillCurrent } = await import("../src/server/session-kinds.ts");
-const { createPluginTaskRecordStore } = await import("../src/store/plugin-task-records.ts");
-const { buildSubagentSteer } = await import("../src/core/contracts/jobs.ts");
-const { subscribe } = await import("../src/core/events.ts");
-const { isJobLive } = await import("../src/agent/subagents/aborts.ts");
-const { discardChatDeliveries, recoverStaleJobs, setTurnRunner } = await import("../src/server/jobs.ts");
+const { stores: { chatStore, jobStore } } = await import("../packages/server/src/runtime/stores.ts");
+const { getPluginAgentContributions, getPluginHost } = await import("../packages/server/src/runtime/plugins.ts");
+const { resolveChatSessionKind, sessionKindStillCurrent } = await import("../packages/server/src/runtime/session-kinds.ts");
+const { createPluginTaskRecordStore } = await import("@brainharness/core/store/plugin-task-records");
+const { buildSubagentSteer } = await import("@brainharness/schema/contracts/jobs");
+const { subscribe } = await import("@brainharness/schema/events");
+const { isJobLive } = await import("@brainharness/core/agent/subagents/aborts");
+const { discardChatDeliveries, recoverStaleJobs, setTurnRunner } = await import("../packages/server/src/runtime/jobs.ts");
 const host = await getPluginHost();
 await host.setCommunityEnabled(true);
 await host.setEnabled(pluginId, true);

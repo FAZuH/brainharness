@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Type } from "typebox";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, type FauxResponseStep } from "@earendil-works/pi-ai";
-import { runSubagent } from "../src/agent/subagents/pi-run.ts";
-import { runResearcherAgent } from "../src/agent/subagents/researcher.ts";
-import { runSubmitAgent } from "../src/agent/subagents/submit-agent.ts";
+import { runSubagent } from "@brainharness/core/agent/subagents/pi-run";
+import { runResearcherAgent } from "@brainharness/core/agent/subagents/researcher";
+import { runSubmitAgent } from "@brainharness/core/agent/subagents/submit-agent";
 
 function scripted(steps: FauxResponseStep[]) {
 	const faux = createFauxCore({ tokenSize: { min: 64, max: 64 } });

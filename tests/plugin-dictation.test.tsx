@@ -2,11 +2,11 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { parseHTML } from "linkedom";
-import { appendToPrimaryInput, DICTATION_ACTIVE_ELSEWHERE, finishDictation, useDictation, useDictationTarget, type Dictation } from "../components/dictation.tsx";
-import { usePluginDictation } from "../components/plugin-dictation.tsx";
-import { claimPluginInputFocus, dispatchFocusedPluginShortcut } from "../components/plugin-input-focus.ts";
-import { notifySettingsSaved } from "../components/settings-signal.ts";
-import { isDictationActive } from "../components/dictation-state.ts";
+import { appendToPrimaryInput, DICTATION_ACTIVE_ELSEWHERE, finishDictation, useDictation, useDictationTarget, type Dictation } from "../packages/app/src/components/dictation.tsx";
+import { usePluginDictation } from "../packages/app/src/components/plugin-dictation.tsx";
+import { claimPluginInputFocus, dispatchFocusedPluginShortcut } from "../packages/app/src/components/plugin-input-focus.ts";
+import { notifySettingsSaved } from "../packages/app/src/components/settings-signal.ts";
+import { isDictationActive } from "../packages/app/src/components/dictation-state.ts";
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;

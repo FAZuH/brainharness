@@ -19,8 +19,8 @@ import {
 	resolveSettings,
 	resolveSideQuestionSpec,
 	resolveSlot,
-} from "../src/core/settings-resolution.ts";
-import { BACKGROUND_MODEL_ROLES, sanitizeUserSettings, type UserSettings } from "../src/core/settings.ts";
+} from "@brainharness/schema/settings-resolution";
+import { BACKGROUND_MODEL_ROLES, sanitizeUserSettings, type UserSettings } from "@brainharness/schema/settings";
 
 describe("resolveSettings", () => {
 	it("worker concurrency defaults to 8, honors overrides, and returns to 8 after invalid disk values drop", () => {

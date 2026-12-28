@@ -37,8 +37,8 @@ if (!globalThis.cancelAnimationFrame) {
 	globalThis.cancelAnimationFrame = ((id: number) => clearTimeout(id)) as unknown as typeof cancelAnimationFrame;
 }
 
-const { InteractionLayersProvider } = await import("../components/interaction-layers.tsx");
-const { KeysSection } = await import("../components/settings/keys-section.tsx");
+const { InteractionLayersProvider } = await import("../packages/app/src/components/interaction-layers.tsx");
+const { KeysSection } = await import("../packages/app/src/components/settings/keys-section.tsx");
 
 const mockBaseUrl = "https://fixture.invalid/v1";
 const initialKey = "fixture-key";

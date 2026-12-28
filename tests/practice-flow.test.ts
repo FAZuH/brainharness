@@ -30,9 +30,9 @@ import {
 	type ToolResultMessage,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import type { PiEngine } from "../src/agent/models.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import type { PluginBackendContext } from "../src/core/plugins.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import type { PluginBackendContext } from "@brainharness/schema/plugins";
 
 // The graph-policy controls use the real ledgers, registered session kinds,
 // and settings store. Set their scratch paths before importing the app.
@@ -44,17 +44,17 @@ fs.writeFileSync(process.env.LH_AUTH_FILE, "{}");
 process.env.OPENROUTER_API_KEY = "test-key-presence-gate";
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
-const { GRAPH_FORMAT_FILE, LEDGER_FILES } = await import("../config.ts");
-const { createPracticeAgent } = await import("../src/agent/teacher-agent.ts");
-const { piModels } = await import("../src/agent/models.ts");
-const { extraction, handleChatRequest } = await import("../src/server/chat-handler.ts");
-const { runningTurn, turnFailure } = await import("../src/server/turn-runs.ts");
-const { stores: { chatStore, graphStore, settingsStore } } = await import("../src/server/stores.ts");
-const { activeProblemOccurrenceOf, activeProblemOf, needsContinuation } = await import("../src/core/native-messages.ts");
-const { inputAppends } = await import("../src/core/input-events.ts");
-const { CONCLUDE_ACK_TEXT } = await import("../src/core/contracts/chat.ts");
-const { CURRENT_SETTINGS_VERSION } = await import("../src/core/settings.ts");
-const { projectView } = await import("../src/core/view.ts");
+const { GRAPH_FORMAT_FILE, LEDGER_FILES } = await import("@brainharness/core/config");
+const { createPracticeAgent } = await import("@brainharness/core/agent/teacher-agent");
+const { piModels } = await import("@brainharness/core/agent/models");
+const { extraction, handleChatRequest } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { runningTurn, turnFailure } = await import("../packages/server/src/runtime/turn-runs.ts");
+const { stores: { chatStore, graphStore, settingsStore } } = await import("../packages/server/src/runtime/stores.ts");
+const { activeProblemOccurrenceOf, activeProblemOf, needsContinuation } = await import("@brainharness/util/native-messages");
+const { inputAppends } = await import("@brainharness/util/input-events");
+const { CONCLUDE_ACK_TEXT } = await import("@brainharness/schema/contracts/chat");
+const { CURRENT_SETTINGS_VERSION } = await import("@brainharness/schema/settings");
+const { projectView } = await import("../packages/app/src/lib/view.ts");
 
 /** A valid problem pose — the slim schema: statement, mode, target,
  *  modelSolution (the commitment, which is also the reveal). */
@@ -201,7 +201,7 @@ describe("practice flow (scripted model)", () => {
 		await drainTurn(post(chat.id, { type: "text", text: "go" }), factory);
 
 		// The silent dismissal route (the same POST the client's Esc takes).
-		const dismissRoute = await import("../app/api/chats/[id]/dismiss/route.ts");
+		const dismissRoute = await import("../packages/server/src/handlers/routes/chats/[id]/dismiss/route.ts");
 		const dismissRes = await dismissRoute.POST(
 			new Request(`http://test/api/chats/${chat.id}/dismiss`, {
 				method: "POST",
@@ -236,8 +236,8 @@ it("a Graph-bound practice uses the native read-only target policy with Graph On
 	fs.mkdirSync(dist, { recursive: true });
 	fs.writeFileSync(path.join(dist, "manifest.json"), JSON.stringify({ apiVersion: 1, id: pluginId, name: "Graph practice fixture", version: "1.0.0", minAppVersion: "0.4.1", backend: "backend.cjs" }));
 	fs.writeFileSync(path.join(dist, "backend.cjs"), "exports.activate = ctx => ctx.handle('context', () => ctx);");
-	const { getPluginHost } = await import("../src/server/plugins.ts");
-	const { POST: extractGraph } = await import("../app/api/graph/coverage/extract/route.ts");
+	const { getPluginHost } = await import("../packages/server/src/runtime/plugins.ts");
+	const { POST: extractGraph } = await import("../packages/server/src/handlers/routes/graph/coverage/extract/route.ts");
 	const host = await getPluginHost();
 	await host.setCommunityEnabled(true);
 	await host.setEnabled(pluginId, true);

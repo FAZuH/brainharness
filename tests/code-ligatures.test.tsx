@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
-import { DEFAULT_THEME, FACTORY_SETTINGS, resolveSettings, sanitizeUserSettings, type AppearanceSettings } from "../src/core/index.ts";
-import { parseAppearanceSettingsBody } from "../src/server/settings-body.ts";
-import { AppearanceProvider, appearanceVars, resolveAppearance, useAppearance } from "../components/settings/appearance.tsx";
-import { AppearanceSection } from "../components/settings/appearance-section.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { DEFAULT_THEME } from "@brainharness/schema/themes";
+import { FACTORY_SETTINGS, sanitizeUserSettings, type AppearanceSettings } from "@brainharness/schema/settings";
+import { resolveSettings } from "@brainharness/schema/settings-resolution";
+import { parseAppearanceSettingsBody } from "../packages/server/src/runtime/settings-body.ts";
+import { AppearanceProvider, appearanceVars, resolveAppearance, useAppearance } from "../packages/app/src/components/settings/appearance.tsx";
+import { AppearanceSection } from "../packages/app/src/components/settings/appearance-section.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 
 (globalThis as Record<string, unknown>).React = React;
 
@@ -50,7 +52,7 @@ it("the appearance mapping changes ONLY the shared code token, normal permits ra
 });
 
 it("native and editable code plus both coding-question editor modes opt in without changing prose or diagrams", () => {
-  const native = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+  const native = readFileSync(new URL("../packages/app/src/globals.css", import.meta.url), "utf8");
   const plugin = readFileSync(new URL("../plugins/coding-questions/src/styles.css", import.meta.url), "utf8");
   const rule = /([^{}]+)\{[^{}]*font-variant-ligatures:\s*var\(--lh-code-ligatures, none\);[^{}]*\}/g;
   const selectors = [...native.matchAll(rule)].map(match => match[1]!.replace(/\/\*[\s\S]*?\*\//g, "").trim());

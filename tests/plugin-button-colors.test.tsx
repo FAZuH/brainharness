@@ -4,10 +4,10 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
 import { createRoot } from "react-dom/client";
-import { createPluginUiStore, PluginUiHost } from "../components/plugin-ui-host.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { createPluginUiStore, PluginUiHost } from "../packages/app/src/components/plugin-ui-host.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 import { installModalDom } from "./modal-dom.ts";
-import type { PluginButtonColors, PluginButtonProps, PluginWidgetHandle } from "../src/core/plugin-ui.ts";
+import type { PluginButtonColors, PluginButtonProps, PluginWidgetHandle } from "@brainharness/schema/plugin-ui";
 
 const supported = ["#123456", "#654321", "#102030", "white", "black", "transparent", "var(--fixture-accent)", "rgb(1 2 3 / 0.25)", "currentColor", "color-mix(in srgb, red 50%, blue)"];
 async function withColors(run: (f: { target: HTMLElement; parserCalls: string[]; ui: ReturnType<ReturnType<typeof createPluginUiStore>["createUi"]>; store: ReturnType<typeof createPluginUiStore>; scope: AbortController; render(): Promise<void> }) => Promise<void>) {

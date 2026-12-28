@@ -3,10 +3,13 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { StickToBottom } from "use-stick-to-bottom";
-import { DockOverlay } from "../components/chat.tsx";
-import { appendToPrimaryInput } from "../components/dictation.tsx";
-import { AppearanceProvider, useAppearance } from "../components/settings/appearance.tsx";
-import { DEFAULT_THEME, type PluginFrontendContext, type PluginProblemSnapshot, type PluginQuestionSnapshot } from "../src/core/index.ts";
+import { DockOverlay } from "../packages/app/src/components/chat.tsx";
+import { appendToPrimaryInput } from "../packages/app/src/components/dictation.tsx";
+import { AppearanceProvider, useAppearance } from "../packages/app/src/components/settings/appearance.tsx";
+import { DEFAULT_THEME } from "@brainharness/schema/themes";
+import type { PluginFrontendContext } from "@brainharness/schema/plugins";
+import type { PluginProblemSnapshot } from "@brainharness/schema/plugin-problems";
+import type { PluginQuestionSnapshot } from "@brainharness/schema/plugin-questions";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 
 const occurrence = { messageId: "pose", contentIndex: 0, toolCallId: "call", toolName: "code" };
@@ -42,8 +45,8 @@ async function fixture(kind: "question" | "practice", initialHint?: WidthHint, {
 			? context.registerQuestionRenderer({ id: "code", supportedContractVersions: [1], mountAnswerEditor: mount })
 			: context.registerProblemRenderer({ id: "code", supportedContractVersions: [1], mountSubmissionEditor: mount });
 	};
-	const pluginDraft = { answer: { status: "empty" } as import("../src/core/index.ts").PluginQuestionAnswerState, thinking: "", readingThinking: "" };
-	const practiceDraft = { submission: { status: "empty" } as import("../src/core/index.ts").PluginProblemSubmissionState, thinking: "" };
+	const pluginDraft = { answer: { status: "empty" } as import("@brainharness/schema/plugin-questions").PluginQuestionAnswerState, thinking: "", readingThinking: "" };
+	const practiceDraft = { submission: { status: "empty" } as import("@brainharness/schema/plugin-problems").PluginProblemSubmissionState, thinking: "" };
 	function Overlay() {
 		changeAppearance = useAppearance().onAppearanceChange;
 		return <StickToBottom initial={false}><StickToBottom.Content>{null}</StickToBottom.Content><DockOverlay pending={null}

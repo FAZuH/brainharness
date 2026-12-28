@@ -3,8 +3,10 @@ import React, { act, useEffect } from "react";
 import { test } from "node:test";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { useChatSession } from "../components/session.ts";
-import { pendingPluginQuestionOf, type LhMessage, type PluginQuestionSnapshot } from "../src/core/index.ts";
+import { useChatSession } from "../packages/app/src/components/session.ts";
+import { pendingPluginQuestionOf } from "@brainharness/util/native-messages";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+import type { PluginQuestionSnapshot } from "@brainharness/schema/plugin-questions";
 
 const deferred = <T,>() => {
 	let resolve!: (value: T) => void;

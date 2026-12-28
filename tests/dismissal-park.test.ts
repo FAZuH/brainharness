@@ -22,19 +22,15 @@ import { after, describe, it } from "node:test";
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dismissal-park-"));
 process.env.LH_DATA_DIR = TMP_DATA;
 
-const { chatStore } = await import("../src/store/chats.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
 const { applyParkedDismissal, parkDismissal, takeParkedDismissal } = await import(
-	"../src/server/dismissal-park.ts"
+	"../packages/server/src/runtime/dismissal-park.ts"
 );
-const { beginTurn, endTurn, isTurnRunning } = await import("../src/server/turn-liveness.ts");
-const { subscribe } = await import("../src/core/events.ts");
-const {
-	activeProblemOf,
-	answeredCallIds,
-	danglingQuestionOf,
-	dismissedAnswer,
-} = await import("../src/core/index.ts");
-const newMessageId = (await import("../src/core/native-messages.ts")).newMessageId;
+const { beginTurn, endTurn, isTurnRunning } = await import("../packages/server/src/runtime/turn-liveness.ts");
+const { subscribe } = await import("@brainharness/schema/events");
+const { activeProblemOf, answeredCallIds, danglingQuestionOf } = await import("@brainharness/util/native-messages");
+const { dismissedAnswer } = await import("@brainharness/schema/question-core");
+const newMessageId = (await import("@brainharness/util/native-messages")).newMessageId;
 
 after(() => {
 	fs.rmSync(TMP_DATA, { recursive: true, force: true });
@@ -153,7 +149,7 @@ describe("the dismiss route — the park contract (202)", () => {
 		const chat = chatWithDanglingQuiz("route");
 		const pending = danglingQuestionOf(chatStore.getChat(chat)!.messages);
 		assert.ok(pending);
-		const dismissRoute = await import("../app/api/chats/[id]/dismiss/route.ts");
+		const dismissRoute = await import("../packages/server/src/handlers/routes/chats/[id]/dismiss/route.ts");
 
 		// Mid-turn: the route cannot validate against stale truth — park.
 		assert.ok(!isTurnRunning(chat));
@@ -186,7 +182,7 @@ describe("the dismiss route — the park contract (202)", () => {
 
 	it("still refuses honestly (400) with no turn and nothing dangling", async () => {
 		const chat = chatStore.createChat("park: nothing dangling").id;
-		const dismissRoute = await import("../app/api/chats/[id]/dismiss/route.ts");
+		const dismissRoute = await import("../packages/server/src/handlers/routes/chats/[id]/dismiss/route.ts");
 		const res = await dismissRoute.POST(
 			new Request(`http://test/api/chats/${chat}/dismiss`, {
 				method: "POST",

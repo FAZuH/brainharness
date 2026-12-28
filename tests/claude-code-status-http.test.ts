@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claudeCodeInstallationResponse as respond } from "../src/server/claude-code.ts";
+import { claudeCodeInstallationResponse as respond } from "../packages/server/src/runtime/claude-code.ts";
 const claudeCodeInstallationResponse: typeof respond = (request, inspect) => respond(request, inspect, () => true);
 
 function request(headers: Record<string, string> = {}) {

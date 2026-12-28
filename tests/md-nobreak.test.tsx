@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { MessageResponse } from "../components/ai-elements/message.tsx";
+import { MessageResponse } from "../packages/app/src/components/ai-elements/message.tsx";
 
 function groups(md: string) {
 	const html = renderToStaticMarkup(<MessageResponse mode="static">{md}</MessageResponse>);
@@ -71,7 +71,7 @@ describe("punctuation glue", () => {
 	});
 
 	it("only a single KaTeX base, or its sole-formula punctuation group, is eligible for the session fallback", () => {
-		const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+		const css = readFileSync(new URL("../packages/app/src/globals.css", import.meta.url), "utf8");
 		const selector = css.match(/\/\* Amos, 2026-12-11: a single KaTeX base[^]*?\*\/\s*([^{}]+)\{\s*overflow-x: auto;/)?.[1]?.trim();
 		assert.ok(selector);
 		const matched = (md: string, preview = false) => {

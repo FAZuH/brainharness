@@ -4,11 +4,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { QuestionDock } from "../components/question-dock.tsx";
-import { SessionModel } from "../components/session-core.ts";
-import { findPendingToolCall } from "../src/core/pending.ts";
-import { pendingQuestionOf, type LhMessage } from "../src/core/native-messages.ts";
-import type { QuizToolInput } from "../src/core/question-core.ts";
+import { QuestionDock } from "../packages/app/src/components/question-dock.tsx";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
+import { findPendingToolCall } from "@brainharness/util/pending";
+import { pendingQuestionOf, type LhMessage } from "@brainharness/util/native-messages";
+import type { QuizToolInput } from "@brainharness/schema/question-core";
 
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, {

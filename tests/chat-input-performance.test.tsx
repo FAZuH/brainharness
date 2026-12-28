@@ -6,10 +6,10 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { parseHTML } from "linkedom";
 import type { Root } from "react-dom/client";
-import { ChatSessionComposer } from "../components/composer.tsx";
-import { ReadingThinkingField } from "../components/reading-thinking.tsx";
-import { readPathInput } from "../components/path-input-dom.ts";
-import { appendToPrimaryInput, joinDictation } from "../components/dictation.tsx";
+import { ChatSessionComposer } from "../packages/app/src/components/composer.tsx";
+import { ReadingThinkingField } from "../packages/app/src/components/reading-thinking.tsx";
+import { readPathInput } from "../packages/app/src/components/path-input-dom.ts";
+import { appendToPrimaryInput, joinDictation } from "../packages/app/src/components/dictation.tsx";
 
 const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
 let active: Element = document.body;

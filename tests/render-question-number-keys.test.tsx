@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { QuestionDock, questionCardStandIn } from "../components/question-dock.tsx";
-import type { QuestionAnswerData } from "../src/core/question-core.ts";
+import { QuestionDock, questionCardStandIn } from "../packages/app/src/components/question-dock.tsx";
+import type { QuestionAnswerData } from "@brainharness/schema/question-core";
 
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, { React, window: dom.window, document: dom.document, Element: dom.window.Element,

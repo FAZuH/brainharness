@@ -14,21 +14,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, beforeEach, describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-themes-"));
 process.env.LH_DATA_DIR = TMP_DATA;
 
-const { THEMES_DIR } = await import("../config.ts");
-const { PUT: putSection } = await import("../app/api/settings/[section]/route.ts");
-const { GET: getThemes, POST: postTheme } = await import("../app/api/themes/route.ts");
-const { DELETE: deleteTheme } = await import("../app/api/themes/[id]/route.ts");
-const { readSettingsRecord, writeSettingsRecord, readThemeBoot, themeStore } = await import("../src/server/index.ts");
-const { BUILTIN_THEMES, exportThemeFile, themeVars, effectiveColors } = await import("../src/core/index.ts");
-const { AppearanceProvider, appearanceVars, resolveAppearance } = await import("../components/settings/appearance.tsx");
-const { AppearanceSection } = await import("../components/settings/appearance-section.tsx");
-type Theme = import("../src/core/index.ts").Theme;
-type AppearanceSettings = import("../src/core/index.ts").AppearanceSettings;
+const { THEMES_DIR } = await import("@brainharness/core/config");
+const { PUT: putSection } = await import("../packages/server/src/handlers/routes/settings/[section]/route.ts");
+const { GET: getThemes, POST: postTheme } = await import("../packages/server/src/handlers/routes/themes/route.ts");
+const { DELETE: deleteTheme } = await import("../packages/server/src/handlers/routes/themes/[id]/route.ts");
+const { readSettingsRecord, writeSettingsRecord, readThemeBoot, themeStore } = await import("../packages/server/src/runtime/index.ts");
+const { BUILTIN_THEMES, exportThemeFile, themeVars, effectiveColors } = await import("@brainharness/schema/themes");
+const { AppearanceProvider, appearanceVars, resolveAppearance } = await import("../packages/app/src/components/settings/appearance.tsx");
+const { AppearanceSection } = await import("../packages/app/src/components/settings/appearance-section.tsx");
+type Theme = import("@brainharness/schema/themes").Theme;
+type AppearanceSettings = import("@brainharness/schema/settings").AppearanceSettings;
 
 after(() => fs.rmSync(TMP_DATA, { recursive: true, force: true }));
 beforeEach(() => {

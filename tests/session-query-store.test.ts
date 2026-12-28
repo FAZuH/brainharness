@@ -7,7 +7,7 @@ import { cuedCheck, legacyRecall } from "./helpers/session-query-fixtures.ts";
 
 const data = await mkdtemp(path.join(tmpdir(), "lh-session-evidence-"));
 process.env.LH_DATA_DIR = data;
-const { readSavedChatsForEvidence } = await import("../src/store/chats.ts");
+const { readSavedChatsForEvidence } = await import("@brainharness/core/store/chats");
 test.after(() => rm(data, { recursive: true, force: true }));
 
 async function collect(limit = 32 * 1024, signal = new AbortController().signal) {

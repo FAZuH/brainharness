@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
 import { describe, it } from "node:test";
 
-const mainFile = fileURLToPath(new URL("../electron/main.cjs", import.meta.url));
+const mainFile = fileURLToPath(new URL("../packages/desktop/main.cjs", import.meta.url));
 const mainSource = readFileSync(mainFile, "utf8");
 const mainRequire = createRequire(mainFile);
 const appUrl = "http://127.0.0.1:9000";

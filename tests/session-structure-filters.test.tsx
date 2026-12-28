@@ -2,8 +2,8 @@ import React from "react";
 (globalThis as Record<string, unknown>).React = React;
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Chat } from "../components/chat.tsx";
-import type { LhMessage } from "../src/core/native-messages.ts";
+import { Chat } from "../packages/app/src/components/chat.tsx";
+import type { LhMessage } from "@brainharness/util/native-messages";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 
 const messages: LhMessage[] = [{ id: "opening", role: "user", content: "Teach me", timestamp: 1 }];

@@ -3,8 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
-import type { ModelsSettings, ModelSlotName } from "../src/core/settings.ts";
-import type { NativeSubscriptionSnapshot } from "../src/core/contracts/subscriptions.ts";
+import type { ModelsSettings, ModelSlotName } from "@brainharness/schema/settings";
+import type { NativeSubscriptionSnapshot } from "@brainharness/schema/contracts/subscriptions";
 
 // Every app import follows isolation. No installed credentials, ambient keys,
 // OAuth, or provider requests: subscription state comes from synthetic IPC.
@@ -20,12 +20,12 @@ process.env.LH_DESKTOP_SERVER = "1";
 process.env.LH_DESKTOP_API_SECRET = "d".repeat(64);
 Object.defineProperty(process, "connected", { configurable: true, value: true });
 
-const { piModels, piEngineForSpec } = await import("../src/agent/models.ts");
-const { refreshSubscriptionModels } = await import("../src/agent/subscription-bridge.ts");
-const { modelCatalog, validateModelsSettings } = await import("../src/server/model-catalog.ts");
-const { resolveRoleSpec } = await import("../src/core/settings-resolution.ts");
-const { readSettings: readSettingsRecord, writeSettings: writeSettingsRecord } = await import("../src/store/settings.ts");
-const { PUT } = await import("../app/api/settings/[section]/route.ts");
+const { piModels, piEngineForSpec } = await import("@brainharness/core/agent/models");
+const { refreshSubscriptionModels } = await import("@brainharness/core/agent/subscription-bridge");
+const { modelCatalog, validateModelsSettings } = await import("../packages/server/src/runtime/model-catalog.ts");
+const { resolveRoleSpec } = await import("@brainharness/schema/settings-resolution");
+const { readSettings: readSettingsRecord, writeSettings: writeSettingsRecord } = await import("@brainharness/core/store/settings");
+const { PUT } = await import("../packages/server/src/handlers/routes/settings/[section]/route.ts");
 const { clampThinkingLevel, normalizeContext } = await import("@earendil-works/pi-ai");
 const native = piModels().getModels("github-copilot")[0]!;
 const copilot = { provider: "github-copilot-subscription", id: native.id };

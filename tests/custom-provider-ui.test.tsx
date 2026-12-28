@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { KeysSection, CustomEndpointSetup } from "../components/settings/keys-section.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { KeysSection, CustomEndpointSetup } from "../packages/app/src/components/settings/keys-section.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 import { installModalDom } from "./modal-dom.ts";
 import { chooseDropdown, dropdownMenu } from "./helpers/dropdown.ts";
 

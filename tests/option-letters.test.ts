@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { answeredOptionLetters } from "../src/core/answer-presentation.ts";
-import { newAnswerResult } from "../src/core/native-messages.ts";
+import { answeredOptionLetters } from "@brainharness/util/answer-presentation";
+import { newAnswerResult } from "@brainharness/util/native-messages";
 import {
 	buildAnswer, compactAnswerForModel, dismissedAnswer, displayedOptionLetter, normalizeOptions,
 	questionDisplayOptions, resolveCorrect, seededRandom, shuffleOptions, type QuestionData,
-} from "../src/core/question-core.ts";
+} from "@brainharness/schema/question-core";
 
 const authored = [
 	{ label: "Mercury", value: "m" }, { label: "Venus", value: "v" }, { label: "Earth", value: "e" },

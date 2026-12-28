@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
-import { BATCH_DICTATION_LANGUAGES, DICTATION_LANGUAGES, batchDictationLanguageHint, deepgramListenUrl, isDictationLanguage } from "../src/core/dictation.ts";
-import { sanitizeUserSettings } from "../src/core/settings.ts";
-import { resolveSettings } from "../src/core/settings-resolution.ts";
-import { parseDictationSettingsBody } from "../src/server/settings-body.ts";
+import { BATCH_DICTATION_LANGUAGES, DICTATION_LANGUAGES, batchDictationLanguageHint, deepgramListenUrl, isDictationLanguage } from "@brainharness/schema/dictation";
+import { sanitizeUserSettings } from "@brainharness/schema/settings";
+import { resolveSettings } from "@brainharness/schema/settings-resolution";
+import { parseDictationSettingsBody } from "../packages/server/src/runtime/settings-body.ts";
 
 describe("Nova-3 dictation language contract", () => {
 	it("offers monolingual languages/locales and a distinct multilingual mode", () => {
@@ -86,10 +86,10 @@ describe("Batch language hint contract", () => {
 const testData = mkdtempSync(path.join(tmpdir(), "lh-dictation-settings-"));
 process.env.LH_DATA_DIR = testData;
 after(() => { rmSync(testData, { recursive: true, force: true }); });
-const { readSettings, writeSettings } = await import("../src/store/settings.ts");
+const { readSettings, writeSettings } = await import("@brainharness/core/store/settings");
 
 it("the section route persists language independently and rejects unsupported values without writing", async () => {
-	const { PUT } = await import("../app/api/settings/[section]/route.ts");
+	const { PUT } = await import("../packages/server/src/handlers/routes/settings/[section]/route.ts");
 	writeSettings({ version: 1, general: { autoUpdate: false } });
 	const put = (language: string) => PUT(new Request("http://localhost/api/settings/dictation", {
 		method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ language }),

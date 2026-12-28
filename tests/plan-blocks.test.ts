@@ -10,11 +10,11 @@
  */
 import assert from "node:assert";
 import test from "node:test";
-import type { PlanTree } from "../src/core/contracts.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import { planBlocksFor } from "../src/core/plan-blocks.ts";
-import { projectView as projectNative } from "../src/core/view.ts";
-import type { PlanBlockData } from "../src/core/contracts.ts";
+import type { PlanTree } from "@brainharness/schema/contracts";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import { planBlocksFor } from "@brainharness/core/plan-blocks";
+import { projectView as projectNative } from "../packages/app/src/lib/view.ts";
+import type { PlanBlockData } from "@brainharness/schema/contracts";
 
 // 5-node fixture: a → b → c, b → d, d → e.
 const TREE: PlanTree = {

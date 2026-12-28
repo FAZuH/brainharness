@@ -7,7 +7,8 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compactionCutIndex, estimateMessageTokens, newCompactionMarker, KEEP_RECENT_TOKENS, type LhMessage } from "../src/core/index.ts";
+import { compactionCutIndex, estimateMessageTokens, newCompactionMarker, KEEP_RECENT_TOKENS } from "@brainharness/util/compaction";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
 
 let serial = 0;
 const user = (chars: number): LhMessage => ({ id: `u${serial++}`, role: "user", content: "u".repeat(chars), timestamp: 1 });

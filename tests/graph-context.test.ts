@@ -24,14 +24,14 @@ import { after, describe, it } from "node:test";
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-graph-context-"));
 process.env.LH_DATA_DIR = TMP_DATA;
 
-const { newGraphContextMessage } = await import("../src/core/native-messages.ts");
-const { toLlmMessages } = await import("../src/core/native-messages.ts");
-import type { LhMessage } from "../src/core/native-messages.ts";
-const { projectView } = await import("../src/core/view.ts");
-const { POST } = await import("../app/api/chats/route.ts");
-const { initialPromptOwed } = await import("../components/chat.tsx");
-const { chatStore } = await import("../src/store/chats.ts");
-const { graphStore } = await import("../src/store/graph.ts");
+const { newGraphContextMessage } = await import("@brainharness/util/native-messages");
+const { toLlmMessages } = await import("@brainharness/util/native-messages");
+import type { LhMessage } from "@brainharness/util/native-messages";
+const { projectView } = await import("../packages/app/src/lib/view.ts");
+const { POST } = await import("../packages/server/src/handlers/routes/chats/route.ts");
+const { initialPromptOwed } = await import("../packages/app/src/components/chat.tsx");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { graphStore } = await import("@brainharness/core/store/graph");
 
 after(() => {
 	fs.rmSync(TMP_DATA, { recursive: true, force: true });

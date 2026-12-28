@@ -3,8 +3,8 @@
  *  reports what fresh boots see. Runs on the caller's LH_DATA_DIR. */
 import fs from "node:fs";
 const [mode, id = ""] = process.argv.slice(2);
-const { chatStore } = await import("../../src/store/chats.ts");
-const { PATHS } = await import("../../config.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { PATHS } = await import("@brainharness/core/config");
 if (mode === "create") {
 	const chat = chatStore.createChat("Crash fixture");
 	chatStore.saveMessages(chat.id, [{ role: "user", content: "first", timestamp: 1 }] as never);

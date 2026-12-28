@@ -5,9 +5,9 @@ import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { resolveClaudeBinaries, resolveClaudeBinary } from "../src/agent/claude-code/binary.ts";
-import { inspectClaudeInstallation, readClaudeVersion } from "../src/agent/claude-code/installation.ts";
-import { createClaudeLauncher } from "../src/agent/claude-code/launch.ts";
+import { resolveClaudeBinaries, resolveClaudeBinary } from "@brainharness/core/agent/claude-code/binary";
+import { inspectClaudeInstallation, readClaudeVersion } from "@brainharness/core/agent/claude-code/installation";
+import { createClaudeLauncher } from "@brainharness/core/agent/claude-code/launch";
 
 const unsupportedShebang = process.platform === "win32" || /\s/.test(process.execPath);
 function fixture(t: TestContext, mode: "normal" | "oversize" | "hang" | "env-check", name = "claude", version = "2.1.310") {

@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { afterEach, it } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { ChainTableBody } from "../components/chain-table.tsx";
-import type { OrganizationAction, SourceDirectory } from "../src/core/index.ts";
+import { ChainTableBody } from "../packages/app/src/components/chain-table.tsx";
+import type { OrganizationAction, SourceDirectory } from "@brainharness/schema/source-organization";
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, {
 	window: dom.window, document: dom.document, Element: dom.window.Element, IS_REACT_ACT_ENVIRONMENT: true,

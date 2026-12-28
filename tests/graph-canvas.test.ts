@@ -22,7 +22,7 @@ import {
 	wrapRegionLabel,
 	zoomRatioOf,
 	LABELS_FADE_RATIO,
-} from "../components/graph-canvas.ts";
+} from "../packages/app/src/components/graph-canvas.ts";
 import {
 	sanitizePhysicsTuning,
 	sanitizeRegionTuning,
@@ -30,7 +30,7 @@ import {
 	DEFAULT_REGION_TUNING,
 	REGION_BITMAP_OPTIONS,
 	REGION_BLUR_LADDER,
-} from "../src/core/render-settings.ts";
+} from "@brainharness/util/render-settings";
 
 describe("zoomRatioOf (the sigma-compatible camera ratio)", () => {
 	test("1 at fit zoom, smaller when zoomed in, larger when zoomed out", () => {

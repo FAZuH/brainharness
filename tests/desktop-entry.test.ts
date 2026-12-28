@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { after, it } from "node:test";
 
 const require = createRequire(import.meta.url);
-const { repointDesktopEntries } = require("../electron/desktop-entry.cjs");
+const { repointDesktopEntries } = require("../packages/desktop/desktop-entry.cjs");
 const fs: typeof import("node:fs") = require("node:fs");
 const posixOnly = { skip: process.platform === "win32" && "POSIX filesystem semantics" };
 

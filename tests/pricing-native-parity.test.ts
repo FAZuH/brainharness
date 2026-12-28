@@ -2,11 +2,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { calculateCost, type Usage } from "@earendil-works/pi-ai";
-import { piEngineForSpec, piModels } from "../src/agent/models.ts";
-import { modelFromAntigravityOffer, setAntigravityModels } from "../src/agent/antigravity/catalog.ts";
-import { isSubscriptionModel } from "../src/core/prices.ts";
-import { callCost, jobCost } from "../src/server/pricing.ts";
-import { accumulateJobUsage, piUsageToStep } from "../src/core/contracts/jobs.ts";
+import { piEngineForSpec, piModels } from "@brainharness/core/agent/models";
+import { modelFromAntigravityOffer, setAntigravityModels } from "@brainharness/core/agent/antigravity/catalog";
+import { isSubscriptionModel } from "@brainharness/util/prices";
+import { callCost, jobCost } from "../packages/server/src/runtime/pricing.ts";
+import { accumulateJobUsage, piUsageToStep } from "@brainharness/schema/contracts/jobs";
 
 const models = piModels().getProviders().flatMap((p) => piModels().getModels(p.id));
 const nativeUsage = (input: number): Usage => ({ input, output: 1_000, cacheRead: 10_000, cacheWrite: 2_000, cacheWrite1h: 500, totalTokens: input + 13_000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });

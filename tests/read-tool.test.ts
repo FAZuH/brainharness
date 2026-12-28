@@ -12,7 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, it } from "node:test";
 import { createCanvas } from "@napi-rs/canvas";
-import { readTool } from "../src/agent/tools/read.ts";
+import { readTool } from "@brainharness/core/agent/tools/read";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lh-read-test-"));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));

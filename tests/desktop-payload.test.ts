@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { createPluginHost } from "../src/server/plugin-host.ts";
+import { createPluginHost } from "../packages/server/src/runtime/plugin-host.ts";
 import { createPluginSmokeFixture } from "../scripts/smoke-plugin-runtime.mjs";
 import { AUTHORING_EXAMPLES } from "../scripts/build-plugin-authoring.mjs";
 import { seedAuthoringReferenceFixture } from "./helpers/plugin-authoring-fixture.ts";
@@ -47,8 +47,8 @@ function withPayload(test: (fixture: {
 		write("LICENSE", "AGPL-3.0-only fixture");
 		write("core-plugins.json", fs.readFileSync(new URL("../core-plugins.json", import.meta.url), "utf8"));
 		write("scripts/build-core-plugins.mjs", fs.readFileSync(new URL("../scripts/build-core-plugins.mjs", import.meta.url), "utf8"));
-		write("src/core/plugins.ts", fs.readFileSync(new URL("../src/core/plugins.ts", import.meta.url), "utf8"));
-		write("src/core/plugin-icon.ts", fs.readFileSync(new URL("../src/core/plugin-icon.ts", import.meta.url), "utf8"));
+		write("src/core/plugins.ts", fs.readFileSync(new URL("../packages/schema/src/plugins.ts", import.meta.url), "utf8"));
+		write("src/core/plugin-icon.ts", fs.readFileSync(new URL("../packages/schema/src/plugin-icon.ts", import.meta.url), "utf8"));
 		for (const id of JSON.parse(fs.readFileSync(new URL("../core-plugins.json", import.meta.url), "utf8")) as string[]) {
 			write(`core-plugins/${id}/manifest.json`, JSON.stringify({ apiVersion: 1, id, name: id, version: "1.0.0", minAppVersion: "0.4.1", main: "main.js" }));
 			write(`core-plugins/${id}/main.js`, "export function activate() {};");

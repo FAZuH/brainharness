@@ -7,7 +7,7 @@ import type { PDFDocumentProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { documentToMarkdown, joinPages, type PdfPage } from "../src/agent/subagents/pdf-markdown.ts";
+import { documentToMarkdown, joinPages, type PdfPage } from "@brainharness/core/agent/subagents/pdf-markdown";
 import { tinyPdf, type Run, type TinyPage } from "./helpers/tiny-pdf.ts";
 
 async function convert(data: Uint8Array, pageNumbers?: number[]): Promise<PdfPage[]> {

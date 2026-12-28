@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { parsePluginManifest, parsePluginManifestStructure } from "../src/core/plugins.ts";
-import { normalizePluginIcon } from "../src/core/plugin-icon.ts";
+import { parsePluginManifest, parsePluginManifestStructure } from "@brainharness/schema/plugins";
+import { normalizePluginIcon } from "@brainharness/schema/plugin-icon";
 
 const manifest = { apiVersion: 1, id: "example-plugin", name: "Example", version: "1.0.0", minAppVersion: "0.3.7", main: "main.js", backend: "backend.cjs", styles: "styles.css" };
 describe("plugin package contract", () => {

@@ -17,8 +17,8 @@ import {
 	toolTimeoutMs,
 	toToolResult,
 	type ToolExecuteContext,
-} from "../src/agent/tool-execute.ts";
-import { askUserQuestionTool } from "../src/agent/tools.ts";
+} from "@brainharness/core/agent/tool-execute";
+import { askUserQuestionTool } from "@brainharness/core/agent/tools";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 

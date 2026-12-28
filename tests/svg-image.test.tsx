@@ -4,13 +4,13 @@ import React, { act, useState } from "react";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup as renderMarkup } from "react-dom/server";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 const renderToStaticMarkup = (node: React.ReactNode) => renderMarkup(<InteractionLayersProvider>{node}</InteractionLayersProvider>);
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { VisualOutputCard } from "../components/artifacts/visual-card.tsx";
-import { svgImageSource } from "../components/artifacts/svg-image.tsx";
-import { MermaidOverlay, SessionMermaidContext } from "../components/session-overlay.tsx";
+import { VisualOutputCard } from "../packages/app/src/components/artifacts/visual-card.tsx";
+import { svgImageSource } from "../packages/app/src/components/artifacts/svg-image.tsx";
+import { MermaidOverlay, SessionMermaidContext } from "../packages/app/src/components/session-overlay.tsx";
 
 // Structure-only checks: linkedom does not load images or implement CSS cascade.
 // No fixture script, link, or external reference is executed by these tests.

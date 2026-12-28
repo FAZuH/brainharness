@@ -7,7 +7,7 @@ import { after, describe, it } from "node:test";
 import { createCanvas } from "@napi-rs/canvas";
 import { createFauxCore } from "@earendil-works/pi-ai";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { ChatStore, JobStore } from "../src/core/ports.ts";
+import type { ChatStore, JobStore } from "@brainharness/schema/ports";
 
 // Set this test process's locations BEFORE importing config/agent modules.
 // Never read or modify the developer's actual home, keys or learning data.
@@ -64,14 +64,14 @@ await write(`unrelated/custom-keys.json.tmp-${uuid}`, "ordinary file\n");
 await write("unrelated/.ssh/notes.md", "ordinary outside-home directory\n");
 for (const name of [".env", ".env.example", ".env.template", ".ENV.production"]) await write(`elsewhere/${name}`);
 
-const { isSensitivePath, resolveSourcePath, sensitiveHomeLocations, walkFiles } = await import("../src/agent/tools/fs-shared.ts");
-const { readTool, createReadTool } = await import("../src/agent/tools/read.ts");
-const { lsTool } = await import("../src/agent/tools/ls.ts");
-const { findTool } = await import("../src/agent/tools/find.ts");
-const { grepTool } = await import("../src/agent/tools/grep.ts");
-const { runPdfReaderAgent } = await import("../src/agent/subagents/pdf-reader.ts");
-const { createProberTools, createTeacherTools } = await import("../src/agent/tools.ts");
-const { practiceTools } = await import("../src/agent/tools/practice.ts");
+const { isSensitivePath, resolveSourcePath, sensitiveHomeLocations, walkFiles } = await import("@brainharness/core/agent/tools/fs-shared");
+const { readTool, createReadTool } = await import("@brainharness/core/agent/tools/read");
+const { lsTool } = await import("@brainharness/core/agent/tools/ls");
+const { findTool } = await import("@brainharness/core/agent/tools/find");
+const { grepTool } = await import("@brainharness/core/agent/tools/grep");
+const { runPdfReaderAgent } = await import("@brainharness/core/agent/subagents/pdf-reader");
+const { createProberTools, createTeacherTools } = await import("@brainharness/core/agent/tools");
+const { practiceTools } = await import("@brainharness/core/agent/tools/practice");
 
 async function text(tool: AgentTool<any>, args: unknown): Promise<string> {
 	const result = await tool.execute!("synthetic", args);

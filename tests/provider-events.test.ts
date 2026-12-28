@@ -13,14 +13,14 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { PATHS } from "../config.ts";
+import { PATHS } from "@brainharness/core/config";
 import {
 	providerEventNote,
 	providerEventObserver,
 	providerEventsCap,
 	providerEventsDir,
 	providerEventsEnabled,
-} from "../src/agent/provider-events.ts";
+} from "@brainharness/core/agent/provider-events";
 
 const ENV = "LH_PROVIDER_EVENTS";
 const REAL_DIR = path.join(PATHS.debug, "provider-events");

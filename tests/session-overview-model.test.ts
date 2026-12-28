@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { newAnswerResult, phaseTimeline, projectView, sideEntryPoints, type LhMessage } from "../src/core";
-import { overviewPlanVisitTarget, sessionOverview } from "../components/session-overview-model";
-import { overviewPlanRuns } from "../components/session-overview-plan";
-import { transcriptEntryIdentity } from "../components/transcript-entry-identity";
+import { newAnswerResult } from "@brainharness/util/native-messages";
+import { phaseTimeline } from "@brainharness/util/phases";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import { sideEntryPoints } from "@brainharness/util/side-chat";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+import { overviewPlanVisitTarget, sessionOverview } from "../packages/app/src/components/session-overview-model";
+import { overviewPlanRuns } from "../packages/app/src/components/session-overview-plan";
+import { transcriptEntryIdentity } from "../packages/app/src/components/transcript-entry-identity";
 
 function tutor(id: string, ...content: unknown[]): LhMessage {
 	return { role: "assistant", id, content, stopReason: "stop", timestamp: 0 } as LhMessage;

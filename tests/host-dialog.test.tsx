@@ -5,8 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { createPortal } from "react-dom";
 import { renderToString } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { HostDialog } from "../components/host-dialog.tsx";
-import { InteractionLayersProvider, useInteractionLayer, useInteractionLayers, useOptionalInteractionLayers, type InteractionLayersController, type OpeningLease } from "../components/interaction-layers.tsx";
+import { HostDialog } from "../packages/app/src/components/host-dialog.tsx";
+import { InteractionLayersProvider, useInteractionLayer, useInteractionLayers, useOptionalInteractionLayers, type InteractionLayersController, type OpeningLease } from "../packages/app/src/components/interaction-layers.tsx";
 
 it("closed dialogs and provider SSR do not access browser globals", () => {
 	assert.equal(renderToString(<HostDialog open={false} onClose={() => "closed"}>closed</HostDialog>), "");

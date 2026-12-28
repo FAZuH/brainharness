@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { after, it } from "node:test";
-import { POST } from "../app/api/graph/import/route.ts";
-import { extraction, sourceDirectory } from "../src/server/index.ts";
-import { ModelsNotConfiguredError, ProviderKeyMissingError } from "../src/core/settings.ts";
-import { createExtractionPipeline, NotesImportError } from "../src/agent/subagents/extraction.ts";
+import { POST } from "../packages/server/src/handlers/routes/graph/import/route.ts";
+import { extraction, sourceDirectory } from "../packages/server/src/runtime/index.ts";
+import { ModelsNotConfiguredError, ProviderKeyMissingError } from "@brainharness/schema/settings";
+import { createExtractionPipeline, NotesImportError } from "@brainharness/core/agent/subagents/extraction";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { stores } from "../src/server/stores.ts";
-import type { GraphStore } from "../src/core/ports.ts";
-import type { GraphNode, GraphChain, NotesSource, SessionCheckpoint } from "../src/core/contracts.ts";
+import { stores } from "../packages/server/src/runtime/stores.ts";
+import type { GraphStore } from "@brainharness/schema/ports";
+import type { GraphNode, GraphChain, NotesSource, SessionCheckpoint } from "@brainharness/schema/contracts";
 import { tinyPdf } from "./helpers/tiny-pdf.ts";
-import { MAX_IMPORT_BODY_BYTES, MAX_IMPORT_BYTES } from "../lib/notes-import-limits.ts";
+import { MAX_IMPORT_BODY_BYTES, MAX_IMPORT_BYTES } from "@brainharness/schema/notes-import-limits";
 
 const original = extraction.importNotes;
 after(() => { extraction.importNotes = original; });

@@ -9,7 +9,7 @@ import test from "node:test";
 
 import type { AssistantMessage, Message, SystemMessage, Tool, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 
-import { toClaudeInput, toStreamJsonLine } from "../src/agent/claude-code/transcript.ts";
+import { toClaudeInput, toStreamJsonLine } from "@brainharness/core/agent/claude-code/transcript";
 
 const READ_TOOL: Tool = { name: "read", description: "Read a file", parameters: { type: "object", properties: {} } };
 const WRITE_TOOL: Tool = { name: "write", description: "Write a file", parameters: { type: "object", properties: {} } };

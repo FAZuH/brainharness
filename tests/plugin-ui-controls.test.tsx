@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
 import { createRoot } from "react-dom/client";
-import { createPluginUiStore, PluginUiHost } from "../components/plugin-ui-host";
-import { InteractionLayersProvider } from "../components/interaction-layers";
+import { createPluginUiStore, PluginUiHost } from "../packages/app/src/components/plugin-ui-host";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers";
 import { installModalDom } from "./modal-dom";
 import { chooseDropdown, dropdownMenu } from "./helpers/dropdown.ts";
-import type { PluginUi, PluginWidgetOptions, PluginUiContent, PluginChoiceOption } from "../src/core/plugin-ui";
+import type { PluginUi, PluginWidgetOptions, PluginUiContent, PluginChoiceOption } from "@brainharness/schema/plugin-ui";
 
 async function fixture(run: (f: { ui: PluginUi; target: HTMLElement; options: PluginWidgetOptions; errors: unknown[]; store: ReturnType<typeof createPluginUiStore> }) => Promise<void>, strict = true) {
 	const dom = parseHTML("<html><body><div id='root'></div><div id='target'></div><button id='outside'>Outside</button></body></html>");

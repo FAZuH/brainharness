@@ -2,9 +2,9 @@ import React, { act, useLayoutEffect } from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
-import { ServerEventsProvider, type NotifySource } from "../components/server-events.tsx";
-import { useSourceDirectory } from "../components/source-directory.ts";
-import type { SourceDirectory } from "../src/core/index.ts";
+import { ServerEventsProvider, type NotifySource } from "../packages/app/src/components/server-events.tsx";
+import { useSourceDirectory } from "../packages/app/src/components/source-directory.ts";
+import type { SourceDirectory } from "@brainharness/schema/source-organization";
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;

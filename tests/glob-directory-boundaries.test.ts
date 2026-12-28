@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { it } from "node:test";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import { findTool } from "../src/agent/tools/find.ts";
-import { grepTool } from "../src/agent/tools/grep.ts";
+import { findTool } from "@brainharness/core/agent/tools/find";
+import { grepTool } from "@brainharness/core/agent/tools/grep";
 
 function resultLines(result: AgentToolResult<unknown>): string[] {
 	assert.equal(result.content.length, 1);

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AssistantMessage, ImageContent, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
-import { ACP_HANDOFF_MAX_BYTES, renderAcpHistoryHandoff, selectAcpHistoryHandoff } from "../src/agent/antigravity/handoff.ts";
-import type { LhMarkerMessage } from "../src/core/native-messages.ts";
+import { ACP_HANDOFF_MAX_BYTES, renderAcpHistoryHandoff, selectAcpHistoryHandoff } from "@brainharness/core/agent/antigravity/handoff";
+import type { LhMarkerMessage } from "@brainharness/util/native-messages";
 
 // Synthetic canonical record. No CLI, provider or local user data is needed.
 const image: ImageContent = { type: "image", mimeType: "image/png", data: "historical-binary-not-for-model" };

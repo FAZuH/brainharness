@@ -16,14 +16,14 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { MessageResponse } from "../components/ai-elements/message.tsx";
-import { QuestionDock } from "../components/question-dock.tsx";
-import { ProbeDoneCard } from "../components/artifacts/probe-done-card.tsx";
-import { DispatchCard } from "../components/artifacts/dispatch-card.tsx";
-import { JobsContext } from "../components/jobs-context.ts";
-import { ChatActionsContext } from "../components/chat.tsx";
-import type { JobRecord } from "../src/core/contracts.ts";
-import { AnsweredCard } from "../components/answered-card.tsx";
+import { MessageResponse } from "../packages/app/src/components/ai-elements/message.tsx";
+import { QuestionDock } from "../packages/app/src/components/question-dock.tsx";
+import { ProbeDoneCard } from "../packages/app/src/components/artifacts/probe-done-card.tsx";
+import { DispatchCard } from "../packages/app/src/components/artifacts/dispatch-card.tsx";
+import { JobsContext } from "../packages/app/src/components/jobs-context.ts";
+import { ChatActionsContext } from "../packages/app/src/components/chat.tsx";
+import type { JobRecord } from "@brainharness/schema/contracts";
+import { AnsweredCard } from "../packages/app/src/components/answered-card.tsx";
 import {
 	buildAnswer,
 	dismissedAnswer,
@@ -32,7 +32,7 @@ import {
 	resolveCorrect,
 	questionNeedsReveal,
 	type QuestionData,
-} from "../src/core/question-core.ts";
+} from "@brainharness/schema/question-core";
 
 const quizInput = {
 	question: "Which planet is closest to the sun?",

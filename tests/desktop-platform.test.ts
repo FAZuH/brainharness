@@ -8,7 +8,7 @@ import { runInNewContext } from "node:vm";
 import { describe, it } from "node:test";
 
 const require = createRequire(import.meta.url);
-const mainFile = fileURLToPath(new URL("../electron/main.cjs", import.meta.url));
+const mainFile = fileURLToPath(new URL("../packages/desktop/main.cjs", import.meta.url));
 const mainSource = readFileSync(mainFile, "utf8");
 const mainRequire = createRequire(mainFile);
 
@@ -201,7 +201,7 @@ describe("desktop window chrome", () => {
 	it("dev preload routes opaque sign-in actions through its narrow external-browser channel", async () => {
 		let bridge!: { subscriptionTransport: string; openSubscriptionBrowser(action: string): Promise<void> };
 		const invoked: unknown[][] = [];
-		runInNewContext(readFileSync(new URL("../electron/preload.cjs", import.meta.url), "utf8"), {
+		runInNewContext(readFileSync(new URL("../packages/desktop/preload.cjs", import.meta.url), "utf8"), {
 			process: { platform: "darwin", argv: ["--lh-web-subscriptions"] },
 			require: () => ({ contextBridge: { exposeInMainWorld: (_: string, value: typeof bridge) => { bridge = value; } }, ipcRenderer: { on() {}, invoke: async (...args: unknown[]) => { invoked.push(args); } } }),
 		});
@@ -229,7 +229,7 @@ describe("desktop window chrome", () => {
 				},
 			}),
 		};
-		runInNewContext(readFileSync(new URL("../electron/preload.cjs", import.meta.url), "utf8"), context);
+		runInNewContext(readFileSync(new URL("../packages/desktop/preload.cjs", import.meta.url), "utf8"), context);
 		assert.equal(bridge.platform, "win32");
 		assert.deepEqual(Object.keys(bridge).sort(), [
 			"chatgpt", "checkForUpdates", "chooseAttachmentFolder", "dismissStartupMessage", "expandWindow", "getPathForFile", "getUpdateState", "getZoom", "installUpdate", "onOpenSettings", "onUpdateStatus", "onZoom", "openPluginsFolder", "platform", "setAppearance", "subscriptions", "takeStartupMessage", "uiPreferences",
@@ -253,7 +253,7 @@ describe("update preload bridge", () => {
 		};
 		const handlers = new Map<string, (event: unknown, value: string) => void>();
 		const invoked: string[] = [];
-		runInNewContext(readFileSync(new URL("../electron/preload.cjs", import.meta.url), "utf8"), {
+		runInNewContext(readFileSync(new URL("../packages/desktop/preload.cjs", import.meta.url), "utf8"), {
 			process: { platform: "darwin" },
 			require: () => ({
 				contextBridge: { exposeInMainWorld: (_: string, value: typeof bridge) => { bridge = value; } },

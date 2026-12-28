@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { MessageResponse } from "../components/ai-elements/message";
-import { resolveOverviewTarget } from "../components/session-navigation";
-import { readOverviewText } from "../components/session-overview-text";
+import { MessageResponse } from "../packages/app/src/components/ai-elements/message";
+import { resolveOverviewTarget } from "../packages/app/src/components/session-navigation";
+import { readOverviewText } from "../packages/app/src/components/session-overview-text";
 
 describe("overview jumps", () => {
 	for (const mode of ["static", "streaming"] as const) {

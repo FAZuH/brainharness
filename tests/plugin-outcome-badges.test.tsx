@@ -2,14 +2,16 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
-import { PluginFrontendManager } from "../components/plugin-manager.ts";
-import { PluginQuestionAnswered } from "../components/plugin-question-slots.tsx";
-import { PluginProblemSubmittedContent } from "../components/plugin-problem-submitted.tsx";
-import { AnsweredCard } from "../components/answered-card.tsx";
-import { ConcludeCard } from "../components/practice-cards.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import { readPluginQuestionAnswer, type PluginBadgeProps, type PluginFrontendContext, type PluginInfo,
-	type PluginQuestionRenderer, type PluginQuestionSnapshot, type PluginProblemRenderer, type PluginProblemSnapshot } from "../src/core/index.ts";
+import { PluginFrontendManager } from "../packages/app/src/components/plugin-manager.ts";
+import { PluginQuestionAnswered } from "../packages/app/src/components/plugin-question-slots.tsx";
+import { PluginProblemSubmittedContent } from "../packages/app/src/components/plugin-problem-submitted.tsx";
+import { AnsweredCard } from "../packages/app/src/components/answered-card.tsx";
+import { ConcludeCard } from "../packages/app/src/components/practice-cards.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
+import { readPluginQuestionAnswer, type PluginQuestionRenderer, type PluginQuestionSnapshot } from "@brainharness/schema/plugin-questions";
+import type { PluginBadgeProps } from "@brainharness/schema/plugin-ui";
+import type { PluginFrontendContext, PluginInfo } from "@brainharness/schema/plugins";
+import type { PluginProblemRenderer, PluginProblemSnapshot } from "@brainharness/schema/plugin-problems";
 
 const plugin = "fixture", typeId = "code", contractVersion = 1;
 const question: PluginQuestionSnapshot = {

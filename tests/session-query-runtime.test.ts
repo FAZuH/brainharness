@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { runSessionGrep, runSessionSql, type SavedEvidence, type SessionSqlBatch } from "../src/server/session-query/runtime.ts";
+import { runSessionGrep, runSessionSql, type SavedEvidence, type SessionSqlBatch } from "../packages/server/src/runtime/session-query/runtime.ts";
 
 const setup = {
 	schema: "CREATE TABLE fixture (id INTEGER PRIMARY KEY, body TEXT); CREATE TABLE internal (value TEXT); INSERT INTO internal VALUES ('not evidence');",

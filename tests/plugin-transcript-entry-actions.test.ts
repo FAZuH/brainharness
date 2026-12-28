@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseHTML } from "linkedom";
-import { createInteractionLayers } from "../components/interaction-layers.tsx";
-import { PluginFrontendManager, type TranscriptEntryActionTarget } from "../components/plugin-manager.ts";
-import { registerSurfaceBoundary } from "../components/plugin-surface-targets.ts";
-import type { PluginFrontendContext, PluginInfo, PluginTranscriptEntry, PluginTranscriptEntryAction, PluginTranscriptEntryActionContext } from "../src/core/plugins.ts";
+import { createInteractionLayers } from "../packages/app/src/components/interaction-layers.tsx";
+import { PluginFrontendManager, type TranscriptEntryActionTarget } from "../packages/app/src/components/plugin-manager.ts";
+import { registerSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";
+import type { PluginFrontendContext, PluginInfo, PluginTranscriptEntry, PluginTranscriptEntryAction, PluginTranscriptEntryActionContext } from "@brainharness/schema/plugins";
 
 const tick = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); };
 const info: PluginInfo = { id: "fixture", enabled: true, status: "active", origin: "community", revision: "1", manifest: {

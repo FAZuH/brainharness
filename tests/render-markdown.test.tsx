@@ -14,9 +14,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { MessageResponse, streamdownRemend } from "../components/ai-elements/message.tsx";
-import { MermaidError } from "../components/mermaid-error.tsx";
-import { transformMathDelimiters, healOverescapedCommands } from "../src/core/math-delims.ts";
+import { MessageResponse, streamdownRemend } from "../packages/app/src/components/ai-elements/message.tsx";
+import { MermaidError } from "../packages/app/src/components/mermaid-error.tsx";
+import { transformMathDelimiters, healOverescapedCommands } from "@brainharness/util/math-delims";
 
 /** Render through MessageResponse in static mode (no streaming/remend artifacts). */
 function render(md: string): string {

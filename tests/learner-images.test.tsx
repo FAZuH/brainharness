@@ -33,23 +33,23 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PATHS } from "../config.ts";
-import { checkLearnerImage, loadLearnerImage } from "../src/agent/tools/learner-image.ts";
-import { createShowImageTool } from "../src/agent/tools/show-image.ts";
-import { embedLearnerImage } from "../src/core/learner-image-svg.ts";
-import type { ImageSnapshot } from "../src/core/contracts.ts";
-import { jobTools } from "../src/agent/tools/jobs.ts";
-import { LEARNER_IMAGE_HREF, runVisualMaker } from "../src/agent/subagents/visual-maker.ts";
-import { headlessOverride, realHeadless, type HeadlessApi } from "../src/agent/subagents/headless.ts";
-import { createJobRunner, visualModelOverride } from "../src/agent/subagents/runner.ts";
-import { isSubagentFailure, type JobRecord, type SteerMessage, type VisualResult } from "../src/core/contracts.ts";
-import type { JobStore } from "../src/core/ports.ts";
-import type { PiEngine } from "../src/agent/models.ts";
-import { chatStore } from "../src/store/chats.ts";
-import { jobStore } from "../src/store/jobs.ts";
-import { VisualOutputCard } from "../components/artifacts/visual-card.tsx";
-import { ImageCard, ImagePresentation, imageDownloadName, imageSvgDocument } from "../components/artifacts/image-card.tsx";
-import { artifactRenderers } from "../components/artifacts/index.ts";
+import { PATHS } from "@brainharness/core/config";
+import { checkLearnerImage, loadLearnerImage } from "@brainharness/core/agent/tools/learner-image";
+import { createShowImageTool } from "@brainharness/core/agent/tools/show-image";
+import { embedLearnerImage } from "@brainharness/util/learner-image-svg";
+import type { ImageSnapshot } from "@brainharness/schema/contracts";
+import { jobTools } from "@brainharness/core/agent/tools/jobs";
+import { LEARNER_IMAGE_HREF, runVisualMaker } from "@brainharness/core/agent/subagents/visual-maker";
+import { headlessOverride, realHeadless, type HeadlessApi } from "@brainharness/core/agent/subagents/headless";
+import { createJobRunner, visualModelOverride } from "@brainharness/core/agent/subagents/runner";
+import { isSubagentFailure, type JobRecord, type SteerMessage, type VisualResult } from "@brainharness/schema/contracts";
+import type { JobStore } from "@brainharness/schema/ports";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import { chatStore } from "@brainharness/core/store/chats";
+import { jobStore } from "@brainharness/core/store/jobs";
+import { VisualOutputCard } from "../packages/app/src/components/artifacts/visual-card.tsx";
+import { ImageCard, ImagePresentation, imageDownloadName, imageSvgDocument } from "../packages/app/src/components/artifacts/image-card.tsx";
+import { artifactRenderers } from "../packages/app/src/components/artifacts/index.ts";
 
 // The key-presence gate (see demos.test.tsx): the runner's model checks
 // read env-first truth.

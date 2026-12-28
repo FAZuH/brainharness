@@ -1,9 +1,9 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { piEngineForSpec, piModels } from "../src/agent/models.ts";
-import { modelCatalog, refreshConnectionCatalog } from "../src/server/model-catalog.ts";
-import { refreshChatGPTModels, chatGPTModels, chatGPTStatus, chatGPTScope, chatGPTScopeCurrent, chatGPTLease, chatGPTAbortController } from "../src/agent/chatgpt-bridge.ts";
+import { piEngineForSpec, piModels } from "@brainharness/core/agent/models";
+import { modelCatalog, refreshConnectionCatalog } from "../packages/server/src/runtime/model-catalog.ts";
+import { refreshChatGPTModels, chatGPTModels, chatGPTStatus, chatGPTScope, chatGPTScopeCurrent, chatGPTLease, chatGPTAbortController } from "@brainharness/core/agent/chatgpt-bridge";
 const send = Object.getOwnPropertyDescriptor(process, "send"), connected = Object.getOwnPropertyDescriptor(process, "connected");
 const desktopMarker = process.env.LH_DESKTOP_SERVER, desktopSecret = process.env.LH_DESKTOP_API_SECRET;
 const pending: any[] = [];

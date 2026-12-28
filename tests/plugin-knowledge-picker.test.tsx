@@ -7,10 +7,11 @@ import path from "node:path";
 import { parseHTML } from "linkedom";
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
-import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
+import { MemoryRouter } from "react-router";
 import { installModalDom } from "./modal-dom.ts";
-import type { GraphSnapshot, SourceDirectory } from "../src/core/index.ts";
-import type { PluginKnowledgePickerProps, PluginWidgetHandle } from "../src/core/plugin-ui.ts";
+import type { GraphSnapshot } from "@brainharness/schema/contracts/graph";
+import type { SourceDirectory } from "@brainharness/schema/source-organization";
+import type { PluginKnowledgePickerProps, PluginWidgetHandle } from "@brainharness/schema/plugin-ui";
 
 // Isolate configuration before importing application modules, even in standalone runs.
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-plugin-knowledge-"));
@@ -21,18 +22,18 @@ process.env.LH_AUTH_FILE = path.join(scratch, "auth.json");
 fs.mkdirSync(process.env.HOME, { recursive: true });
 fs.writeFileSync(process.env.LH_AUTH_FILE, "{}");
 after(() => { process.env = environment; fs.rmSync(scratch, { recursive: true, force: true }); });
-const { createPluginUiStore, PluginUiHost } = await import("../components/plugin-ui-host.tsx");
-const { InteractionLayersProvider, useInteractionLayers } = await import("../components/interaction-layers.tsx");
-const { KeyboardShortcuts } = await import("../components/keyboard-shortcuts.tsx");
-const { useFieldCycle } = await import("../components/field-cycle.ts");
-const { ServerEventsProvider } = await import("../components/server-events.tsx");
-const { DeleteSourceDialog } = await import("../components/delete-source-dialog.tsx");
-const { SessionFind } = await import("../components/session-find.tsx");
-const { SettingsDialogProvider, useSettingsDialog } = await import("../components/settings/settings-dialog.tsx");
-const { HostContentRootContext, HostRouteLifetimeContext, HostRouteLifetimeProvider } = await import("../components/host-content-root.tsx");
-const { SurfaceRegion, usePageSurfaceBoundary } = await import("../components/plugin-surfaces.tsx");
-const { findSurfaceBoundary } = await import("../components/plugin-surface-targets.ts");
-const { RightPanelRegion, RightPanelRevealButton } = await import("../components/right-panel.tsx");
+const { createPluginUiStore, PluginUiHost } = await import("../packages/app/src/components/plugin-ui-host.tsx");
+const { InteractionLayersProvider, useInteractionLayers } = await import("../packages/app/src/components/interaction-layers.tsx");
+const { KeyboardShortcuts } = await import("../packages/app/src/components/keyboard-shortcuts.tsx");
+const { useFieldCycle } = await import("../packages/app/src/components/field-cycle.ts");
+const { ServerEventsProvider } = await import("../packages/app/src/components/server-events.tsx");
+const { DeleteSourceDialog } = await import("../packages/app/src/components/delete-source-dialog.tsx");
+const { SessionFind } = await import("../packages/app/src/components/session-find.tsx");
+const { SettingsDialogProvider, useSettingsDialog } = await import("../packages/app/src/components/settings/settings-dialog.tsx");
+const { HostContentRootContext, HostRouteLifetimeContext, HostRouteLifetimeProvider } = await import("../packages/app/src/components/host-content-root.tsx");
+const { SurfaceRegion, usePageSurfaceBoundary } = await import("../packages/app/src/components/plugin-surfaces.tsx");
+const { findSurfaceBoundary } = await import("../packages/app/src/components/plugin-surface-targets.ts");
+const { RightPanelRegion, RightPanelRevealButton } = await import("../packages/app/src/components/right-panel.tsx");
 
 const graph: GraphSnapshot = {
 	nodes: [], edges: [], logicalEdges: [], impLinks: [], nodeSessions: {}, clusters: [],
@@ -116,7 +117,7 @@ async function fixture(options: { strict?: boolean; activity?: boolean; withSess
 				<DeleteSourceDialog open={dialog} sources={[]} folders={[]} onDelete={async () => {}} onClose={() => { dialogClosed++; setDialog(false); }} />
 			</>;
 		const settingsBody = options.withSettings ? <SettingsDialogProvider>{body}</SettingsDialogProvider> : body;
-		return <AppRouterContext.Provider value={router}><ServerEventsProvider connect={connect}><HostContentRootContext.Provider value={options.missingPane ? null : content}><HostRouteLifetimeContext.Provider value={{ pathname: "/fixture", signal: routeLifetime.signal }}>{options.missingProvider ? settingsBody : <InteractionLayersProvider>{settingsBody}</InteractionLayersProvider>}</HostRouteLifetimeContext.Provider></HostContentRootContext.Provider></ServerEventsProvider></AppRouterContext.Provider>;
+		return <MemoryRouter initialEntries={["/fixture"]}><ServerEventsProvider connect={connect}><HostContentRootContext.Provider value={options.missingPane ? null : content}><HostRouteLifetimeContext.Provider value={{ pathname: "/fixture", signal: routeLifetime.signal }}>{options.missingProvider ? settingsBody : <InteractionLayersProvider>{settingsBody}</InteractionLayersProvider>}</HostRouteLifetimeContext.Provider></HostContentRootContext.Provider></ServerEventsProvider></MemoryRouter>;
 	}
 	let hidden = false;
 	const hostTree = () => {
@@ -960,7 +961,7 @@ it("picker-only native clearance tracks real pane position through resize, scrol
 		left = 0; window.dispatchEvent(new f.dom.window.Event("scroll"));
 		assert.equal(header.style.getPropertyValue("--lh-header-left"), "0px");
 		assert.equal(header.querySelector('[aria-label="Open sidebar"]'), null);
-		const css = fs.readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+		const css = fs.readFileSync(new URL("../packages/app/src/globals.css", import.meta.url), "utf8");
 		assert.match(css, /\[data-lh-platform="darwin"\] \.lh-native-window-clearance\s*\{\s*padding-left: calc\(0\.75rem \+ max\(0px, calc\(92px \/ var\(--lh-zoom\) - var\(--lh-header-left, 0px\)\)\)\);/);
 		assert.match(css, /--lh-wco-right: max\(0px, calc\(100vw - env\(titlebar-area-x, 0px\) - env\(titlebar-area-width, 100vw\)\)\);/);
 		assert.match(header.className, /lh-wco-gutter/, "Windows/Linux still use the existing CSS-coordinate right gutter");

@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 
-const mainFile = fileURLToPath(new URL("../electron/main.cjs", import.meta.url));
+const mainFile = fileURLToPath(new URL("../packages/desktop/main.cjs", import.meta.url));
 const mainSource = readFileSync(mainFile, "utf8"), mainRequire = createRequire(mainFile);
 type Options = { signal?: AbortSignal; timeoutMs?: number; retryMs?: number };
 const waitForDevServer = (url: string, options?: Options): Promise<void> => mainRequire("./dev-server-readiness.cjs").waitForDevServer(url, options);

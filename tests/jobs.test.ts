@@ -34,7 +34,6 @@ import {
 	buildAbortSteer,
 	buildSubagentSteer,
 	isSubagentFailure,
-	steerDelivered,
 	type DemoResult,
 	type JobUsage,
 	type PdfResult,
@@ -42,14 +41,14 @@ import {
 	type SubagentArtifactData,
 	type SteerMessage,
 	type VisualResult,
-	buildProbeHandoffSteer,
-} from "../src/core/contracts.ts";
-import { composeInstructions, createTeacherAgent } from "../src/agent/teacher-agent.ts";
-import { createTeacherTools } from "../src/agent/tools.ts";
-import { webTools } from "../src/agent/tools/web.ts";
-import { safeFetchOverride } from "../src/agent/tools/safe-fetch.ts";
-import { handleChatRequest } from "../src/server/chat-handler.ts";
-import { runningTurn } from "../src/server/turn-runs.ts";
+} from "@brainharness/schema/contracts";
+import { buildProbeHandoffSteer, steerDelivered } from "@brainharness/util/job-steers";
+import { composeInstructions, createTeacherAgent } from "@brainharness/core/agent/teacher-agent";
+import { createTeacherTools } from "@brainharness/core/agent/tools";
+import { webTools } from "@brainharness/core/agent/tools/web";
+import { safeFetchOverride } from "@brainharness/core/agent/tools/safe-fetch";
+import { handleChatRequest } from "../packages/server/src/runtime/chat-handler.ts";
+import { runningTurn } from "../packages/server/src/runtime/turn-runs.ts";
 import {
 	abortJob,
 	deliverJobResult,
@@ -65,21 +64,21 @@ import {
 	settleSteers,
 	steerLiveChat,
 	unregisterLiveAgent,
-} from "../src/server/jobs.ts";
-import { isJobLive, registerJobAbort, unregisterJobAbort } from "../src/agent/subagents/aborts.ts";
-import { beginTurn, endTurn, isTurnRunning } from "../src/server/turn-liveness.ts";
-import { persistTurn } from "../src/server/turn-service.ts";
-import { chatStore } from "../src/store/chats.ts";
-import { jobStore } from "../src/store/jobs.ts";
-import { createJobRunner, pdfModelOverride, researchModelOverride } from "../src/agent/subagents/runner.ts";
-import { providerKeyMissing, type ModelSlotName } from "../src/core/settings.ts";
-import type { PiEngine } from "../src/agent/models.ts";
-import type { SearchProvider } from "../src/core/search.ts";
-import { PATHS } from "../config.ts";
-import { projectView as projectNative } from "../src/core/view.ts";
-import { subscribe } from "../src/core/events.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import type { SteerInput, TurnInput } from "../src/core/input-events.ts";
+} from "../packages/server/src/runtime/jobs.ts";
+import { isJobLive, registerJobAbort, unregisterJobAbort } from "@brainharness/core/agent/subagents/aborts";
+import { beginTurn, endTurn, isTurnRunning } from "../packages/server/src/runtime/turn-liveness.ts";
+import { persistTurn } from "../packages/server/src/runtime/turn-service.ts";
+import { chatStore } from "@brainharness/core/store/chats";
+import { jobStore } from "@brainharness/core/store/jobs";
+import { createJobRunner, pdfModelOverride, researchModelOverride } from "@brainharness/core/agent/subagents/runner";
+import { providerKeyMissing, type ModelSlotName } from "@brainharness/schema/settings";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import type { SearchProvider } from "@brainharness/schema/search";
+import { PATHS } from "@brainharness/core/config";
+import { projectView as projectNative } from "../packages/app/src/lib/view.ts";
+import { subscribe } from "@brainharness/schema/events";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import type { SteerInput, TurnInput } from "@brainharness/util/input-events";
 
 const JOBS_DIR = path.join(PATHS.data, "jobs");
 
@@ -961,7 +960,7 @@ describe("researcher agent", () => {
 	});
 
 	it("the pdf-reader declares exactly the four skill tools (sources v0)", async () => {
-		const { createPdfTools } = await import("../src/agent/subagents/pdf-reader.ts");
+		const { createPdfTools } = await import("@brainharness/core/agent/subagents/pdf-reader");
 		const tools = createPdfTools(path.join(import.meta.dirname, "fixtures", "sample-3page.pdf"));
 		assert.deepEqual(Object.keys(tools).sort(), ["pdf_extract", "pdf_info", "pdf_render", "pdf_search"]);
 		// reset any accidental global override
@@ -1504,9 +1503,9 @@ describe("prompt composition", () => {
 		assert.ok(!instructions.includes("Prompt fragments"), "README content must not leak");
 		assert.ok(!instructions.includes("Rules for adding a fragment"), "README content must not leak (rules)");
 		// every numeric fragment DOES compose, verbatim, after the base prompt
-		const base = fs.readFileSync("src/agent/system-prompt.md", "utf-8").trim();
+		const base = fs.readFileSync("packages/core/src/agent/system-prompt.md", "utf-8").trim();
 		assert.ok(instructions.startsWith(base), "base prompt first");
-		for (const f of fs.readdirSync("src/agent/prompts").filter((f) => /^\d+-[\w.-]+\.md$/.test(f)).sort()) {
+		for (const f of fs.readdirSync("packages/core/src/agent/prompts").filter((f) => /^\d+-[\w.-]+\.md$/.test(f)).sort()) {
 			const body = fs.readFileSync(`src/agent/prompts/${f}`, "utf-8").trim();
 			assert.ok(instructions.includes(body), `fragment ${f} must compose verbatim`);
 		}
@@ -1589,7 +1588,7 @@ describe("prompt composition", () => {
 		// catches the sibling failure mode — an accidental dump pasted into a
 		// fragment. Thresholds: largest real fragment is 40-demos.md at ~3.2k
 		// chars; 8k is generous headroom. Composed total ≤ 60k chars.
-		for (const f of fs.readdirSync("src/agent/prompts").filter((f) => /^\d+-[\w.-]+\.md$/.test(f))) {
+		for (const f of fs.readdirSync("packages/core/src/agent/prompts").filter((f) => /^\d+-[\w.-]+\.md$/.test(f))) {
 			const body = fs.readFileSync(`src/agent/prompts/${f}`, "utf-8").trim();
 			assert.ok(body.length <= 8_000, `fragment ${f} is ${body.length} chars — over the 8k guard`);
 		}

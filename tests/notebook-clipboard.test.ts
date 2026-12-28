@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claimClipboardImages } from "../components/clipboard-images.ts";
+import { claimClipboardImages } from "../packages/app/src/components/clipboard-images.ts";
 
 function clipboard(files: File[], items: File[]) {
 	const event = {

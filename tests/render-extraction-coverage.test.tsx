@@ -5,9 +5,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { parseHTML } from "linkedom";
-import { ActivityProvider, useActivity } from "../components/activity-dock.tsx";
-import { ServerEventsProvider } from "../components/server-events.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { ActivityProvider, useActivity } from "../packages/app/src/components/activity-dock.tsx";
+import { ServerEventsProvider } from "../packages/app/src/components/server-events.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 import { installModalDom } from "./modal-dom.ts";
 import {
 	CoverageMenuBlock,
@@ -20,7 +20,7 @@ import {
 	requestExtract,
 	ringFill,
 	type SessionCoverage,
-} from "../components/extraction-coverage.tsx";
+} from "../packages/app/src/components/extraction-coverage.tsx";
 
 /**
  * The extraction-coverage surfaces (extraction-UX redesign, owner-locked

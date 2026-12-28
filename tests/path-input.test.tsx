@@ -3,14 +3,14 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { parseHTML } from "linkedom";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PathInput, INSERT_CITATION_EVENT, INSERT_FILE_PATHS_EVENT, UPDATE_CITATION_EVENT } from "../components/path-input.tsx";
+import { PathInput, INSERT_CITATION_EVENT, INSERT_FILE_PATHS_EVENT, UPDATE_CITATION_EVENT } from "../packages/app/src/components/path-input.tsx";
 import {
 	PATH_CARET_ATTRIBUTE, PATH_SOURCE_ATTRIBUTE, PathInputHistory, adjacentPathRange, atomicPathRange,
 	insertCitation, insertFilePaths, normalizePathEdit, normalizePathInputValue, pathInputOffset, pathInputPoint, pathInputStaticRange, readPathInput,
 	readNativePathInputChips, readPathSelection, renderPathInput, replacePathSelection, restorePathSelection,
-} from "../components/path-input-dom.ts";
-import { quoteFilePath } from "../src/core/file-paths.ts";
-import { serializeCitation } from "../src/core/citations.ts";
+} from "../packages/app/src/components/path-input-dom.ts";
+import { quoteFilePath } from "../packages/app/src/lib/file-paths.ts";
+import { serializeCitation } from "@brainharness/schema/citations";
 
 function editor() {
 	const { document } = parseHTML("<html><body><div id='editor'></div></body></html>");

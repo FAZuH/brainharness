@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { afterEach, it } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { HostDialog } from "../components/host-dialog.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import { keepShortcutsAcrossLaunches } from "../components/saved-shortcuts.ts";
-import { KeyboardSection } from "../components/settings/keyboard-section.tsx";
-import { loadOverrides } from "../src/core/keyboard.ts";
+import { HostDialog } from "../packages/app/src/components/host-dialog.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
+import { keepShortcutsAcrossLaunches } from "../packages/app/src/components/saved-shortcuts.ts";
+import { KeyboardSection } from "../packages/app/src/components/settings/keyboard-section.tsx";
+import { loadOverrides } from "../packages/app/src/lib/keyboard.ts";
 import { installModalDom } from "./modal-dom.ts";
 
 let root: Root | undefined, cleanup: (() => void) | undefined;

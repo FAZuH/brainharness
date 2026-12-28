@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { isIsolatedPageRequestAllowed, loadIsolatedPage } from "../src/agent/subagents/headless.ts";
+import { isIsolatedPageRequestAllowed, loadIsolatedPage } from "@brainharness/core/agent/subagents/headless";
 
 type RequestHandler = (request: unknown) => void;
 

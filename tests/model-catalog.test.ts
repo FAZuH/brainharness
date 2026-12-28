@@ -20,18 +20,18 @@ const {
 	toModelDto,
 	validateChatSettings,
 	validateModelsSettings,
-} = await import("../src/server/model-catalog.ts");
-import type { EffectiveSlot } from "../src/core/settings-resolution.ts";
-import type { SettingsValidation } from "../src/server/model-catalog.ts";
+} = await import("../packages/server/src/runtime/model-catalog.ts");
+import type { EffectiveSlot } from "@brainharness/schema/settings-resolution";
+import type { SettingsValidation } from "../packages/server/src/runtime/model-catalog.ts";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import { DEFAULT_THINKING_ORDER } from "../src/core/settings.ts";
-const { piEngineForSpec, piModels } = await import("../src/agent/models.ts");
-import { BACKGROUND_MODEL_ROLES } from "../src/core/settings.ts";
-import { resolveSettings } from "../src/core/settings-resolution.ts";
-const { readSettings, writeSettings } = await import("../src/store/settings.ts");
-const { SETTINGS_FILE } = await import("../config.ts");
-const { effectiveSettings } = await import("../src/server/stores.ts");
-const { providerKeyPresent } = await import("../src/server/keys.ts");
+import { DEFAULT_THINKING_ORDER } from "@brainharness/schema/settings";
+const { piEngineForSpec, piModels } = await import("@brainharness/core/agent/models");
+import { BACKGROUND_MODEL_ROLES } from "@brainharness/schema/settings";
+import { resolveSettings } from "@brainharness/schema/settings-resolution";
+const { readSettings, writeSettings } = await import("@brainharness/core/store/settings");
+const { SETTINGS_FILE } = await import("@brainharness/core/config");
+const { effectiveSettings } = await import("../packages/server/src/runtime/stores.ts");
+const { providerKeyPresent } = await import("../packages/server/src/runtime/keys.ts");
 
 // The model-control wave (2026-09-12): pi-ai owns the registry — these pins
 // hold our projection + validation honest against the shipped catalog, and
@@ -361,7 +361,7 @@ describe("pi thinking truth (pinned against pi-ai upgrades)", () => {
 	});
 
 	it("the legacy piEngineFor role entry point throws honestly (BYOK: no pins)", async () => {
-		const { piEngineFor } = await import("../src/agent/models.ts");
+		const { piEngineFor } = await import("@brainharness/core/agent/models");
 		assert.throws(() => piEngineFor("prober"), /no configured model for role "prober"/);
 	});
 });

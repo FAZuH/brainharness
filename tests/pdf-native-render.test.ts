@@ -12,8 +12,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { MAX_PDF_CANVAS_PIXELS, MAX_PDF_CANVAS_SIDE, pdfCanvasGeometry, realHeadless, renderOpenPdfPage } from "../src/agent/subagents/headless.ts";
-import { openPdfBytes, standardFontsDir } from "../src/agent/subagents/pdf-ops.ts";
+import { MAX_PDF_CANVAS_PIXELS, MAX_PDF_CANVAS_SIDE, pdfCanvasGeometry, realHeadless, renderOpenPdfPage } from "@brainharness/core/agent/subagents/headless";
+import { openPdfBytes, standardFontsDir } from "@brainharness/core/agent/subagents/pdf-ops";
 
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "sample-3page.pdf");
 /** A 64×64 pt page holding one 1-bit CCITT G4 image: a black square on white. */

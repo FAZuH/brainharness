@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { PluginTree, validatePluginTree } from "../components/plugin-tree.tsx";
-import type { PluginTreeProps, PluginTreeRow } from "../src/core/plugin-tree.ts";
-import type { PluginUiContent } from "../src/core/plugin-ui.ts";
-import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
+import { PluginTree, validatePluginTree } from "../packages/app/src/components/plugin-tree.tsx";
+import type { PluginTreeProps, PluginTreeRow } from "@brainharness/schema/plugin-tree";
+import type { PluginUiContent } from "@brainharness/schema/plugin-ui";
+import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
 
 (globalThis as Record<string, unknown>).React = React;
 const noChange = () => {};

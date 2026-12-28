@@ -4,19 +4,22 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
-import { PathnameContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime.js";
+import { MemoryRouter } from "react-router";
 import { parseHTML } from "linkedom";
-import { PluginsProvider, createPluginWindowOwner } from "../components/plugins.tsx";
-import { ServerEventsProvider, type NotifySource } from "../components/server-events.tsx";
-import { PluginCodeBlock, ToolPartRenderer, reservedToolRendererNames } from "../components/plugin-renderers.tsx";
-import { MessageResponse } from "../components/ai-elements/message.tsx";
-import { PluginWorkerCard } from "../components/artifacts/plugin-worker-card.tsx";
-import { SubagentSteerCard } from "../components/artifacts/steer-card.tsx";
-import { ActivitySection, type ActivityFeed } from "../components/activity-dock.tsx";
-import type { PluginBackgroundResult } from "../src/core/index.ts";
-import { SessionModel } from "../components/session-core.ts";
-import { buildSubagentSteer, projectView, type LhMessage, type LhViewPart, type PluginCleanup, type PluginCodeBlockProps, type PluginFrontendContext, type PluginFrontendModule, type PluginInfo, type PluginToolRenderProps } from "../src/core/index.ts";
+import { PluginsProvider, createPluginWindowOwner } from "../packages/app/src/components/plugins.tsx";
+import { ServerEventsProvider, type NotifySource } from "../packages/app/src/components/server-events.tsx";
+import { PluginCodeBlock, ToolPartRenderer, reservedToolRendererNames } from "../packages/app/src/components/plugin-renderers.tsx";
+import { MessageResponse } from "../packages/app/src/components/ai-elements/message.tsx";
+import { PluginWorkerCard } from "../packages/app/src/components/artifacts/plugin-worker-card.tsx";
+import { SubagentSteerCard } from "../packages/app/src/components/artifacts/steer-card.tsx";
+import { ActivitySection, type ActivityFeed } from "../packages/app/src/components/activity-dock.tsx";
+import type { PluginBackgroundResult } from "@brainharness/schema/plugin-workers";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
+import { buildSubagentSteer } from "@brainharness/schema/contracts/jobs";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+import type { LhViewPart } from "@brainharness/schema/view-types";
+import type { PluginCleanup, PluginCodeBlockProps, PluginFrontendContext, PluginFrontendModule, PluginInfo, PluginToolRenderProps } from "@brainharness/schema/plugins";
 
 const tick = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 function deferred<T>() {
@@ -53,7 +56,7 @@ async function harness(frontend: PluginFrontendModule, { reserved = true } = {})
 	return {
 		dom, manager: owner.manager,
 		async render(children: ReactNode) {
-			await act(async () => { root.render(<AppRouterContext.Provider value={router}><PathnameContext.Provider value="/"><ServerEventsProvider connect={connect}><PluginsProvider>{children}</PluginsProvider></ServerEventsProvider></PathnameContext.Provider></AppRouterContext.Provider>); });
+			await act(async () => { root.render(<MemoryRouter initialEntries={["/"]}><ServerEventsProvider connect={connect}><PluginsProvider>{children}</PluginsProvider></ServerEventsProvider></MemoryRouter>); });
 		},
 		async close() {
 			try {

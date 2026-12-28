@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseHTML } from "linkedom";
-import { createQuestionEditorLease, controlledPluginAnswer } from "../components/plugin-question-editor.ts";
-import { capturePluginQuestionKey, ownPluginQuestionKeys, pluginQuestionKeySuppressed } from "../components/plugin-question-keys.ts";
-import { SessionModel } from "../components/session-core.ts";
-import { PluginFrontendManager } from "../components/plugin-manager.ts";
-import type { LhMessage, PluginInfo } from "../src/core/index.ts";
-import type { PluginQuestionSnapshot, PluginQuestionEditorHandle, PluginQuestionEditorProps } from "../src/core/plugin-questions.ts";
+import { createQuestionEditorLease, controlledPluginAnswer } from "../packages/app/src/components/plugin-question-editor.ts";
+import { capturePluginQuestionKey, ownPluginQuestionKeys, pluginQuestionKeySuppressed } from "../packages/app/src/components/plugin-question-keys.ts";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
+import { PluginFrontendManager } from "../packages/app/src/components/plugin-manager.ts";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+import type { PluginInfo } from "@brainharness/schema/plugins";
+import type { PluginQuestionSnapshot, PluginQuestionEditorHandle, PluginQuestionEditorProps } from "@brainharness/schema/plugin-questions";
 
 const snapshot: PluginQuestionSnapshot = {
 	protocolVersion: 1, pluginId: "fixture", typeId: "code", label: "Code", variant: "probe", questionId: "q1", contractVersion: 1,

@@ -4,7 +4,7 @@ import * as http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { describe, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { waitForBrowserService } from "../electron/browser-service-readiness.cjs";
+import { waitForBrowserService } from "../packages/desktop/browser-service-readiness.cjs";
 
 const endpoint = (port: number) => `ws://127.0.0.1:${port}/devtools/browser/test-browser-id`;
 const version = (port: number) => JSON.stringify({ webSocketDebuggerUrl: endpoint(port) });

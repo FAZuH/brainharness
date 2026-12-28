@@ -33,9 +33,9 @@ Object.assign(globalThis, {
 // Install browser globals before importing any UI: the shared Markdown/plugin
 // renderer graph can transitively import chat.tsx and dock-height.ts. A static
 // dock import would select the hook's SSR effect before this setup ever runs.
-const { QuestionDock } = await import("../components/question-dock.tsx");
-const { PracticeDock } = await import("../components/practice-dock.tsx");
-const { dockHeightBudget, minContentHeight, regionChrome, syncDockHeight, useDockHeight, forwardDockWheel } = await import("../components/dock-height.ts");
+const { QuestionDock } = await import("../packages/app/src/components/question-dock.tsx");
+const { PracticeDock } = await import("../packages/app/src/components/practice-dock.tsx");
+const { dockHeightBudget, minContentHeight, regionChrome, syncDockHeight, useDockHeight, forwardDockWheel } = await import("../packages/app/src/components/dock-height.ts");
 
 const normal = {
 	columnHeight: 700, outsideHeight: 60, beforeShellHeight: 0,

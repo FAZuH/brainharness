@@ -7,8 +7,8 @@ import {
 	IS_MAC,
 	kbdEventForAction,
 	KEYBOARD_ACTIONS,
-} from "../src/core/keyboard.ts";
-import { kbdEventForAction as kbdEventForActionFromUi } from "../components/keyboard-shortcuts.tsx";
+} from "../packages/app/src/lib/keyboard.ts";
+import { kbdEventForAction as kbdEventForActionFromUi } from "../packages/app/src/components/keyboard-shortcuts.tsx";
 
 /**
  * The ⌘B sidebar bug interlude (owner, 2026-09-25): ⌘B did nothing because

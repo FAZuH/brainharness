@@ -19,9 +19,9 @@ import {
 	type FauxResponseStep,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import type { AgentBuildOptions, TeachingAgent } from "../src/agent/teacher-agent.ts";
-import type { PiEngine } from "../src/agent/models.ts";
-import { CUSTOM_PROVIDER } from "../src/core/auth-keys.ts";
+import type { AgentBuildOptions, TeachingAgent } from "@brainharness/core/agent/teacher-agent";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import { CUSTOM_PROVIDER } from "@brainharness/schema/auth-keys";
 
 assert.equal(process.env.NODE_ENV, "test", "Run with NODE_ENV=test; these tests must not invoke real providers.");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-length-stop-reason-"));
@@ -30,13 +30,13 @@ process.env.LH_AUTH_FILE = path.join(scratch, "auth.json");
 process.env.OPENROUTER_API_KEY = "test-key-presence-gate";
 fs.writeFileSync(process.env.LH_AUTH_FILE, "{}");
 
-const { SessionModel } = await import("../components/session-core.ts");
-const { createPracticeAgent, createProberAgent, createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
-const { handleChatRequest } = await import("../src/server/chat-handler.ts");
-const { runningTurn } = await import("../src/server/turn-runs.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { jobStore } = await import("../src/store/jobs.ts");
-const { endsInFailedTurn, failedResponseAtEnd } = await import("../src/core/input-events.ts");
+const { SessionModel } = await import("../packages/app/src/components/session-core.ts");
+const { createPracticeAgent, createProberAgent, createTeacherAgent } = await import("@brainharness/core/agent/teacher-agent");
+const { handleChatRequest } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { runningTurn } = await import("../packages/server/src/runtime/turn-runs.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { jobStore } = await import("@brainharness/core/store/jobs");
+const { endsInFailedTurn, failedResponseAtEnd } = await import("@brainharness/util/input-events");
 
 after(() => {
 	fs.rmSync(scratch, { recursive: true, force: true });

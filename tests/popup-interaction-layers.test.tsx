@@ -2,16 +2,16 @@ import React, { act, useEffect, useRef, useState } from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
-import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
-import { HostDialog } from "../components/host-dialog.tsx";
-import { MenuShell } from "../components/menu-shell.tsx";
-import { usePopoverDismiss } from "../components/popover-dismiss.ts";
+import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
+import { HostDialog } from "../packages/app/src/components/host-dialog.tsx";
+import { MenuShell } from "../packages/app/src/components/menu-shell.tsx";
+import { usePopoverDismiss } from "../packages/app/src/components/popover-dismiss.ts";
 import { createPortal } from "react-dom";
 import { installModalDom } from "./modal-dom.ts";
-import { KeysSection } from "../components/settings/keys-section.tsx";
-import { onSettingsSaved } from "../components/settings-signal.ts";
-import { usePluginMenuDismiss } from "../components/plugin-model-picker.tsx";
-import { GraphFolderFilterControl } from "../components/graph-folder-filter.tsx";
+import { KeysSection } from "../packages/app/src/components/settings/keys-section.tsx";
+import { onSettingsSaved } from "../packages/app/src/components/settings-signal.ts";
+import { usePluginMenuDismiss } from "../packages/app/src/components/plugin-model-picker.tsx";
+import { GraphFolderFilterControl } from "../packages/app/src/components/graph-folder-filter.tsx";
 
 async function withDom(run: (controller: () => InteractionLayersController, render: (node: React.ReactNode) => Promise<void>) => Promise<void>) {
 	const dom = parseHTML("<html><body><div id='root'></div></body></html>");

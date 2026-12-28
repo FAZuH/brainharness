@@ -4,9 +4,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ResearchBriefCard } from "../components/artifacts/job-card.tsx";
-import { parseSources } from "../src/agent/subagents/runner.ts";
-import { isWebSourceUrl } from "../src/core/contracts/jobs.ts";
+import { ResearchBriefCard } from "../packages/app/src/components/artifacts/job-card.tsx";
+import { parseSources } from "@brainharness/core/agent/subagents/runner";
+import { isWebSourceUrl } from "@brainharness/schema/contracts/jobs";
 
 describe("research sources", () => {
 	it("isWebSourceUrl accepts only http and https", () => {

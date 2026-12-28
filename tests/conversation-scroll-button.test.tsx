@@ -4,7 +4,7 @@ import React from "react";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Conversation, ConversationScrollButton } from "../components/ai-elements/conversation.tsx";
+import { Conversation, ConversationScrollButton } from "../packages/app/src/components/ai-elements/conversation.tsx";
 
 it("the scroll-to-bottom button is labelled", () => {
 	const notAtBottom = {

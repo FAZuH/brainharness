@@ -3,12 +3,12 @@ import { describe, it } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { compactAnswerForModel, type QuestionAnswerData } from "../src/core/question-core.ts";
-import { serializeCitation } from "../src/core/citations.ts";
-import { asAgentMessages, newThinkingMessage, toLlmMessages } from "../src/core/native-messages.ts";
-import { createCiteAction, type CitationEditTarget } from "../components/citation-actions.ts";
-import { INSERT_CITATION_EVENT, type InsertCitationDetail } from "../components/path-input.tsx";
-import { ReadingThinkingField } from "../components/reading-thinking.tsx";
+import { compactAnswerForModel, type QuestionAnswerData } from "@brainharness/schema/question-core";
+import { serializeCitation } from "@brainharness/schema/citations";
+import { asAgentMessages, newThinkingMessage, toLlmMessages } from "@brainharness/util/native-messages";
+import { createCiteAction, type CitationEditTarget } from "../packages/app/src/components/citation-actions.ts";
+import { INSERT_CITATION_EVENT, type InsertCitationDetail } from "../packages/app/src/components/path-input.tsx";
+import { ReadingThinkingField } from "../packages/app/src/components/reading-thinking.tsx";
 
 const selector = { text: "Continuity preserves limits.", start: 0, end: 27, prefix: "", suffix: "" };
 const link = serializeCitation({ ...selector, version: 1, chatId: "chat", messageId: "lesson", comment: "Why?" });

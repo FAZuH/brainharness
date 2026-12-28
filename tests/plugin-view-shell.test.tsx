@@ -3,8 +3,8 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
-import { PluginViewScreen } from "../components/plugin-view.tsx";
-import { SettingsDialogProvider } from "../components/settings/settings-dialog.tsx";
+import { PluginViewScreen } from "../packages/app/src/components/plugin-view.tsx";
+import { SettingsDialogProvider } from "../packages/app/src/components/settings/settings-dialog.tsx";
 import { mountPluginChrome, pluginInfo } from "./helpers/plugin-chrome.tsx";
 import { parseHTML } from "linkedom";
 

@@ -2,11 +2,11 @@ import React, { act, useState } from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
-import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
-import { HostDialog } from "../components/host-dialog.tsx";
-import { KeysSection } from "../components/settings/keys-section.tsx";
+import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
+import { HostDialog } from "../packages/app/src/components/host-dialog.tsx";
+import { KeysSection } from "../packages/app/src/components/settings/keys-section.tsx";
 import { installModalDom } from "./modal-dom.ts";
-import type { DictationSettings } from "../src/core/settings.ts";
+import type { DictationSettings } from "@brainharness/schema/settings";
 
 test("dictation editors claim leaf Escape, retain drafts through folding and engine switches, and write only on explicit Enter/Save", async () => {
 	const dom = parseHTML("<html><body><div id='root'></div></body></html>");

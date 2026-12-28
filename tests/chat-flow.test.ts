@@ -25,32 +25,32 @@ import {
 	fauxToolCall,
 	type FauxResponseStep,
 } from "@earendil-works/pi-ai";
-import { createTeacherAgent } from "../src/agent/teacher-agent.ts";
-import { createTeacherTools } from "../src/agent/tools.ts";
-import { handleChatInput, handleChatRequest } from "../src/server/chat-handler.ts";
-import { effectiveSettings } from "../src/server/stores.ts";
-import { isTurnRunning } from "../src/server/turn-liveness.ts";
-import { deliverJobResult, registerLiveAgent, setTurnRunner, steerLiveChat, unregisterLiveAgent } from "../src/server/jobs.ts";
-import { SessionModel } from "../components/session-core.ts";
-import { buildSubagentSteer } from "../src/core/contracts.ts";
-import { abortTurn, runningTurn, settledTurnResponse } from "../src/server/turn-runs.ts";
-import { chatStore } from "../src/store/chats.ts";
-import { jobStore } from "../src/store/jobs.ts";
-import { buildAnswer, dismissedAnswer, normalizeOptions, resolveCorrect, type QuestionData } from "../src/core/question-core.ts";
-import { danglingQuestionOf, endsInDismissal, needsContinuation, newAnswerResult, newUserMessage } from "../src/core/native-messages.ts";
-import { projectView } from "../src/core/view.ts";
-import type { PiEngine } from "../src/agent/models.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
+import { createTeacherAgent } from "@brainharness/core/agent/teacher-agent";
+import { createTeacherTools } from "@brainharness/core/agent/tools";
+import { handleChatInput, handleChatRequest } from "../packages/server/src/runtime/chat-handler.ts";
+import { effectiveSettings } from "../packages/server/src/runtime/stores.ts";
+import { isTurnRunning } from "../packages/server/src/runtime/turn-liveness.ts";
+import { deliverJobResult, registerLiveAgent, setTurnRunner, steerLiveChat, unregisterLiveAgent } from "../packages/server/src/runtime/jobs.ts";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
+import { buildSubagentSteer } from "@brainharness/schema/contracts";
+import { abortTurn, runningTurn, settledTurnResponse } from "../packages/server/src/runtime/turn-runs.ts";
+import { chatStore } from "@brainharness/core/store/chats";
+import { jobStore } from "@brainharness/core/store/jobs";
+import { buildAnswer, dismissedAnswer, normalizeOptions, resolveCorrect, type QuestionData } from "@brainharness/schema/question-core";
+import { danglingQuestionOf, endsInDismissal, needsContinuation, newAnswerResult, newUserMessage } from "@brainharness/util/native-messages";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import type { LhMessage } from "@brainharness/util/native-messages";
 
 // Route-level pin (the chat-birth-stamp pattern): the dismiss route's
 // handler, driven directly. Env is the runner's (the same the static
 // store imports already resolved under).
-const dismissRoute = await import("../app/api/chats/[id]/dismiss/route.ts");
-const steerRoute = await import("../app/api/chats/[id]/steer/route.ts");
-const streamRoute = await import("../app/api/chats/[id]/stream/route.ts");
-const recordRoute = await import("../app/api/chats/[id]/route.ts");
-const chatSettingsRoute = await import("../app/api/chats/[id]/settings/route.ts");
-import { PATHS } from "../config.ts";
+const dismissRoute = await import("../packages/server/src/handlers/routes/chats/[id]/dismiss/route.ts");
+const steerRoute = await import("../packages/server/src/handlers/routes/chats/[id]/steer/route.ts");
+const streamRoute = await import("../packages/server/src/handlers/routes/chats/[id]/stream/route.ts");
+const recordRoute = await import("../packages/server/src/handlers/routes/chats/[id]/route.ts");
+const chatSettingsRoute = await import("../packages/server/src/handlers/routes/chats/[id]/settings/route.ts");
+import { PATHS } from "@brainharness/core/config";
 
 // The key-presence turn gate (provider-key interlude, 2026-09-25): scripted
 // turns pin openrouter per chat — the gate reads env-first truth, so the

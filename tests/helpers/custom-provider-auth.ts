@@ -1,7 +1,7 @@
 /** Synthetic authorized records, imported only after each test's isolated env. */
 import { randomBytes } from "node:crypto";
-import type { CustomProviderSettings } from "../../src/core/settings.ts";
-import { persistCustomAuth } from "../../src/server/custom-provider-auth.ts";
+import type { CustomProviderSettings } from "@brainharness/schema/settings";
+import { persistCustomAuth } from "../../packages/server/src/runtime/custom-provider-auth.ts";
 
 export function authorizeFixture(cp: CustomProviderSettings, fileKey?: string): CustomProviderSettings {
 	const id = randomBytes(16).toString("hex");

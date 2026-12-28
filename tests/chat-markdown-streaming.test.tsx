@@ -3,9 +3,10 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
-import { Chat } from "../components/chat.tsx";
-import { readSourceText, sourceElements } from "../components/selection-text.ts";
-import type { LhMessage, PluginFrontendModule, PluginTranscriptEntryActionRegistration } from "../src/core/index.ts";
+import { Chat } from "../packages/app/src/components/chat.tsx";
+import { readSourceText, sourceElements } from "../packages/app/src/components/selection-text.ts";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+import type { PluginFrontendModule, PluginTranscriptEntryActionRegistration } from "@brainharness/schema/plugins";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 
 async function withStreamingTranscript(messages: LhMessage[], check: (document: Document, emit: (event: object | "[DONE]") => Promise<void>) => Promise<void>,

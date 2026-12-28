@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { normalizeContext, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
-import { piModels, piEngineForSpec } from "../src/agent/models.ts";
-import { NATIVE_SUBSCRIPTIONS, type NativeSubscriptionSnapshot } from "../src/core/contracts/subscriptions.ts";
-import { refreshSubscriptionModels, nativeSubscriptionModels, subscriptionAbortController, subscriptionRequest } from "../src/agent/subscription-bridge.ts";
-import { subscriptionHistory } from "../src/agent/subscription-stream.ts";
-import { runSubagent } from "../src/agent/subagents/pi-run.ts";
+import { piModels, piEngineForSpec } from "@brainharness/core/agent/models";
+import { NATIVE_SUBSCRIPTIONS, type NativeSubscriptionSnapshot } from "@brainharness/schema/contracts/subscriptions";
+import { refreshSubscriptionModels, nativeSubscriptionModels, subscriptionAbortController, subscriptionRequest } from "@brainharness/core/agent/subscription-bridge";
+import { subscriptionHistory } from "@brainharness/core/agent/subscription-stream";
+import { runSubagent } from "@brainharness/core/agent/subagents/pi-run";
 import * as fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { backgroundCaptureDir, backgroundCaptureStream, createBackgroundCapture } from "../src/agent/background-capture.ts";
+import { backgroundCaptureDir, backgroundCaptureStream, createBackgroundCapture } from "@brainharness/core/agent/background-capture";
 
 const originalSend = Object.getOwnPropertyDescriptor(process, "send"), originalConnected = Object.getOwnPropertyDescriptor(process, "connected");
 const marker = process.env.LH_DESKTOP_SERVER, secret = process.env.LH_DESKTOP_API_SECRET;

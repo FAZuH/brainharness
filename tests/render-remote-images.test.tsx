@@ -14,9 +14,9 @@ import React from "react";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { MessageResponse } from "../components/ai-elements/message.tsx";
-import { HostMarkdown } from "../components/host-markdown.tsx";
-import { Reasoning, ReasoningContent } from "../components/ai-elements/reasoning.tsx";
+import { MessageResponse } from "../packages/app/src/components/ai-elements/message.tsx";
+import { HostMarkdown } from "../packages/app/src/components/host-markdown.tsx";
+import { Reasoning, ReasoningContent } from "../packages/app/src/components/ai-elements/reasoning.tsx";
 
 const renderers = {
 	host: (md: string) => renderToStaticMarkup(<HostMarkdown text={md} />),

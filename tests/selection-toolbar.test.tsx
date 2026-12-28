@@ -5,9 +5,9 @@ import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
 import { Quote } from "lucide-react";
-import { SelectionToolbarButtons, resolveSelectionButtons } from "../components/selection-toolbar.tsx";
-import { nativeSelectionAction, type SelectionAction } from "../components/selection-action-registry.ts";
-import type { CapturedSelection } from "../components/selection-text.ts";
+import { SelectionToolbarButtons, resolveSelectionButtons } from "../packages/app/src/components/selection-toolbar.tsx";
+import { nativeSelectionAction, type SelectionAction } from "../packages/app/src/components/selection-action-registry.ts";
+import type { CapturedSelection } from "../packages/app/src/components/selection-text.ts";
 
 const capture = { viewport: {} as Element, messageId: "m", range: {} as Range, selector: { text: "x", start: 0, end: 1, prefix: "", suffix: "" } } satisfies CapturedSelection;
 const action = (over: Partial<Parameters<typeof nativeSelectionAction>[0]> = {}) => nativeSelectionAction({

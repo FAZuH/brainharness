@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import React, { act } from "react";
 import { parseHTML } from "linkedom";
-import { usePlanLayout } from "../components/plan-block.tsx";
+import { usePlanLayout } from "../packages/app/src/components/plan-block.tsx";
 
 const plan = {
 	nodes: [{ id: "a", title: "Alpha", status: "current" }, { id: "b", title: "Beta", status: "upcoming" }],

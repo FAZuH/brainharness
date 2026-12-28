@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findPendingToolCall } from "../src/core/pending.ts";
-import { danglingQuestionOf, pendingQuestionOf, newAnswerResult, newUserMessage, type LhMessage } from "../src/core/native-messages.ts";
-import { inputAppends } from "../src/core/input-events.ts";
-import { projectView } from "../src/core/view.ts";
+import { findPendingToolCall } from "@brainharness/util/pending";
+import { danglingQuestionOf, pendingQuestionOf, newAnswerResult, newUserMessage, type LhMessage } from "@brainharness/util/native-messages";
+import { inputAppends } from "@brainharness/util/input-events";
+import { projectView } from "../packages/app/src/lib/view.ts";
 
 function assistant(id: string, ...calls: string[]): LhMessage {
 	return {

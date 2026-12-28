@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
 import { createRoot } from "react-dom/client";
-import { QuestionDock } from "../components/question-dock.tsx";
-import { PracticeDock } from "../components/practice-dock.tsx";
-import type { NativeQuestionViewState, ViewReaderRef } from "../components/session-view-readers.ts";
+import { QuestionDock } from "../packages/app/src/components/question-dock.tsx";
+import { PracticeDock } from "../packages/app/src/components/practice-dock.tsx";
+import type { NativeQuestionViewState, ViewReaderRef } from "../packages/app/src/components/session-view-readers.ts";
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, { window: dom.window, document: dom.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true });
 

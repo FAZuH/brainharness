@@ -35,17 +35,17 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "lh-golden-"));
 fs.cpSync(GOLDEN, TMP, { recursive: true });
 process.env.LH_DATA_DIR = TMP;
 
-const { chatStore } = await import("../src/store/chats.ts");
-const { graphStore } = await import("../src/store/graph.ts");
-const { graphCoverage } = await import("../src/store/coverage.ts");
-const { jobStore } = await import("../src/store/jobs.ts");
-const { settingsStore } = await import("../src/store/settings.ts");
-const { readRenderSettings } = await import("../src/store/render-settings.ts");
-const { getGraph, deriveView } = await import("../src/core/graph.ts");
-const { sanitizeRenderSettings } = await import("../src/core/render-settings.ts");
-const { toLlmMessages } = await import("../src/core/native-messages.ts");
-const { phaseAt3Lh } = await import("../src/core/phases.ts");
-const { danglingQuestionOf, activeProblemOf } = await import("../src/core/native-messages.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { graphStore } = await import("@brainharness/core/store/graph");
+const { graphCoverage } = await import("@brainharness/core/store/coverage");
+const { jobStore } = await import("@brainharness/core/store/jobs");
+const { settingsStore } = await import("@brainharness/core/store/settings");
+const { readRenderSettings } = await import("@brainharness/core/store/render-settings");
+const { getGraph, deriveView } = await import("@brainharness/core/graph");
+const { sanitizeRenderSettings } = await import("@brainharness/util/render-settings");
+const { toLlmMessages } = await import("@brainharness/util/native-messages");
+const { phaseAt3Lh } = await import("@brainharness/util/phases");
+const { danglingQuestionOf, activeProblemOf } = await import("@brainharness/util/native-messages");
 
 const TEACH = "chat_mv27rrra_feff23b6";
 const PRACTICE = "chat_mv293wv5_10656952";

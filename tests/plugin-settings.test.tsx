@@ -5,17 +5,18 @@ import { it } from "node:test";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
-import { createPluginWindowOwner, PluginsProvider } from "../components/plugins.tsx";
-import { ServerEventsProvider } from "../components/server-events.tsx";
-import { SettingsDialogBody, SettingsDialogProvider } from "../components/settings/settings-dialog.tsx";
-import { CatalogOperationStatus } from "../components/settings/community-plugin-browser.tsx";
-import { PluginSidebarActions } from "../components/plugin-chrome.tsx";
+import { MemoryRouter } from "react-router";
+import { createPluginWindowOwner, PluginsProvider } from "../packages/app/src/components/plugins.tsx";
+import { ServerEventsProvider } from "../packages/app/src/components/server-events.tsx";
+import { SettingsDialogBody, SettingsDialogProvider } from "../packages/app/src/components/settings/settings-dialog.tsx";
+import { CatalogOperationStatus } from "../packages/app/src/components/settings/community-plugin-browser.tsx";
+import { PluginSidebarActions } from "../packages/app/src/components/plugin-chrome.tsx";
 import flashcardsManifest from "../plugins/flashcards/manifest.json";
 import { activate as activateFlashcards } from "../plugins/flashcards/src/main.js";
-import type { CommunityOffer, PluginFrontendModule, PluginInfo } from "../src/core/index.ts";
-import { parsePluginManifestStructure } from "../src/core/plugins.ts";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import type { CommunityOffer } from "@brainharness/schema/community-catalog";
+import type { PluginFrontendModule, PluginInfo } from "@brainharness/schema/plugins";
+import { parsePluginManifestStructure } from "@brainharness/schema/plugins";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 import { installModalDom } from "./modal-dom.ts";
 import { chooseDropdown, dropdownMenu } from "./helpers/dropdown.ts";
 import { waitForPluginIcon } from "./helpers/plugin-icon.ts";
@@ -151,9 +152,8 @@ it("dedicated plugin settings pages cover schema/custom/empty/loading/error, dee
 		pathname: () => "/", navigate() {},
 	});
 	window.__lhPluginWindow = owner;
-	const router = { bfcacheId: "fixture", back() {}, forward() {}, refresh() {}, hmrRefresh() {}, push() {}, replace() {}, async prefetch() {} };
 	const connect = () => ({ close() {}, onOpen() {}, onEvent() {} });
-	const shell = (children: React.ReactNode) => <InteractionLayersProvider><AppRouterContext.Provider value={router}><ServerEventsProvider connect={connect}><PluginsProvider>{children}</PluginsProvider></ServerEventsProvider></AppRouterContext.Provider></InteractionLayersProvider>;
+	const shell = (children: React.ReactNode) => <InteractionLayersProvider><MemoryRouter><ServerEventsProvider connect={connect}><PluginsProvider>{children}</PluginsProvider></ServerEventsProvider></MemoryRouter></InteractionLayersProvider>;
 	const root = createRoot(document.querySelector("#root")!);
 	const click = async (selector: string) => {
 		const element = document.querySelector(selector);

@@ -7,14 +7,13 @@ import assert from "node:assert/strict";
 import { describe, it, after, afterEach } from "node:test";
 import { readFileSync } from "node:fs";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 import { installModalDom } from "./modal-dom.ts";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { UpdateSettings, updateStatusText, MANUAL_UPDATE_HINT, AUTO_UPDATE_HINT, type UpdateState } from "../components/settings/update-settings.tsx";
-import UpdateBanner from "../components/update-banner.tsx";
-import { SettingsDialogBody, SettingsDialogProvider } from "../components/settings/settings-dialog.tsx";
-import nextConfig from "../next.config.ts";
+import { UpdateSettings, updateStatusText, MANUAL_UPDATE_HINT, AUTO_UPDATE_HINT, type UpdateState } from "../packages/app/src/components/settings/update-settings.tsx";
+import UpdateBanner from "../packages/app/src/components/update-banner.tsx";
+import { SettingsDialogBody, SettingsDialogProvider } from "../packages/app/src/components/settings/settings-dialog.tsx";
 
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, { window: dom.window, document: dom.document, Element: dom.window.Element,
@@ -79,8 +78,9 @@ afterEach(async () => {
 
 describe("version and contextual copy", () => {
 	it("build metadata comes from package.json and exposes only public version/homepage values", () => {
-		const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-		assert.deepEqual(nextConfig.env, { LH_VERSION: pkg.version, LH_HOMEPAGE: pkg.homepage });
+		const viteConfig = readFileSync(new URL("../packages/app/vite.config.ts", import.meta.url), "utf8");
+		assert.match(viteConfig, /"process\.env\.LH_VERSION": JSON\.stringify\(rootPkg\.version\)/);
+		assert.match(viteConfig, /"process\.env\.LH_HOMEPAGE": JSON\.stringify\(rootPkg\.homepage\)/);
 	});
 
 	it("never claims live/latest information and keeps updater errors generic", () => {

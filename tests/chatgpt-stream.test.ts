@@ -5,11 +5,11 @@ import { Type } from "typebox";
 import * as fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { backgroundCaptureDir, backgroundCaptureStream, createBackgroundCapture } from "../src/agent/background-capture.ts";
-import { piModels, piEngineForSpec } from "../src/agent/models.ts";
-import { chatGPTAbortController, chatGPTModels, refreshChatGPTModels } from "../src/agent/chatgpt-bridge.ts";
-import { CHATGPT_IMAGE_BYTE_BUDGET, chatGPTHistory, chatGPTPayload, chatGPTStreamError, trimChatGPTImagesToBudget } from "../src/agent/chatgpt-stream.ts";
-import { refreshConnectionCatalog } from "../src/server/model-catalog.ts";
+import { backgroundCaptureDir, backgroundCaptureStream, createBackgroundCapture } from "@brainharness/core/agent/background-capture";
+import { piModels, piEngineForSpec } from "@brainharness/core/agent/models";
+import { chatGPTAbortController, chatGPTModels, refreshChatGPTModels } from "@brainharness/core/agent/chatgpt-bridge";
+import { CHATGPT_IMAGE_BYTE_BUDGET, chatGPTHistory, chatGPTPayload, chatGPTStreamError, trimChatGPTImagesToBudget } from "@brainharness/core/agent/chatgpt-stream";
+import { refreshConnectionCatalog } from "../packages/server/src/runtime/model-catalog.ts";
 
 const originalSend = Object.getOwnPropertyDescriptor(process, "send");
 const originalConnected = Object.getOwnPropertyDescriptor(process, "connected");
@@ -264,7 +264,7 @@ test("payload sanitizer omits unsupported fields and rejects unsupported hosted 
 });
 
 test("native identity/session/cache/fetch and awaited caller observers survive enforcement; terminal outcome exactly once", async () => {
-	const { APP_IDENTITY } = await import("../src/agent/models.ts");
+	const { APP_IDENTITY } = await import("@brainharness/core/agent/models");
 	const engine = piEngineForSpec({ provider: "chatgpt", id: model.id }, false);
 	let headers = new Headers(), payload: any, observed = 0, responses = 0, delegated = 0;
 	responseEvents = [complete()];

@@ -1,10 +1,10 @@
 import React, { act, Profiler } from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Home } from "../components/home.tsx";
-import { SettingsDialogProvider } from "../components/settings/settings-dialog.tsx";
-import { findCurrentSurfaceBoundary } from "../components/plugin-surface-targets.ts";
-import type { PluginFrontendModule, PluginInfo } from "../src/core/plugins.ts";
+import { Home } from "../packages/app/src/components/home.tsx";
+import { SettingsDialogProvider } from "../packages/app/src/components/settings/settings-dialog.tsx";
+import { findCurrentSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";
+import type { PluginFrontendModule, PluginInfo } from "@brainharness/schema/plugins";
 import { mountPluginChrome, pluginInfo } from "./helpers/plugin-chrome.tsx";
 
 (globalThis as Record<string, unknown>).React = React;

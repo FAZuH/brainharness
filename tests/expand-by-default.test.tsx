@@ -2,13 +2,16 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
-import { DEFAULT_THEME, FACTORY_SETTINGS, resolveSettings, sanitizeUserSettings, type AppearanceSettings, type QuestionAnswerData } from "../src/core/index.ts";
-import { parseAppearanceSettingsBody } from "../src/server/settings-body.ts";
-import { AppearanceProvider, resolveAppearance } from "../components/settings/appearance.tsx";
-import { SettingsDialogBody } from "../components/settings/settings-dialog.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import { AnsweredCard } from "../components/answered-card.tsx";
-import { ThinkingBlock } from "../components/thinking-block.tsx";
+import { DEFAULT_THEME } from "@brainharness/schema/themes";
+import { FACTORY_SETTINGS, sanitizeUserSettings, type AppearanceSettings } from "@brainharness/schema/settings";
+import { resolveSettings } from "@brainharness/schema/settings-resolution";
+import type { QuestionAnswerData } from "@brainharness/schema/question-core";
+import { parseAppearanceSettingsBody } from "../packages/server/src/runtime/settings-body.ts";
+import { AppearanceProvider, resolveAppearance } from "../packages/app/src/components/settings/appearance.tsx";
+import { SettingsDialogBody } from "../packages/app/src/components/settings/settings-dialog.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
+import { AnsweredCard } from "../packages/app/src/components/answered-card.tsx";
+import { ThinkingBlock } from "../packages/app/src/components/thinking-block.tsx";
 
 (globalThis as Record<string, unknown>).React = React;
 

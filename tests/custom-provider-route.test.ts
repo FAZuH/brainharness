@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
-import type { CustomProviderSettings } from "../src/core/settings.ts";
+import type { CustomProviderSettings } from "@brainharness/schema/settings";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lh-custom-route-"));
 process.env.LH_DATA_DIR = dir;
@@ -26,10 +26,10 @@ after(() => {
 	delete process.env.LH_AUTH_FILE;
 });
 
-type Route = typeof import("../app/api/custom-provider/route.ts");
+type Route = typeof import("../packages/server/src/handlers/routes/custom-provider/route.ts");
 let route: Route;
 before(async () => {
-	route = await import("../app/api/custom-provider/route.ts");
+	route = await import("../packages/server/src/handlers/routes/custom-provider/route.ts");
 });
 
 const BASE = "http://h/v1";
@@ -137,7 +137,7 @@ describe("POST /api/custom-provider — typed ids and a failed probe", () => {
 		assert.deepEqual(get.overrides, CONNECTED.customProvider.overrides);
 		// Build from the persisted snapshot: pins win per field, while the
 		// unpinned fields use rediscovered values and manual-only ids stay at defaults.
-		const { buildOpenAiCompatibleProvider } = await import("../src/server/custom-provider.ts");
+		const { buildOpenAiCompatibleProvider } = await import("../packages/server/src/runtime/custom-provider.ts");
 		const registered = buildOpenAiCompatibleProvider({ baseUrl: BASE, models: cp.models!, overrides: cp.overrides }).getModels();
 		assert.deepEqual(registered.map((model) => [model.id, model.contextWindow, model.maxTokens]), [
 			["disc-1", 200000, 128000], ["disc-2", 65536, 8192], ["m1", 8192, 4096],

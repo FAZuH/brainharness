@@ -14,15 +14,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup as renderMarkup } from "react-dom/server";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 const renderToStaticMarkup = (node: React.ReactNode) => renderMarkup(<InteractionLayersProvider>{node}</InteractionLayersProvider>);
 import { parseHTML } from "linkedom";
-import { MessageResponse, ToolContentResponse } from "../components/ai-elements/message.tsx";
-import { ThinkingBlock } from "@/components/thinking-block";
-import { MermaidOverlay, SessionMermaidContext, chartSize } from "../components/session-overlay.tsx";
-import { renderMermaid, resolvedChartFont } from "../components/mermaid-render.ts";
-import { PlanPopup } from "../components/plan-block.tsx";
-import { MarkdownCode, codeSource, mdComponents, tableNodeToMarkdown } from "../components/md-blocks.tsx";
+import { MessageResponse, ToolContentResponse } from "../packages/app/src/components/ai-elements/message.tsx";
+import { ThinkingBlock } from "../packages/app/src/components/thinking-block";
+import { MermaidOverlay, SessionMermaidContext, chartSize } from "../packages/app/src/components/session-overlay.tsx";
+import { renderMermaid, resolvedChartFont } from "../packages/app/src/components/mermaid-render.ts";
+import { PlanPopup } from "../packages/app/src/components/plan-block.tsx";
+import { MarkdownCode, codeSource, mdComponents, tableNodeToMarkdown } from "../packages/app/src/components/md-blocks.tsx";
 
 function render(md: string): string {
 	return renderToStaticMarkup(<MessageResponse mode="static">{md}</MessageResponse>);
@@ -33,7 +33,7 @@ describe("md-blocks — code", () => {
 		const html = render("a `term` b");
 		assert.match(html, /a <code\b[^>]*\bdata-streamdown="inline-code"[^>]*>term<\/code> b/, "inline code keeps its semantic element and inline-code path");
 		assert.ok(!html.includes("bg-muted"), "inline code no longer uses the question-card surface");
-		const css = readFileSync("app/globals.css", "utf8");
+		const css = readFileSync("packages/app/src/globals.css", "utf8");
 		assert.match(css, /@layer components\s*\{\s*code\[data-streamdown="inline-code"\]\s*\{\s*@apply rounded px-1\.5 py-0\.5 font-mono text-sm;\s*color:\s*var\(--lh-ink-code\);\s*\}/,
 			"rounded geometry, spacing, mono typography and theme ink are overridable defaults");
 		const { document } = parseHTML(renderToStaticMarkup(<MarkdownCode className="rounded-none px-0 py-0 text-base">term</MarkdownCode>));
@@ -41,7 +41,7 @@ describe("md-blocks — code", () => {
 	});
 
 	it("inline and fenced code share only the existing block background and border", () => {
-		const css = readFileSync("app/globals.css", "utf8");
+		const css = readFileSync("packages/app/src/globals.css", "utf8");
 		const surface = css.match(/(?:^|\n)\[data-streamdown="inline-code"\],\s*\[data-streamdown="code-block"\],\s*\[data-lh-md-code\],\s*\.lh-tool-payload\s*\{([^}]+)\}/)?.[1];
 		assert.ok(surface, "native inline and fenced code, editable code and tool payloads share one surface rule");
 		assert.deepEqual(surface.trim().split(/;\s*/).filter(Boolean), [
@@ -398,7 +398,7 @@ describe("md-blocks — tables", () => {
 	});
 
 	it("sizes tables to fit the column or their minimum content, rather than always taking max-content width", () => {
-		const css = readFileSync("app/globals.css", "utf8");
+		const css = readFileSync("packages/app/src/globals.css", "utf8");
 		const rule = css.match(/\[data-streamdown="table"\]\s*\{([^}]+)\}/)?.[1]?.replace(/\/\*[\s\S]*?\*\//g, "");
 		assert.ok(rule);
 		assert.match(rule, /\bwidth:\s*fit-content\s*;/);
@@ -604,7 +604,7 @@ describe("md-blocks — key-idea callouts (GitHub alerts, owner round 2026-10-07
 
 describe("parseAlertMarker (pure)", () => {
 	it("non-paragraph openers and marker-less text return null", async () => {
-		const { parseAlertMarker } = await import("../components/md-blocks.tsx");
+		const { parseAlertMarker } = await import("../packages/app/src/components/md-blocks.tsx");
 		assert.equal(parseAlertMarker("just text"), null);
 		assert.equal(parseAlertMarker(null), null);
 		// a leading <em> node, not a paragraph: no crash, no alert
@@ -619,7 +619,7 @@ describe("md-blocks — the restored plain blockquote (owner round, 2026-10-07)"
 		const { document } = parseHTML(html);
 		assert.equal(document.querySelector('blockquote[data-streamdown="blockquote"]')?.textContent?.trim(), "An ordinary quote.");
 		assert.ok(!html.includes("md-callout"), "a plain quote is not a callout box");
-		const css = readFileSync("app/globals.css", "utf8");
+		const css = readFileSync("packages/app/src/globals.css", "utf8");
 		assert.match(css, /(?:^|\n)blockquote\[data-streamdown="blockquote"\],\s*\.lh-prose\.cm-content \[data-lh-md-quote\]\s*\{\s*@apply border-l-4 text-muted-foreground italic;\s*border-left-color:\s*var\(--border\);\s*--lh-md-quote-inset:\s*calc\(var\(--spacing\) \* 4\);\s*\}/,
 			"native and editable quotes share their 4px border, muted italic and inset token");
 		assert.match(css, /(?:^|\n)blockquote\[data-streamdown="blockquote"\]\s*\{\s*padding-left:\s*var\(--lh-md-quote-inset\);\s*\}/, "the plain quote applies the inset");

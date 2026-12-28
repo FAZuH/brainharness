@@ -4,13 +4,13 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
-import { buildAcpPromptBlocks, isLearnHarnessPermissionRequest } from "../src/agent/antigravity/acp-agent.ts";
-import { AcpClient } from "../src/agent/antigravity/acp-client.ts";
-import { resolveAntigravityBinary } from "../src/agent/antigravity/binary.ts";
-import { inspectAntigravityInstallation } from "../src/agent/antigravity/installation.ts";
-import { modelFromAntigravityOffer } from "../src/agent/antigravity/catalog.ts";
-import { ensureNonEmptyAcpPrompt, hasAcpPromptContent, toAcpPromptBlocks } from "../src/agent/antigravity/transcript.ts";
-import { ANTIGRAVITY_MINIMUM_VERSION } from "../src/core/contracts/antigravity.ts";
+import { buildAcpPromptBlocks, isLearnHarnessPermissionRequest } from "@brainharness/core/agent/antigravity/acp-agent";
+import { AcpClient } from "@brainharness/core/agent/antigravity/acp-client";
+import { resolveAntigravityBinary } from "@brainharness/core/agent/antigravity/binary";
+import { inspectAntigravityInstallation } from "@brainharness/core/agent/antigravity/installation";
+import { modelFromAntigravityOffer } from "@brainharness/core/agent/antigravity/catalog";
+import { ensureNonEmptyAcpPrompt, hasAcpPromptContent, toAcpPromptBlocks } from "@brainharness/core/agent/antigravity/transcript";
+import { ANTIGRAVITY_MINIMUM_VERSION } from "@brainharness/schema/contracts/antigravity";
 
 test("resolveAntigravityBinary finds agy.exe in Windows LOCALAPPDATA\\agy\\bin", () => {
 	const target = "C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe";
@@ -163,8 +163,8 @@ test("buildAcpPromptBlocks converts custom subagent-steer markers and skips UI-o
 });
 
 test("runVisualMaker routes Antigravity provider through ACP MCP tools instead of pi-ai tool loop", { timeout: 10000 }, async () => {
-	const { runVisualMaker } = await import("../src/agent/subagents/visual-maker.ts");
-	const { rejectAntigravityStream } = await import("../src/agent/antigravity/provider.ts");
+	const { runVisualMaker } = await import("@brainharness/core/agent/subagents/visual-maker");
+	const { rejectAntigravityStream } = await import("@brainharness/core/agent/antigravity/provider");
 
 	const sampleSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80"><rect width="120" height="80" fill="white"/><circle cx="60" cy="40" r="20" fill="black"/></svg>`;
 	// 1x1 valid PNG

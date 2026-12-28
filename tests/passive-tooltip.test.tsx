@@ -6,8 +6,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { parseHTML } from "linkedom";
 
-import { InteractionLayersProvider, useOptionalInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
-import { CommitInput } from "../components/settings/controls.tsx";
+import { InteractionLayersProvider, useOptionalInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
+import { CommitInput } from "../packages/app/src/components/settings/controls.tsx";
 import { installModalDom } from "./modal-dom.ts";
 
 // These established browser primitives choose their isomorphic effect at
@@ -16,9 +16,9 @@ import { installModalDom } from "./modal-dom.ts";
 const bootstrap = parseHTML("<html><body></body></html>");
 const bootstrapGlobals = new Map(["window", "document"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
 Object.assign(globalThis, { window: bootstrap.window, document: bootstrap.document });
-const { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger, TOOLTIP_DELAY_MS } = await import("../components/ui/tooltip.tsx");
-const { HostDialog } = await import("../components/host-dialog.tsx");
-const { MenuShell } = await import("../components/menu-shell.tsx");
+const { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger, TOOLTIP_DELAY_MS } = await import("../packages/app/src/components/ui/tooltip.tsx");
+const { HostDialog } = await import("../packages/app/src/components/host-dialog.tsx");
+const { MenuShell } = await import("../packages/app/src/components/menu-shell.tsx");
 for (const [key, descriptor] of bootstrapGlobals) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
 
 it("SSRs without browser globals and keeps the trigger's unwrapped markup", () => {

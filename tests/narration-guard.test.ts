@@ -1,13 +1,13 @@
 /** Narration guard: synthetic fixtures only; no provider calls or captures. */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { QUESTION_TOOLS } from "../src/core/pending.ts";
+import { QUESTION_TOOLS } from "@brainharness/util/pending";
 import {
 	BARE_SEND_TO_USER_BLOCK_REASON, INVALID_JSON_SEND_TO_USER_BLOCK_REASON, isNarrationBlock, makeNarrationGuard, narrationGuardApplies, NARRATION_BLOCK_REASON,
 	NARRATION_GUARD_MAX_BLOCKS, SEND_TO_USER_DELIVERY_RULE,
-} from "../src/agent/narration-guard.ts";
-import { sendToUserApplies } from "../src/agent/tools/send-to-user.ts";
-import { markRejectedSendToUser } from "../src/agent/claude-code/rejected-output.ts";
+} from "@brainharness/core/agent/narration-guard";
+import { sendToUserApplies } from "@brainharness/core/agent/tools/send-to-user";
+import { markRejectedSendToUser } from "@brainharness/core/agent/claude-code/rejected-output";
 
 // A synthetic signature with the proposed marker in the opaque header.
 // This fixture exercises the heuristic, not a documented provider format.

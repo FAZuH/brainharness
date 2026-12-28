@@ -5,11 +5,11 @@ import { afterEach, test } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { ClaudeCodeInstallationStatus, claudeCodeStatusLabel } from "../components/settings/claude-code-status.tsx";
-import { ConnectionRow } from "../components/settings/connection-controls.tsx";
-import { useModelCatalog } from "../components/model-catalog.ts";
-import type { ClaudeCodeStatus } from "../src/core/contracts/claude-code.ts";
-import { CLAUDE_CODE_MODELS } from "../src/agent/claude-code/provider.ts";
+import { ClaudeCodeInstallationStatus, claudeCodeStatusLabel } from "../packages/app/src/components/settings/claude-code-status.tsx";
+import { ConnectionRow } from "../packages/app/src/components/settings/connection-controls.tsx";
+import { useModelCatalog } from "../packages/app/src/components/model-catalog.ts";
+import type { ClaudeCodeStatus } from "@brainharness/schema/contracts/claude-code";
+import { CLAUDE_CODE_MODELS } from "@brainharness/core/agent/claude-code/provider";
 
 const supportedLabel = `Version 2.1.310 · ${CLAUDE_CODE_MODELS.length} model aliases`;
 

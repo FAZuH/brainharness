@@ -11,10 +11,10 @@ import { runInNewContext } from "node:vm";
 
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
-const mainFile = path.join(root, "electron/main.cjs");
+const mainFile = path.join(root, "packages/desktop/main.cjs");
 const mainSource = readFileSync(mainFile, "utf8");
 const mainRequire = createRequire(mainFile);
-const guardSource = readFileSync(path.join(root, "electron/server-title-guard.cjs"), "utf8");
+const guardSource = readFileSync(path.join(root, "packages/desktop/server-title-guard.cjs"), "utf8");
 const backendEnv = { ELECTRON_RUN_AS_NODE: "1", LH_DESKTOP_SERVER: "1" };
 
 function titleFixture(platform = "darwin", env: Record<string, string> = backendEnv) {

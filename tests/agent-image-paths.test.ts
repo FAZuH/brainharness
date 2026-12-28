@@ -17,9 +17,9 @@ import {
 	type ImageContent,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import type { PiEngine } from "../src/agent/models.ts";
-import type { ModelImageResizeOptions } from "../src/agent/image-processing/index.ts";
-import type { HeadlessApi } from "../src/agent/subagents/headless.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import type { ModelImageResizeOptions } from "@brainharness/core/agent/image-processing/index";
+import type { HeadlessApi } from "@brainharness/core/agent/subagents/headless";
 
 // Install storage/auth seams BEFORE importing the agent composition root.
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-agent-image-paths-"));
@@ -42,10 +42,10 @@ after(() => {
 	fs.rmSync(scratch, { recursive: true, force: true });
 });
 
-const { readTool } = await import("../src/agent/tools/read.ts");
-const { createTeacherAgent, createProberAgent, createPracticeAgent } = await import("../src/agent/teacher-agent.ts");
-const { runPdfReaderAgent } = await import("../src/agent/subagents/pdf-reader.ts");
-const { runVisualMaker } = await import("../src/agent/subagents/visual-maker.ts");
+const { readTool } = await import("@brainharness/core/agent/tools/read");
+const { createTeacherAgent, createProberAgent, createPracticeAgent } = await import("@brainharness/core/agent/teacher-agent");
+const { runPdfReaderAgent } = await import("@brainharness/core/agent/subagents/pdf-reader");
+const { runVisualMaker } = await import("@brainharness/core/agent/subagents/visual-maker");
 
 const PDF = path.join(import.meta.dirname, "fixtures", "sample-3page.pdf");
 const SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="4800" height="120" viewBox="0 0 4800 120"><rect width="4800" height="120" fill="white"/></svg>';

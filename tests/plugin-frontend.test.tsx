@@ -4,16 +4,16 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
-import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
-import { PathnameContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime.js";
+import { MemoryRouter } from "react-router";
 import { parseHTML } from "linkedom";
 import { readFile } from "node:fs/promises";
-import { PluginFrontendManager, pluginAssetUrl, pluginViewPath, type PluginHost } from "../components/plugin-manager.ts";
-import { createPluginWindowOwner, importPluginModule, PluginsProvider, PluginWidgets } from "../components/plugins.tsx";
-import { ServerEventsProvider, type NotifySource } from "../components/server-events.tsx";
-import { PluginsSection } from "../components/settings/plugins-section.tsx";
-import { SettingsDialogBody } from "../components/settings/settings-dialog.tsx";
-import type { PluginCleanup, PluginFrontendContext, PluginFrontendModule, PluginInfo, ServerEvent } from "../src/core/index.ts";
+import { PluginFrontendManager, pluginAssetUrl, pluginViewPath, type PluginHost } from "../packages/app/src/components/plugin-manager.ts";
+import { createPluginWindowOwner, importPluginModule, PluginsProvider, PluginWidgets } from "../packages/app/src/components/plugins.tsx";
+import { ServerEventsProvider, type NotifySource } from "../packages/app/src/components/server-events.tsx";
+import { PluginsSection } from "../packages/app/src/components/settings/plugins-section.tsx";
+import { SettingsDialogBody } from "../packages/app/src/components/settings/settings-dialog.tsx";
+import type { PluginCleanup, PluginFrontendContext, PluginFrontendModule, PluginInfo } from "@brainharness/schema/plugins";
+import type { ServerEvent } from "@brainharness/schema/events";
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -684,7 +684,7 @@ describe("plugin frontend surface and native importer", () => {
 		};
 		const click = async (element: HTMLElement) => { await act(async () => { element.dispatchEvent(new dom.window.Event("click", { bubbles: true })); }); };
 		try {
-			await act(async () => { root.render(<React.StrictMode><AppRouterContext.Provider value={router}><PathnameContext.Provider value="/plugins/fixture/overview"><ServerEventsProvider connect={connect}><PluginsProvider><SettingsDialogBody initialSection="plugins" onClose={() => {}} /></PluginsProvider></ServerEventsProvider></PathnameContext.Provider></AppRouterContext.Provider></React.StrictMode>); });
+			await act(async () => { root.render(<React.StrictMode><MemoryRouter initialEntries={["/plugins/fixture/overview"]}><ServerEventsProvider connect={connect}><PluginsProvider><SettingsDialogBody initialSection="plugins" onClose={() => {}} /></PluginsProvider></ServerEventsProvider></MemoryRouter></React.StrictMode>); });
 			assert.equal(activated, 1); assert.equal(activeSources, 1); assert.equal(settingsMounts, 0);
 			assert.ok(!document.body.textContent?.includes("/fixture/writable/plugins"));
 			const ids = [...document.querySelectorAll('[data-testid]')].map(node => node.getAttribute("data-testid"));
@@ -801,8 +801,8 @@ describe("plugin frontend surface and native importer", () => {
 		assert.doesNotMatch(core, /Restricted mode|Browse|Manual installation|Refresh plugins/);
 	});
 	it("native ESM wrapper is a public module, with no dynamic evaluation or bundled import escape hatch", async () => {
-		const script = await readFile(new URL("../public/plugin-loader.js", import.meta.url), "utf8");
-		const provider = await readFile(new URL("../components/plugins.tsx", import.meta.url), "utf8");
+		const script = await readFile(new URL("../packages/app/public/plugin-loader.js", import.meta.url), "utf8");
+		const provider = await readFile(new URL("../packages/app/src/components/plugins.tsx", import.meta.url), "utf8");
 		assert.match(script, /window\.__lhImportPlugin\s*=.*import\(url\)/);
 		assert.match(provider, /script\.type = "module"/);
 		assert.match(provider, /script\.src = "\/plugin-loader.js"/);

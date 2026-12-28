@@ -14,12 +14,12 @@ import { after, describe, it } from "node:test";
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-delete-leftovers-"));
 process.env.LH_DATA_DIR = TMP_DATA;
 
-const { PATHS, SOURCES_FILE, PROMPTS_OVERRIDE_DIR, LEDGER_FILES } = await import("../config.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { jobStore } = await import("../src/store/jobs.ts");
-const { graphStore } = await import("../src/store/graph.ts");
-const { graphCoverage } = await import("../src/store/coverage.ts");
-const { promptOverrides } = await import("../src/store/prompt-overrides.ts");
+const { PATHS, SOURCES_FILE, PROMPTS_OVERRIDE_DIR, LEDGER_FILES } = await import("@brainharness/core/config");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { jobStore } = await import("@brainharness/core/store/jobs");
+const { graphStore } = await import("@brainharness/core/store/graph");
+const { graphCoverage } = await import("@brainharness/core/store/coverage");
+const { promptOverrides } = await import("@brainharness/core/store/prompt-overrides");
 
 after(() => fs.rmSync(TMP_DATA, { recursive: true, force: true }));
 

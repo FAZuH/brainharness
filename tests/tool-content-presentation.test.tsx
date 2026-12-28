@@ -6,11 +6,13 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { MessageResponse, ToolContentResponse } from "../components/ai-elements/message.tsx";
-import { QuestionDock } from "../components/question-dock.tsx";
-import { AnsweredCard } from "../components/answered-card.tsx";
-import { answerForPresentation, buildAnswer, normalizeOptions, parseAskInput, parseExplainInput, parseQuizInput,
-	repairMathForDisplay, resolveCorrect, type QuestionAnswerData, type QuestionData } from "../src/core/index.ts";
+import { MessageResponse, ToolContentResponse } from "../packages/app/src/components/ai-elements/message.tsx";
+import { QuestionDock } from "../packages/app/src/components/question-dock.tsx";
+import { AnsweredCard } from "../packages/app/src/components/answered-card.tsx";
+import { answerForPresentation } from "@brainharness/util/answer-presentation";
+import { buildAnswer, normalizeOptions, resolveCorrect, type QuestionAnswerData, type QuestionData } from "@brainharness/schema/question-core";
+import { parseAskInput, parseExplainInput, parseQuizInput } from "@brainharness/util/tool-parts";
+import { repairMathForDisplay } from "@brainharness/util/math-delims";
 
 const fixtures = JSON.parse(readFileSync(new URL("./fixtures/tool-rendering/matrix-regressions.json", import.meta.url), "utf8")) as {
 	cases: Array<{ chatId: string; source: string; raw: string; oldDisplay: string }>;

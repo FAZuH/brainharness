@@ -4,13 +4,14 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { StatsBar as StatsBarBase } from "../components/stats-bar.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { StatsBar as StatsBarBase } from "../packages/app/src/components/stats-bar.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 function StatsBar(props: React.ComponentProps<typeof StatsBarBase>) { return <InteractionLayersProvider><StatsBarBase {...props} /></InteractionLayersProvider>; }
-import { CLAUDE_CODE_MODELS } from "../src/agent/claude-code/provider.ts";
-import { modelFromAntigravityOffer } from "../src/agent/antigravity/catalog.ts";
-import { toModelDto } from "../src/server/model-catalog.ts";
-import type { ModelCatalogResponse, TurnUsage } from "../src/core/index.ts";
+import { CLAUDE_CODE_MODELS } from "@brainharness/core/agent/claude-code/provider";
+import { modelFromAntigravityOffer } from "@brainharness/core/agent/antigravity/catalog";
+import { toModelDto } from "../packages/server/src/runtime/model-catalog.ts";
+import type { ModelCatalogResponse } from "@brainharness/schema/contracts/models";
+import type { TurnUsage } from "@brainharness/schema/contracts/chat";
 
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, { window: dom.window, document: dom.document, Element: dom.window.Element, HTMLElement: dom.window.HTMLElement,

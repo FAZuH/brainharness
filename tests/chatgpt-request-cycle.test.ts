@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { type Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
-import { piModels, piEngineForSpec, APP_IDENTITY } from "../src/agent/models.ts";
-import { refreshChatGPTModels, chatGPTScopeCurrent } from "../src/agent/chatgpt-bridge.ts";
-import { ChatGPTRequestCycle } from "../src/agent/chatgpt-request-cycle.ts";
-import { createTeacherAgent } from "../src/agent/teacher-agent.ts";
+import { piModels, piEngineForSpec, APP_IDENTITY } from "@brainharness/core/agent/models";
+import { refreshChatGPTModels, chatGPTScopeCurrent } from "@brainharness/core/agent/chatgpt-bridge";
+import { ChatGPTRequestCycle } from "@brainharness/core/agent/chatgpt-request-cycle";
+import { createTeacherAgent } from "@brainharness/core/agent/teacher-agent";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,9 +14,9 @@ const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-chatgpt-native-"));
 process.env.LH_DATA_DIR = path.join(scratch, "data");
 process.env.LH_AUTH_FILE = path.join(scratch, "auth.json");
 fs.writeFileSync(process.env.LH_AUTH_FILE, "{}");
-const { runPiTurn } = await import("../src/server/pi/ui-stream.ts");
-const { projectedContextTokens } = await import("../src/server/compaction.ts");
-import { newUserMessage, newNextMessage, newThinkingMessage, newAnswerResult, reconstructRequestCause, concludedByDismissalPair, type LhMessage } from "../src/core/native-messages.ts";
+const { runPiTurn } = await import("../packages/server/src/runtime/pi/ui-stream.ts");
+const { projectedContextTokens } = await import("../packages/server/src/runtime/compaction.ts");
+import { newUserMessage, newNextMessage, newThinkingMessage, newAnswerResult, reconstructRequestCause, concludedByDismissalPair, type LhMessage } from "@brainharness/util/native-messages";
 
 const originalSend = Object.getOwnPropertyDescriptor(process, "send");
 const originalConnected = Object.getOwnPropertyDescriptor(process, "connected");
@@ -192,10 +192,10 @@ for (const phase of ["first", "internal"] as const) test(`actual ${phase}-cycle 
 for (const admission of ["accepted", "denied"] as const) test(`handler publishes side delivery only after native admission: ${admission}`, async () => {
  epoch++; revision++; background = true; cut = admission === "denied" ? "lease" : "none"; leases = []; fetches = 0; toolFirst = false;
  await refreshChatGPTModels([model]);
- const { chatStore } = await import("../src/store/chats.ts");
- const { handleChatInput } = await import("../src/server/chat-handler.ts");
- const { runningTurn } = await import("../src/server/turn-runs.ts");
- const { sideConversationEntries } = await import("../src/core/side-chat.ts");
+ const { chatStore } = await import("@brainharness/core/store/chats");
+ const { handleChatInput } = await import("../packages/server/src/runtime/chat-handler.ts");
+ const { runningTurn } = await import("../packages/server/src/runtime/turn-runs.ts");
+ const { sideConversationEntries } = await import("@brainharness/util/side-chat");
  const chat = chatStore.createChat(`Native side admission ${admission}`);
  chatStore.saveSettings(chat.id, { model: { provider: "chatgpt", id: model.id } });
  const previous = { role: "assistant", id: "previous_teacher", api: "openai-responses", provider: "chatgpt", model: model.id,

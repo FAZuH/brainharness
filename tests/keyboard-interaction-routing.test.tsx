@@ -3,30 +3,30 @@ import { keyboardFocus } from "./helpers/keyboard-focus.ts";
 import assert from "node:assert/strict";
 import { afterEach, it } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
-import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
-import { KeyboardShortcuts } from "../components/keyboard-shortcuts.tsx";
-import { formatBinding, saveOverrides } from "../src/core/keyboard.ts";
+import { MemoryRouter } from "react-router";
+import { KeyboardShortcuts } from "../packages/app/src/components/keyboard-shortcuts.tsx";
+import { formatBinding, saveOverrides } from "../packages/app/src/lib/keyboard.ts";
 import { parseHTML } from "linkedom";
 import {
 	InteractionLayersProvider, useInteractionLayers, type InteractionLayersController,
-} from "../components/interaction-layers.tsx";
+} from "../packages/app/src/components/interaction-layers.tsx";
 import {
 	claimPluginInputFocus, dispatchFocusedPluginShortcut,
 	isInteractionScopeEligible, isInputShortcutScopeEligible,
-} from "../components/plugin-input-focus.ts";
-import { useFieldCycle } from "../components/field-cycle.ts";
-import { useEnterSubmits } from "../components/enter-submits.ts";
-import { useChainNavigation, chainRow } from "../components/chain-navigation.ts";
-import { QuestionDock } from "../components/question-dock.tsx";
-import { createPluginUiStore, PluginUiHost } from "../components/plugin-ui-host";
+} from "../packages/app/src/components/plugin-input-focus.ts";
+import { useFieldCycle } from "../packages/app/src/components/field-cycle.ts";
+import { useEnterSubmits } from "../packages/app/src/components/enter-submits.ts";
+import { useChainNavigation, chainRow } from "../packages/app/src/components/chain-navigation.ts";
+import { QuestionDock } from "../packages/app/src/components/question-dock.tsx";
+import { createPluginUiStore, PluginUiHost } from "../packages/app/src/components/plugin-ui-host";
 import { installModalDom } from "./modal-dom";
-import { ReadingThinkingField } from "../components/reading-thinking.tsx";
-import { SessionFind } from "../components/session-find.tsx";
-import { rightPanelState } from "../components/right-panel-state.ts";
-import { registerSurfaceBoundary } from "../components/plugin-surface-targets.ts";
-import { bindPluginContentScope } from "../components/plugin-content-scope";
-import { ownPluginQuestionKeys } from "../components/plugin-question-keys";
-import { clearFocusFlash } from "../components/arrival-flash";
+import { ReadingThinkingField } from "../packages/app/src/components/reading-thinking.tsx";
+import { SessionFind } from "../packages/app/src/components/session-find.tsx";
+import { rightPanelState } from "../packages/app/src/components/right-panel-state.ts";
+import { registerSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";
+import { bindPluginContentScope } from "../packages/app/src/components/plugin-content-scope";
+import { ownPluginQuestionKeys } from "../packages/app/src/components/plugin-question-keys";
+import { clearFocusFlash } from "../packages/app/src/components/arrival-flash";
 
 let root: Root | undefined;
 let cleanup: (() => void) | undefined;
@@ -104,8 +104,7 @@ function fixture(withNativeFocusEvents = false) {
 afterEach(async () => { await act(async () => root?.unmount()); root = undefined; cleanup?.(); cleanup = undefined; });
 const get = (id: string) => document.querySelector<HTMLElement>(`[data-testid='${id}']`)!;
 function Shortcuts() {
-	const router = { bfcacheId: "keyboard-fixture", back() {}, forward() {}, refresh() {}, push() {}, replace() {}, prefetch() {} };
-	return <AppRouterContext.Provider value={router}><KeyboardShortcuts /></AppRouterContext.Provider>;
+	return <MemoryRouter><KeyboardShortcuts /></MemoryRouter>;
 }
 
 it("one Escape closes only the cheat sheet's original owner and cannot reach abort fallback until the next event", async () => {

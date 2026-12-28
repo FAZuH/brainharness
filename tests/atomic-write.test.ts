@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, describe, it, type TestContext } from "node:test";
-import { removeLeftoverTemps, writeFileAtomicSync } from "../src/store/atomic-write.ts";
+import { removeLeftoverTemps, writeFileAtomicSync } from "@brainharness/core/store/atomic-write";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-atomic-write-"));
 after(() => fs.rmSync(root, { recursive: true, force: true }));

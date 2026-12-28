@@ -5,9 +5,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { AgentBuildOptions } from "../src/agent/teacher-agent.ts";
-import type { ChatInput } from "../src/core/input-events.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
+import type { AgentBuildOptions } from "@brainharness/core/agent/teacher-agent";
+import type { ChatInput } from "@brainharness/util/input-events";
+import type { LhMessage } from "@brainharness/util/native-messages";
 import { createBoundFixtureChat } from "./helpers/bound-chat.ts";
 
 const PLUGIN = "takeaway-notebook";
@@ -45,15 +45,15 @@ fs.writeFileSync(authFile, JSON.stringify({ OPENROUTER_API_KEY: "offline-presenc
 fs.cpSync(fileURLToPath(new URL("../examples/plugins/takeaway-notebook/", import.meta.url)), install, { recursive: true });
 
 const { createFauxCore, fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } = await import("@earendil-works/pi-ai");
-const { createProberAgent, createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
-const { hasProbeDone, newMessageId, newUserMessage, pendingPluginQuestionOf } = await import("../src/core/native-messages.ts");
-const { handleChatInput } = await import("../src/server/chat-handler.ts");
-const { deleteChatSession, sessionCoverage } = await import("../src/server/chats.ts");
-const { getPluginHost } = await import("../src/server/plugins.ts");
-const { runRecordExtraction } = await import("../src/server/record-extraction.ts");
-const { resolveChatRecord } = await import("../src/server/record-kinds.ts");
-const { stores: { chatStore, jobStore } } = await import("../src/server/stores.ts");
-const { runningTurn, turnFailure } = await import("../src/server/turn-runs.ts");
+const { createProberAgent, createTeacherAgent } = await import("@brainharness/core/agent/teacher-agent");
+const { hasProbeDone, newMessageId, newUserMessage, pendingPluginQuestionOf } = await import("@brainharness/util/native-messages");
+const { handleChatInput } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { deleteChatSession, sessionCoverage } = await import("../packages/server/src/runtime/chats.ts");
+const { getPluginHost } = await import("../packages/server/src/runtime/plugins.ts");
+const { runRecordExtraction } = await import("../packages/server/src/runtime/record-extraction.ts");
+const { resolveChatRecord } = await import("../packages/server/src/runtime/record-kinds.ts");
+const { stores: { chatStore, jobStore } } = await import("../packages/server/src/runtime/stores.ts");
+const { runningTurn, turnFailure } = await import("../packages/server/src/runtime/turn-runs.ts");
 
 const host = await getPluginHost();
 disposeHost = () => host.dispose();
@@ -92,7 +92,7 @@ test("the copied Notebook activates, builds lean phase prompts and scopes tools 
 	assert.equal(host.resolveQuestionType(PLUGIN, "teach-back", 1).status, "available");
 
 	const faux = createFauxCore({});
-	const accuracy = fs.readFileSync(new URL("../src/agent/prompts/shared/15-accuracy.md", import.meta.url), "utf8").trim();
+	const accuracy = fs.readFileSync(new URL("../packages/core/src/agent/prompts/shared/15-accuracy.md", import.meta.url), "utf8").trim();
 	for (const teaching of [false, true]) {
 		const options = { engine: { model: faux.getModel(), streamFn: faux.streamSimple }, pluginContributions: host.agentContributions };
 		const lessonChat = createBoundFixtureChat(chatStore, host, "Lesson registry", LESSON);

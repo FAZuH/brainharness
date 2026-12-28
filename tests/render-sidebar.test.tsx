@@ -14,9 +14,9 @@ import React from "react";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { SessionRow, timeAgo } from "../components/sidebar.tsx";
-import type { ChatListItem } from "../src/core/index.ts";
-import type { CatalogSessionKind } from "../components/session-kind-catalog.ts";
+import { SessionRow, timeAgo } from "../packages/app/src/components/sidebar.tsx";
+import type { ChatListItem } from "@brainharness/schema/contracts/chat";
+import type { CatalogSessionKind } from "../packages/app/src/components/session-kind-catalog.ts";
 
 function item(overrides: Partial<ChatListItem>): ChatListItem {
 	return {

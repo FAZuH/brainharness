@@ -8,9 +8,9 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createRecordKindRegistry, NATIVE_GRAPH_RECORD_KIND, type RecordKind } from "../src/core/record-kinds.ts";
-import { recordKindIdOf } from "../src/core/session-kinds.ts";
-import type { CoverageLedger } from "../src/core/ports.ts";
+import { createRecordKindRegistry, NATIVE_GRAPH_RECORD_KIND, type RecordKind } from "@brainharness/schema/record-kinds";
+import { recordKindIdOf } from "@brainharness/schema/session-kinds";
+import type { CoverageLedger } from "@brainharness/schema/ports";
 
 const memoryCoverage = (): CoverageLedger => {
 	const rows: ReturnType<CoverageLedger["read"]> = [];
@@ -50,8 +50,8 @@ describe("recordKindIdOf — the chat's record kind is a function of its session
 
 describe("server composition — resolveChatRecord", () => {
 	it("hands out the wired graph ledger for teaching chats and none for practice", async () => {
-		const { resolveChatRecord, recordKinds } = await import("../src/server/record-kinds.ts");
-		const { stores } = await import("../src/server/stores.ts");
+		const { resolveChatRecord, recordKinds } = await import("../packages/server/src/runtime/record-kinds.ts");
+		const { stores } = await import("../packages/server/src/runtime/stores.ts");
 		const chat = { id: "chat", title: "Chat", createdAt: "t", updatedAt: "t", messages: [] };
 		for (const kind of ["teach", undefined] as const) {
 			const target = await resolveChatRecord({ ...chat, kind });

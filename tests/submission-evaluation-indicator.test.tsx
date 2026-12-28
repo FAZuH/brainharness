@@ -2,9 +2,12 @@ import React from "react";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PendingTurnIndicator } from "../components/chat.tsx";
-import { SessionModel, type SessionState } from "../components/session-core.ts";
-import type { ChatInput, LhMessage, PluginProblemSnapshot, PluginQuestionSnapshot } from "../src/core/index.ts";
+import { PendingTurnIndicator } from "../packages/app/src/components/chat.tsx";
+import { SessionModel, type SessionState } from "../packages/app/src/components/session-core.ts";
+import type { ChatInput } from "@brainharness/util/input-events";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+import type { PluginProblemSnapshot } from "@brainharness/schema/plugin-problems";
+import type { PluginQuestionSnapshot } from "@brainharness/schema/plugin-questions";
 
 (globalThis as Record<string, unknown>).React = React;
 const deferred = <T,>() => {

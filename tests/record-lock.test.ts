@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { withRecordLock } from "../src/server/record-lock.ts";
+import { withRecordLock } from "../packages/server/src/runtime/record-lock.ts";
 
 test("a canceled waiter does not let a later writer bypass an active writer", async () => {
 	const active = new AbortController();

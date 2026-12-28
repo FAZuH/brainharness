@@ -22,10 +22,10 @@ process.env.LH_AUTH_FILE = path.join(directory, "auth.json");
 fs.mkdirSync(process.env.HOME, { recursive: true });
 fs.mkdirSync(process.env.LH_DATA_DIR, { recursive: true });
 fs.writeFileSync(process.env.LH_AUTH_FILE, "{}");
-const { SETTINGS_FILE } = await import("../config.ts");
-const { readSettings, writeSettings } = await import("../src/store/settings.ts");
-const { resolveSettings } = await import("../src/core/settings-resolution.ts");
-const { parseCompactionSettingsBody, parseAppearanceSettingsBody } = await import("../src/server/settings-body.ts");
+const { SETTINGS_FILE } = await import("@brainharness/core/config");
+const { readSettings, writeSettings } = await import("@brainharness/core/store/settings");
+const { resolveSettings } = await import("@brainharness/schema/settings-resolution");
+const { parseCompactionSettingsBody, parseAppearanceSettingsBody } = await import("../packages/server/src/runtime/settings-body.ts");
 
 after(() => fs.rmSync(directory, { recursive: true, force: true }));
 

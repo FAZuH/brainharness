@@ -1,10 +1,11 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, it } from "node:test";
+import React from "react";
 import assert from "node:assert/strict";
-import { PlanMarginalia, planExists } from "../components/plan-window.tsx";
-import type { PopupMessage } from "../components/plan-block.tsx";
-import { blockLayout, chartMeasure, edgePathD, type LayoutNode } from "../components/plan-layout.ts";
-import type { PlanTree } from "../src/core/contracts.ts";
+import { PlanMarginalia, planExists } from "../packages/app/src/components/plan-window.tsx";
+import type { PopupMessage } from "../packages/app/src/components/plan-block.tsx";
+import { blockLayout, chartMeasure, edgePathD, type LayoutNode } from "../packages/app/src/components/plan-layout.ts";
+import type { PlanTree } from "@brainharness/schema/contracts";
 
 // The plan marginalia: the bare diagram in the dock band's right flank —
 // full plan (padded viewBox, meet-fit), statuses + glow live by derivation,

@@ -7,10 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { getSupportedThinkingLevels, normalizeContext } from "@earendil-works/pi-ai";
-import { acpModelOption, selectAntigravityModel, type AcpSelectionClient } from "../src/agent/antigravity/model-selection.ts";
-import { surveyAntigravityModels, antigravityModels, probeAntigravityModels, AntigravityCatalogRetirementError } from "../src/agent/antigravity/catalog.ts";
-import { assertAntigravityRuntime, inspectAntigravityInstallation } from "../src/agent/antigravity/installation.ts";
-import { rejectAntigravityStream } from "../src/agent/antigravity/provider.ts";
+import { acpModelOption, selectAntigravityModel, type AcpSelectionClient } from "@brainharness/core/agent/antigravity/model-selection";
+import { surveyAntigravityModels, antigravityModels, probeAntigravityModels, AntigravityCatalogRetirementError } from "@brainharness/core/agent/antigravity/catalog";
+import { assertAntigravityRuntime, inspectAntigravityInstallation } from "@brainharness/core/agent/antigravity/installation";
+import { rejectAntigravityStream } from "@brainharness/core/agent/antigravity/provider";
 
 const offered = [
 	{ name: "Gemini", options: [{ value: "gemini-4-neon", name: "Gemini Neon" }, { value: "account-only-next", name: "Account Next" }] },
@@ -242,16 +242,16 @@ worker.stdout.once('data', () => rl.createInterface({input:process.stdin}).on('l
 		process.env.LH_DATA_DIR = join(dir, "data");
 		process.env.LH_AUTH_FILE = join(dir, "auth.json");
 		await writeFile(process.env.LH_AUTH_FILE, "{}");
-		const { settingsStore } = await import("../src/store/settings.ts");
-		const { antigravityRuntimeAllowed } = await import("../src/agent/antigravity/catalog.ts");
+		const { settingsStore } = await import("@brainharness/core/store/settings");
+		const { antigravityRuntimeAllowed } = await import("@brainharness/core/agent/antigravity/catalog");
 		assert.equal(antigravityRuntimeAllowed(), false, "unconfigured runtime is denied by default");
-		const { refreshAntigravityCatalog, antigravityAvailable } = await import("../src/server/antigravity-config.ts");
-		const { modelCatalogHttp, validateChatSettings, refreshConnectionCatalog } = await import("../src/server/model-catalog.ts");
-		const { antigravityInstallationResponse } = await import("../src/server/antigravity.ts");
+		const { refreshAntigravityCatalog, antigravityAvailable } = await import("../packages/server/src/runtime/antigravity-config.ts");
+		const { modelCatalogHttp, validateChatSettings, refreshConnectionCatalog } = await import("../packages/server/src/runtime/model-catalog.ts");
+		const { antigravityInstallationResponse } = await import("../packages/server/src/runtime/antigravity.ts");
 		const statusRequest = (headers: Record<string, string>) => new Request("http://localhost:3000/api/antigravity", { headers });
 		assert.equal((await antigravityInstallationResponse(statusRequest({ "x-learnharness-antigravity": "1" }))).status, 403);
-		const { piEngineForSpec, piModels } = await import("../src/agent/models.ts");
-		const { GET } = await import("../app/api/models/route.ts");
+		const { piEngineForSpec, piModels } = await import("@brainharness/core/agent/models");
+		const { GET } = await import("../packages/server/src/handlers/routes/models/route.ts");
 		const picker = () => modelCatalogHttp().models.filter(model => model.provider === "antigravity");
 		await refreshAntigravityCatalog();
 		await refreshConnectionCatalog("antigravity");

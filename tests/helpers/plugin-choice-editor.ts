@@ -1,4 +1,5 @@
-import type { PluginUi, PluginQuestionAnswerState, PluginQuestionEditorKey } from "../../src/core";
+import type { PluginUi } from "@brainharness/schema/plugin-ui";
+import type { PluginQuestionAnswerState, PluginQuestionEditorKey } from "@brainharness/schema/plugin-questions";
 
 // Example author adapter used by both real host dock fixtures. All widget
 // selection belongs to the editor draft, not to native question state.

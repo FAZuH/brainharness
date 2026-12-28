@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { createLocalSttModel, type LocalSttModelSpec, PARAKEET_V3 } from "../src/server/local-stt/model.ts";
+import { createLocalSttModel, type LocalSttModelSpec, PARAKEET_V3 } from "../packages/server/src/runtime/local-stt/model.ts";
 
 const text = "abc";
 const spec: LocalSttModelSpec = { id: "fixture", label: "Fixture", repo: "repo/model", revision: "revision", files: [

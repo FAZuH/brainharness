@@ -11,9 +11,9 @@ import {
 	createFauxCore, fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall,
 	type FauxResponseStep,
 } from "@earendil-works/pi-ai";
-import type { PiEngine } from "../src/agent/models.ts";
-import type { AgentBuildOptions } from "../src/agent/teacher-agent.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import type { AgentBuildOptions } from "@brainharness/core/agent/teacher-agent";
+import type { LhMessage } from "@brainharness/util/native-messages";
 
 // Set the data/auth seams BEFORE importing app modules. Do not read local
 // keys, recordings, or learner sessions, even if a dev server is running.
@@ -35,21 +35,21 @@ after(() => {
 	fs.rmSync(scratch, { recursive: true, force: true });
 });
 
-const { sendToUserTool } = await import("../src/agent/tools/send-to-user.ts");
-const { practiceTools } = await import("../src/agent/tools/practice.ts");
-const { NARRATION_BLOCK_REASON, NARRATION_GUARD_MAX_BLOCKS, SEND_TO_USER_DELIVERY_RULE } = await import("../src/agent/narration-guard.ts");
-const { bareQuestionTools, createProberAgent, createTeacherAgent, createPracticeAgent, composeInstructions } = await import("../src/agent/teacher-agent.ts");
-const { SEND_TO_USER_TOOL, activeProblemOf, asAgentMessages, danglingQuestionOf, newUserMessage, sendToUserText, toLlmMessages, userFacingTextOf } = await import("../src/core/native-messages.ts");
-const { coverageOf, messageFingerprint, messageViewLines, teacherProseBlocks } = await import("../src/core/coverage.ts");
-const { projectView } = await import("../src/core/view.ts");
-const { sessionMarkdown } = await import("../src/core/session-markdown.ts");
-const { transcriptView } = await import("../src/agent/subagents/extraction.ts");
-const { runSubagent } = await import("../src/agent/subagents/pi-run.ts");
-const { persistTurn } = await import("../src/server/turn-service.ts");
-const { runPiTurn } = await import("../src/server/pi/ui-stream.ts");
-const { SessionModel } = await import("../components/session-core.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { jobStore } = await import("../src/store/jobs.ts");
+const { sendToUserTool } = await import("@brainharness/core/agent/tools/send-to-user");
+const { practiceTools } = await import("@brainharness/core/agent/tools/practice");
+const { NARRATION_BLOCK_REASON, NARRATION_GUARD_MAX_BLOCKS, SEND_TO_USER_DELIVERY_RULE } = await import("@brainharness/core/agent/narration-guard");
+const { bareQuestionTools, createProberAgent, createTeacherAgent, createPracticeAgent, composeInstructions } = await import("@brainharness/core/agent/teacher-agent");
+const { SEND_TO_USER_TOOL, activeProblemOf, asAgentMessages, danglingQuestionOf, newUserMessage, sendToUserText, toLlmMessages, userFacingTextOf } = await import("@brainharness/util/native-messages");
+const { coverageOf, messageFingerprint, messageViewLines, teacherProseBlocks } = await import("@brainharness/core/coverage");
+const { projectView } = await import("../packages/app/src/lib/view.ts");
+const { sessionMarkdown } = await import("@brainharness/util/session-markdown");
+const { transcriptView } = await import("@brainharness/core/agent/subagents/extraction");
+const { runSubagent } = await import("@brainharness/core/agent/subagents/pi-run");
+const { persistTurn } = await import("../packages/server/src/runtime/turn-service.ts");
+const { runPiTurn } = await import("../packages/server/src/runtime/pi/ui-stream.ts");
+const { SessionModel } = await import("../packages/app/src/components/session-core.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { jobStore } = await import("@brainharness/core/store/jobs");
 
 function scripted(provider: string, id: string, steps: FauxResponseStep[] = []) {
 	const faux = createFauxCore({ provider, models: [{ id }] });

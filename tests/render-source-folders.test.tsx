@@ -4,10 +4,11 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { ChainTableBody } from "../components/chain-table.tsx";
-import { DeleteSourceBody } from "../components/delete-source-dialog.tsx";
-import { sourceNameMatches } from "../components/source-folder-tree.tsx";
-import type { GraphNode, SourceDirectory } from "../src/core/index.ts";
+import { ChainTableBody } from "../packages/app/src/components/chain-table.tsx";
+import { DeleteSourceBody } from "../packages/app/src/components/delete-source-dialog.tsx";
+import { sourceNameMatches } from "../packages/app/src/components/source-folder-tree.tsx";
+import type { GraphNode } from "@brainharness/schema/contracts/graph";
+import type { SourceDirectory } from "@brainharness/schema/source-organization";
 const directory: SourceDirectory = {
 	organization: { version: 1, folders: [
 		{ id: "f1", name: "Course", parentId: null, createdAt: "2026-10-30" },

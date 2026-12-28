@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { sessionCacheHitRate } from "../src/core/prices.ts";
-import type { CallUsage, TurnUsage } from "../src/core/contracts.ts";
+import { sessionCacheHitRate } from "@brainharness/util/prices";
+import type { CallUsage, TurnUsage } from "@brainharness/schema/contracts";
 
 const step = (over: Partial<CallUsage> = {}): CallUsage => ({
 	inputTokens: 100, outputTokens: 50, cacheReadTokens: 0,

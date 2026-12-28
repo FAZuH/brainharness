@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseHTML } from "linkedom";
-import { createInteractionLayers, type CloseOutcome, type InteractionLayer, type OpeningLease } from "../components/interaction-layers.tsx";
+import { createInteractionLayers, type CloseOutcome, type InteractionLayer, type OpeningLease } from "../packages/app/src/components/interaction-layers.tsx";
 
 function fixture() {
 	const { document } = parseHTML("<html><body><button id='a'>A</button><button id='b'>B</button></body></html>");

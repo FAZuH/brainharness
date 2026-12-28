@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { ANTIGRAVITY_PROVIDER, measuredContextTokens, newCompactionMarker, toLlmMessages, type LhMessage } from "../src/core/index.ts";
-import { SessionModel } from "../components/session-core.ts";
+import { ANTIGRAVITY_PROVIDER } from "@brainharness/schema/contracts/antigravity";
+import { measuredContextTokens } from "@brainharness/util/context-usage";
+import { newCompactionMarker } from "@brainharness/util/compaction";
+import { toLlmMessages } from "@brainharness/util/native-messages";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
 
 function assistant(id: string, stopReason: AssistantMessage["stopReason"] = "stop", total = 999_999): LhMessage {
 	return { id, role: "assistant", content: [{ type: "text", text: "fixture" }], api: "openai-completions", provider: "openrouter", model: "fixture", stopReason, timestamp: 1,

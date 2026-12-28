@@ -2,12 +2,14 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
-import { BUILTIN_THEMES, DEFAULT_THEME, type AppearanceSettings, type GraphSnapshot } from "../src/core/index.ts";
-import { AppearanceProvider, useAppearance } from "../components/settings/appearance.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import { ServerEventsProvider } from "../components/server-events.tsx";
-import { GraphView } from "../components/graph-view.tsx";
-import { GraphCanvasRenderer, type CanvasData } from "../components/graph-canvas.ts";
+import { BUILTIN_THEMES, DEFAULT_THEME } from "@brainharness/schema/themes";
+import type { AppearanceSettings } from "@brainharness/schema/settings";
+import type { GraphSnapshot } from "@brainharness/schema/contracts/graph";
+import { AppearanceProvider, useAppearance } from "../packages/app/src/components/settings/appearance.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
+import { ServerEventsProvider } from "../packages/app/src/components/server-events.tsx";
+import { GraphView } from "../packages/app/src/components/graph-view.tsx";
+import { GraphCanvasRenderer, type CanvasData } from "../packages/app/src/components/graph-canvas.ts";
 
 (globalThis as Record<string, unknown>).React = React;
 

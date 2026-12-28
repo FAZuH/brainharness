@@ -3,18 +3,22 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { QuestionDock } from "../components/question-dock.tsx";
-import { Chat } from "../components/chat.tsx";
-import { ChatSessionComposer } from "../components/composer.tsx";
-import { PluginComposer } from "../components/plugin-composer.tsx";
-import { useLearnerImageClipboard } from "../components/learner-image-clipboard.tsx";
+import { QuestionDock } from "../packages/app/src/components/question-dock.tsx";
+import { Chat } from "../packages/app/src/components/chat.tsx";
+import { ChatSessionComposer } from "../packages/app/src/components/composer.tsx";
+import { PluginComposer } from "../packages/app/src/components/plugin-composer.tsx";
+import { useLearnerImageClipboard } from "../packages/app/src/components/learner-image-clipboard.tsx";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { PracticeDock } from "../components/practice-dock.tsx";
-import { SessionModel } from "../components/session-core.ts";
-import { PluginSubmissionRunner } from "../components/plugin-submission-runner.ts";
-import { builtinClipboardSubmission, encodeClipboardImages, submissionImages, type BuiltinSubmissionCapture, type CaptureClipboardSubmission, type RestoreClearedThinking } from "../components/plugin-submission-adapters.ts";
-import { buildAnswer, newUserMessage, pendingQuestionOf, toClientQuestion, validatePluginBuiltinSubmissionAnswer, type ChatInput, type LhMessage, type PluginSubmissionTarget, type QuizToolInput, type UserSteerInput } from "../src/core/index.ts";
+import { PracticeDock } from "../packages/app/src/components/practice-dock.tsx";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
+import { PluginSubmissionRunner } from "../packages/app/src/components/plugin-submission-runner.ts";
+import { builtinClipboardSubmission, encodeClipboardImages, submissionImages, type BuiltinSubmissionCapture, type CaptureClipboardSubmission, type RestoreClearedThinking } from "../packages/app/src/components/plugin-submission-adapters.ts";
+import { buildAnswer, toClientQuestion, type QuizToolInput } from "@brainharness/schema/question-core";
+import { newUserMessage, pendingQuestionOf } from "@brainharness/util/native-messages";
+import { validatePluginBuiltinSubmissionAnswer, type PluginSubmissionTarget } from "@brainharness/schema/plugin-submissions";
+import type { ChatInput, UserSteerInput } from "@brainharness/util/input-events";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
 
 // A small, ordinary 1x1 GIF; the DOM harness exercises native paste and the
 // preparation/transport boundary, not browser image decoding or model quality.

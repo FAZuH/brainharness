@@ -10,10 +10,10 @@ import test from "node:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { chatStore } from "../src/store/chats.ts";
-import { jobStore } from "../src/store/jobs.ts";
-import { PATHS } from "../config.ts";
-import { activityFeed } from "../src/server/observability.ts";
+import { chatStore } from "@brainharness/core/store/chats";
+import { jobStore } from "@brainharness/core/store/jobs";
+import { PATHS } from "@brainharness/core/config";
+import { activityFeed } from "../packages/server/src/runtime/observability.ts";
 
 test("activityFeed: running jobs across ALL chats, running-only, title-joined, oldest first", () => {
 	const chatA = chatStore.createChat("feed chat A");

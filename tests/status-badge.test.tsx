@@ -6,11 +6,11 @@ import { readFileSync } from "node:fs";
 import { it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { AnsweredCard } from "../components/answered-card.tsx";
-import { ConcludeCard } from "../components/practice-cards.tsx";
+import { AnsweredCard } from "../packages/app/src/components/answered-card.tsx";
+import { ConcludeCard } from "../packages/app/src/components/practice-cards.tsx";
 import { renderWithInteractionLayers } from "./interaction-layer-render.tsx";
-import { buildAnswer, type QuestionData } from "../src/core/question-core.ts";
-import type { ArtifactPartProps } from "../src/core";
+import { buildAnswer, type QuestionData } from "@brainharness/schema/question-core";
+import type { ArtifactPartProps } from "@brainharness/schema/contracts/chat";
 
 const badgeSelector = '[data-slot="status-badge"]';
 const baseClasses = ["rounded", "px-1.5", "py-0.5", "font-ui", "text-xs", "font-medium", "uppercase", "tracking-wide"];
@@ -41,7 +41,7 @@ function assertAppearance(badge: HTMLElement, text: string, color?: string) {
 // Dynamic loading lets the native/source regression pins run during the RED
 // phase too, before the shared component exists.
 it("StatusBadge renders arbitrary text literally, without markdown, HTML, icons or interactive/live semantics", async () => {
-	const { StatusBadge } = await import("../components/ui/status-badge.tsx");
+	const { StatusBadge } = await import("../packages/app/src/components/ui/status-badge.tsx");
 	const text = '<img src=x onerror="alert(1)"> **literal** $x^2$ & ready';
 	const html = renderToStaticMarkup(<StatusBadge text={text} />);
 	const badge = badgeFrom(html);
@@ -55,12 +55,12 @@ it("StatusBadge renders arbitrary text literally, without markdown, HTML, icons 
 });
 
 it("StatusBadge has self-contained native typography and shape with neutral omitted color", async () => {
-	const { StatusBadge } = await import("../components/ui/status-badge.tsx");
+	const { StatusBadge } = await import("../packages/app/src/components/ui/status-badge.tsx");
 	assertAppearance(badgeFrom(renderToStaticMarkup(<StatusBadge text="Waiting" />)), "Waiting");
 });
 
 it("StatusBadge uses the supplied CSS color and exact 15% oklab background, safely during SSR", async () => {
-	const { StatusBadge } = await import("../components/ui/status-badge.tsx");
+	const { StatusBadge } = await import("../packages/app/src/components/ui/status-badge.tsx");
 	assert.equal(typeof window, "undefined", "the component needs no browser color API");
 	for (const color of ["rebeccapurple", "#123456", "rgb(10 20 30 / 70%)", "var(--color-green-500)"]) {
 		assertAppearance(badgeFrom(renderToStaticMarkup(<StatusBadge text="Custom" color={color} />)), "Custom", color);
@@ -69,7 +69,7 @@ it("StatusBadge uses the supplied CSS color and exact 15% oklab background, safe
 
 for (const file of ["answered-card.tsx", "practice-cards.tsx"]) {
 	it(`${file} adopts the shared StatusBadge instead of duplicating chip markup`, () => {
-		const source = readFileSync(new URL(`../components/${file}`, import.meta.url), "utf8");
+		const source = readFileSync(new URL(`../packages/app/src/components/${file}`, import.meta.url), "utf8");
 		assert.match(source, /import \{ StatusBadge \} from "@\/components\/ui\/status-badge"/);
 		assert.match(source, /<StatusBadge\b/);
 		assert.doesNotMatch(source, /bg-(?:green|red|amber)-500\/15/);

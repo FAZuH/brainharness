@@ -9,11 +9,11 @@ import { fileURLToPath } from "node:url";
 import type { AssistantMessageEvent, Tool } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 
-import { parseCliLine } from "../src/agent/claude-code/cli-events.ts";
-import { CLAUDE_CODE_MODELS } from "../src/agent/claude-code/provider.ts";
-import { createClaudeCodeStreamFunction, type RunClaude } from "../src/agent/claude-code/stream.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import { projectView, type LiveTurnState } from "../src/core/view.ts";
+import { parseCliLine } from "@brainharness/core/agent/claude-code/cli-events";
+import { CLAUDE_CODE_MODELS } from "@brainharness/core/agent/claude-code/provider";
+import { createClaudeCodeStreamFunction, type RunClaude } from "@brainharness/core/agent/claude-code/stream";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import { projectView, type LiveTurnState } from "../packages/app/src/lib/view.ts";
 
 const FAKE_CLAUDE = fileURLToPath(new URL("./fixtures/claude-code/fake-claude.mjs", import.meta.url));
 const READ_TOOL: Tool = { name: "read", description: "Read a file", parameters: { type: "object", properties: {} } };

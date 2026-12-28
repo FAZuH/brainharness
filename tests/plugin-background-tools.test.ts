@@ -6,10 +6,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import type { JobRecord, SteerMessage } from "../src/core/contracts/jobs.ts";
-import type { JobStore } from "../src/core/ports.ts";
-import type { TurnRunner } from "../src/server/jobs.ts";
-import type { PluginBackgroundResult, PluginBackgroundTool, PluginTaskOutcome, PluginTaskRecord, PluginWorkerService } from "../src/core/plugin-workers.ts";
+import type { JobRecord, SteerMessage } from "@brainharness/schema/contracts/jobs";
+import type { JobStore } from "@brainharness/schema/ports";
+import type { TurnRunner } from "../packages/server/src/runtime/jobs.ts";
+import type { PluginBackgroundResult, PluginBackgroundTool, PluginTaskOutcome, PluginTaskRecord, PluginWorkerService } from "@brainharness/schema/plugin-workers";
 
 // Recovery scans every chat/job in its store. Isolate before configuration
 // imports so this file's fake runner cannot deliver another test's markers.
@@ -17,16 +17,16 @@ const testDataDirectory = mkdtempSync(join(tmpdir(), "lh-plugin-background-tools
 process.env.LH_DATA_DIR = testDataDirectory;
 after(() => { rmSync(testDataDirectory, { recursive: true, force: true }); });
 
-const { createPluginWorkerService } = await import("../src/agent/plugin-workers.ts");
-const { createPluginTaskRecordStore } = await import("../src/store/plugin-task-records.ts");
-const { createPluginBackgroundTool, recoverPluginBackgroundJob } = await import("../src/server/plugin-background-tools.ts");
-const { buildAbortSteer, buildSubagentSteer, isSubagentFailure } = await import("../src/core/contracts/jobs.ts");
-const { createJobRunner } = await import("../src/agent/subagents/runner.ts");
-const { abortJob, deliverJobResult, recoverStaleJobs, registerLiveAgent, setJobRespawn, setPluginJobRecovery, setTurnRunner: setRawTurnRunner, settleSteers, unregisterLiveAgent, noteSteersDurable } = await import("../src/server/jobs.ts");
-const { registerJobAbort, unregisterJobAbort, isJobLive } = await import("../src/agent/subagents/aborts.ts");
-const { beginTurn, endTurn } = await import("../src/server/turn-liveness.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { jobStore: diskJobs } = await import("../src/store/jobs.ts");
+const { createPluginWorkerService } = await import("@brainharness/core/agent/plugin-workers");
+const { createPluginTaskRecordStore } = await import("@brainharness/core/store/plugin-task-records");
+const { createPluginBackgroundTool, recoverPluginBackgroundJob } = await import("../packages/server/src/runtime/plugin-background-tools.ts");
+const { buildAbortSteer, buildSubagentSteer, isSubagentFailure } = await import("@brainharness/schema/contracts/jobs");
+const { createJobRunner } = await import("@brainharness/core/agent/subagents/runner");
+const { abortJob, deliverJobResult, recoverStaleJobs, registerLiveAgent, setJobRespawn, setPluginJobRecovery, setTurnRunner: setRawTurnRunner, settleSteers, unregisterLiveAgent, noteSteersDurable } = await import("../packages/server/src/runtime/jobs.ts");
+const { registerJobAbort, unregisterJobAbort, isJobLive } = await import("@brainharness/core/agent/subagents/aborts");
+const { beginTurn, endTurn } = await import("../packages/server/src/runtime/turn-liveness.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { jobStore: diskJobs } = await import("@brainharness/core/store/jobs");
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;

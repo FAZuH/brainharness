@@ -5,17 +5,17 @@ import { describe, it } from "node:test";
 import { parseHTML } from "linkedom";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createPluginUiStore, PluginUiHost as Host, PluginSettingsRows } from "../components/plugin-ui-host.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { createPluginUiStore, PluginUiHost as Host, PluginSettingsRows } from "../packages/app/src/components/plugin-ui-host.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 import { installModalDom } from "./modal-dom.ts";
 function PluginUiHost(props: React.ComponentProps<typeof Host>) { return <InteractionLayersProvider><Host {...props} /></InteractionLayersProvider>; }
-import { createTranscriptDelivery, PluginComposer, PluginStandardComposer } from "../components/plugin-composer.tsx";
-import { ModelPickerPill } from "../components/model-picker-pill.tsx";
-import { SettingsSlider } from "../components/settings/controls.tsx";
-import { buttonVariants } from "../components/ui/button.tsx";
+import { createTranscriptDelivery, PluginComposer, PluginStandardComposer } from "../packages/app/src/components/plugin-composer.tsx";
+import { ModelPickerPill } from "../packages/app/src/components/model-picker-pill.tsx";
+import { SettingsSlider } from "../packages/app/src/components/settings/controls.tsx";
+import { buttonVariants } from "../packages/app/src/components/ui/button.tsx";
 import { compile } from "tailwindcss";
-import type { PluginWidgetHandle, PluginButtonProps, PluginSettingsSchema, PluginMenuProps, PluginDialogProps } from "../src/core/plugin-ui.ts";
-import type { PluginTreeProps, PluginTreeRow } from "../src/core/plugin-tree.ts";
+import type { PluginWidgetHandle, PluginButtonProps, PluginSettingsSchema, PluginMenuProps, PluginDialogProps } from "@brainharness/schema/plugin-ui";
+import type { PluginTreeProps, PluginTreeRow } from "@brainharness/schema/plugin-tree";
 
 async function withDom(run: (dom: ReturnType<typeof parseHTML>) => Promise<void>) {
 	const dom = parseHTML("<html><body><div id='root'></div><div id='target'></div></body></html>");

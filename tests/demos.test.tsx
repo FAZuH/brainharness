@@ -33,7 +33,7 @@ import { Value } from "typebox/value";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall, type FauxResponseStep, type ToolCall } from "@earendil-works/pi-ai";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { PATHS } from "../config.ts";
+import { PATHS } from "@brainharness/core/config";
 import {
 	buildDemoSrcDoc,
 	DEMO_BRIDGE_SCRIPT,
@@ -41,30 +41,30 @@ import {
 	DemoErrorChip,
 	INITIAL_DEMO_BRIDGE_STATE,
 	reduceDemoBridgeState,
-} from "../components/artifacts/demo-card.tsx";
-import { svgNaturalWidth, VisualCard, VisualOutputCard } from "../components/artifacts/visual-card.tsx";
-import { slugFilename } from "../components/artifacts/download.ts";
-import { chartSize } from "../components/session-overlay.tsx";
-import { SubagentSteerCard } from "../components/artifacts/steer-card.tsx";
-import { DispatchCard } from "../components/artifacts/dispatch-card.tsx";
-import { JobCard, PdfJobCard } from "../components/artifacts/job-card.tsx";
-import { ToolCallCard } from "../components/artifacts/tool-call-card.tsx";
-import { JobsContext } from "../components/jobs-context.ts";
-import { demoInputSchema, jobTools, pdfInputSchema, visualInputSchema } from "../src/agent/tools/jobs.ts";
-import { runDemoBuilder } from "../src/agent/subagents/demo-builder.ts";
-import { headlessOverride, realHeadless, type DemoRunResult, type HeadlessApi } from "../src/agent/subagents/headless.ts";
-import { createJobRunner, demoModelOverride, visualModelOverride } from "../src/agent/subagents/runner.ts";
-import { runVisualMaker } from "../src/agent/subagents/visual-maker.ts";
-import { buildAbortSteer, buildSubagentSteer, isSubagentFailure, setSteerUiInverted, type SteerMessage } from "../src/core/contracts.ts";
-import type { JobRecord } from "../src/core/contracts.ts";
-import { createTeacherTools } from "../src/agent/tools.ts";
-import { chatStore } from "../src/store/chats.ts";
-import { jobStore } from "../src/store/jobs.ts";
-import { handleChatRequest } from "../src/server/chat-handler.ts";
-import { runningTurn } from "../src/server/turn-runs.ts";
-import { createTeacherAgent } from "../src/agent/teacher-agent.ts";
-import { projectView as projectNative } from "../src/core/view.ts";
-import type { PiEngine } from "../src/agent/models.ts";
+} from "../packages/app/src/components/artifacts/demo-card.tsx";
+import { svgNaturalWidth, VisualCard, VisualOutputCard } from "../packages/app/src/components/artifacts/visual-card.tsx";
+import { slugFilename } from "../packages/app/src/components/artifacts/download.ts";
+import { chartSize } from "../packages/app/src/components/session-overlay.tsx";
+import { SubagentSteerCard } from "../packages/app/src/components/artifacts/steer-card.tsx";
+import { DispatchCard } from "../packages/app/src/components/artifacts/dispatch-card.tsx";
+import { JobCard, PdfJobCard } from "../packages/app/src/components/artifacts/job-card.tsx";
+import { ToolCallCard } from "../packages/app/src/components/artifacts/tool-call-card.tsx";
+import { JobsContext } from "../packages/app/src/components/jobs-context.ts";
+import { demoInputSchema, jobTools, pdfInputSchema, visualInputSchema } from "@brainharness/core/agent/tools/jobs";
+import { runDemoBuilder } from "@brainharness/core/agent/subagents/demo-builder";
+import { headlessOverride, realHeadless, type DemoRunResult, type HeadlessApi } from "@brainharness/core/agent/subagents/headless";
+import { createJobRunner, demoModelOverride, visualModelOverride } from "@brainharness/core/agent/subagents/runner";
+import { runVisualMaker } from "@brainharness/core/agent/subagents/visual-maker";
+import { buildAbortSteer, buildSubagentSteer, isSubagentFailure, setSteerUiInverted, type SteerMessage } from "@brainharness/schema/contracts";
+import type { JobRecord } from "@brainharness/schema/contracts";
+import { createTeacherTools } from "@brainharness/core/agent/tools";
+import { chatStore } from "@brainharness/core/store/chats";
+import { jobStore } from "@brainharness/core/store/jobs";
+import { handleChatRequest } from "../packages/server/src/runtime/chat-handler.ts";
+import { runningTurn } from "../packages/server/src/runtime/turn-runs.ts";
+import { createTeacherAgent } from "@brainharness/core/agent/teacher-agent";
+import { projectView as projectNative } from "../packages/app/src/lib/view.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
 
 /**
  * A fake deliver seam + a runner wired like the chat-handler's, per test:
@@ -88,7 +88,7 @@ function testRunner() {
 	});
 	return { steers, runner };
 }
-import { artifactRenderers } from "../components/artifacts/index.ts";
+import { artifactRenderers } from "../packages/app/src/components/artifacts/index.ts";
 
 // The key-presence turn gate (provider-key interlude, 2026-09-25): scripted
 // turns pin openrouter per chat — the gate reads env-first truth, so the

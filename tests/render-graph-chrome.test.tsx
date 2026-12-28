@@ -17,11 +17,11 @@ import { describe, it } from "node:test";
 import { createElement } from "react";
 import { parseHTML } from "linkedom";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
-import { GraphChromeRow, GraphEmptyState, GraphView, NodeCardText, observeNodeCardPosition } from "../components/graph-view.tsx";
-import type { GraphRenderSettings } from "../components/graph-canvas.ts";
-import { ServerEventsProvider } from "../components/server-events.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import type { GraphSnapshot } from "../src/core/index.ts";
+import { GraphChromeRow, GraphEmptyState, GraphView, NodeCardText, observeNodeCardPosition } from "../packages/app/src/components/graph-view.tsx";
+import type { GraphRenderSettings } from "../packages/app/src/components/graph-canvas.ts";
+import { ServerEventsProvider } from "../packages/app/src/components/server-events.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
+import type { GraphSnapshot } from "@brainharness/schema/contracts/graph";
 
 /** Ref doubles — the SSR harness never attaches them. */
 const ref = { current: null };
@@ -215,7 +215,7 @@ describe("node detail card text", () => {
 			assert.equal(code.classList.length, 0, "the element adds no utilities that compete with the card's inheritance rules");
 			assert.equal(code.getAttribute("style"), null);
 		}
-		const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+		const css = readFileSync(new URL("../packages/app/src/globals.css", import.meta.url), "utf8");
 		assert.match(css, /@layer components\s*\{\s*code\[data-streamdown="inline-code"\]\s*\{\s*@apply rounded px-1\.5 py-0\.5 font-mono text-sm;\s*color:\s*var\(--lh-ink-code\);\s*\}/,
 			"shared mono, padding, size and ink defaults sit below the card's utilities in the cascade");
 	});

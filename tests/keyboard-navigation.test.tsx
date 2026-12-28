@@ -8,14 +8,14 @@ import { parseHTML } from "linkedom";
 import { afterEach, describe, it } from "node:test";
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
-import { useEnterSubmits } from "../components/enter-submits.ts";
-import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
-import { KeyboardShortcuts } from "../components/keyboard-shortcuts.tsx";
-import { fieldKeepsKey, focusNeighbourPanel, trackPanels } from "../components/panel-focus.ts";
-import { IS_MAC } from "../src/core/keyboard.ts";
-import { ARRIVAL_MS } from "../components/arrival-flash";
-import { useFieldCycle } from "../components/field-cycle";
+import { MemoryRouter } from "react-router";
+import { useEnterSubmits } from "../packages/app/src/components/enter-submits.ts";
+import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
+import { KeyboardShortcuts } from "../packages/app/src/components/keyboard-shortcuts.tsx";
+import { fieldKeepsKey, focusNeighbourPanel, trackPanels } from "../packages/app/src/components/panel-focus.ts";
+import { IS_MAC } from "../packages/app/src/lib/keyboard.ts";
+import { ARRIVAL_MS } from "../packages/app/src/components/arrival-flash";
+import { useFieldCycle } from "../packages/app/src/components/field-cycle";
 import { setTimeout as delay } from "node:timers/promises";
 
 let cleanup: (() => Promise<void>) | undefined;
@@ -154,9 +154,9 @@ async function page(overrides: Record<string, string> = {}) {
 	let root!: Root;
 	await act(async () => {
 		root = createRoot(document.getElementById("root")!);
-		root.render(<InteractionLayersProvider><AppRouterContext.Provider value={router}>
+		root.render(<InteractionLayersProvider><MemoryRouter>
 			<KeyboardShortcuts /><Action />
-		</AppRouterContext.Provider></InteractionLayersProvider>);
+		</MemoryRouter></InteractionLayersProvider>);
 	});
 	cleanup = async () => {
 		await act(async () => root.unmount());

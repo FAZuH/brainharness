@@ -6,17 +6,17 @@ import { describe, it } from "node:test";
 import { Type } from "typebox";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, normalizeContext, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { streamSimple as streamCodex } from "@earendil-works/pi-ai/api/openai-codex-responses";
-import { APP_IDENTITY, piEngineForSpec, piModels, type PiEngine } from "../src/agent/models.ts";
-import { buildOpenAiCompatibleProvider } from "../src/server/custom-provider.ts";
-import { createPluginWorkerService } from "../src/agent/plugin-workers.ts";
-import { createProberAgent, createTeacherAgent, createPracticeAgent, type AgentBuildOptions } from "../src/agent/teacher-agent.ts";
-import { streamSideAnswer } from "../src/agent/side-chat.ts";
-import { CLAUDE_CODE_PROVIDER } from "../src/agent/claude-code/constants.ts";
-import { runSubagent } from "../src/agent/subagents/pi-run.ts";
-import { healToolRecord } from "../src/agent/tools/heal.ts";
-import type { ModelCatalogResponse } from "../src/core/contracts/models.ts";
-import { createPluginInference } from "../src/server/plugin-inference.ts";
-import { createPluginTaskRecordStore } from "../src/store/plugin-task-records.ts";
+import { APP_IDENTITY, piEngineForSpec, piModels, type PiEngine } from "@brainharness/core/agent/models";
+import { buildOpenAiCompatibleProvider } from "../packages/server/src/runtime/custom-provider.ts";
+import { createPluginWorkerService } from "@brainharness/core/agent/plugin-workers";
+import { createProberAgent, createTeacherAgent, createPracticeAgent, type AgentBuildOptions } from "@brainharness/core/agent/teacher-agent";
+import { streamSideAnswer } from "@brainharness/core/agent/side-chat";
+import { CLAUDE_CODE_PROVIDER } from "@brainharness/core/agent/claude-code/constants";
+import { runSubagent } from "@brainharness/core/agent/subagents/pi-run";
+import { healToolRecord } from "@brainharness/core/agent/tools/heal";
+import type { ModelCatalogResponse } from "@brainharness/schema/contracts/models";
+import { createPluginInference } from "../packages/server/src/runtime/plugin-inference.ts";
+import { createPluginTaskRecordStore } from "@brainharness/core/store/plugin-task-records";
 import metadata from "../package.json" with { type: "json" };
 
 // Pin the published routes rather than deriving expectations from the same SDK.

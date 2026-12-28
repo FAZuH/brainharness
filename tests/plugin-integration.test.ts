@@ -5,18 +5,18 @@ import * as path from "node:path";
 import { test } from "node:test";
 import type { AssistantMessage, TranscriptContext } from "@earendil-works/pi-ai";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
-import { createPluginHost, isPluginHostError } from "../src/server/plugin-host.ts";
-import { createPluginInference, type PluginInferenceDeps } from "../src/server/plugin-inference.ts";
-import { createPluginAgentService } from "../src/agent/plugin-agents.ts";
-import { createPluginAgentRecordStore } from "../src/store/plugin-agent-records.ts";
-import { createPluginLearningData } from "../src/server/plugin-learning.ts";
-import type { PluginAgentRecord, PluginAgentSnapshot } from "../src/core/plugin-agents.ts";
-import type { PluginNotification } from "../src/core/plugins.ts";
-import type { PluginWorkerService } from "../src/core/plugin-workers.ts";
-import type { ModelCatalogResponse } from "../src/core/contracts/models.ts";
-import type { ChatRecord, ChatSummary } from "../src/core/contracts/chat.ts";
-import type { ChatStore, CoverageLedger, GraphStore } from "../src/core/ports.ts";
-import type { ServerEvent } from "../src/core/events.ts";
+import { createPluginHost, isPluginHostError } from "../packages/server/src/runtime/plugin-host.ts";
+import { createPluginInference, type PluginInferenceDeps } from "../packages/server/src/runtime/plugin-inference.ts";
+import { createPluginAgentService } from "@brainharness/core/agent/plugin-agents";
+import { createPluginAgentRecordStore } from "@brainharness/core/store/plugin-agent-records";
+import { createPluginLearningData } from "../packages/server/src/runtime/plugin-learning.ts";
+import type { PluginAgentRecord, PluginAgentSnapshot } from "@brainharness/schema/plugin-agents";
+import type { PluginNotification } from "@brainharness/schema/plugins";
+import type { PluginWorkerService } from "@brainharness/schema/plugin-workers";
+import type { ModelCatalogResponse } from "@brainharness/schema/contracts/models";
+import type { ChatRecord, ChatSummary } from "@brainharness/schema/contracts/chat";
+import type { ChatStore, CoverageLedger, GraphStore } from "@brainharness/schema/ports";
+import type { ServerEvent } from "@brainharness/schema/events";
 
 /** Hypothetical integration package, NOT a product feature. The backend uses
  * only its public context and Node builtins; it cannot import test/host internals.

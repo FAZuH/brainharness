@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { resolveClaudeBinaries, resolveClaudeBinary } from "../src/agent/claude-code/binary.ts";
+import { resolveClaudeBinaries, resolveClaudeBinary } from "@brainharness/core/agent/claude-code/binary";
 
 const HOME = "/home/u";
 

@@ -2,11 +2,11 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { parseHTML } from "linkedom";
-import { finishDictation, useDictation, useDictationTarget, type Dictation } from "../components/dictation.tsx";
-import { notifySettingsSaved } from "../components/settings-signal.ts";
-import { useDictationLanguage } from "../components/dictation-preference.ts";
-import { isDictationActive, useDictationActive } from "../components/dictation-state.ts";
-import type { UserSettings } from "../src/core/index.ts";
+import { finishDictation, useDictation, useDictationTarget, type Dictation } from "../packages/app/src/components/dictation.tsx";
+import { notifySettingsSaved } from "../packages/app/src/components/settings-signal.ts";
+import { useDictationLanguage } from "../packages/app/src/components/dictation-preference.ts";
+import { isDictationActive, useDictationActive } from "../packages/app/src/components/dictation-state.ts";
+import type { UserSettings } from "@brainharness/schema/settings";
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;

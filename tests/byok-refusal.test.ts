@@ -1,18 +1,19 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseModelsRefusal, parseProviderKeyRefusal, retryFailedResponse } from "../components/chat.tsx";
-import { SessionModel } from "../components/session-core.ts";
+import { parseModelsRefusal, parseProviderKeyRefusal, retryFailedResponse } from "../packages/app/src/components/chat.tsx";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { newUserMessage, type LhMessage } from "../src/core/native-messages.ts";
-import { prefillFromSlots, prefillLevelFromPin, setupStage } from "../components/setup-dialog.tsx";
+import { newUserMessage, type LhMessage } from "@brainharness/util/native-messages";
+import { prefillFromSlots, prefillLevelFromPin, setupStage } from "../packages/app/src/components/setup-dialog.tsx";
 import {
 	isModelsRefusal,
 	isProviderKeyRefusal,
 	modelsNotConfigured,
 	providerKeyMissing,
 	PROVIDER_KEY_MISSING_CODE,
-} from "../src/core/settings.ts";
-import type { ModelCatalogEntry, ModelSlotName } from "../src/core/index.ts";
+} from "@brainharness/schema/settings";
+import type { ModelCatalogEntry } from "@brainharness/schema/contracts/models";
+import type { ModelSlotName } from "@brainharness/schema/settings";
 
 /**
  * The BYOK universal gate rendered honestly (owner, 2026-09-22): the server

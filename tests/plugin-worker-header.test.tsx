@@ -4,10 +4,11 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { PluginWorkerResultSurface } from "../components/plugin-worker-result.tsx";
-import { WorkerResultDetails } from "../components/artifacts/worker-result-presentation.tsx";
-import { SubagentSteerCard } from "../components/artifacts/steer-card.tsx";
-import { buildSubagentSteer, projectView } from "../src/core/index.ts";
+import { PluginWorkerResultSurface } from "../packages/app/src/components/plugin-worker-result.tsx";
+import { WorkerResultDetails } from "../packages/app/src/components/artifacts/worker-result-presentation.tsx";
+import { SubagentSteerCard } from "../packages/app/src/components/artifacts/steer-card.tsx";
+import { buildSubagentSteer } from "@brainharness/schema/contracts/jobs";
+import { projectView } from "../packages/app/src/lib/view.ts";
 
 for (const status of ["succeeded", "failed", "cancelled", "interrupted"] as const) {
 	for (const presentation of ["collapsed", "card", "plain"] as const) {

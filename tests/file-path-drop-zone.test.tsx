@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { afterEach, test } from "node:test";
 import { parseHTML } from "linkedom";
-import { FilePathDropZone } from "../components/file-path-drop-zone.tsx";
-import { useDictationTarget } from "../components/dictation.tsx";
-import { PathInput } from "../components/path-input.tsx";
-import { readPathInput, restorePathSelection } from "../components/path-input-dom.ts";
-import { quoteFilePath } from "../src/core/file-paths.ts";
+import { FilePathDropZone } from "../packages/app/src/components/file-path-drop-zone.tsx";
+import { useDictationTarget } from "../packages/app/src/components/dictation.tsx";
+import { PathInput } from "../packages/app/src/components/path-input.tsx";
+import { readPathInput, restorePathSelection } from "../packages/app/src/components/path-input-dom.ts";
+import { quoteFilePath } from "../packages/app/src/lib/file-paths.ts";
 
 let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => { await cleanup?.(); cleanup = undefined; });
@@ -265,7 +265,7 @@ test("the host content root reports the real main column and clears on unmount",
 });
 
 test("production AppShell places the sidebar outside its content-only drop zone", () => {
-	const source = readFileSync(new URL("../components/sidebar.tsx", import.meta.url), "utf8");
+	const source = readFileSync(new URL("../packages/app/src/components/sidebar.tsx", import.meta.url), "utf8");
 	const shell = source.slice(source.indexOf("export function AppShell("));
 	assert.match(shell, /<SessionsSidebar\s*\/>\s*<FilePathDropZone\b[^>]*>\{children\}<\/FilePathDropZone>/);
 	assert.doesNotMatch(shell, /<FilePathDropZone\b[^>]*>[\s\S]*<SessionsSidebar/);

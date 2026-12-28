@@ -24,12 +24,12 @@ test("an idle Pi job wake carries failed learner text once as history, not as Re
 	process.env.LH_AUTH_FILE = join(scratch, "auth.json");
 	writeFileSync(process.env.LH_AUTH_FILE, "{}");
 	process.env.OPENROUTER_API_KEY = "local-fixture-key";
-	const { handleChatRequest } = await import("../src/server/chat-handler.ts");
-	const { stores: { chatStore, jobStore, settingsStore } } = await import("../src/server/stores.ts");
-	const { buildSubagentSteer } = await import("../src/core/contracts/jobs.ts");
-	const { deliverJobResult, discardChatDeliveries } = await import("../src/server/jobs.ts");
-	const { runningTurn } = await import("../src/server/turn-runs.ts");
-	const { endsInFailedTurn } = await import("../src/core/input-events.ts");
+	const { handleChatRequest } = await import("../packages/server/src/runtime/chat-handler.ts");
+	const { stores: { chatStore, jobStore, settingsStore } } = await import("../packages/server/src/runtime/stores.ts");
+	const { buildSubagentSteer } = await import("@brainharness/schema/contracts/jobs");
+	const { deliverJobResult, discardChatDeliveries } = await import("../packages/server/src/runtime/jobs.ts");
+	const { runningTurn } = await import("../packages/server/src/runtime/turn-runs.ts");
+	const { endsInFailedTurn } = await import("@brainharness/util/input-events");
 
 	const failedText = "Pi fixture: learner input before provider failure";
 	const laterText = "Pi fixture: a separate new learner input";

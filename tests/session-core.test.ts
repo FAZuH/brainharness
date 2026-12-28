@@ -21,14 +21,18 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { absorbed, pendingCallTool, SessionModel } from "../components/session-core.ts";
-import type { ChatInput } from "../src/core/input-events.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import { newUserMessage, newAnswerResult, newThinkingMessage, needsContinuation, endsInDismissal, pendingQuestionOf } from "../src/core/native-messages.ts";
-import { endsInFailedTurn, newCompactionMarker, newPlanBlockMessage, projectView } from "../src/core/index.ts";
-import { buildProbeHandoffSteer, buildSubagentSteer } from "../src/core/contracts/jobs.ts";
-import { dismissedAnswer } from "../src/core/question-core.ts";
-import { buildAnswer, type QuestionData } from "../src/core/question-core.ts";
+import { absorbed, pendingCallTool, SessionModel } from "../packages/app/src/components/session-core.ts";
+import type { ChatInput } from "@brainharness/util/input-events";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import { newUserMessage, newAnswerResult, newThinkingMessage, needsContinuation, endsInDismissal, pendingQuestionOf } from "@brainharness/util/native-messages";
+import { endsInFailedTurn } from "@brainharness/util/input-events";
+import { newCompactionMarker } from "@brainharness/util/compaction";
+import { newPlanBlockMessage } from "@brainharness/util/native-messages";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import { buildSubagentSteer } from "@brainharness/schema/contracts/jobs";
+import { buildProbeHandoffSteer } from "@brainharness/util/job-steers";
+import { dismissedAnswer } from "@brainharness/schema/question-core";
+import { buildAnswer, type QuestionData } from "@brainharness/schema/question-core";
 
 it("usage-only reads neither adopt a transcript nor supersede a canonical read", async () => {
 	const transcript = Promise.withResolvers<Response>();

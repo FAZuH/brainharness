@@ -27,19 +27,19 @@ import {
 	type ImageContent,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { PATHS } from "../config.ts";
-import { learnerImageFromBytes } from "../src/agent/tools/learner-image.ts";
-import { checkPdfPage, cropFraction, loadPdfFigureSource, type PdfFigureImage, type PdfFigureSource } from "../src/agent/tools/pdf-figure.ts";
-import { jobTools } from "../src/agent/tools/jobs.ts";
-import { createVisualTools, LEARNER_IMAGE_HREF, runVisualMaker } from "../src/agent/subagents/visual-maker.ts";
-import { headlessOverride, realHeadless, renderOpenPdfPage, type HeadlessApi, type PdfCrop } from "../src/agent/subagents/headless.ts";
-import { fireJobAbort, isJobLive } from "../src/agent/subagents/aborts.ts";
-import { createJobRunner, visualModelOverride } from "../src/agent/subagents/runner.ts";
-import { isSubagentFailure, type JobRecord, type SteerMessage, type VisualResult } from "../src/core/contracts.ts";
-import type { JobStore } from "../src/core/ports.ts";
-import type { PiEngine } from "../src/agent/models.ts";
-import { chatStore } from "../src/store/chats.ts";
-import { jobStore } from "../src/store/jobs.ts";
+import { PATHS } from "@brainharness/core/config";
+import { learnerImageFromBytes } from "@brainharness/core/agent/tools/learner-image";
+import { checkPdfPage, cropFraction, loadPdfFigureSource, type PdfFigureImage, type PdfFigureSource } from "@brainharness/core/agent/tools/pdf-figure";
+import { jobTools } from "@brainharness/core/agent/tools/jobs";
+import { createVisualTools, LEARNER_IMAGE_HREF, runVisualMaker } from "@brainharness/core/agent/subagents/visual-maker";
+import { headlessOverride, realHeadless, renderOpenPdfPage, type HeadlessApi, type PdfCrop } from "@brainharness/core/agent/subagents/headless";
+import { fireJobAbort, isJobLive } from "@brainharness/core/agent/subagents/aborts";
+import { createJobRunner, visualModelOverride } from "@brainharness/core/agent/subagents/runner";
+import { isSubagentFailure, type JobRecord, type SteerMessage, type VisualResult } from "@brainharness/schema/contracts";
+import type { JobStore } from "@brainharness/schema/ports";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import { chatStore } from "@brainharness/core/store/chats";
+import { jobStore } from "@brainharness/core/store/jobs";
 import { tinyPdf } from "./helpers/tiny-pdf.ts";
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-pdf-figures-"));

@@ -5,16 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { Type } from "typebox";
-import type { RunAcpBinary } from "../src/agent/antigravity/acp-agent.ts";
-import type { PluginAgentSnapshot } from "../src/core/plugin-agents.ts";
+import type { RunAcpBinary } from "@brainharness/core/agent/antigravity/acp-agent";
+import type { PluginAgentSnapshot } from "@brainharness/schema/plugin-agents";
 
 const scratch = mkdtempSync(join(tmpdir(), "lh-agy-plugin-settlement-"));
 process.env.LH_DATA_DIR = scratch;
 process.env.LH_AUTH_FILE = join(scratch, "auth.json");
 after(() => rmSync(scratch, { recursive: true, force: true }));
-const { createPluginAgentService } = await import("../src/agent/plugin-agents.ts");
-const { createPluginAgentRecordStore } = await import("../src/store/plugin-agent-records.ts");
-const { modelFromAntigravityOffer, setAntigravityModels } = await import("../src/agent/antigravity/catalog.ts");
+const { createPluginAgentService } = await import("@brainharness/core/agent/plugin-agents");
+const { createPluginAgentRecordStore } = await import("@brainharness/core/store/plugin-agent-records");
+const { modelFromAntigravityOffer, setAntigravityModels } = await import("@brainharness/core/agent/antigravity/catalog");
 const model = modelFromAntigravityOffer({ id: "fixture-managed", name: "Fixture managed" });
 const engine = { model, level: "off" as const, streamFn: () => { throw new Error("No Pi inference for AGY fixture"); } };
 const definition = { id: "native", instructions: "Fixture", model: { provider: model.provider, id: model.id, thinkingLevel: "high" as const }, tools: [
