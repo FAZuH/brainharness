@@ -1,0 +1,655 @@
+namespace server
+
+fn hdr(name: str, value: str) -> Header {
+    Header { name: name.clone(), value: value.clone() }
+}
+
+fn cfg_browser(allowed: str) -> AccessConfig {
+    AccessConfig {
+        desktop_server: false,
+        desktop_api_secret: Option.None,
+        allowed_hosts: allowed.clone(),
+        scheme: "http:",
+        url_host: "localhost:3000",
+    }
+}
+
+fn cfg_desktop(secret: Option<str>) -> AccessConfig {
+    AccessConfig {
+        desktop_server: true,
+        desktop_api_secret: secret.clone(),
+        allowed_hosts: "",
+        scheme: "http:",
+        url_host: "localhost:3000",
+    }
+}
+
+fn hs1(name: str, value: str) -> Vec<Header> {
+    let v: Vec<Header> = Vec.new()
+    v.push(hdr(name, value))
+    v
+}
+
+fn assert_refusal(r: Option<AccessRefusal>, body: str) needs { std.test.Asserts } {
+    match r {
+        .Some { value } => {
+            assert value.status == 403u64
+            std.test.assert_eq_str("cache", value.cache_control, "no-store")
+            std.test.assert_eq_str("ctype", value.content_type, "application/json")
+            std.test.assert_eq_str("body", value.body, body)
+        },
+        .None => std.test.fail_msg("expected refusal"),
+    }
+}
+
+fn assert_some_str(v: Option<str>, want: str) needs { std.test.Asserts } {
+    match v {
+        .Some { value } => std.test.assert_eq_str("some", value, want),
+        .None => std.test.fail_msg("expected some"),
+    }
+}
+
+fn assert_none_str(v: Option<str>) needs { std.test.Asserts } {
+    match v {
+        .Some { value } => std.test.fail_msg("expected none"),
+        .None => {},
+    }
+}
+
+test "path normalization basics" {
+    std.test.assert_eq_str("api", normalize_path("/api"), "/api")
+    std.test.assert_eq_str("api slash", normalize_path("/api/"), "/api/")
+    std.test.assert_eq_str("api boot", normalize_path("/api/boot"), "/api/boot")
+    std.test.assert_eq_str("case", normalize_path("/API/boot"), "/API/boot")
+    std.test.assert_eq_str("pct a", normalize_path("/%61pi/boot"), "/%61pi/boot")
+    std.test.assert_eq_str("double slash", normalize_path("//api/boot"), "//api/boot")
+    std.test.assert_eq_str("inner double slash", normalize_path("/api//boot"), "/api//boot")
+    std.test.assert_eq_str("dot", normalize_path("/api/./boot"), "/api/boot")
+    std.test.assert_eq_str("dotdot", normalize_path("/api/../api/boot"), "/api/boot")
+    std.test.assert_eq_str("pct dotdot", normalize_path("/api/%2e%2e/api/boot"), "/api/boot")
+    std.test.assert_eq_str("pct dotdot upper", normalize_path("/api/%2E%2E/api/boot"), "/api/boot")
+    std.test.assert_eq_str("pct slash", normalize_path("/api/..%2fapi/boot"), "/api/..%2fapi/boot")
+    std.test.assert_eq_str("backslash", normalize_path("/api\\..\\api\\boot"), "/api/boot")
+    std.test.assert_eq_str("query", normalize_path("/api/boot?x=1"), "/api/boot")
+    std.test.assert_eq_str("hash", normalize_path("/api/boot#f"), "/api/boot")
+    std.test.assert_eq_str("dotdot end", normalize_path("/api/.."), "/")
+    std.test.assert_eq_str("dot end", normalize_path("/api/."), "/api/")
+    std.test.assert_eq_str("pct dot", normalize_path("/api/%2e"), "/api/")
+    std.test.assert_eq_str("pct dotdot end", normalize_path("/api/%2e%2e"), "/")
+    std.test.assert_eq_str("pct slash only", normalize_path("/api/%2f"), "/api/%2f")
+    std.test.assert_eq_str("pct slash api", normalize_path("/api%2fboot"), "/api%2fboot")
+    std.test.assert_eq_str("semicolon", normalize_path("/api;foo"), "/api;foo")
+    std.test.assert_eq_str("dotdot semicolon", normalize_path("/api/..;/api/boot"), "/api/..;/api/boot")
+    std.test.assert_eq_str("double pct", normalize_path("/api/%252e%252e/api/boot"), "/api/%252e%252e/api/boot")
+    std.test.assert_eq_str("boot dotdot", normalize_path("/api/boot/.."), "/api/")
+    std.test.assert_eq_str("boot dotdot dotdot", normalize_path("/api/boot/../.."), "/")
+    std.test.assert_eq_str("boot dotdot dotdot api", normalize_path("/api/boot/../../api/x"), "/api/x")
+    std.test.assert_eq_str("openapi", normalize_path("/api/../openapi.json"), "/openapi.json")
+    std.test.assert_eq_str("dotdot double slash", normalize_path("/api/..//"), "//")
+    std.test.assert_eq_str("dotdot slash", normalize_path("/api/../"), "/")
+    std.test.assert_eq_str("dot slash", normalize_path("/api/./"), "/api/")
+    std.test.assert_eq_str("a dotdot", normalize_path("/api/a/.."), "/api/")
+    std.test.assert_eq_str("a dot", normalize_path("/api/a/."), "/api/a/")
+    std.test.assert_eq_str("a dotdot slash", normalize_path("/api/a/../"), "/api/")
+    std.test.assert_eq_str("a dot slash", normalize_path("/api/a/./"), "/api/a/")
+    std.test.assert_eq_str("a dotdot double slash", normalize_path("/api/a/..//"), "/api//")
+    std.test.assert_eq_str("a dotdot dotdot b", normalize_path("/api/a/../../b"), "/b")
+    std.test.assert_eq_str("pct dotdot slash", normalize_path("/api/%2e%2e/"), "/")
+    std.test.assert_eq_str("pct dotdot double slash", normalize_path("/api/%2e%2e//"), "//")
+    std.test.assert_eq_str("pct triple dot", normalize_path("/api/%2e%2e%2e"), "/api/%2e%2e%2e")
+    std.test.assert_eq_str("triple dot", normalize_path("/api/..."), "/api/...")
+    std.test.assert_eq_str("dot pct dot", normalize_path("/api/..%2e"), "/api/..%2e")
+    std.test.assert_eq_str("pct dot dot", normalize_path("/api/%2e."), "/")
+    std.test.assert_eq_str("dot pct dot2", normalize_path("/api/.%2e"), "/")
+    std.test.assert_eq_str("pct dotdot pct slash", normalize_path("/api/%2e%2e%2f"), "/api/%2e%2e%2f")
+    std.test.assert_eq_str("pct dotdot pct backslash", normalize_path("/api/%2e%2e%5c"), "/api/%2e%2e%5c")
+    std.test.assert_eq_str("pct dotdot backslash", normalize_path("/api/%2e%2e\\"), "/")
+    std.test.assert_eq_str("api backslash dotdot", normalize_path("/api\\.."), "/")
+    std.test.assert_eq_str("api backslash dotdot slash", normalize_path("/api\\..\\"), "/")
+    std.test.assert_eq_str("api backslash dotdot x", normalize_path("/api\\..\\x"), "/x")
+    std.test.assert_eq_str("api dotdot backslash x", normalize_path("/api/..\\x"), "/x")
+    std.test.assert_eq_str("pct dotdot api", normalize_path("/api/%2e%2e/api"), "/api")
+    std.test.assert_eq_str("pct dotdot pct slash api", normalize_path("/api/%2e%2e%2fapi"), "/api/%2e%2e%2fapi")
+    std.test.assert_eq_str("pct dotdot pct slash upper api", normalize_path("/api/%2e%2e%2Fapi"), "/api/%2e%2e%2Fapi")
+    std.test.assert_eq_str("pct dotdot pct backslash upper api", normalize_path("/api/%2e%2e%5Capi"), "/api/%2e%2e%5Capi")
+    std.test.assert_eq_str("pct dotdot backslash api", normalize_path("/api/%2e%2e\\api"), "/api")
+    std.test.assert_eq_str("pct dotdot api dotdot", normalize_path("/api/%2e%2e/api/.."), "/")
+    std.test.assert_eq_str("pct dotdot api dotdot boot", normalize_path("/api/%2e%2e/api/../boot"), "/boot")
+    std.test.assert_eq_str("pct dotdot api pct dotdot boot", normalize_path("/api/%2e%2e/api/%2e%2e/boot"), "/boot")
+    std.test.assert_eq_str("dotdot pct dot api", normalize_path("/api/..%2e/api"), "/api/..%2e/api")
+    std.test.assert_eq_str("dot pct dot api", normalize_path("/api/.%2e/api"), "/api")
+    std.test.assert_eq_str("pct dot dot api", normalize_path("/api/%2e./api"), "/api")
+    std.test.assert_eq_str("pct triple dot api", normalize_path("/api/%2e%2e%2e/api"), "/api/%2e%2e%2e/api")
+}
+
+test "path normalization trim and absolute form" {
+    std.test.assert_eq_str("trailing space", normalize_path("/api "), "/api")
+    std.test.assert_eq_str("trailing tab", normalize_path("/api\t"), "/api")
+    std.test.assert_eq_str("trailing c0", normalize_path("/api\u{0001}"), "/api")
+    std.test.assert_eq_str("trailing del", normalize_path("/api\u{007f}"), "/api%7F")
+    std.test.assert_eq_str("space before query", normalize_path("/api ?x"), "/api%20")
+    std.test.assert_eq_str("query trailing space", normalize_path("/api?x "), "/api")
+    std.test.assert_eq_str("hash trailing space", normalize_path("/api#x "), "/api")
+    std.test.assert_eq_str("abs", normalize_path("http://localhost:3000/api"), "/api")
+    std.test.assert_eq_str("abs trailing space", normalize_path("http://localhost:3000/api "), "/api")
+    std.test.assert_eq_str("abs query", normalize_path("http://localhost:3000/api?x"), "/api")
+    std.test.assert_eq_str("abs hash", normalize_path("http://localhost:3000/api#x"), "/api")
+    std.test.assert_eq_str("abs root", normalize_path("http://localhost:3000"), "/")
+    std.test.assert_eq_str("abs root query", normalize_path("http://localhost:3000?x"), "/")
+    std.test.assert_eq_str("abs root hash", normalize_path("http://localhost:3000#x"), "/")
+    std.test.assert_eq_str("abs backslash", normalize_path("http://localhost:3000\\api"), "/api")
+    std.test.assert_eq_str("abs dotdot", normalize_path("http://localhost:3000/api\\..\\boot"), "/boot")
+    std.test.assert_eq_str("one slash", normalize_path("http:/localhost/api"), "/api")
+    std.test.assert_eq_str("no slash", normalize_path("http:localhost/api"), "/api")
+    std.test.assert_eq_str("three slash", normalize_path("http:///localhost/api"), "/api")
+    std.test.assert_eq_str("four slash", normalize_path("http:////localhost/api"), "/api")
+    std.test.assert_eq_str("backslash scheme", normalize_path("http:\\\\localhost\\api"), "/api")
+    std.test.assert_eq_str("leading space abs", normalize_path(" http://localhost/api"), "/api")
+    std.test.assert_eq_str("leading c0 abs", normalize_path("\u{0001}http://localhost/api"), "/api")
+    std.test.assert_eq_str("upper scheme", normalize_path("HTTP://LOCALHOST/API"), "/API")
+    std.test.assert_eq_str("https", normalize_path("https://localhost/api"), "/api")
+    std.test.assert_eq_str("https port", normalize_path("https://localhost:443/api"), "/api")
+    std.test.assert_eq_str("abs query slash", normalize_path("http://localhost/api?x=/other"), "/api")
+    std.test.assert_eq_str("abs root query slash", normalize_path("http://localhost?x=/api"), "/")
+    std.test.assert_eq_str("abs trailing c0", normalize_path("http://localhost/api\u{0001}"), "/api")
+    std.test.assert_eq_str("abs trailing del", normalize_path("http://localhost/api\u{007f}"), "/api%7F")
+    std.test.assert_eq_str("tab in path", normalize_path("/api/\tboot"), "/api/boot")
+    std.test.assert_eq_str("newline in path", normalize_path("/api/\nboot"), "/api/boot")
+    std.test.assert_eq_str("cr in path", normalize_path("/api/\rboot"), "/api/boot")
+    std.test.assert_eq_str("tab dotdot", normalize_path("/api/\t../boot"), "/boot")
+    std.test.assert_eq_str("non ascii", normalize_path("/api/é"), "/api/%C3%A9")
+    std.test.assert_eq_str("pct non ascii", normalize_path("/api/%C3%A9"), "/api/%C3%A9")
+    std.test.assert_eq_str("space in path", normalize_path("/api/a b"), "/api/a%20b")
+    std.test.assert_eq_str("quote in path", normalize_path("/api/a\"b"), "/api/a%22b")
+    std.test.assert_eq_str("lt in path", normalize_path("/api/a<b"), "/api/a%3Cb")
+    std.test.assert_eq_str("gt in path", normalize_path("/api/a>b"), "/api/a%3Eb")
+    std.test.assert_eq_str("caret in path", normalize_path("/api/a^b"), "/api/a%5Eb")
+    std.test.assert_eq_str("backtick in path", normalize_path("/api/a`b"), "/api/a%60b")
+    std.test.assert_eq_str("brace in path", normalize_path("/api/a{b"), "/api/a%7Bb")
+    std.test.assert_eq_str("close brace in path", normalize_path("/api/a}b"), "/api/a%7Db")
+    std.test.assert_eq_str("bracket in path", normalize_path("/api/a[b"), "/api/a[b")
+    std.test.assert_eq_str("pipe in path", normalize_path("/api/a|b"), "/api/a|b")
+    std.test.assert_eq_str("pct in path", normalize_path("/api/a%b"), "/api/a%b")
+    std.test.assert_eq_str("bad pct in path", normalize_path("/api/a%zz"), "/api/a%zz")
+}
+
+test "browser host allowed basics" {
+    assert browser_host_allowed(Option.Some("localhost"), "")
+    assert browser_host_allowed(Option.Some("localhost:3000"), "")
+    assert browser_host_allowed(Option.Some("localhost:80"), "")
+    assert browser_host_allowed(Option.Some("localhost:443"), "")
+    assert browser_host_allowed(Option.Some("localhost:"), "")
+    assert browser_host_allowed(Option.Some("localhost:0"), "")
+    assert browser_host_allowed(Option.Some("localhost:00080"), "")
+    assert browser_host_allowed(Option.Some("LOCALHOST:3000"), "")
+    assert browser_host_allowed(Option.Some("[::1]:3000"), "")
+    assert browser_host_allowed(Option.Some("[0:0:0:0:0:0:0:1]:3000"), "")
+    assert browser_host_allowed(Option.Some("127.0.0.1:3000"), "")
+    assert browser_host_allowed(Option.Some("0x7f000001:3000"), "")
+    assert browser_host_allowed(Option.Some("foo.localhost"), "")
+    assert browser_host_allowed(Option.Some("a.b.localhost"), "")
+    assert browser_host_allowed(Option.Some(".localhost"), "")
+    assert browser_host_allowed(Option.Some("127.0.0.1"), "")
+    assert browser_host_allowed(Option.Some("1.2.3.4."), "")
+    assert browser_host_allowed(Option.Some("1.2.3.0x"), "")
+    assert browser_host_allowed(Option.Some("[::1]"), "")
+    assert browser_host_allowed(Option.Some("[::ffff:127.0.0.1]"), "")
+    assert browser_host_allowed(Option.Some("[1:2:3:4:5:6:7::]"), "")
+    assert browser_host_allowed(Option.Some("[::1:2:3:4:5:6:7]"), "")
+    assert browser_host_allowed(Option.Some("%6cocalhost"), "")
+    assert browser_host_allowed(Option.Some("evil@localhost"), "")
+    assert browser_host_allowed(Option.Some("@localhost"), "")
+    assert browser_host_allowed(Option.Some(":@localhost"), "")
+    assert browser_host_allowed(Option.Some("a:@localhost"), "")
+    assert browser_host_allowed(Option.Some(":p@localhost"), "")
+    assert browser_host_allowed(Option.Some("localhost/path"), "")
+    assert browser_host_allowed(Option.Some("localhost//"), "")
+    assert browser_host_allowed(Option.Some("localhost?x"), "")
+    assert browser_host_allowed(Option.Some("localhost#x"), "")
+    assert browser_host_allowed(Option.Some("localhost\\evil"), "")
+    assert browser_host_allowed(Option.Some("localhost\u{0001}"), "")
+    assert browser_host_allowed(Option.Some("localhost "), "")
+    assert browser_host_allowed(Option.Some("localhost\t"), "")
+}
+
+test "browser host refused" {
+    assert !browser_host_allowed(Option.None, "")
+    assert !browser_host_allowed(Option.Some(""), "")
+    assert !browser_host_allowed(Option.Some("evil.example"), "")
+    assert !browser_host_allowed(Option.Some("1.2.3.4.."), "")
+    assert !browser_host_allowed(Option.Some("1.2.3.08"), "")
+    assert !browser_host_allowed(Option.Some("1.2.3.0xzz"), "")
+    assert !browser_host_allowed(Option.Some("1.2.3.4.5"), "")
+    assert !browser_host_allowed(Option.Some("1.2.3.4.5.."), "")
+    assert !browser_host_allowed(Option.Some("localhost:65536"), "")
+    assert !browser_host_allowed(Option.Some("localhost:abc"), "")
+    assert !browser_host_allowed(Option.Some("localhost:3000:4000"), "")
+    assert !browser_host_allowed(Option.Some("[::ffff:127.1]"), "")
+    assert !browser_host_allowed(Option.Some("localhost%2f"), "")
+    assert !browser_host_allowed(Option.Some("localhost%25"), "")
+    assert !browser_host_allowed(Option.Some("localhost\u{007f}"), "")
+    assert !browser_host_allowed(Option.Some("\u{0001}localhost"), "")
+    assert !browser_host_allowed(Option.Some(" localhost"), "")
+    assert !browser_host_allowed(Option.Some("local\t host"), "")
+    assert !browser_host_allowed(Option.Some("münchen.localhost"), "")
+    assert !browser_host_allowed(Option.Some("é.localhost"), "")
+    assert !browser_host_allowed(Option.Some("localhost\u{00ad}"), "")
+}
+
+test "browser host allowed list" {
+    assert browser_host_allowed(Option.Some("mymac.local"), " mymac.local, Proxy.Example.com ,")
+    assert browser_host_allowed(Option.Some("proxy.example.com"), " mymac.local, Proxy.Example.com ,")
+    assert !browser_host_allowed(Option.Some("evil.example"), "mymac.local")
+    assert browser_host_allowed(Option.Some("localhost"), "evil.example")
+    assert browser_host_allowed(Option.Some("[::1]"), "[::1]")
+    assert !browser_host_allowed(Option.Some("::1"), "[::1]")
+    assert browser_host_allowed(Option.Some("mymac.local:3000"), "mymac.local")
+    assert !browser_host_allowed(Option.Some("mymac.local"), "mymac.local:3000")
+    assert browser_host_allowed(Option.Some("a1"), "a1")
+    assert browser_host_allowed(Option.Some("mymac.local"), "\u{00a0}mymac.local\u{00a0}")
+    assert browser_host_allowed(Option.Some("mymac.local"), "\u{3000}mymac.local")
+    assert browser_host_allowed(Option.Some("mymac.local"), "\u{feff}mymac.local")
+    assert browser_host_allowed(Option.Some("mymac.local"), "\u{2003}mymac.local")
+    assert browser_host_allowed(Option.Some("mymac.local"), "\u{2028}mymac.local")
+    assert browser_host_allowed(Option.Some("mymac.local"), "\u{2029}mymac.local")
+    assert browser_host_allowed(Option.Some("mymac.local"), "\u{1680}mymac.local")
+    assert browser_host_allowed(Option.Some("mymac.local"), "\u{205f}mymac.local")
+    assert browser_host_allowed(Option.Some("mymac.local"), "\u{202f}mymac.local")
+}
+
+test "subscription origin host forms" {
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:3000"), "localhost:3000"), "http://localhost:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:80"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:443"), "localhost:3000"), "http://localhost:443")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:0"), "localhost:3000"), "http://localhost:0")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:00080"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("LOCALHOST:3000"), "localhost:3000"), "http://localhost:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("[::1]:3000"), "localhost:3000"), "http://[::1]:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("[0:0:0:0:0:0:0:1]:3000"), "localhost:3000"), "http://[::1]:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("127.0.0.1:3000"), "localhost:3000"), "http://127.0.0.1:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("0x7f000001:3000"), "localhost:3000"), "http://127.0.0.1:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("@localhost"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some(":@localhost"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost/"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost/."), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost/.."), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost/a/.."), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost?"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost#"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost\\"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:3000/"), "localhost:3000"), "http://localhost:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:3000/."), "localhost:3000"), "http://localhost:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:3000/.."), "localhost:3000"), "http://localhost:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:3000?"), "localhost:3000"), "http://localhost:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:3000#"), "localhost:3000"), "http://localhost:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:3000\\"), "localhost:3000"), "http://localhost:3000")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:65535"), "localhost:3000"), "http://localhost:65535")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:00000"), "localhost:3000"), "http://localhost:0")
+    assert_some_str(subscription_request_origin("http:", Option.Some("foo.localhost"), "localhost:3000"), "http://foo.localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("evil.example"), "localhost:3000"), "http://evil.example")
+    assert_some_str(subscription_request_origin("http:", Option.Some("127.0.0.1"), "localhost:3000"), "http://127.0.0.1")
+    assert_some_str(subscription_request_origin("http:", Option.Some("1.2.3.4."), "localhost:3000"), "http://1.2.3.4")
+    assert_some_str(subscription_request_origin("http:", Option.Some("1.2.3.4.."), "localhost:3000"), "http://1.2.3.4..")
+    assert_some_str(subscription_request_origin("http:", Option.Some("1.2.3.0x"), "localhost:3000"), "http://1.2.3.0")
+    assert_some_str(subscription_request_origin("http:", Option.Some("1.2.3.0xzz"), "localhost:3000"), "http://1.2.3.0xzz")
+    assert_some_str(subscription_request_origin("http:", Option.Some("1.2.3.4.5.."), "localhost:3000"), "http://1.2.3.4.5..")
+    assert_some_str(subscription_request_origin("http:", Option.Some("a1"), "localhost:3000"), "http://a1")
+    assert_some_str(subscription_request_origin("http:", Option.Some("0x7f000001"), "localhost:3000"), "http://127.0.0.1")
+    assert_some_str(subscription_request_origin("http:", Option.Some("[::1]"), "localhost:3000"), "http://[::1]")
+    assert_some_str(subscription_request_origin("http:", Option.Some("[::ffff:127.0.0.1]"), "localhost:3000"), "http://[::ffff:7f00:1]")
+    assert_some_str(subscription_request_origin("http:", Option.Some("[1:2:3:4:5:6:7::]"), "localhost:3000"), "http://[1:2:3:4:5:6:7:0]")
+    assert_some_str(subscription_request_origin("http:", Option.Some("[::1:2:3:4:5:6:7]"), "localhost:3000"), "http://[0:1:2:3:4:5:6:7]")
+    assert_some_str(subscription_request_origin("http:", Option.Some("%6cocalhost"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost\u{0001}"), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost "), "localhost:3000"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost\t"), "localhost:3000"), "http://localhost")
+}
+
+test "subscription origin refused" {
+    assert_none_str(subscription_request_origin("http:", Option.Some("evil@localhost"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("a:@localhost"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some(":p@localhost"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost/path"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost//"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost?x"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost#x"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost\\evil"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost:3000/path"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost:3000?x"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost:3000#x"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost:3000//"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost:3000\\x"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost:3000@evil"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("evil@localhost:3000"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost:3000:4000"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost:abc"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost:65536"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("1.2.3.08"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("1.2.3.4.5"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("[::ffff:127.1]"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost%2f"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost%25"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("\u{0001}localhost"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost\u{007f}"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some(" localhost"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("local\t host"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some(""), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("münchen.localhost"), "localhost:3000"))
+    assert_none_str(subscription_request_origin("http:", Option.Some("localhost\u{00ad}"), "localhost:3000"))
+}
+
+test "subscription origin scheme and fallback" {
+    assert_some_str(subscription_request_origin("https:", Option.Some("localhost:443"), "localhost:443"), "https://localhost")
+    assert_some_str(subscription_request_origin("https:", Option.Some("localhost"), "localhost:443"), "https://localhost")
+    assert_some_str(subscription_request_origin("https:", Option.Some("localhost:80"), "localhost:443"), "https://localhost:80")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:80"), "localhost:80"), "http://localhost")
+    assert_some_str(subscription_request_origin("http:", Option.Some("localhost:443"), "localhost:80"), "http://localhost:443")
+    assert_none_str(subscription_request_origin("ws:", Option.Some("localhost:3000"), "localhost:3000"))
+    assert_some_str(subscription_request_origin("http:", Option.None, "localhost:3000"), "http://localhost:3000")
+    assert_some_str(subscription_request_origin("https:", Option.None, "localhost:443"), "https://localhost")
+}
+
+test "browser only mode" {
+    assert browser_only_mode(false, Option.None)
+    assert browser_only_mode(false, Option.Some(""))
+    assert !browser_only_mode(false, Option.Some("x"))
+    assert !browser_only_mode(true, Option.None)
+    assert !browser_only_mode(true, Option.Some(""))
+    assert !browser_only_mode(true, Option.Some("x"))
+}
+
+test "desktop authorized" {
+    let sec64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let sec63 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let sec65 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert desktop_authorized(hs1("host", "localhost:3000"), false, Option.None)
+    assert desktop_authorized(hs1("host", "localhost:3000"), false, Option.Some(""))
+    assert !desktop_authorized(hs1("host", "localhost:3000"), true, Option.None)
+    assert !desktop_authorized(hs1("host", "localhost:3000"), true, Option.Some(""))
+    assert !desktop_authorized(hs1("host", "localhost:3000"), true, Option.Some(sec63.clone()))
+    assert !desktop_authorized(hs1("x-learnharness-desktop", sec63), true, Option.Some(sec63.clone()))
+    assert desktop_authorized(hs1("x-learnharness-desktop", sec64), true, Option.Some(sec64.clone()))
+    assert desktop_authorized(hs1("X-LearnHarness-Desktop", sec64), true, Option.Some(sec64.clone()))
+    assert desktop_authorized(hs1("x-learnharness-desktop", " ${sec64} "), true, Option.Some(sec64.clone()))
+    assert desktop_authorized(hs1("x-learnharness-desktop", sec65), true, Option.Some(sec65.clone()))
+    assert !desktop_authorized(hs1("x-learnharness-desktop", sec63), true, Option.Some(sec64.clone()))
+    assert !desktop_authorized(hs1("x-learnharness-desktop", sec65), true, Option.Some(sec64.clone()))
+    assert !desktop_authorized(hs1("x-learnharness-desktop", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), true, Option.Some(sec64.clone()))
+    assert !desktop_authorized(hs1("x-learnharness-desktop", ""), true, Option.Some(sec64.clone()))
+    assert !desktop_authorized(hs1("host", "localhost:3000"), true, Option.Some(sec64.clone()))
+    let dup: Vec<Header> = Vec.new()
+    dup.push(hdr("x-learnharness-desktop", sec64))
+    dup.push(hdr("x-learnharness-desktop", sec64))
+    assert !desktop_authorized(dup, true, Option.Some(sec64.clone()))
+    let eacute32 = "éééééééééééééééééééééééééééééééé"
+    assert !desktop_authorized(hs1("x-learnharness-desktop", eacute32), true, Option.Some(eacute32.clone()))
+    let eacute32a32 = "ééééééééééééééééééééééééééééééééaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert desktop_authorized(hs1("x-learnharness-desktop", eacute32a32), true, Option.Some(eacute32a32.clone()))
+    let emoji32 = "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+    assert desktop_authorized(hs1("x-learnharness-desktop", emoji32), true, Option.Some(emoji32.clone()))
+}
+
+test "browser api refusal host and reads" {
+    let cfg = cfg_browser("")
+    assert_some_str(browser_api_refusal("GET", hs1("host", "evil.example"), cfg), HOST_REFUSAL)
+    assert_some_str(browser_api_refusal("POST", hs1("host", "evil.example"), cfg), HOST_REFUSAL)
+    assert_none_str(browser_api_refusal("GET", hs1("host", "localhost:3000"), cfg))
+    assert_none_str(browser_api_refusal("HEAD", hs1("host", "localhost:3000"), cfg))
+    assert_none_str(browser_api_refusal("OPTIONS", hs1("host", "localhost:3000"), cfg))
+    assert_none_str(browser_api_refusal("get", hs1("host", "localhost:3000"), cfg))
+    assert_none_str(browser_api_refusal("head", hs1("host", "localhost:3000"), cfg))
+    assert_none_str(browser_api_refusal("options", hs1("host", "localhost:3000"), cfg))
+    let read_cross: Vec<Header> = Vec.new()
+    read_cross.push(hdr("host", "localhost:3000"))
+    read_cross.push(hdr("origin", "http://evil.example"))
+    read_cross.push(hdr("sec-fetch-site", "cross-site"))
+    assert_none_str(browser_api_refusal("GET", read_cross, cfg))
+    assert_none_str(browser_api_refusal("HEAD", read_cross, cfg))
+    assert_none_str(browser_api_refusal("OPTIONS", read_cross, cfg))
+}
+
+test "browser api refusal writes" {
+    let cfg = cfg_browser("")
+    assert_none_str(browser_api_refusal("POST", hs1("host", "localhost:3000"), cfg))
+    let same_site: Vec<Header> = Vec.new()
+    same_site.push(hdr("host", "localhost:3000"))
+    same_site.push(hdr("sec-fetch-site", "same-origin"))
+    assert_none_str(browser_api_refusal("POST", same_site, cfg))
+    let cross_site: Vec<Header> = Vec.new()
+    cross_site.push(hdr("host", "localhost:3000"))
+    cross_site.push(hdr("sec-fetch-site", "cross-site"))
+    assert_some_str(browser_api_refusal("POST", cross_site, cfg), CROSS_SITE_REFUSAL)
+    let none_site: Vec<Header> = Vec.new()
+    none_site.push(hdr("host", "localhost:3000"))
+    none_site.push(hdr("sec-fetch-site", "none"))
+    assert_some_str(browser_api_refusal("POST", none_site, cfg), CROSS_SITE_REFUSAL)
+    let empty_site: Vec<Header> = Vec.new()
+    empty_site.push(hdr("host", "localhost:3000"))
+    empty_site.push(hdr("sec-fetch-site", ""))
+    assert_some_str(browser_api_refusal("POST", empty_site, cfg), CROSS_SITE_REFUSAL)
+    let same_origin: Vec<Header> = Vec.new()
+    same_origin.push(hdr("host", "localhost:3000"))
+    same_origin.push(hdr("origin", "http://localhost:3000"))
+    assert_none_str(browser_api_refusal("POST", same_origin, cfg))
+    let bad_origin: Vec<Header> = Vec.new()
+    bad_origin.push(hdr("host", "localhost:3000"))
+    bad_origin.push(hdr("origin", "http://evil.example"))
+    assert_some_str(browser_api_refusal("POST", bad_origin, cfg), CROSS_SITE_REFUSAL)
+    let empty_origin: Vec<Header> = Vec.new()
+    empty_origin.push(hdr("host", "localhost:3000"))
+    empty_origin.push(hdr("origin", ""))
+    assert_some_str(browser_api_refusal("POST", empty_origin, cfg), CROSS_SITE_REFUSAL)
+    let both_ok: Vec<Header> = Vec.new()
+    both_ok.push(hdr("host", "localhost:3000"))
+    both_ok.push(hdr("origin", "http://localhost:3000"))
+    both_ok.push(hdr("sec-fetch-site", "same-origin"))
+    assert_none_str(browser_api_refusal("POST", both_ok, cfg))
+    let both_bad: Vec<Header> = Vec.new()
+    both_bad.push(hdr("host", "localhost:3000"))
+    both_bad.push(hdr("origin", "http://localhost:3000"))
+    both_bad.push(hdr("sec-fetch-site", "cross-site"))
+    assert_some_str(browser_api_refusal("POST", both_bad, cfg), CROSS_SITE_REFUSAL)
+    let origin_slash: Vec<Header> = Vec.new()
+    origin_slash.push(hdr("host", "localhost:3000"))
+    origin_slash.push(hdr("origin", "http://localhost:3000/"))
+    assert_some_str(browser_api_refusal("POST", origin_slash, cfg), CROSS_SITE_REFUSAL)
+    let origin_path: Vec<Header> = Vec.new()
+    origin_path.push(hdr("host", "localhost:3000"))
+    origin_path.push(hdr("origin", "http://localhost:3000/path"))
+    assert_some_str(browser_api_refusal("POST", origin_path, cfg), CROSS_SITE_REFUSAL)
+    let origin_query: Vec<Header> = Vec.new()
+    origin_query.push(hdr("host", "localhost:3000"))
+    origin_query.push(hdr("origin", "http://localhost:3000?x"))
+    assert_some_str(browser_api_refusal("POST", origin_query, cfg), CROSS_SITE_REFUSAL)
+    let origin_hash: Vec<Header> = Vec.new()
+    origin_hash.push(hdr("host", "localhost:3000"))
+    origin_hash.push(hdr("origin", "http://localhost:3000#x"))
+    assert_some_str(browser_api_refusal("POST", origin_hash, cfg), CROSS_SITE_REFUSAL)
+    let origin_user: Vec<Header> = Vec.new()
+    origin_user.push(hdr("host", "localhost:3000"))
+    origin_user.push(hdr("origin", "http://user@localhost:3000"))
+    assert_some_str(browser_api_refusal("POST", origin_user, cfg), CROSS_SITE_REFUSAL)
+    let origin_upper: Vec<Header> = Vec.new()
+    origin_upper.push(hdr("host", "localhost:3000"))
+    origin_upper.push(hdr("origin", "http://LOCALHOST:3000"))
+    assert_some_str(browser_api_refusal("POST", origin_upper, cfg), CROSS_SITE_REFUSAL)
+    let origin_ipv6: Vec<Header> = Vec.new()
+    origin_ipv6.push(hdr("host", "[::1]:3000"))
+    origin_ipv6.push(hdr("origin", "http://[::1]:3000"))
+    assert_none_str(browser_api_refusal("POST", origin_ipv6, cfg))
+    let origin_ipv6_bad: Vec<Header> = Vec.new()
+    origin_ipv6_bad.push(hdr("host", "localhost:3000"))
+    origin_ipv6_bad.push(hdr("origin", "http://[::1]:3000"))
+    assert_some_str(browser_api_refusal("POST", origin_ipv6_bad, cfg), CROSS_SITE_REFUSAL)
+    let dup_origin: Vec<Header> = Vec.new()
+    dup_origin.push(hdr("host", "localhost:3000"))
+    dup_origin.push(hdr("origin", "http://localhost:3000"))
+    dup_origin.push(hdr("origin", "http://evil.example"))
+    assert_some_str(browser_api_refusal("POST", dup_origin, cfg), CROSS_SITE_REFUSAL)
+    let dup_site: Vec<Header> = Vec.new()
+    dup_site.push(hdr("host", "localhost:3000"))
+    dup_site.push(hdr("sec-fetch-site", "same-origin"))
+    dup_site.push(hdr("sec-fetch-site", "cross-site"))
+    assert_some_str(browser_api_refusal("POST", dup_site, cfg), CROSS_SITE_REFUSAL)
+}
+
+test "browser api refusal host header edge cases" {
+    let cfg = cfg_browser("")
+    assert_none_str(browser_api_refusal("GET", hs1("Host", "localhost:3000"), cfg))
+    assert_none_str(browser_api_refusal("GET", hs1("host", " localhost:3000 "), cfg))
+    assert_none_str(browser_api_refusal("GET", hs1("host", "\tlocalhost:3000\t"), cfg))
+    assert_none_str(browser_api_refusal("GET", hs1("host", "\r\nlocalhost:3000\r\n"), cfg))
+    assert_some_str(browser_api_refusal("GET", hs1("host", ""), cfg), HOST_REFUSAL)
+    assert_some_str(browser_api_refusal("GET", hs1("host", "localhost:3000, evil.example"), cfg), HOST_REFUSAL)
+    let no_host: Vec<Header> = Vec.new()
+    assert_none_str(browser_api_refusal("GET", no_host, cfg))
+    let cfg_empty_url = AccessConfig { desktop_server: false, desktop_api_secret: Option.None, allowed_hosts: "", scheme: "http:", url_host: "" }
+    assert_some_str(browser_api_refusal("GET", no_host, cfg_empty_url), HOST_REFUSAL)
+}
+
+test "api request refusal modes" {
+    let sec64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let browser = cfg_browser("")
+    assert_some_str(api_request_refusal("GET", hs1("host", "evil.example"), browser), HOST_REFUSAL)
+    assert_none_str(api_request_refusal("GET", hs1("host", "localhost:3000"), browser))
+    let desktop = cfg_desktop(Option.Some(sec64.clone()))
+    assert_some_str(api_request_refusal("GET", hs1("host", "localhost:3000"), desktop), DESKTOP_REFUSAL)
+    assert_some_str(api_request_refusal("GET", hs1("host", "evil.example"), desktop), DESKTOP_REFUSAL)
+    assert_none_str(api_request_refusal("GET", hs1("x-learnharness-desktop", sec64), desktop))
+    assert_none_str(api_request_refusal("POST", hs1("x-learnharness-desktop", sec64), desktop))
+    let desktop_no_secret = cfg_desktop(Option.None)
+    assert_some_str(api_request_refusal("GET", hs1("host", "localhost:3000"), desktop_no_secret), DESKTOP_REFUSAL)
+    let desktop_empty_secret = cfg_desktop(Option.Some(""))
+    assert_some_str(api_request_refusal("GET", hs1("host", "localhost:3000"), desktop_empty_secret), DESKTOP_REFUSAL)
+    let secret_mode = AccessConfig { desktop_server: false, desktop_api_secret: Option.Some(sec64.clone()), allowed_hosts: "", scheme: "http:", url_host: "localhost:3000" }
+    assert_some_str(api_request_refusal("GET", hs1("host", "localhost:3000"), secret_mode), DESKTOP_REFUSAL)
+    assert_none_str(api_request_refusal("GET", hs1("x-learnharness-desktop", sec64), secret_mode))
+}
+
+test "check unguarded paths" {
+    let cfg = cfg_browser("")
+    let evil = hs1("host", "evil.example")
+    assert check("GET", "/", evil, cfg).is_none()
+    assert check("GET", "/apiary", evil, cfg).is_none()
+    assert check("GET", "/API/boot", evil, cfg).is_none()
+    assert check("GET", "//api/boot", evil, cfg).is_none()
+    assert check("GET", "/api%2fboot", evil, cfg).is_none()
+    assert check("GET", "/api;foo", evil, cfg).is_none()
+    assert check("GET", "/api/../openapi.json", evil, cfg).is_none()
+    assert check("GET", "/api/..", evil, cfg).is_none()
+    assert check("GET", "/api\u{007f}", evil, cfg).is_none()
+    assert check("GET", "/api/..%2fapi/boot", evil, cfg).is_some()
+}
+
+test "check guarded paths and refusal shape" {
+    let cfg = cfg_browser("")
+    let evil = hs1("host", "evil.example")
+    assert_refusal(check("GET", "/api", evil, cfg), "{\"error\":\"This host name is not allowed. Use localhost or an IP address, or add the name to LH_ALLOWED_HOSTS.\"}")
+    assert_refusal(check("GET", "/api/", evil, cfg), "{\"error\":\"This host name is not allowed. Use localhost or an IP address, or add the name to LH_ALLOWED_HOSTS.\"}")
+    assert_refusal(check("GET", "/api/boot", evil, cfg), "{\"error\":\"This host name is not allowed. Use localhost or an IP address, or add the name to LH_ALLOWED_HOSTS.\"}")
+    assert_refusal(check("GET", "/api/.", evil, cfg), "{\"error\":\"This host name is not allowed. Use localhost or an IP address, or add the name to LH_ALLOWED_HOSTS.\"}")
+    assert_refusal(check("GET", "/api/%2e%2e/api/boot", evil, cfg), "{\"error\":\"This host name is not allowed. Use localhost or an IP address, or add the name to LH_ALLOWED_HOSTS.\"}")
+    assert_refusal(check("GET", "/api ", evil, cfg), "{\"error\":\"This host name is not allowed. Use localhost or an IP address, or add the name to LH_ALLOWED_HOSTS.\"}")
+    assert_refusal(check("GET", "/api/é", evil, cfg), "{\"error\":\"This host name is not allowed. Use localhost or an IP address, or add the name to LH_ALLOWED_HOSTS.\"}")
+    assert_refusal(check("GET", "http://localhost:3000/api/boot", evil, cfg), "{\"error\":\"This host name is not allowed. Use localhost or an IP address, or add the name to LH_ALLOWED_HOSTS.\"}")
+    assert check("GET", "http://localhost:3000/other", evil, cfg).is_none()
+    let local = hs1("host", "localhost:3000")
+    assert check("GET", "/api/boot", local, cfg).is_none()
+    let cross: Vec<Header> = Vec.new()
+    cross.push(hdr("host", "localhost:3000"))
+    cross.push(hdr("sec-fetch-site", "cross-site"))
+    assert_refusal(check("POST", "/api/boot", cross, cfg), "{\"error\":\"Cross-site requests to the LearnHarness API are not allowed.\"}")
+    let same: Vec<Header> = Vec.new()
+    same.push(hdr("host", "localhost:3000"))
+    same.push(hdr("origin", "http://localhost:3000"))
+    same.push(hdr("sec-fetch-site", "same-origin"))
+    assert check("POST", "/api/boot", same, cfg).is_none()
+}
+
+test "check desktop mode" {
+    let sec64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let cfg = cfg_desktop(Option.Some(sec64.clone()))
+    let local = hs1("host", "localhost:3000")
+    assert_refusal(check("GET", "/api/boot", local, cfg), "{\"error\":\"Desktop API access requires the trusted LearnHarness window.\"}")
+    assert check("GET", "/other", local, cfg).is_none()
+    assert check("GET", "/api/boot", hs1("x-learnharness-desktop", sec64), cfg).is_none()
+    assert check("GET", "/api/boot", hs1("host", "evil.example"), cfg).is_some()
+}
+
+test "header lookup" {
+    assert_none_str(access_header_value(hs1("host", "localhost"), "missing"))
+    assert_some_str(access_header_value(hs1("host", "localhost"), "host"), "localhost")
+    assert_some_str(access_header_value(hs1("Host", "localhost"), "host"), "localhost")
+    assert_some_str(access_header_value(hs1("host", " localhost "), "host"), "localhost")
+    assert_some_str(access_header_value(hs1("host", "\tlocalhost\t"), "host"), "localhost")
+    assert_some_str(access_header_value(hs1("host", "\r\nlocalhost\r\n"), "host"), "localhost")
+    assert_some_str(access_header_value(hs1("host", ""), "host"), "")
+    assert_some_str(access_header_value(hs1("host", "   "), "host"), "")
+    let dup: Vec<Header> = Vec.new()
+    dup.push(hdr("x", "b"))
+    dup.push(hdr("X", "a"))
+    assert_some_str(access_header_value(dup, "x"), "b, a")
+}
+
+test "hostile inputs do not trap" {
+    let nines = std.text.repeat("9", 1000)
+    let zeros = std.text.repeat("0", 1000)
+    let fs = std.text.repeat("f", 1000)
+    let as = std.text.repeat("a", 1000)
+    assert !browser_host_allowed(Option.Some("localhost:${nines}"), "")
+    assert browser_host_allowed(Option.Some("localhost:${zeros}80"), "")
+    assert !browser_host_allowed(Option.Some(nines.clone()), "")
+    assert !browser_host_allowed(Option.Some("0x${fs}"), "")
+    assert !browser_host_allowed(Option.Some("1.2.3.${nines}"), "")
+    assert browser_host_allowed(Option.Some("${as}.localhost"), "")
+    assert !browser_host_allowed(Option.Some("[${std.text.repeat("1:", 1000)}1]"), "")
+    assert !browser_host_allowed(Option.Some("[::${std.text.repeat("0:", 1000)}]"), "")
+    let long_path = "/api/${std.text.repeat("a", 10000)}"
+    let norm = normalize_path(long_path)
+    assert norm.starts_with("/api/")
+    assert norm.len > 10000u64
+    let dots: str = "/api/"
+    dots.push(std.text.repeat("../", 1000))
+    dots.push("api/boot")
+    std.test.assert_eq_str("many dots", normalize_path(dots), "/api/boot")
+    let huge = std.text.repeat("a", 10000)
+    let hs = hs1("x", huge)
+    match access_header_value(hs, "x") {
+        .Some { value } => assert value.len == 10000u64,
+        .None => std.test.fail_msg("expected huge header"),
+    }
+    let cfg = cfg_browser("")
+    assert check("GET", "/api/boot", hs1("host", huge), cfg).is_some()
+    assert check("GET", long_path, hs1("host", "evil.example"), cfg).is_some()
+}
+
+test "config from env" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("LH_DESKTOP_SERVER")
+        std.sys.Env.Test.unset("LH_DESKTOP_API_SECRET")
+        std.sys.Env.Test.unset("LH_ALLOWED_HOSTS")
+        let c0 = config_from_env()
+        assert !c0.desktop_server
+        assert_none_str(c0.desktop_api_secret)
+        std.test.assert_eq_str("allowed empty", c0.allowed_hosts, "")
+        std.test.assert_eq_str("scheme", c0.scheme, "http")
+        std.test.assert_eq_str("url host", c0.url_host, "")
+        std.sys.Env.Test.set("LH_DESKTOP_SERVER", "1")
+        std.sys.Env.Test.set("LH_DESKTOP_API_SECRET", "abc")
+        std.sys.Env.Test.set("LH_ALLOWED_HOSTS", "a,b")
+        let c1 = config_from_env()
+        assert c1.desktop_server
+        assert_some_str(c1.desktop_api_secret, "abc")
+        std.test.assert_eq_str("allowed", c1.allowed_hosts, "a,b")
+        std.sys.Env.Test.set("LH_DESKTOP_SERVER", "0")
+        std.sys.Env.Test.set("LH_DESKTOP_API_SECRET", "")
+        let c2 = config_from_env()
+        assert !c2.desktop_server
+        assert_none_str(c2.desktop_api_secret)
+        std.sys.Env.Test.unset("LH_DESKTOP_SERVER")
+        std.sys.Env.Test.unset("LH_DESKTOP_API_SECRET")
+        std.sys.Env.Test.unset("LH_ALLOWED_HOSTS")
+    }
+}

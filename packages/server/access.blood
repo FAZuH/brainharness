@@ -1,0 +1,969 @@
+namespace server
+
+pub const HOST_REFUSAL: str = "This host name is not allowed. Use localhost or an IP address, or add the name to LH_ALLOWED_HOSTS."
+pub const CROSS_SITE_REFUSAL: str = "Cross-site requests to the LearnHarness API are not allowed."
+pub const DESKTOP_REFUSAL: str = "Desktop API access requires the trusted LearnHarness window."
+
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct AccessConfig {
+    pub desktop_server: bool,
+    pub desktop_api_secret: Option<str>,
+    pub allowed_hosts: str,
+    pub scheme: str,
+    pub url_host: str,
+}
+
+pub struct AccessRefusal {
+    pub status: u64,
+    pub cache_control: str,
+    pub content_type: str,
+    pub body: str,
+}
+
+pub struct ParsedHost {
+    pub hostname: str,
+    pub port: Option<u64>,
+    pub userinfo_nonempty: bool,
+    pub path: str,
+    pub query_nonempty: bool,
+    pub hash_nonempty: bool,
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn access_ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn access_hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+fn ascii_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len { return false }
+    for i in 0..ab.len {
+        if ascii_lower(ab[i]) != ascii_lower(bb[i]) { return false }
+    }
+    true
+}
+
+fn starts_with_ci(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if sb.len < pb.len { return false }
+    for i in 0..pb.len {
+        if ascii_lower(sb[i]) != ascii_lower(pb[i]) { return false }
+    }
+    true
+}
+
+fn trim_http_ws(s: str) -> str {
+    let b: [u8] = s
+    let mut_start: u64 = 0u64
+    let mut_end: u64 = b.len
+    while mut_start < mut_end && (b[mut_start] == 32u8 || b[mut_start] == 9u8 || b[mut_start] == 10u8 || b[mut_start] == 13u8) {
+        mut_start = mut_start + 1u64
+    }
+    while mut_end > mut_start && (b[mut_end - 1u64] == 32u8 || b[mut_end - 1u64] == 9u8 || b[mut_end - 1u64] == 10u8 || b[mut_end - 1u64] == 13u8) {
+        mut_end = mut_end - 1u64
+    }
+    s[mut_start..mut_end].clone()
+}
+
+fn is_js_ws_char(c: u32) -> bool {
+    c == 9u32 || c == 10u32 || c == 11u32 || c == 12u32 || c == 13u32 || c == 32u32 || c == 160u32 || c == 5760u32 || (c >= 8192u32 && c <= 8202u32) || c == 8232u32 || c == 8233u32 || c == 8239u32 || c == 8287u32 || c == 12288u32 || c == 65279u32
+}
+
+fn trim_js_ws(s: str) -> str {
+    let out: str = ""
+    let started = false
+    let last_non_ws_len: u64 = 0u64
+    for c in std.text.chars(s) {
+        if !started && is_js_ws_char(c) {
+            continue
+        }
+        started = true
+        std.text.push_char(mut out, c)
+        if !is_js_ws_char(c) {
+            last_non_ws_len = out.len
+        }
+    }
+    out[0u64..last_non_ws_len].clone()
+}
+
+fn is_js_ws(b: u8) -> bool {
+    b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+pub fn access_header_value(headers: [Header], name: str) -> Option<str> {
+    let found = false
+    let out: str = ""
+    for h in headers {
+        if ascii_eq_ci(h.name, name) {
+            let v = trim_http_ws(h.value)
+            if found { out.push(", ") }
+            out.push(v)
+            found = true
+        }
+    }
+    if found { .Some(out) } else { .None }
+}
+
+fn remove_tabs_newlines(s: str) -> str {
+    let b: [u8] = s
+    let has = false
+    for i in 0..b.len {
+        if b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8 { has = true }
+    }
+    if !has { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.len {
+        if b[i] != 9u8 && b[i] != 10u8 && b[i] != 13u8 {
+            out.push_byte(b[i])
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn pct_dot_at(b: [u8], i: u64) -> bool {
+    i + 2u64 < b.len && b[i] == 37u8 && b[i + 1u64] == 50u8 && (b[i + 2u64] == 101u8 || b[i + 2u64] == 69u8)
+}
+
+fn is_single_dot_segment(seg: str) -> bool {
+    let b: [u8] = seg
+    if b.len == 1u64 { return b[0] == 46u8 }
+    if b.len == 3u64 { return pct_dot_at(b, 0u64) }
+    false
+}
+
+fn is_double_dot_segment(seg: str) -> bool {
+    let b: [u8] = seg
+    if b.len == 2u64 { return b[0] == 46u8 && b[1] == 46u8 }
+    if b.len == 4u64 {
+        if b[0] == 46u8 && pct_dot_at(b, 1u64) { return true }
+        if pct_dot_at(b, 0u64) && b[3] == 46u8 { return true }
+    }
+    if b.len == 6u64 { return pct_dot_at(b, 0u64) && pct_dot_at(b, 3u64) }
+    false
+}
+
+pub fn normalize_path(raw: str) -> str {
+    let cleaned = remove_tabs_newlines(raw)
+    let cb: [u8] = cleaned
+    let end: u64 = cb.len
+    while end > 0u64 && cb[end - 1u64] <= 32u8 {
+        end = end - 1u64
+    }
+    let start: u64 = 0u64
+    let probe: u64 = 0u64
+    while probe < end && cb[probe] <= 32u8 {
+        probe = probe + 1u64
+    }
+    if probe > 0u64 {
+        let rest = cleaned[probe..end]
+        if starts_with_ci(rest, "http:") || starts_with_ci(rest, "https:") {
+            start = probe
+        }
+    }
+    let trimmed = cleaned[start..end].clone()
+    let tb: [u8] = trimmed
+    let mut_end: u64 = tb.len
+    for i in 0..tb.len {
+        if tb[i] == 63u8 || tb[i] == 35u8 {
+            mut_end = i
+            break
+        }
+    }
+    let p0 = trimmed[0u64..mut_end].clone()
+    let p = if starts_with_ci(p0, "http:") || starts_with_ci(p0, "https:") {
+        let pb: [u8] = p0
+        let scheme_len: u64 = if starts_with_ci(p0, "https:") { 6u64 } else { 5u64 }
+        let a: u64 = scheme_len
+        while a < pb.len && (pb[a] == 47u8 || pb[a] == 92u8) {
+            a = a + 1u64
+        }
+        let slash: u64 = pb.len
+        for i in a..pb.len {
+            if pb[i] == 47u8 || pb[i] == 92u8 {
+                slash = i
+                break
+            }
+        }
+        if slash == pb.len { "/" } else { p0[slash..pb.len].clone() }
+    } else {
+        p0
+    }
+    if p.len == 0u64 { return "/" }
+    let pb: [u8] = p
+    let p2 = if pb[0] != 47u8 && pb[0] != 92u8 {
+        let joined: str = "/"
+        joined.push(p)
+        joined
+    } else {
+        p
+    }
+    let pb2: [u8] = p2
+    let i: u64 = 0u64
+    if pb2.len > 0u64 && (pb2[0] == 47u8 || pb2[0] == 92u8) { i = 1u64 }
+    let segs: Vec<str> = Vec.new()
+    let seg_start: u64 = i
+    while i <= pb2.len {
+        let at_end = i == pb2.len
+        let c: u8 = if at_end { 0u8 } else { pb2[i] }
+        if at_end || c == 47u8 || c == 92u8 {
+            let seg = p2[seg_start..i]
+            if is_single_dot_segment(seg) {
+                if at_end { segs.push("") }
+            } else if is_double_dot_segment(seg) {
+                if segs.len() > 0u64 {
+                    let _dropped = segs.pop() ?? ""
+                }
+                if at_end { segs.push("") }
+            } else {
+                segs.push(seg.clone())
+            }
+            seg_start = i + 1u64
+            if at_end { break }
+        }
+        i = i + 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(47u8)
+    let first = true
+    for seg in segs {
+        if !first { out.push_byte(47u8) }
+        let sb: [u8] = seg
+        for j in 0..sb.len {
+            let b = sb[j]
+            if b <= 31u8 || b >= 127u8 || b == 32u8 || b == 34u8 || b == 35u8 || b == 60u8 || b == 62u8 || b == 63u8 || b == 94u8 || b == 96u8 || b == 123u8 || b == 125u8 {
+                out.push_byte(37u8)
+                out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+                out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+            } else {
+                out.push_byte(b)
+            }
+        }
+        first = false
+    }
+    out.into_str_lossy()
+}
+
+fn is_forbidden_domain_byte(b: u8) -> bool {
+    if b <= 32u8 { return true }
+    if b == 35u8 || b == 37u8 || b == 47u8 || b == 58u8 || b == 60u8 || b == 62u8 { return true }
+    if b == 63u8 || b == 64u8 || b == 91u8 || b == 92u8 || b == 93u8 || b == 94u8 || b == 124u8 { return true }
+    if b == 127u8 { return true }
+    false
+}
+
+fn percent_decode_host(s: str) -> Option<str> {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c == 37u8 {
+            if i + 2u64 < b.len {
+                let hi = access_hex_val(b[i + 1u64])
+                let lo = access_hex_val(b[i + 2u64])
+                match hi {
+                    .Some { value: h } => match lo {
+                        .Some { value: l } => {
+                            out.push_byte(h * 16u8 + l)
+                            i = i + 3u64
+                        },
+                        .None => {
+                            out.push_byte(c)
+                            i = i + 1u64
+                        },
+                    },
+                    .None => {
+                        out.push_byte(c)
+                        i = i + 1u64
+                    },
+                }
+            } else {
+                out.push_byte(c)
+                i = i + 1u64
+            }
+        } else {
+            out.push_byte(c)
+            i = i + 1u64
+        }
+    }
+    let decoded = out.into_str_lossy()
+    let db: [u8] = decoded
+    for j in 0..db.len {
+        if db[j] >= 128u8 { return .None }
+        if is_forbidden_domain_byte(db[j]) { return .None }
+    }
+    let lower = std.bytes.Bytes.new()
+    for j in 0..db.len {
+        lower.push_byte(ascii_lower(db[j]))
+    }
+    .Some(lower.into_str_lossy())
+}
+
+fn parse_ipv4_number(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len == 0u64 { return .None }
+    let radix: u64 = 10u64
+    let start: u64 = 0u64
+    if b.len >= 2u64 && b[0] == 48u8 && (b[1] == 120u8 || b[1] == 88u8) {
+        radix = 16u64
+        start = 2u64
+        if start == b.len { return .Some(0u64) }
+    } else if b.len >= 2u64 && b[0] == 48u8 {
+        radix = 8u64
+        start = 1u64
+    }
+    let value: u64 = 0u64
+    let i = start
+    while i < b.len {
+        let d = match access_hex_val(b[i]) {
+            .Some { value } => value.to_u64(),
+            .None => return .None,
+        }
+        if d >= radix { return .None }
+        if value > 429496729u64 { return .None }
+        value = value * radix + d
+        if value > 4294967295u64 { return .None }
+        i = i + 1u64
+    }
+    .Some(value)
+}
+
+fn ends_with_number(host: str) -> bool {
+    let h = if host.ends_with(".") { host[0u64..host.len - 1u64].clone() } else { host.clone() }
+    if h.len == 0u64 { return false }
+    let hb: [u8] = h
+    let label_start: u64 = 0u64
+    for i in 0..hb.len {
+        if hb[i] == 46u8 { label_start = i + 1u64 }
+    }
+    let label = h[label_start..hb.len]
+    let lb: [u8] = label
+    if lb.len > 0u64 {
+        let all_digits = true
+        for i in 0..lb.len {
+            if !is_digit(lb[i]) { all_digits = false }
+        }
+        if all_digits { return true }
+    }
+    match parse_ipv4_number(label) {
+        .Some { value } => true,
+        .None => false,
+    }
+}
+
+fn parse_ipv4(host: str) -> Option<str> {
+    let parts = std.text.split(host, ".")
+    let n = parts.len()
+    if n == 0u64 { return .None }
+    let count = n
+    if count > 1u64 {
+        match parts.get_view(count - 1u64) {
+            .Some { value } => if value.len == 0u64 { count = count - 1u64 },
+            .None => {},
+        }
+    }
+    if count == 0u64 || count > 4u64 { return .None }
+    let nums: Vec<u64> = Vec.new()
+    for i in 0..count {
+        let part = match parts.get_view(i) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        let num = match parse_ipv4_number(part) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        nums.push(num)
+    }
+    for i in 0..count - 1u64 {
+        let num = match nums.get_cloned(i) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        if num > 255u64 { return .None }
+    }
+    let last_num = match nums.get_cloned(count - 1u64) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let limit: u64 = 1u64
+    for _ in 0..(5u64 - count) {
+        limit = limit * 256u64
+    }
+    if last_num >= limit { return .None }
+    let ipv4: u64 = last_num
+    for i in 0..count - 1u64 {
+        let num = match nums.get_cloned(i) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        let mul: u64 = 1u64
+        let exp = 3u64 - i
+        for _ in 0..exp {
+            mul = mul * 256u64
+        }
+        ipv4 = ipv4 + num * mul
+    }
+    let out: str = ""
+    std.text.push_u64(mut out, (ipv4 >> 24u64) & 255u64)
+    out.push(".")
+    std.text.push_u64(mut out, (ipv4 >> 16u64) & 255u64)
+    out.push(".")
+    std.text.push_u64(mut out, (ipv4 >> 8u64) & 255u64)
+    out.push(".")
+    std.text.push_u64(mut out, ipv4 & 255u64)
+    .Some(out)
+}
+
+fn parse_strict_ipv4(s: str) -> Option<(u16, u16)> {
+    let parts = std.text.split(s, ".")
+    if parts.len() != 4u64 { return .None }
+    let vals: Vec<u64> = Vec.new()
+    for i in 0..4u64 {
+        let part = match parts.get_view(i) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        let pb: [u8] = part
+        if pb.len == 0u64 || pb.len > 3u64 { return .None }
+        if pb.len > 1u64 && pb[0] == 48u8 { return .None }
+        let v: u64 = 0u64
+        for j in 0..pb.len {
+            if !is_digit(pb[j]) { return .None }
+            v = v * 10u64 + (pb[j] - 48u8).to_u64()
+        }
+        if v > 255u64 { return .None }
+        vals.push(v)
+    }
+    let a = match vals.get_cloned(0u64) { .Some { value } => value, .None => return .None }
+    let b = match vals.get_cloned(1u64) { .Some { value } => value, .None => return .None }
+    let c = match vals.get_cloned(2u64) { .Some { value } => value, .None => return .None }
+    let d = match vals.get_cloned(3u64) { .Some { value } => value, .None => return .None }
+    .Some(((a * 256u64 + b).to_u16(), (c * 256u64 + d).to_u16()))
+}
+
+fn parse_hex_group(s: str) -> Option<u16> {
+    let b: [u8] = s
+    if b.len == 0u64 || b.len > 4u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0..b.len {
+        let d = match access_hex_val(b[i]) {
+            .Some { value } => value.to_u64(),
+            .None => return .None,
+        }
+        v = v * 16u64 + d
+    }
+    .Some(v.to_u16())
+}
+
+fn parse_ipv6_piece(piece: str, allow_ipv4: bool, mut out: Vec<u16>) -> bool {
+    if piece.contains(".") {
+        if !allow_ipv4 { return false }
+        match parse_strict_ipv4(piece) {
+            .Some { value } => {
+                out.push(value.0)
+                out.push(value.1)
+                true
+            },
+            .None => false,
+        }
+    } else {
+        match parse_hex_group(piece) {
+            .Some { value } => {
+                out.push(value)
+                true
+            },
+            .None => false,
+        }
+    }
+}
+
+fn parse_ipv6_side(s: str, allow_ipv4: bool, mut out: Vec<u16>) -> bool {
+    if s.len == 0u64 { return true }
+    let parts = std.text.split(s, ":")
+    let n = parts.len()
+    for i in 0..n {
+        let piece = match parts.get_view(i) {
+            .Some { value } => value,
+            .None => return false,
+        }
+        let is_last = i + 1u64 == n
+        if !parse_ipv6_piece(piece, allow_ipv4 && is_last, mut out) { return false }
+    }
+    true
+}
+
+fn hex_u16(v: u16) -> str {
+    if v == 0u16 { return "0" }
+    let out = std.bytes.Bytes.new()
+    let started = false
+    let shift: u64 = 12u64
+    loop {
+        let nib = ((v.to_u64() >> shift) & 15u64).to_u8()
+        if nib != 0u8 || started {
+            started = true
+            out.push_byte(std.enc.hex_digit_lower(nib.to_u64()))
+        }
+        if shift == 0u64 { break }
+        shift = shift - 4u64
+    }
+    out.into_str_lossy()
+}
+
+fn parse_ipv6(inner: str) -> Option<str> {
+    let b: [u8] = inner
+    if b.len == 0u64 { return .None }
+    for i in 0..b.len {
+        let c = b[i]
+        if c == 37u8 { return .None }
+        if !(is_digit(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8) || c == 58u8 || c == 46u8) {
+            return .None
+        }
+    }
+    let dbl_pos: u64 = b.len
+    let i: u64 = 0u64
+    while i + 1u64 < b.len {
+        if b[i] == 58u8 && b[i + 1u64] == 58u8 {
+            dbl_pos = i
+            break
+        }
+        i = i + 1u64
+    }
+    let groups: Vec<u16> = Vec.new()
+    if dbl_pos == b.len {
+        if !parse_ipv6_side(inner, true, mut groups) { return .None }
+        if groups.len() != 8u64 { return .None }
+    } else {
+        let left = inner[0u64..dbl_pos].clone()
+        let right = inner[dbl_pos + 2u64..b.len].clone()
+        let rb: [u8] = right
+        let j: u64 = 0u64
+        while j + 1u64 < rb.len {
+            if rb[j] == 58u8 && rb[j + 1u64] == 58u8 { return .None }
+            j = j + 1u64
+        }
+        let left_groups: Vec<u16> = Vec.new()
+        if !parse_ipv6_side(left, false, mut left_groups) { return .None }
+        let right_groups: Vec<u16> = Vec.new()
+        if !parse_ipv6_side(right, true, mut right_groups) { return .None }
+        let total = left_groups.len() + right_groups.len()
+        if total >= 8u64 { return .None }
+        for g in left_groups { groups.push(g) }
+        let zeros = 8u64 - total
+        for _ in 0..zeros { groups.push(0u16) }
+        for g in right_groups { groups.push(g) }
+    }
+    let run_start: u64 = 8u64
+    let run_len: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    for k in 0..8u64 {
+        let g = match groups.get_cloned(k) { .Some { value } => value, .None => 0u16 }
+        if g == 0u16 {
+            if cur_len == 0u64 { cur_start = k }
+            cur_len = cur_len + 1u64
+            if cur_len > run_len {
+                run_len = cur_len
+                run_start = cur_start
+            }
+        } else {
+            cur_len = 0u64
+        }
+    }
+    if run_len < 2u64 {
+        run_start = 8u64
+        run_len = 0u64
+    }
+    let parts: Vec<str> = Vec.new()
+    let k: u64 = 0u64
+    while k < 8u64 {
+        if run_len >= 2u64 && k == run_start {
+            parts.push("")
+            k = k + run_len
+        } else {
+            let g = match groups.get_cloned(k) { .Some { value } => value, .None => 0u16 }
+            parts.push(hex_u16(g))
+            k = k + 1u64
+        }
+    }
+    let joined: str = ""
+    let first = true
+    for part in parts {
+        if !first { joined.push(":") }
+        joined.push(part)
+        first = false
+    }
+    let out: str = "["
+    let pb: [u8] = joined
+    if pb.len > 0u64 && pb[0] == 58u8 { out.push(":") }
+    out.push(joined)
+    if pb.len > 0u64 && pb[pb.len - 1u64] == 58u8 { out.push(":") }
+    out.push("]")
+    .Some(out)
+}
+
+fn access_parse_port(s: str) -> Option<Option<u64>> {
+    let b: [u8] = s
+    if b.len == 0u64 { return .Some(.None) }
+    let v: u64 = 0u64
+    for i in 0..b.len {
+        if !is_digit(b[i]) { return .None }
+        let d = (b[i] - 48u8).to_u64()
+        if v > 6553u64 || (v == 6553u64 && d > 5u64) { return .None }
+        v = v * 10u64 + d
+    }
+    .Some(.Some(v))
+}
+
+pub fn parse_host(host: str) -> Option<ParsedHost> {
+    let cleaned = remove_tabs_newlines(host)
+    let cb: [u8] = cleaned
+    let end: u64 = cb.len
+    while end > 0u64 && cb[end - 1u64] <= 32u8 {
+        end = end - 1u64
+    }
+    let s = cleaned[0u64..end].clone()
+    let sb: [u8] = s
+    let auth_end: u64 = sb.len
+    for i in 0..sb.len {
+        let c = sb[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 || c == 92u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = s[0u64..auth_end].clone()
+    let rest = s[auth_end..sb.len].clone()
+    let rb: [u8] = rest
+    let qpos: u64 = rb.len
+    for i in 0..rb.len {
+        if rb[i] == 63u8 || rb[i] == 35u8 {
+            qpos = i
+            break
+        }
+    }
+    let path = rest[0u64..qpos].clone()
+    let query_nonempty = false
+    let hash_nonempty = false
+    if qpos < rb.len {
+        if rb[qpos] == 63u8 {
+            let hpos: u64 = rb.len
+            for i in qpos + 1u64..rb.len {
+                if rb[i] == 35u8 {
+                    hpos = i
+                    break
+                }
+            }
+            query_nonempty = hpos > qpos + 1u64
+            hash_nonempty = hpos < rb.len && rb.len > hpos + 1u64
+        } else {
+            hash_nonempty = rb.len > qpos + 1u64
+        }
+    }
+    let ab: [u8] = authority
+    let at_pos: u64 = ab.len
+    for i in 0..ab.len {
+        if ab[i] == 64u8 { at_pos = i }
+    }
+    let userinfo_nonempty = false
+    let hostport = if at_pos < ab.len {
+        let userinfo = authority[0u64..at_pos].clone()
+        userinfo_nonempty = userinfo.len > 0u64 && userinfo != ":"
+        authority[at_pos + 1u64..ab.len].clone()
+    } else {
+        authority.clone()
+    }
+    let hb: [u8] = hostport
+    if hb.len == 0u64 { return .None }
+    let hostname: str = ""
+    let port: Option<u64> = .None
+    if hb[0] == 91u8 {
+        let close: u64 = hb.len
+        for i in 1u64..hb.len {
+            if hb[i] == 93u8 {
+                close = i
+                break
+            }
+        }
+        if close == hb.len { return .None }
+        let inner = hostport[1u64..close].clone()
+        let canon = match parse_ipv6(inner) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        hostname = canon
+        let after = hostport[close + 1u64..hb.len].clone()
+        if after.len > 0u64 {
+            let afb: [u8] = after
+            if afb[0] != 58u8 { return .None }
+            let port_str = after[1u64..afb.len].clone()
+            match access_parse_port(port_str) {
+                .Some { value } => port = value,
+                .None => return .None,
+            }
+        }
+    } else {
+        let colon: u64 = hb.len
+        for i in 0..hb.len {
+            if hb[i] == 58u8 {
+                colon = i
+                break
+            }
+        }
+        let host_raw = hostport[0u64..colon].clone()
+        if host_raw.len == 0u64 { return .None }
+        let decoded = match percent_decode_host(host_raw) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        if decoded.len == 0u64 { return .None }
+        if ends_with_number(decoded) {
+            match parse_ipv4(decoded) {
+                .Some { value } => hostname = value,
+                .None => return .None,
+            }
+        } else {
+            hostname = decoded
+        }
+        if colon < hb.len {
+            let port_str = hostport[colon + 1u64..hb.len].clone()
+            match access_parse_port(port_str) {
+                .Some { value } => port = value,
+                .None => return .None,
+            }
+        }
+    }
+    .Some(ParsedHost {
+        hostname,
+        port,
+        userinfo_nonempty,
+        path,
+        query_nonempty,
+        hash_nonempty,
+    })
+}
+
+fn is_ip_literal(hostname: str) -> bool {
+    if hostname.starts_with("[") && hostname.ends_with("]") { return true }
+    match parse_ipv4(hostname) {
+        .Some { value } => true,
+        .None => false,
+    }
+}
+
+pub fn browser_host_allowed(host: Option<str>, allowed_hosts: str) -> bool {
+    let h = match host {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let parsed = match parse_host(h) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let hostname = parsed.hostname
+    if hostname == "localhost" || hostname.ends_with(".localhost") { return true }
+    if is_ip_literal(hostname) { return true }
+    let entries = std.text.split(allowed_hosts, ",")
+    for entry in entries {
+        let trimmed = trim_js_ws(entry)
+        if trimmed.len == 0u64 { continue }
+        let tb: [u8] = trimmed
+        let lower = std.bytes.Bytes.new()
+        for i in 0..tb.len {
+            lower.push_byte(ascii_lower(tb[i]))
+        }
+        if lower.into_str_lossy() == hostname { return true }
+    }
+    false
+}
+
+fn secret_nonempty(secret: Option<str>) -> bool {
+    match secret {
+        .Some { value } => value.len > 0u64,
+        .None => false,
+    }
+}
+
+pub fn browser_only_mode(desktop_server: bool, secret: Option<str>) -> bool {
+    !desktop_server && !secret_nonempty(secret)
+}
+
+fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    for c in std.text.chars(s) {
+        if c > 65535u32 { n = n + 2u64 } else { n = n + 1u64 }
+    }
+    n
+}
+
+pub fn desktop_authorized(headers: [Header], desktop_server: bool, secret: Option<str>) -> bool {
+    if browser_only_mode(desktop_server, secret) { return true }
+    let expected = match secret {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if expected.len == 0u64 || utf16_len(expected) < 64u64 { return false }
+    let supplied = match access_header_value(headers, "x-learnharness-desktop") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if supplied.len == 0u64 { return false }
+    let actual_b: [u8] = supplied
+    let wanted_b: [u8] = expected
+    if actual_b.len != wanted_b.len { return false }
+    std.crypto.ct_eq_fixed(actual_b, wanted_b)
+}
+
+fn normalize_scheme(scheme: str) -> str {
+    let b: [u8] = scheme
+    let end = b.len
+    if end > 0u64 && b[end - 1u64] == 58u8 { end = end - 1u64 }
+    let out = std.bytes.Bytes.new()
+    for i in 0..end {
+        out.push_byte(ascii_lower(b[i]))
+    }
+    out.into_str_lossy()
+}
+
+pub fn subscription_request_origin(scheme: str, host_header: Option<str>, url_host: str) -> Option<str> {
+    let scheme_norm = normalize_scheme(scheme)
+    if scheme_norm != "http" && scheme_norm != "https" { return .None }
+    let host = match host_header {
+        .Some { value } => value,
+        .None => url_host,
+    }
+    let parsed = match parse_host(host) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if parsed.userinfo_nonempty { return .None }
+    if parsed.query_nonempty || parsed.hash_nonempty { return .None }
+    let pathname = normalize_path(parsed.path)
+    if pathname != "/" { return .None }
+    let out = scheme_norm.clone()
+    out.push("://")
+    out.push(parsed.hostname)
+    match parsed.port {
+        .Some { value } => {
+            let default_port: u64 = if scheme_norm == "http" { 80u64 } else { 443u64 }
+            if value != default_port {
+                out.push(":")
+                std.text.push_u64(mut out, value)
+            }
+        },
+        .None => {},
+    }
+    .Some(out)
+}
+
+fn is_read_method(method: str) -> bool {
+    let b: [u8] = method
+    let upper = std.bytes.Bytes.new()
+    for i in 0..b.len {
+        upper.push_byte(access_ascii_upper(b[i]))
+    }
+    let u = upper.into_str_lossy()
+    u == "GET" || u == "HEAD" || u == "OPTIONS"
+}
+
+pub fn browser_api_refusal(method: str, headers: [Header], config: AccessConfig) -> Option<str> {
+    let host_header = access_header_value(headers, "host")
+    let host: Option<str> = match host_header {
+        .Some { value } => .Some(value.clone()),
+        .None => if config.url_host.len > 0u64 { .Some(config.url_host.clone()) } else { .None },
+    }
+    if !browser_host_allowed(host, config.allowed_hosts) {
+        return .Some(HOST_REFUSAL)
+    }
+    if is_read_method(method) { return .None }
+    let site = access_header_value(headers, "sec-fetch-site")
+    match site {
+        .Some { value } => if value != "same-origin" { return .Some(CROSS_SITE_REFUSAL) },
+        .None => {},
+    }
+    let origin = access_header_value(headers, "origin")
+    match origin {
+        .Some { value } => {
+            let expected = subscription_request_origin(config.scheme, host_header, config.url_host)
+            match expected {
+                .Some { value: exp } => if value != exp { return .Some(CROSS_SITE_REFUSAL) },
+                .None => return .Some(CROSS_SITE_REFUSAL),
+            }
+        },
+        .None => {},
+    }
+    .None
+}
+
+pub fn api_request_refusal(method: str, headers: [Header], config: AccessConfig) -> Option<str> {
+    if browser_only_mode(config.desktop_server, config.desktop_api_secret) {
+        return browser_api_refusal(method, headers, config)
+    }
+    if !desktop_authorized(headers, config.desktop_server, config.desktop_api_secret) {
+        return .Some(DESKTOP_REFUSAL)
+    }
+    .None
+}
+
+fn make_refusal(error: str) -> AccessRefusal {
+    let body: str = "{\"error\":\""
+    body.push(error)
+    body.push("\"}")
+    AccessRefusal {
+        status: 403u64,
+        cache_control: "no-store",
+        content_type: "application/json",
+        body,
+    }
+}
+
+pub fn check(method: str, path: str, headers: [Header], config: AccessConfig) -> Option<AccessRefusal> {
+    let pathname = normalize_path(path)
+    if pathname != "/api" && !pathname.starts_with("/api/") { return .None }
+    match api_request_refusal(method, headers, config) {
+        .Some { value } => .Some(make_refusal(value)),
+        .None => .None,
+    }
+}
+
+pub fn config_from_env() -> AccessConfig needs { std.sys.Env } {
+    let desktop_server = match std.sys.Env.var("LH_DESKTOP_SERVER") {
+        .Some { value } => value == "1",
+        .None => false,
+    }
+    let secret: Option<str> = match std.sys.Env.var("LH_DESKTOP_API_SECRET") {
+        .Some { value } => if value.len == 0u64 { .None } else { .Some(value) },
+        .None => .None,
+    }
+    let allowed = match std.sys.Env.var("LH_ALLOWED_HOSTS") {
+        .Some { value } => value,
+        .None => "",
+    }
+    AccessConfig {
+        desktop_server,
+        desktop_api_secret: secret,
+        allowed_hosts: allowed,
+        scheme: "http",
+        url_host: "",
+    }
+}
