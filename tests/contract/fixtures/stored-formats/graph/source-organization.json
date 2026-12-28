@@ -1,0 +1,17 @@
+{
+	"version": 1,
+	"folders": [
+		{
+			"id": "folder_contract",
+			"name": "Contract Folder",
+			"parentId": null,
+			"createdAt": "2026-12-01T00:00:00.000Z"
+		}
+	],
+	"placements": {
+		"src_d29e7ef2599a": {
+			"folderId": "folder_contract",
+			"name": "Contract Database Notes"
+		}
+	}
+}

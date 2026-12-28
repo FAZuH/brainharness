@@ -1,0 +1,30 @@
+{
+	"id": "job_contract_stored",
+	"kind": "demo",
+	"chatId": "chat_contract_stored",
+	"toolCallId": "tool_contract_stored",
+	"input": {
+		"topic": "stored job input"
+	},
+	"delivery": {
+		"kind": "result",
+		"status": "delivered"
+	},
+	"status": "done",
+	"activity": "delivered",
+	"createdAt": "2026-12-01T00:00:04.000Z",
+	"updatedAt": "2026-12-01T00:00:05.000Z",
+	"result": {
+		"title": "Contract demo",
+		"html": "<p>ok</p>"
+	},
+	"usage": {
+		"model": "openrouter:deepseek/deepseek-v4.1-flash",
+		"inputTokens": 100,
+		"outputTokens": 20,
+		"cacheReadTokens": 0,
+		"cacheWriteTokens": 0,
+		"reasoningTokens": 0,
+		"steps": 1
+	}
+}

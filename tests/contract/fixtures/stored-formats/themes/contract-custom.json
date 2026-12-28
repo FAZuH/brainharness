@@ -1,0 +1,18 @@
+{
+	"name": "Contract Custom",
+	"mode": "light",
+	"colors": {
+		"background": "#fafafa",
+		"surface": "#ffffff",
+		"border": "#dddddd",
+		"text": "#111111",
+		"textMuted": "#666666",
+		"accent": "#0055ff",
+		"bold": "#000000",
+		"italic": "#000000",
+		"code": "#008800",
+		"error": "#cc0000",
+		"success": "#008800",
+		"warning": "#aa6600"
+	}
+}

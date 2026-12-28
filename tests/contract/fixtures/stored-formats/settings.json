@@ -1,0 +1,65 @@
+{
+	"version": 1,
+	"agent": {
+		"tools": {
+			"explain": false
+		},
+		"prompts": {
+			"shared/10-voice.md": true
+		}
+	},
+	"models": {
+		"strong": {
+			"model": {
+				"provider": "openrouter",
+				"id": "deepseek/deepseek-v4.1-flash"
+			},
+			"thinkingLevel": "low"
+		},
+		"cheap": {
+			"model": {
+				"provider": "openrouter",
+				"id": "deepseek/deepseek-v4.1-flash"
+			},
+			"thinkingLevel": "low"
+		},
+		"vision": {
+			"model": {
+				"provider": "openrouter",
+				"id": "qwen/qwen3.8-max-0902"
+			},
+			"thinkingLevel": "low"
+		}
+	},
+	"appearance": {
+		"theme": "contract-custom"
+	},
+	"dictation": {
+		"engine": "custom",
+		"language": "en",
+		"customBaseUrl": "http://127.0.0.1:9/v1",
+		"customModel": "contract-whisper"
+	},
+	"customProvider": {
+		"baseUrl": "http://127.0.0.1:9/v1",
+		"authMode": "keyless",
+		"models": [
+			{
+				"id": "contract-model",
+				"context": 8192,
+				"maxTokens": 4096
+			}
+		],
+		"overrides": {
+			"contract-model": {
+				"context": 16384
+			}
+		},
+		"manualModels": [
+			"contract-manual"
+		]
+	},
+	"compaction": {
+		"thresholdTokens": 50000
+	}
+}

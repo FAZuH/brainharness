@@ -75,6 +75,24 @@ and network are never used.
 
 ## Cases
 
+- `openapi.test.mjs`: `GET /openapi.json` matches the frozen normalized
+  snapshot `openapi.json` (57 paths, 83 operations). On `blood`, the dropped
+  plugin paths (`/api/plugins*`, `/api/plugin-catalog*`) and local STT paths
+  (`/api/stt/local`, `/api/stt/local/model`) may be absent; any path still
+  present must match the snapshot, and no path may be added. Parakeet is not
+  in the document (the engine is a free string path parameter), so it needs
+  no schema allowance.
+- `golden-data.test.mjs`: markdown export headers/body for both golden chats,
+  `GET /api/graph/status`, the remaining golden jobs (demo and research),
+  empty side-chat list, and image snapshot 404s.
+- `stored-formats.test.mjs`: synthetic on-disk fixtures under
+  `fixtures/stored-formats/` overlaid on a golden-data copy: custom theme
+  file and active `appearance.theme`, prompt override files and
+  `agent.prompts` switch, `graph/format.json` v1,
+  `graph/source-organization.json` folders/placements, chat `version: 2`
+  with `imageSnapshots`, `sideChats`, and `extractions`, and a job with
+  `input`/`delivery`. Reads them back through the API and asserts the data
+  copy is unchanged.
 - `read-only.test.mjs`: `GET /api/boot`, `/api/settings`, `/api/themes`,
   `/api/chats`, `/api/chats/:id` (teach, practice, `?view=stats`, 404),
   `/api/graph`, `/api/graph/costs`, `/api/graph/render-settings`,
