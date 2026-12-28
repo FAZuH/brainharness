@@ -114,6 +114,25 @@ and network are never used.
 - `dropped-routes.test.mjs` (Blood only): dropped plugin/local-STT reads and
   actions, parakeet transcription refusal, parakeet settings refusal, saved
   parakeet engine treated as unset.
+- `streams-events.test.mjs`: `GET /api/events` SSE headers, `chats-changed`
+  frames in order, no `[DONE]` sentinel, cancel isolation across two
+  connections, and `turn-started`/`turn-settled` payloads with the chat id.
+- `streams-chat.test.mjs`: `GET /api/chats/:id/stream` unknown-chat 404,
+  idle `turn-settled` + `[DONE]`, a fake-provider turn's frame order and
+  persisted reply, reattach replay while running, `POST /api/activity/abort`
+  (provider abort, partial persistence, clean stream close, 409 when idle),
+  and `POST /api/chat` validation/409 contention without a second provider
+  call.
+- `streams-side-chat.test.mjs`: side-chat NDJSON headers and frame order
+  (`thread`, `text`, `done`), persisted thread, watch replay, open/close
+  PATCH, stop of a running answer (partial saved with `stopped: true`),
+  refusals, and no provider call on refusals.
+
+`lib/fake-ai.mjs` is a loopback OpenAI-compatible fake provider (models,
+streaming/non-streaming chat completions, gated responses, request log) wired
+through `GET/POST /api/custom-provider` and `PUT /api/settings/models`.
+`lib/streams.mjs` reads SSE/NDJSON frames with bounded waits and no fixed
+sleeps.
 
 ## Fresh copies for mutating cases
 
@@ -146,8 +165,13 @@ the test child and servers and removes the temp root.
   and returns 200; this is not asserted.
 - Exact ETag values are never asserted; only presence, quoting, and change
   across mutations.
+- The `/api/events` `: ping` heartbeat (25s) is not asserted; it would make
+  every run wait 25s. Stream lifetime is covered by triggering later events
+  and by cancel isolation.
+- Stream assertions check content-type, frame types/order, terminal marker,
+  and persisted effects; they never assert exact chunk boundaries or timing.
 
 ## Not covered here
 
-SSE streams, fake AI/CLI/credential providers, and browser/desktop UI flows
-belong to later PRs.
+Non-streaming LLM routes, 412 stale submissions, fake CLI binaries, synthetic
+subscription credentials, and browser/desktop UI flows belong to later PRs.
