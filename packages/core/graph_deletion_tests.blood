@@ -1,0 +1,488 @@
+namespace core
+
+fn gd_parse(text: str) -> std.json.Value {
+    match parse_json(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+fn gd_node(text: str) -> GraphNode {
+    match parse_graph_node(gd_parse(text)) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            GraphNode { raw: std.json.Value.Null }
+        },
+    }
+}
+
+fn gd_chain(text: str) -> GraphChain {
+    match parse_graph_chain(gd_parse(text)) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            GraphChain { raw: std.json.Value.Null }
+        },
+    }
+}
+
+fn gd_cp(text: str) -> SessionCheckpoint {
+    match parse_session_checkpoint(gd_parse(text)) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            SessionCheckpoint { raw: std.json.Value.Null }
+        },
+    }
+}
+
+fn gd_cov(text: str) -> CoverageEntry {
+    match parse_coverage_entry(gd_parse(text)) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            CoverageEntry { raw: std.json.Value.Null }
+        },
+    }
+}
+
+fn gd_pos(id: str, x: f64, y: f64) -> (str, Position) {
+    (id.clone(), Position { x, y })
+}
+
+fn gd_ids(names: Vec<str>) -> std.Set<str> {
+    let ids: std.Set<str> = std.Set.new<str>()
+    for name in names {
+        ids.insert(name.clone())
+    }
+    ids
+}
+
+fn gd_ledgers(nodes: Vec<GraphNode>, chains: Vec<GraphChain>, checkpoints: Vec<SessionCheckpoint>, coverage: Vec<CoverageEntry>, positions: Vec<(str, Position)>) -> GraphLedgers {
+    GraphLedgers { nodes: nodes.clone(), chains: chains.clone(), checkpoints: checkpoints.clone(), coverage: coverage.clone(), positions: positions.clone() }
+}
+
+fn gd_node_json(id: str, aliases: str, provenance: str) -> GraphNode {
+    gd_node("{\"id\":\"${id}\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":${aliases},\"provenance\":${provenance}}")
+}
+
+fn gd_chain_json(id: str, premises: str, conclusion: str, provenance: str) -> GraphChain {
+    gd_chain("{\"id\":\"${id}\",\"conclusion\":\"${conclusion}\",\"createdAt\":\"t\",\"premises\":${premises},\"provenance\":${provenance}}")
+}
+
+fn gd_pt(chat: str) -> str {
+    "{\"chatId\":\"${chat}\",\"messageId\":\"m\"}"
+}
+
+test "graph deletion validates mode and empty source set" {
+    let ledgers = gd_ledgers(Vec.new<GraphNode>(), Vec.new<GraphChain>(), Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), Vec.new<(str, Position)>())
+    match delete_chat_traces(ledgers, "c1", "bogus") {
+        .Ok { .. } => assert false,
+        .Err { error } => std.test.assert_eq_str("bad mode", error, "Unknown deletion mode: bogus"),
+    }
+    let empty_ids: std.Set<str> = std.Set.new<str>()
+    match delete_sources_traces(ledgers, empty_ids, "bogus", .None) {
+        .Ok { .. } => assert false,
+        .Err { error } => std.test.assert_eq_str("bad mode empty", error, "Unknown deletion mode: bogus"),
+    }
+    let empty_ids2: std.Set<str> = std.Set.new<str>()
+    match delete_sources_traces(ledgers, empty_ids2, "purge", .None) {
+        .Ok { value: out } => {
+            std.test.assert_eq("nodes removed", out.stats.nodes_removed, 0u64)
+            std.test.assert_eq("chains removed", out.stats.chains_removed, 0u64)
+            std.test.assert_eq("coverage removed", out.stats.coverage_removed, 0u64)
+            std.test.assert_eq("checkpoints removed", out.stats.checkpoints_removed, 0u64)
+            std.test.assert_msg(!out.nodes_changed && !out.chains_changed && !out.checkpoints_changed && !out.coverage_changed && !out.positions_changed, "no changes")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "graph deletion preserve removes only bookkeeping" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node_json("n1", "[]", "[${gd_pt("c1")}]"))
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gd_chain_json("ch1", "[\"n1\"]", "n1", "[${gd_pt("c1")}]"))
+    let checkpoints: Vec<SessionCheckpoint> = Vec.new()
+    checkpoints.push(gd_cp("{\"chatId\":\"c1\",\"foldedAt\":\"t\"}"))
+    checkpoints.push(gd_cp("{\"chatId\":\"c2\",\"foldedAt\":\"t\"}"))
+    let coverage: Vec<CoverageEntry> = Vec.new()
+    coverage.push(gd_cov("{\"chatId\":\"c1\",\"fp\":\"f\",\"tokens\":1,\"foldedAt\":\"t\"}"))
+    coverage.push(gd_cov("{\"chatId\":\"c2\",\"fp\":\"f\",\"tokens\":1,\"foldedAt\":\"t\"}"))
+    let positions: Vec<(str, Position)> = Vec.new()
+    positions.push(gd_pos("n1", 1.0, 2.0))
+    let ledgers = gd_ledgers(nodes, chains, checkpoints, coverage, positions)
+    match delete_chat_traces(ledgers, "c1", "preserve") {
+        .Ok { value: out } => {
+            std.test.assert_eq("nodes removed", out.stats.nodes_removed, 0u64)
+            std.test.assert_eq("chains removed", out.stats.chains_removed, 0u64)
+            std.test.assert_eq("coverage removed", out.stats.coverage_removed, 1u64)
+            std.test.assert_eq("checkpoints removed", out.stats.checkpoints_removed, 1u64)
+            std.test.assert_eq("nodes kept", out.ledgers.nodes.len(), 1u64)
+            std.test.assert_eq("chains kept", out.ledgers.chains.len(), 1u64)
+            std.test.assert_eq("checkpoints kept", out.ledgers.checkpoints.len(), 1u64)
+            std.test.assert_eq("coverage kept", out.ledgers.coverage.len(), 1u64)
+            std.test.assert_eq("positions kept", out.ledgers.positions.len(), 1u64)
+            std.test.assert_msg(!out.nodes_changed && !out.chains_changed && out.checkpoints_changed && out.coverage_changed && !out.positions_changed, "bookkeeping flags")
+        },
+        .Err { .. } => assert false,
+    }
+    let empty_ledgers = gd_ledgers(Vec.new<GraphNode>(), Vec.new<GraphChain>(), Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), Vec.new<(str, Position)>())
+    match delete_chat_traces(empty_ledgers, "c1", "preserve") {
+        .Ok { value: out } => {
+            std.test.assert_msg(!out.nodes_changed && !out.chains_changed && !out.checkpoints_changed && !out.coverage_changed && !out.positions_changed, "no bookkeeping flags")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "graph deletion purge removes dead nodes, chains and positions" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node_json("n1", "[\"a1\"]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("n1", "[\"a2\"]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("n2", "[\"a\"]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("n2", "[\"b\"]", "[${gd_pt("c2")}]"))
+    nodes.push(gd_node_json("n3", "[]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("n4", "[\"x\"]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("n4", "[]", "[${gd_pt("c2")}]"))
+    nodes.push(gd_node_json("n4", "[]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("n5", "[\"legacy\"]", "[]"))
+    nodes.push(gd_node_json("n6", "[\"keep\"]", "[${gd_pt("c1")},${gd_pt("c2")}]"))
+    nodes.push(gd_node_json("n7", "[]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("n8", "[]", "[${gd_pt("c1")}]"))
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gd_chain_json("ch1", "[\"n2\"]", "n1", "[${gd_pt("c1")}]"))
+    chains.push(gd_chain_json("ch2", "[\"n1\"]", "n2", "[${gd_pt("c2")}]"))
+    chains.push(gd_chain_json("ch3", "[\"n2\"]", "n2", "[${gd_pt("c1")}]"))
+    chains.push(gd_chain_json("ch4", "[\"n2\"]", "n2", "[${gd_pt("c2")}]"))
+    chains.push(gd_chain_json("ch5", "[\"n2\"]", "n2", "[]"))
+    chains.push(gd_chain_json("ch6", "[\"n2\"]", "n2", "[${gd_pt("c1")},${gd_pt("c2")}]"))
+    chains.push(gd_chain_json("ch7", "[\"n2\"]", "n2", "[${gd_pt("c1")}]"))
+    chains.push(gd_chain_json("ch8", "[\"n1\"]", "n2", "[${gd_pt("c1")}]"))
+    let checkpoints: Vec<SessionCheckpoint> = Vec.new()
+    checkpoints.push(gd_cp("{\"chatId\":\"c1\",\"foldedAt\":\"t\"}"))
+    checkpoints.push(gd_cp("{\"chatId\":\"c2\",\"foldedAt\":\"t\"}"))
+    let coverage: Vec<CoverageEntry> = Vec.new()
+    coverage.push(gd_cov("{\"chatId\":\"c1\",\"fp\":\"f\",\"tokens\":1,\"foldedAt\":\"t\"}"))
+    coverage.push(gd_cov("{\"chatId\":\"c2\",\"fp\":\"f\",\"tokens\":1,\"foldedAt\":\"t\"}"))
+    let positions: Vec<(str, Position)> = Vec.new()
+    positions.push(gd_pos("n1", 1.0, 1.0))
+    positions.push(gd_pos("n2", 2.0, 2.0))
+    positions.push(gd_pos("n3", 3.0, 3.0))
+    positions.push(gd_pos("n5", 5.0, 5.0))
+    positions.push(gd_pos("ch1", 6.0, 6.0))
+    positions.push(gd_pos("ch3", 7.0, 7.0))
+    positions.push(gd_pos("ch4", 8.0, 8.0))
+    positions.push(gd_pos("unknown", 9.0, 9.0))
+    let ledgers = gd_ledgers(nodes, chains, checkpoints, coverage, positions)
+    match delete_chat_traces(ledgers, "c1", "purge") {
+        .Ok { value: out } => {
+            std.test.assert_eq("nodes removed", out.stats.nodes_removed, 4u64)
+            std.test.assert_eq("chains removed", out.stats.chains_removed, 5u64)
+            std.test.assert_eq("coverage removed", out.stats.coverage_removed, 1u64)
+            std.test.assert_eq("checkpoints removed", out.stats.checkpoints_removed, 1u64)
+            std.test.assert_eq("out nodes", out.ledgers.nodes.len(), 6u64)
+            std.test.assert_eq_str("n2 create", serialize_graph_node(out.ledgers.nodes[0]), "{\"id\":\"n2\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[],\"provenance\":[]}")
+            std.test.assert_eq_str("n2 link", serialize_graph_node(out.ledgers.nodes[1]), "{\"id\":\"n2\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[\"b\"],\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq_str("n4 create", serialize_graph_node(out.ledgers.nodes[2]), "{\"id\":\"n4\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[],\"provenance\":[]}")
+            std.test.assert_eq_str("n4 link", serialize_graph_node(out.ledgers.nodes[3]), "{\"id\":\"n4\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[],\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq_str("n5 legacy", serialize_graph_node(out.ledgers.nodes[4]), "{\"id\":\"n5\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[\"legacy\"],\"provenance\":[]}")
+            std.test.assert_eq_str("n6 stripped", serialize_graph_node(out.ledgers.nodes[5]), "{\"id\":\"n6\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[\"keep\"],\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq("out chains", out.ledgers.chains.len(), 3u64)
+            std.test.assert_eq_str("ch4", serialize_graph_chain(out.ledgers.chains[0]), "{\"id\":\"ch4\",\"conclusion\":\"n2\",\"createdAt\":\"t\",\"premises\":[\"n2\"],\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq_str("ch5", serialize_graph_chain(out.ledgers.chains[1]), "{\"id\":\"ch5\",\"conclusion\":\"n2\",\"createdAt\":\"t\",\"premises\":[\"n2\"],\"provenance\":[]}")
+            std.test.assert_eq_str("ch6", serialize_graph_chain(out.ledgers.chains[2]), "{\"id\":\"ch6\",\"conclusion\":\"n2\",\"createdAt\":\"t\",\"premises\":[\"n2\"],\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq("out positions", out.ledgers.positions.len(), 4u64)
+            std.test.assert_eq_str("pos0", out.ledgers.positions[0].0, "n2")
+            std.test.assert_eq_str("pos1", out.ledgers.positions[1].0, "n5")
+            std.test.assert_eq_str("pos2", out.ledgers.positions[2].0, "ch4")
+            std.test.assert_eq_str("pos3", out.ledgers.positions[3].0, "unknown")
+            std.test.assert_msg(out.nodes_changed && out.chains_changed && out.checkpoints_changed && out.coverage_changed && out.positions_changed, "all changed")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "graph deletion purge untouched source rewrites only bookkeeping" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node_json("n1", "[]", "[${gd_pt("c2")}]"))
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gd_chain_json("ch1", "[\"n1\"]", "n1", "[${gd_pt("c2")}]"))
+    let checkpoints: Vec<SessionCheckpoint> = Vec.new()
+    checkpoints.push(gd_cp("{\"chatId\":\"c9\",\"foldedAt\":\"t\"}"))
+    let coverage: Vec<CoverageEntry> = Vec.new()
+    coverage.push(gd_cov("{\"chatId\":\"c9\",\"fp\":\"f\",\"tokens\":1,\"foldedAt\":\"t\"}"))
+    let positions: Vec<(str, Position)> = Vec.new()
+    positions.push(gd_pos("n1", 1.0, 2.0))
+    let ledgers = gd_ledgers(nodes, chains, checkpoints, coverage, positions)
+    match delete_chat_traces(ledgers, "c9", "purge") {
+        .Ok { value: out } => {
+            std.test.assert_eq("nodes removed", out.stats.nodes_removed, 0u64)
+            std.test.assert_eq("chains removed", out.stats.chains_removed, 0u64)
+            std.test.assert_eq("coverage removed", out.stats.coverage_removed, 1u64)
+            std.test.assert_eq("checkpoints removed", out.stats.checkpoints_removed, 1u64)
+            std.test.assert_eq("nodes kept", out.ledgers.nodes.len(), 1u64)
+            std.test.assert_eq("chains kept", out.ledgers.chains.len(), 1u64)
+            std.test.assert_eq("positions kept", out.ledgers.positions.len(), 1u64)
+            std.test.assert_msg(!out.nodes_changed && !out.chains_changed && out.checkpoints_changed && out.coverage_changed && !out.positions_changed, "bookkeeping flags")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "graph deletion purge respects preserve ids for content but not bookkeeping" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node_json("n1", "[]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("n2", "[]", "[${gd_pt("c2")}]"))
+    nodes.push(gd_node_json("n3", "[]", "[${gd_pt("c1")},${gd_pt("c2")}]"))
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gd_chain_json("ch1", "[\"n2\"]", "n2", "[${gd_pt("c1")}]"))
+    chains.push(gd_chain_json("ch2", "[\"n2\"]", "n2", "[${gd_pt("c2")}]"))
+    let checkpoints: Vec<SessionCheckpoint> = Vec.new()
+    checkpoints.push(gd_cp("{\"chatId\":\"c1\",\"foldedAt\":\"t\"}"))
+    checkpoints.push(gd_cp("{\"chatId\":\"c2\",\"foldedAt\":\"t\"}"))
+    let coverage: Vec<CoverageEntry> = Vec.new()
+    coverage.push(gd_cov("{\"chatId\":\"c1\",\"fp\":\"f\",\"tokens\":1,\"foldedAt\":\"t\"}"))
+    coverage.push(gd_cov("{\"chatId\":\"c2\",\"fp\":\"f\",\"tokens\":1,\"foldedAt\":\"t\"}"))
+    let ledgers = gd_ledgers(nodes, chains, checkpoints, coverage, Vec.new<(str, Position)>())
+    let source_ids = gd_ids(["c1", "c2"])
+    let preserve_ids = gd_ids(["c2"])
+    match delete_sources_traces(ledgers, source_ids, "purge", .Some { value: preserve_ids }) {
+        .Ok { value: out } => {
+            std.test.assert_eq("nodes removed", out.stats.nodes_removed, 1u64)
+            std.test.assert_eq("chains removed", out.stats.chains_removed, 1u64)
+            std.test.assert_eq("coverage removed", out.stats.coverage_removed, 2u64)
+            std.test.assert_eq("checkpoints removed", out.stats.checkpoints_removed, 2u64)
+            std.test.assert_eq("out nodes", out.ledgers.nodes.len(), 2u64)
+            std.test.assert_eq_str("n2 kept", serialize_graph_node(out.ledgers.nodes[0]), "{\"id\":\"n2\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[],\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq_str("n3 stripped", serialize_graph_node(out.ledgers.nodes[1]), "{\"id\":\"n3\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[],\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq("out chains", out.ledgers.chains.len(), 1u64)
+            std.test.assert_eq_str("ch2 kept", serialize_graph_chain(out.ledgers.chains[0]), "{\"id\":\"ch2\",\"conclusion\":\"n2\",\"createdAt\":\"t\",\"premises\":[\"n2\"],\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m\"}]}")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "graph deletion node traces removes node lines, referencing chains and positions" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node_json("n1", "[\"a\"]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("n1", "[\"b\"]", "[${gd_pt("c2")}]"))
+    nodes.push(gd_node_json("n2", "[]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("n3", "[]", "[${gd_pt("c2")}]"))
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gd_chain_json("ch1", "[\"n2\"]", "n1", "[${gd_pt("c1")}]"))
+    chains.push(gd_chain_json("ch2", "[\"n1\"]", "n2", "[${gd_pt("c1")}]"))
+    chains.push(gd_chain_json("ch3", "[\"n2\"]", "n3", "[${gd_pt("c1")}]"))
+    chains.push(gd_chain_json("ch4", "[\"n3\"]", "n2", "[${gd_pt("c2")}]"))
+    let positions: Vec<(str, Position)> = Vec.new()
+    positions.push(gd_pos("n1", 1.0, 1.0))
+    positions.push(gd_pos("n2", 2.0, 2.0))
+    positions.push(gd_pos("ch1", 3.0, 3.0))
+    positions.push(gd_pos("ch2", 4.0, 4.0))
+    positions.push(gd_pos("ch3", 5.0, 5.0))
+    positions.push(gd_pos("unknown", 6.0, 6.0))
+    let ledgers = gd_ledgers(nodes, chains, Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), positions)
+    match delete_node_traces(ledgers, "n1") {
+        .Some { value: out } => {
+            std.test.assert_eq("chains removed", out.stats.chains_removed, 2u64)
+            std.test.assert_eq("nodes out", out.nodes.len(), 2u64)
+            std.test.assert_eq_str("node n2", serialize_graph_node(out.nodes[0]), "{\"id\":\"n2\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[],\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq_str("node n3", serialize_graph_node(out.nodes[1]), "{\"id\":\"n3\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[],\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq("chains out", out.chains.len(), 2u64)
+            std.test.assert_eq_str("chain ch3", serialize_graph_chain(out.chains[0]), "{\"id\":\"ch3\",\"conclusion\":\"n3\",\"createdAt\":\"t\",\"premises\":[\"n2\"],\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq_str("chain ch4", serialize_graph_chain(out.chains[1]), "{\"id\":\"ch4\",\"conclusion\":\"n2\",\"createdAt\":\"t\",\"premises\":[\"n3\"],\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq("positions out", out.positions.len(), 3u64)
+            std.test.assert_eq_str("pos n2", out.positions[0].0, "n2")
+            std.test.assert_eq_str("pos ch3", out.positions[1].0, "ch3")
+            std.test.assert_eq_str("pos unknown", out.positions[2].0, "unknown")
+            std.test.assert_msg(out.nodes_changed && out.chains_changed && out.positions_changed, "all changed")
+        },
+        .None => assert false,
+    }
+    let ledgers2 = gd_ledgers(Vec.new<GraphNode>(), Vec.new<GraphChain>(), Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), Vec.new<(str, Position)>())
+    std.test.assert_msg(delete_node_traces(ledgers2, "nope").is_none(), "unknown node")
+    let nodes3: Vec<GraphNode> = Vec.new()
+    nodes3.push(gd_node_json("n1", "[]", "[${gd_pt("c1")}]"))
+    let ledgers3 = gd_ledgers(nodes3, Vec.new<GraphChain>(), Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), Vec.new<(str, Position)>())
+    match delete_node_traces(ledgers3, "n1") {
+        .Some { value: out } => {
+            std.test.assert_eq("no chains removed", out.stats.chains_removed, 0u64)
+            std.test.assert_eq("no nodes out", out.nodes.len(), 0u64)
+            std.test.assert_msg(out.nodes_changed && !out.chains_changed && !out.positions_changed, "only nodes changed")
+        },
+        .None => assert false,
+    }
+}
+
+test "graph deletion argument traces removes chain lines and its position" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node_json("n1", "[]", "[${gd_pt("c1")}]"))
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gd_chain_json("arg_1", "[\"n1\"]", "n1", "[${gd_pt("c1")}]"))
+    chains.push(gd_chain_json("arg_2", "[\"n1\"]", "n1", "[${gd_pt("c1")}]"))
+    let positions: Vec<(str, Position)> = Vec.new()
+    positions.push(gd_pos("arg_1", 1.0, 1.0))
+    positions.push(gd_pos("n1", 2.0, 2.0))
+    positions.push(gd_pos("arg_2", 3.0, 3.0))
+    let ledgers = gd_ledgers(nodes, chains, Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), positions)
+    match delete_node_traces(ledgers, "arg_1") {
+        .Some { value: out } => {
+            std.test.assert_eq("chains removed", out.stats.chains_removed, 1u64)
+            std.test.assert_eq("nodes kept", out.nodes.len(), 1u64)
+            std.test.assert_eq("chains out", out.chains.len(), 1u64)
+            std.test.assert_eq_str("chain arg_2", serialize_graph_chain(out.chains[0]), "{\"id\":\"arg_2\",\"conclusion\":\"n1\",\"createdAt\":\"t\",\"premises\":[\"n1\"],\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m\"}]}")
+            std.test.assert_eq("positions out", out.positions.len(), 2u64)
+            std.test.assert_eq_str("pos n1", out.positions[0].0, "n1")
+            std.test.assert_eq_str("pos arg_2", out.positions[1].0, "arg_2")
+            std.test.assert_msg(!out.nodes_changed && out.chains_changed && out.positions_changed, "arg flags")
+        },
+        .None => assert false,
+    }
+    std.test.assert_msg(delete_node_traces(ledgers, "arg_9").is_none(), "unknown argument")
+    let chains2: Vec<GraphChain> = Vec.new()
+    chains2.push(gd_chain_json("arg_1", "[\"n1\"]", "n1", "[${gd_pt("c1")}]"))
+    let ledgers2 = gd_ledgers(Vec.new<GraphNode>(), chains2, Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), Vec.new<(str, Position)>())
+    match delete_node_traces(ledgers2, "arg_1") {
+        .Some { value: out } => {
+            std.test.assert_eq("chains removed", out.stats.chains_removed, 1u64)
+            std.test.assert_msg(out.chains_changed && !out.positions_changed, "no position to remove")
+        },
+        .None => assert false,
+    }
+}
+
+test "graph deletion preserves lone surrogate ids as internal markers" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node_json("\\ud800", "[]", "[${gd_pt("\\ud800")}]"))
+    nodes.push(gd_node_json("\\ud801", "[]", "[${gd_pt("\\ud801")}]"))
+    let ledgers = gd_ledgers(nodes, Vec.new<GraphChain>(), Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), Vec.new<(str, Position)>())
+    let ids = gd_ids(["\u{E000}\u{E001}"])
+    match delete_sources_traces(ledgers, ids, "purge", .None) {
+        .Ok { value: out } => {
+            std.test.assert_eq("nodes removed", out.stats.nodes_removed, 1u64)
+            std.test.assert_eq("nodes out", out.ledgers.nodes.len(), 1u64)
+            std.test.assert_eq_str("other lone survives", serialize_graph_node(out.ledgers.nodes[0]), "{\"id\":\"\\ud801\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[],\"provenance\":[{\"chatId\":\"\\ud801\",\"messageId\":\"m\"}]}")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "graph deletion purge is linear on ten thousand nodes and chains" {
+    provide { std.sys.Clock.Live } {
+        let n: u64 = 10000u64
+        let nodes: Vec<GraphNode> = Vec.new()
+        let chains: Vec<GraphChain> = Vec.new()
+        let positions: Vec<(str, Position)> = Vec.new()
+        for i in 0..n {
+            let id = "n${i}"
+            nodes.push(gd_node_json(id, "[]", "[${gd_pt("c1")}]"))
+            chains.push(gd_chain_json("ch${i}", "[\"${id}\"]", id, "[${gd_pt("c1")}]"))
+            positions.push(gd_pos(id, 1.0, 2.0))
+            positions.push(gd_pos("ch${i}", 3.0, 4.0))
+        }
+        let ledgers = gd_ledgers(nodes, chains, Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), positions)
+        let timer = std.time.Timer.start()
+        match delete_chat_traces(ledgers, "c1", "purge") {
+            .Ok { value: out } => {
+                let elapsed = timer.elapsed_ms()
+                std.test.assert_eq("nodes removed", out.stats.nodes_removed, n)
+                std.test.assert_eq("chains removed", out.stats.chains_removed, n)
+                std.test.assert_eq("nodes out", out.ledgers.nodes.len(), 0u64)
+                std.test.assert_eq("chains out", out.ledgers.chains.len(), 0u64)
+                std.test.assert_eq("positions out", out.ledgers.positions.len(), 0u64)
+                std.test.assert_msg(elapsed < 1000u64, "purge is linear")
+            },
+            .Err { .. } => assert false,
+        }
+    }
+}
+
+test "graph deletion preserves unknown fields and key order when stripping provenance" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node("{\"id\":\"n1\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[\"a\"],\"extra\":{\"k\":1},\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m\",\"note\":\"drop\"},{\"chatId\":\"c2\",\"messageId\":\"m2\",\"note\":\"keep\"}]}"))
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gd_chain("{\"id\":\"ch1\",\"conclusion\":\"n1\",\"createdAt\":\"t\",\"premises\":[\"n1\"],\"extra\":true,\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m\"},{\"chatId\":\"c2\",\"messageId\":\"m2\",\"note\":\"keep\"}]}"))
+    let ledgers = gd_ledgers(nodes, chains, Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), Vec.new<(str, Position)>())
+    match delete_chat_traces(ledgers, "c1", "purge") {
+        .Ok { value: out } => {
+            std.test.assert_eq_str("node stripped", serialize_graph_node(out.ledgers.nodes[0]), "{\"id\":\"n1\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[\"a\"],\"extra\":{\"k\":1},\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m2\",\"note\":\"keep\"}]}")
+            std.test.assert_eq_str("chain stripped", serialize_graph_chain(out.ledgers.chains[0]), "{\"id\":\"ch1\",\"conclusion\":\"n1\",\"createdAt\":\"t\",\"premises\":[\"n1\"],\"extra\":true,\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m2\",\"note\":\"keep\"}]}")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "graph deletion touched purge rewrites all content ledgers even without bookkeeping rows" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node_json("n1", "[]", "[${gd_pt("c1")}]"))
+    let ledgers = gd_ledgers(nodes, Vec.new<GraphChain>(), Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), Vec.new<(str, Position)>())
+    match delete_chat_traces(ledgers, "c1", "purge") {
+        .Ok { value: out } => {
+            std.test.assert_eq("nodes removed", out.stats.nodes_removed, 1u64)
+            std.test.assert_eq("coverage removed", out.stats.coverage_removed, 0u64)
+            std.test.assert_eq("checkpoints removed", out.stats.checkpoints_removed, 0u64)
+            std.test.assert_msg(out.nodes_changed && out.chains_changed && out.checkpoints_changed && out.coverage_changed && !out.positions_changed, "content ledgers rewritten")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+fn gd_positions_internal(text: str) -> Vec<(str, Position)> {
+    match parse_positions_file(text) {
+        .Some { value: file } => file.positions_internal(),
+        .None => {
+            assert false
+            Vec.new<(str, Position)>()
+        },
+    }
+}
+
+test "graph deletion prunes positions with lone surrogate and sentinel keys" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node_json("\\ud800", "[]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("\\ue000", "[]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("\\ufffd", "[]", "[${gd_pt("c1")}]"))
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gd_chain_json("arg_\\ud800", "[\"n1\"]", "\\ud800", "[${gd_pt("c1")}]"))
+    let positions = gd_positions_internal("{\"positions\":{\"\\ud800\":{\"x\":1,\"y\":1},\"\\ue000\":{\"x\":2,\"y\":2},\"\\ufffd\":{\"x\":3,\"y\":3},\"arg_\\ud800\":{\"x\":4,\"y\":4},\"keep\":{\"x\":5,\"y\":5}},\"updatedAt\":\"t\"}")
+    let ledgers = gd_ledgers(nodes, chains, Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), positions)
+    match delete_chat_traces(ledgers, "c1", "purge") {
+        .Ok { value: out } => {
+            std.test.assert_eq("positions left", out.ledgers.positions.len(), 1u64)
+            std.test.assert_eq_str("keep key", out.ledgers.positions[0].0, "keep")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "graph deletion keeps unknown lone surrogate position when dead node decodes to replacement" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node_json("\\ufffd", "[]", "[${gd_pt("c1")}]"))
+    let positions = gd_positions_internal("{\"positions\":{\"\\ud800\":{\"x\":1,\"y\":1},\"\\ufffd\":{\"x\":2,\"y\":2}},\"updatedAt\":\"t\"}")
+    let ledgers = gd_ledgers(nodes, Vec.new<GraphChain>(), Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), positions)
+    match delete_chat_traces(ledgers, "c1", "purge") {
+        .Ok { value: out } => {
+            std.test.assert_eq("positions left", out.ledgers.positions.len(), 1u64)
+            std.test.assert_eq_str("lone key kept", out.ledgers.positions[0].0, "\u{E000}\u{E001}")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "graph deletion arg branch prunes lone surrogate position" {
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gd_chain_json("arg_\\ud800", "[\"n1\"]", "n1", "[${gd_pt("c1")}]"))
+    let positions = gd_positions_internal("{\"positions\":{\"arg_\\ud800\":{\"x\":1,\"y\":1},\"n1\":{\"x\":2,\"y\":2}},\"updatedAt\":\"t\"}")
+    let ledgers = gd_ledgers(Vec.new<GraphNode>(), chains, Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), positions)
+    match delete_node_traces(ledgers, "arg_\u{E000}\u{E001}") {
+        .Some { value: out } => {
+            std.test.assert_eq("positions left", out.positions.len(), 1u64)
+            std.test.assert_eq_str("n1 kept", out.positions[0].0, "n1")
+        },
+        .None => assert false,
+    }
+}

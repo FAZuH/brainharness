@@ -1,0 +1,438 @@
+namespace core
+
+@derive(Copy)
+pub struct ChatDeletionStats {
+    pub nodes_removed: u64,
+    pub chains_removed: u64,
+    pub coverage_removed: u64,
+    pub checkpoints_removed: u64,
+}
+
+@derive(Copy)
+pub struct NodeDeletionStats {
+    pub chains_removed: u64,
+}
+
+pub struct GraphLedgers {
+    pub nodes: Vec<GraphNode>,
+    pub chains: Vec<GraphChain>,
+    pub checkpoints: Vec<SessionCheckpoint>,
+    pub coverage: Vec<CoverageEntry>,
+    pub positions: Vec<(str, Position)>,
+}
+
+pub struct GraphDeletionOutcome {
+    pub stats: ChatDeletionStats,
+    pub ledgers: GraphLedgers,
+    pub nodes_changed: bool,
+    pub chains_changed: bool,
+    pub checkpoints_changed: bool,
+    pub coverage_changed: bool,
+    pub positions_changed: bool,
+}
+
+pub struct NodeDeletionOutcome {
+    pub stats: NodeDeletionStats,
+    pub nodes: Vec<GraphNode>,
+    pub chains: Vec<GraphChain>,
+    pub positions: Vec<(str, Position)>,
+    pub nodes_changed: bool,
+    pub chains_changed: bool,
+    pub positions_changed: bool,
+}
+
+fn empty_chat_stats() -> ChatDeletionStats {
+    ChatDeletionStats {
+        nodes_removed: 0u64,
+        chains_removed: 0u64,
+        coverage_removed: 0u64,
+        checkpoints_removed: 0u64,
+    }
+}
+
+fn gd_value_internal_str(v: std.json.Value) -> Option<str> {
+    match v.as_str() {
+        .Some { value } => .Some { value: value.clone() },
+        .None => .None,
+    }
+}
+
+fn provenance_items(raw: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    match obj_get_list(raw, "provenance") {
+        .Some { value: list } => match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    out.push(items.get(i).clone())
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+fn point_chat_id(point: std.json.Value) -> Option<str> {
+    obj_get_internal_str(point, "chatId")
+}
+
+fn is_purged(id: str, source_ids: std.Set<str>, preserve_ids: Option<std.Set<str>>) -> bool {
+    if !source_ids.contains(id) { return false }
+    match preserve_ids {
+        .Some { value: p } => !p.contains(id),
+        .None => true,
+    }
+}
+
+fn provenance_has_purged(raw: std.json.Value, source_ids: std.Set<str>, preserve_ids: Option<std.Set<str>>) -> bool {
+    let points = provenance_items(raw)
+    for i in 0..points.len() {
+        let point = points[i]
+        match point_chat_id(point) {
+            .Some { value: cid } => if is_purged(cid, source_ids, preserve_ids) { return true },
+            .None => {},
+        }
+    }
+    false
+}
+
+fn provenance_survives(raw: std.json.Value, source_ids: std.Set<str>, preserve_ids: Option<std.Set<str>>) -> bool {
+    let points = provenance_items(raw)
+    for i in 0..points.len() {
+        let point = points[i]
+        match point_chat_id(point) {
+            .Some { value: cid } => if !is_purged(cid, source_ids, preserve_ids) { return true },
+            .None => return true,
+        }
+    }
+    false
+}
+
+fn filter_provenance(raw: std.json.Value, source_ids: std.Set<str>, preserve_ids: Option<std.Set<str>>) -> (u64, Vec<std.json.Value>) {
+    let all = provenance_items(raw)
+    let orig_len = all.len()
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..all.len() {
+        let point = all[i].clone()
+        let keep = match point_chat_id(point) {
+            .Some { value: cid } => !is_purged(cid, source_ids, preserve_ids),
+            .None => true,
+        }
+        if keep { out.push(point) }
+    }
+    (orig_len, out)
+}
+
+fn graph_node_id(raw: std.json.Value) -> str {
+    obj_get_internal_str(raw, "id") ?? ""
+}
+
+fn graph_chain_id(raw: std.json.Value) -> str {
+    obj_get_internal_str(raw, "id") ?? ""
+}
+
+fn chain_conclusion(raw: std.json.Value) -> str {
+    obj_get_internal_str(raw, "conclusion") ?? ""
+}
+
+fn chain_premises(raw: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match obj_get_list(raw, "premises") {
+        .Some { value: list } => match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    match gd_value_internal_str(items.get(i)) {
+                        .Some { value: s } => out.push(s),
+                        .None => out.push(""),
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn delete_sources_traces(ledgers: GraphLedgers, source_ids: std.Set<str>, mode: str, preserve_ids: Option<std.Set<str>>) -> Result<GraphDeletionOutcome, str> {
+    if mode != "preserve" && mode != "purge" {
+        return .Err("Unknown deletion mode: ${mode}")
+    }
+    if source_ids.len() == 0u64 {
+        return .Ok(GraphDeletionOutcome {
+            stats: empty_chat_stats(),
+            ledgers: ledgers.clone(),
+            nodes_changed: false,
+            chains_changed: false,
+            checkpoints_changed: false,
+            coverage_changed: false,
+            positions_changed: false,
+        })
+    }
+    let coverage: Vec<CoverageEntry> = Vec.new()
+    for i in 0..ledgers.coverage.len() {
+        let row = ledgers.coverage[i]
+        let keep = match obj_get_internal_str(row.raw, "chatId") {
+            .Some { value: cid } => !source_ids.contains(cid),
+            .None => true,
+        }
+        if keep { coverage.push(row.clone()) }
+    }
+    let checkpoints: Vec<SessionCheckpoint> = Vec.new()
+    for i in 0..ledgers.checkpoints.len() {
+        let row = ledgers.checkpoints[i]
+        let keep = match obj_get_internal_str(row.raw, "chatId") {
+            .Some { value: cid } => !source_ids.contains(cid),
+            .None => true,
+        }
+        if keep { checkpoints.push(row.clone()) }
+    }
+    let coverage_removed = ledgers.coverage.len() - coverage.len()
+    let checkpoints_removed = ledgers.checkpoints.len() - checkpoints.len()
+    let bookkeeping_changed = coverage_removed > 0u64 || checkpoints_removed > 0u64
+    let stats = ChatDeletionStats {
+        nodes_removed: 0u64,
+        chains_removed: 0u64,
+        coverage_removed,
+        checkpoints_removed,
+    }
+    if mode == "preserve" {
+        return .Ok(GraphDeletionOutcome {
+            stats,
+            ledgers: GraphLedgers {
+                nodes: ledgers.nodes.clone(),
+                chains: ledgers.chains.clone(),
+                checkpoints,
+                coverage,
+                positions: ledgers.positions.clone(),
+            },
+            nodes_changed: false,
+            chains_changed: false,
+            checkpoints_changed: bookkeeping_changed,
+            coverage_changed: bookkeeping_changed,
+            positions_changed: false,
+        })
+    }
+    let touched: bool = for i in 0..ledgers.nodes.len() {
+        if provenance_has_purged(ledgers.nodes[i].raw, source_ids, preserve_ids) { break true }
+    } else {
+        for i in 0..ledgers.chains.len() {
+            if provenance_has_purged(ledgers.chains[i].raw, source_ids, preserve_ids) { break true }
+        } else { false }
+    }
+    if !touched {
+        return .Ok(GraphDeletionOutcome {
+            stats,
+            ledgers: GraphLedgers {
+                nodes: ledgers.nodes.clone(),
+                chains: ledgers.chains.clone(),
+                checkpoints,
+                coverage,
+                positions: ledgers.positions.clone(),
+            },
+            nodes_changed: false,
+            chains_changed: false,
+            checkpoints_changed: bookkeeping_changed,
+            coverage_changed: bookkeeping_changed,
+            positions_changed: false,
+        })
+    }
+    let touched_nodes: std.Set<str> = std.Set.new<str>()
+    for i in 0..ledgers.nodes.len() {
+        let line = ledgers.nodes[i]
+        if provenance_has_purged(line.raw, source_ids, preserve_ids) {
+            touched_nodes.insert(graph_node_id(line.raw))
+        }
+    }
+    let live: std.Set<str> = std.Set.new<str>()
+    for i in 0..ledgers.nodes.len() {
+        let line = ledgers.nodes[i]
+        let id = graph_node_id(line.raw)
+        if !touched_nodes.contains(id) || provenance_survives(line.raw, source_ids, preserve_ids) {
+            live.insert(id)
+        }
+    }
+    let out_nodes: Vec<GraphNode> = Vec.new()
+    let seen_ids: std.Set<str> = std.Set.new<str>()
+    for i in 0..ledgers.nodes.len() {
+        let line = ledgers.nodes[i]
+        let id = graph_node_id(line.raw)
+        if !live.contains(id) { continue }
+        let first = !seen_ids.contains(id)
+        seen_ids.insert(id)
+        let (orig_len, points) = filter_provenance(line.raw, source_ids, preserve_ids)
+        if points.len() == orig_len {
+            out_nodes.push(line.clone())
+            continue
+        }
+        if points.len() > 0u64 {
+            let new_raw = object_set(line.raw, "provenance", json_list(points))
+            out_nodes.push(GraphNode { raw: new_raw })
+            continue
+        }
+        if first {
+            let new_raw = object_set(line.raw, "provenance", json_list(Vec.new<std.json.Value>()))
+            let new_raw2 = object_set(new_raw, "aliases", json_list(Vec.new<std.json.Value>()))
+            out_nodes.push(GraphNode { raw: new_raw2 })
+        }
+    }
+    let dead_nodes: std.Set<str> = std.Set.new<str>()
+    for i in 0..ledgers.nodes.len() {
+        let line = ledgers.nodes[i]
+        let id = graph_node_id(line.raw)
+        if !live.contains(id) { dead_nodes.insert(id) }
+    }
+    let out_chains: Vec<GraphChain> = Vec.new()
+    for i in 0..ledgers.chains.len() {
+        let line = ledgers.chains[i]
+        let conclusion = chain_conclusion(line.raw)
+        if dead_nodes.contains(conclusion) { continue }
+        let dead_member: bool = false
+        let premises = chain_premises(line.raw)
+        for j in 0..premises.len() {
+            if dead_nodes.contains(premises[j]) {
+                dead_member = true
+                break
+            }
+        }
+        if dead_member { continue }
+        let (orig_len, points) = filter_provenance(line.raw, source_ids, preserve_ids)
+        if orig_len > 0u64 && points.len() == 0u64 { continue }
+        if points.len() == orig_len {
+            out_chains.push(line.clone())
+        } else {
+            let new_raw = object_set(line.raw, "provenance", json_list(points))
+            out_chains.push(GraphChain { raw: new_raw })
+        }
+    }
+    let final_stats = ChatDeletionStats {
+        nodes_removed: dead_nodes.len(),
+        chains_removed: ledgers.chains.len() - out_chains.len(),
+        coverage_removed,
+        checkpoints_removed,
+    }
+    let live_chain_ids: std.Set<str> = std.Set.new<str>()
+    for i in 0..out_chains.len() {
+        live_chain_ids.insert(graph_chain_id(out_chains[i].raw))
+    }
+    let dead_chain_ids: std.Set<str> = std.Set.new<str>()
+    for i in 0..ledgers.chains.len() {
+        let id = graph_chain_id(ledgers.chains[i].raw)
+        if !live_chain_ids.contains(id) { dead_chain_ids.insert(id) }
+    }
+    let known_node_ids: std.Set<str> = std.Set.new<str>()
+    for i in 0..ledgers.nodes.len() {
+        known_node_ids.insert(graph_node_id(ledgers.nodes[i].raw))
+    }
+    let pruned_positions: Vec<(str, Position)> = Vec.new()
+    for i in 0..ledgers.positions.len() {
+        let entry = ledgers.positions[i]
+        let id = entry.0.clone()
+        let keep = (live.contains(id) || !known_node_ids.contains(id)) && !dead_chain_ids.contains(id)
+        if keep { pruned_positions.push(entry.clone()) }
+    }
+    let positions_changed = pruned_positions.len() != ledgers.positions.len()
+    .Ok(GraphDeletionOutcome {
+        stats: final_stats,
+        ledgers: GraphLedgers {
+            nodes: out_nodes,
+            chains: out_chains,
+            checkpoints,
+            coverage,
+            positions: pruned_positions,
+        },
+        nodes_changed: true,
+        chains_changed: true,
+        checkpoints_changed: true,
+        coverage_changed: true,
+        positions_changed,
+    })
+}
+
+pub fn delete_chat_traces(ledgers: GraphLedgers, chat_id: str, mode: str) -> Result<GraphDeletionOutcome, str> {
+    let ids: std.Set<str> = std.Set.new<str>()
+    ids.insert(chat_id.clone())
+    let none: Option<std.Set<str>> = .None
+    delete_sources_traces(ledgers, ids, mode, none)
+}
+
+pub fn delete_node_traces(ledgers: GraphLedgers, node_id: str) -> Option<NodeDeletionOutcome> {
+    if node_id.starts_with("arg_") {
+        let out_chains: Vec<GraphChain> = Vec.new()
+        for i in 0..ledgers.chains.len() {
+            let line = ledgers.chains[i]
+            if graph_chain_id(line.raw) != node_id { out_chains.push(line.clone()) }
+        }
+        if out_chains.len() == ledgers.chains.len() { return .None }
+        let pruned_positions: Vec<(str, Position)> = Vec.new()
+        let removed_pos: bool = false
+        for i in 0..ledgers.positions.len() {
+            let entry = ledgers.positions[i]
+            if entry.0 == node_id {
+                removed_pos = true
+            } else {
+                pruned_positions.push(entry.clone())
+            }
+        }
+        return .Some(NodeDeletionOutcome {
+            stats: NodeDeletionStats { chains_removed: ledgers.chains.len() - out_chains.len() },
+            nodes: ledgers.nodes.clone(),
+            chains: out_chains,
+            positions: pruned_positions,
+            nodes_changed: false,
+            chains_changed: true,
+            positions_changed: removed_pos,
+        })
+    }
+    let has_node: bool = for i in 0..ledgers.nodes.len() {
+        if graph_node_id(ledgers.nodes[i].raw) == node_id { break true }
+    } else { false }
+    if !has_node { return .None }
+    let out_chains: Vec<GraphChain> = Vec.new()
+    for i in 0..ledgers.chains.len() {
+        let line = ledgers.chains[i]
+        if chain_conclusion(line.raw) == node_id { continue }
+        let has_premise: bool = false
+        let premises = chain_premises(line.raw)
+        for j in 0..premises.len() {
+            if premises[j] == node_id {
+                has_premise = true
+                break
+            }
+        }
+        if has_premise { continue }
+        out_chains.push(line.clone())
+    }
+    let out_nodes: Vec<GraphNode> = Vec.new()
+    for i in 0..ledgers.nodes.len() {
+        let line = ledgers.nodes[i]
+        if graph_node_id(line.raw) != node_id { out_nodes.push(line.clone()) }
+    }
+    let chains_changed = out_chains.len() != ledgers.chains.len()
+    let live_chain_ids: std.Set<str> = std.Set.new<str>()
+    for i in 0..out_chains.len() {
+        live_chain_ids.insert(graph_chain_id(out_chains[i].raw))
+    }
+    let dead_chain_ids: std.Set<str> = std.Set.new<str>()
+    for i in 0..ledgers.chains.len() {
+        let id = graph_chain_id(ledgers.chains[i].raw)
+        if !live_chain_ids.contains(id) { dead_chain_ids.insert(id) }
+    }
+    let pruned_positions: Vec<(str, Position)> = Vec.new()
+    for i in 0..ledgers.positions.len() {
+        let entry = ledgers.positions[i]
+        let id = entry.0.clone()
+        if id != node_id && !dead_chain_ids.contains(id) { pruned_positions.push(entry.clone()) }
+    }
+    let positions_changed = pruned_positions.len() != ledgers.positions.len()
+    .Some(NodeDeletionOutcome {
+        stats: NodeDeletionStats { chains_removed: ledgers.chains.len() - out_chains.len() },
+        nodes: out_nodes,
+        chains: out_chains,
+        positions: pruned_positions,
+        nodes_changed: true,
+        chains_changed,
+        positions_changed,
+    })
+}

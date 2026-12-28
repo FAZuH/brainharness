@@ -88,6 +88,20 @@ pub fn SourceOrganization.placement(r: SourceOrganization, id: str) -> Option<So
     }
 }
 
+pub fn SourceOrganization.placement_internal(r: SourceOrganization, id: str) -> Option<SourcePlacement> {
+    match obj_get_obj(r.raw, "placements") {
+        .Some { value } => {
+            for entry in object_entries_internal(value) {
+                if entry.0 == id && entry.1.is_object() {
+                    return .Some { value: SourcePlacement { raw: entry.1.clone() } }
+                }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
 pub fn SourceFolder.to_json(r: SourceFolder) -> std.json.Value {
     r.raw.clone()
 }

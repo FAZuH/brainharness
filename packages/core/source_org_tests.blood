@@ -1,0 +1,321 @@
+namespace core
+
+fn so_parse(text: str) -> std.json.Value {
+    match parse_json(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+fn so_org(text: str) -> SourceOrganization {
+    match parse_source_organization(so_parse(text)) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            empty_source_organization()
+        },
+    }
+}
+
+fn so_action(text: str) -> OrganizationAction {
+    match parse_organization_action(so_parse(text)) {
+        .Ok { value } => value,
+        .Err { error } => {
+            assert false
+            OrganizationAction.DeleteFolder { id: "" }
+        },
+    }
+}
+
+fn so_action_err(text: str) -> str {
+    match parse_organization_action(so_parse(text)) {
+        .Ok { .. } => "",
+        .Err { error } => error,
+    }
+}
+
+fn so_ids(names: Vec<str>) -> std.Set<str> {
+    let ids: std.Set<str> = std.Set.new<str>()
+    for name in names {
+        ids.insert(name.clone())
+    }
+    ids
+}
+
+fn so_apply(org: SourceOrganization, action: OrganizationAction, ids: std.Set<str>) -> SourceOrganization {
+    let seed = FolderSeed { id: "folder_new", created_at: "2026-01-01T00:00:00.000Z" }
+    match apply_organization_action(org, action, ids, seed) {
+        .Ok { value } => value,
+        .Err { error } => {
+            assert false
+            empty_source_organization()
+        },
+    }
+}
+
+fn so_apply_err(org: SourceOrganization, action: OrganizationAction, ids: std.Set<str>) -> str {
+    let seed = FolderSeed { id: "folder_new", created_at: "2026-01-01T00:00:00.000Z" }
+    match apply_organization_action(org, action, ids, seed) {
+        .Ok { .. } => "",
+        .Err { error } => error,
+    }
+}
+
+test "source organization action parser matches old validation and order" {
+    std.test.assert_eq_str("null", so_action_err("null"), "Invalid source organization action.")
+    std.test.assert_eq_str("number", so_action_err("1"), "Invalid source organization action.")
+    std.test.assert_eq_str("string", so_action_err("\"x\""), "Invalid source organization action.")
+    std.test.assert_eq_str("bool", so_action_err("true"), "Invalid source organization action.")
+    std.test.assert_eq_str("array", so_action_err("[]"), "Unknown source organization action.")
+    std.test.assert_eq_str("empty", so_action_err("{}"), "Unknown source organization action.")
+    std.test.assert_eq_str("unknown", so_action_err("{\"action\":\"nope\"}"), "Unknown source organization action.")
+    std.test.assert_eq_str("action number", so_action_err("{\"action\":1}"), "Unknown source organization action.")
+
+    std.test.assert_eq_str("create missing name", so_action_err("{\"action\":\"create-folder\"}"), "Name must be a non-empty string.")
+    std.test.assert_eq_str("create blank name", so_action_err("{\"action\":\"create-folder\",\"name\":\"  \"}"), "Name must be a non-empty string.")
+    std.test.assert_eq_str("create missing parent", so_action_err("{\"action\":\"create-folder\",\"name\":\"A\"}"), "Invalid parent folder.")
+    std.test.assert_eq_str("create bad parent", so_action_err("{\"action\":\"create-folder\",\"name\":\"A\",\"parentId\":1}"), "Invalid parent folder.")
+    let created = so_action("{\"action\":\"create-folder\",\"name\":\" A \",\"parentId\":null}")
+    match created {
+        .CreateFolder { name, parent_id } => {
+            std.test.assert_eq_str("create name", name, "A")
+            std.test.assert_msg(parent_id.is_none(), "create parent null")
+        },
+        _ => assert false,
+    }
+
+    std.test.assert_eq_str("rename missing id", so_action_err("{\"action\":\"rename-folder\"}"), "A source or folder ID is required.")
+    std.test.assert_eq_str("rename empty id", so_action_err("{\"action\":\"rename-folder\",\"id\":\"\"}"), "A source or folder ID is required.")
+    std.test.assert_eq_str("rename missing name", so_action_err("{\"action\":\"rename-folder\",\"id\":\"f1\"}"), "Name must be a non-empty string.")
+    let renamed = so_action("{\"action\":\"rename-folder\",\"id\":\"f1\",\"name\":\" B \"}")
+    match renamed {
+        .RenameFolder { id, name } => {
+            std.test.assert_eq_str("rename id", id, "f1")
+            std.test.assert_eq_str("rename name", name, "B")
+        },
+        _ => assert false,
+    }
+    let renamed_source = so_action("{\"action\":\"rename-source\",\"id\":\"s1\",\"name\":\" S \"}")
+    match renamed_source {
+        .RenameSource { id, name } => {
+            std.test.assert_eq_str("rename source id", id, "s1")
+            std.test.assert_eq_str("rename source name", name, "S")
+        },
+        _ => assert false,
+    }
+
+    std.test.assert_eq_str("delete missing id", so_action_err("{\"action\":\"delete-folder\"}"), "A source or folder ID is required.")
+    let deleted = so_action("{\"action\":\"delete-folder\",\"id\":\"f1\"}")
+    match deleted {
+        .DeleteFolder { id } => std.test.assert_eq_str("delete id", id, "f1"),
+        _ => assert false,
+    }
+
+    std.test.assert_eq_str("move missing kind", so_action_err("{\"action\":\"move\"}"), "Invalid move kind.")
+    std.test.assert_eq_str("move bad kind", so_action_err("{\"action\":\"move\",\"kind\":\"x\"}"), "Invalid move kind.")
+    std.test.assert_eq_str("move missing id", so_action_err("{\"action\":\"move\",\"kind\":\"source\"}"), "A source or folder ID is required.")
+    std.test.assert_eq_str("move missing parent", so_action_err("{\"action\":\"move\",\"kind\":\"source\",\"id\":\"s1\"}"), "Invalid parent folder.")
+    let moved = so_action("{\"action\":\"move\",\"kind\":\"folder\",\"id\":\"f1\",\"parentId\":null}")
+    match moved {
+        .Move { kind, id, parent_id } => {
+            std.test.assert_eq_str("move id", id, "f1")
+            std.test.assert_msg(parent_id.is_none(), "move parent null")
+            match kind {
+                MoveKind.Folder => {},
+                MoveKind.Source => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let spaced_id = so_action("{\"action\":\"delete-folder\",\"id\":\" \"}")
+    match spaced_id {
+        .DeleteFolder { id } => std.test.assert_eq_str("id not trimmed", id, " "),
+        _ => assert false,
+    }
+    let ws_name = so_action("{\"action\":\"create-folder\",\"name\":\"\u{00A0}A\u{2003}\",\"parentId\":null}")
+    match ws_name {
+        .CreateFolder { name, .. } => std.test.assert_eq_str("js trim", name, "A"),
+        _ => assert false,
+    }
+}
+
+test "source organization action parser preserves lone surrogates as internal markers" {
+    let lone = so_action("{\"action\":\"delete-folder\",\"id\":\"\\ud800\"}")
+    match lone {
+        .DeleteFolder { id } => std.test.assert_eq_str("lone id", id, "\u{E000}\u{E001}"),
+        _ => assert false,
+    }
+    let lone_name = so_action("{\"action\":\"create-folder\",\"name\":\"\\ud800 \",\"parentId\":null}")
+    match lone_name {
+        .CreateFolder { name, .. } => std.test.assert_eq_str("lone name", name, "\u{E000}\u{E001}"),
+        _ => assert false,
+    }
+    let sentinel = so_action("{\"action\":\"delete-folder\",\"id\":\"\\ue000\"}")
+    match sentinel {
+        .DeleteFolder { id } => std.test.assert_eq_str("sentinel id", id, "\u{E000}\u{E000}"),
+        _ => assert false,
+    }
+}
+
+fn so_base_org() -> SourceOrganization {
+    so_org("{\"version\":1,\"extra\":true,\"folders\":[{\"id\":\"f1\",\"name\":\"Root\",\"parentId\":null,\"createdAt\":\"t1\",\"note\":\"keep\"},{\"id\":\"f2\",\"name\":\"Child\",\"parentId\":\"f1\",\"createdAt\":\"t2\"}],\"placements\":{\"s1\":{\"folderId\":\"f2\",\"name\":\"Source One\",\"other\":1},\"s2\":{\"folderId\":null}}}")
+}
+
+test "source organization apply creates, renames, moves and deletes folders" {
+    let org = so_base_org()
+    let ids = so_ids(["s1", "s2"])
+    let created = so_apply(org, so_action("{\"action\":\"create-folder\",\"name\":\"New\",\"parentId\":\"f1\"}"), ids)
+    std.test.assert_eq_str("create", serialize_source_organization(created), "${write_json_pretty(so_parse("{\"version\":1,\"extra\":true,\"folders\":[{\"id\":\"f1\",\"name\":\"Root\",\"parentId\":null,\"createdAt\":\"t1\",\"note\":\"keep\"},{\"id\":\"f2\",\"name\":\"Child\",\"parentId\":\"f1\",\"createdAt\":\"t2\"},{\"id\":\"folder_new\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"name\":\"New\",\"parentId\":\"f1\"}],\"placements\":{\"s1\":{\"folderId\":\"f2\",\"name\":\"Source One\",\"other\":1},\"s2\":{\"folderId\":null}}}"))}\n")
+    std.test.assert_eq_str("create missing parent", so_apply_err(org, so_action("{\"action\":\"create-folder\",\"name\":\"New\",\"parentId\":\"nope\"}"), ids), "Parent folder no longer exists.")
+
+    let renamed = so_apply(org, so_action("{\"action\":\"rename-folder\",\"id\":\"f2\",\"name\":\"Renamed\"}"), ids)
+    std.test.assert_eq_str("rename", serialize_source_organization(renamed), "${write_json_pretty(so_parse("{\"version\":1,\"extra\":true,\"folders\":[{\"id\":\"f1\",\"name\":\"Root\",\"parentId\":null,\"createdAt\":\"t1\",\"note\":\"keep\"},{\"id\":\"f2\",\"name\":\"Renamed\",\"parentId\":\"f1\",\"createdAt\":\"t2\"}],\"placements\":{\"s1\":{\"folderId\":\"f2\",\"name\":\"Source One\",\"other\":1},\"s2\":{\"folderId\":null}}}"))}\n")
+    std.test.assert_eq_str("rename missing", so_apply_err(org, so_action("{\"action\":\"rename-folder\",\"id\":\"nope\",\"name\":\"X\"}"), ids), "Folder no longer exists.")
+
+    let moved_source = so_apply(org, so_action("{\"action\":\"move\",\"kind\":\"source\",\"id\":\"s1\",\"parentId\":\"f1\"}"), ids)
+    std.test.assert_eq_str("move source", serialize_source_organization(moved_source), "${write_json_pretty(so_parse("{\"version\":1,\"extra\":true,\"folders\":[{\"id\":\"f1\",\"name\":\"Root\",\"parentId\":null,\"createdAt\":\"t1\",\"note\":\"keep\"},{\"id\":\"f2\",\"name\":\"Child\",\"parentId\":\"f1\",\"createdAt\":\"t2\"}],\"placements\":{\"s1\":{\"folderId\":\"f1\",\"name\":\"Source One\",\"other\":1},\"s2\":{\"folderId\":null}}}"))}\n")
+    std.test.assert_eq_str("move source missing", so_apply_err(org, so_action("{\"action\":\"move\",\"kind\":\"source\",\"id\":\"nope\",\"parentId\":null}"), ids), "Source no longer exists.")
+    std.test.assert_eq_str("move source parent first", so_apply_err(org, so_action("{\"action\":\"move\",\"kind\":\"source\",\"id\":\"nope\",\"parentId\":\"nope\"}"), ids), "Parent folder no longer exists.")
+
+    let moved_folder = so_apply(org, so_action("{\"action\":\"move\",\"kind\":\"folder\",\"id\":\"f2\",\"parentId\":null}"), ids)
+    std.test.assert_eq_str("move folder", serialize_source_organization(moved_folder), "${write_json_pretty(so_parse("{\"version\":1,\"extra\":true,\"folders\":[{\"id\":\"f1\",\"name\":\"Root\",\"parentId\":null,\"createdAt\":\"t1\",\"note\":\"keep\"},{\"id\":\"f2\",\"name\":\"Child\",\"parentId\":null,\"createdAt\":\"t2\"}],\"placements\":{\"s1\":{\"folderId\":\"f2\",\"name\":\"Source One\",\"other\":1},\"s2\":{\"folderId\":null}}}"))}\n")
+    std.test.assert_eq_str("move folder self", so_apply_err(org, so_action("{\"action\":\"move\",\"kind\":\"folder\",\"id\":\"f1\",\"parentId\":\"f1\"}"), ids), "A folder cannot be moved into itself or its descendants.")
+    std.test.assert_eq_str("move folder descendant", so_apply_err(org, so_action("{\"action\":\"move\",\"kind\":\"folder\",\"id\":\"f1\",\"parentId\":\"f2\"}"), ids), "A folder cannot be moved into itself or its descendants.")
+    std.test.assert_eq_str("move folder missing", so_apply_err(org, so_action("{\"action\":\"move\",\"kind\":\"folder\",\"id\":\"nope\",\"parentId\":null}"), ids), "Folder no longer exists.")
+    std.test.assert_eq_str("move folder parent first", so_apply_err(org, so_action("{\"action\":\"move\",\"kind\":\"folder\",\"id\":\"nope\",\"parentId\":\"nope\"}"), ids), "Parent folder no longer exists.")
+
+    std.test.assert_eq_str("delete non-empty child", so_apply_err(org, so_action("{\"action\":\"delete-folder\",\"id\":\"f1\"}"), ids), "Only empty folders can be removed. Move their entries out first.")
+    std.test.assert_eq_str("delete non-empty source", so_apply_err(org, so_action("{\"action\":\"delete-folder\",\"id\":\"f2\"}"), ids), "Only empty folders can be removed. Move their entries out first.")
+    std.test.assert_eq_str("delete missing", so_apply_err(org, so_action("{\"action\":\"delete-folder\",\"id\":\"nope\"}"), ids), "Folder no longer exists.")
+
+    let empty_org = so_org("{\"version\":1,\"folders\":[{\"id\":\"f1\",\"name\":\"Root\",\"parentId\":null,\"createdAt\":\"t1\"},{\"id\":\"f2\",\"name\":\"Empty\",\"parentId\":\"f1\",\"createdAt\":\"t2\"}],\"placements\":{\"stale\":{\"folderId\":\"f2\",\"name\":\"Stale\"},\"s1\":{\"folderId\":\"f1\"}}}")
+    let deleted = so_apply(empty_org, so_action("{\"action\":\"delete-folder\",\"id\":\"f2\"}"), so_ids(["s1"]))
+    std.test.assert_eq_str("delete empty", serialize_source_organization(deleted), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[{\"id\":\"f1\",\"name\":\"Root\",\"parentId\":null,\"createdAt\":\"t1\"}],\"placements\":{\"stale\":{\"folderId\":null,\"name\":\"Stale\"},\"s1\":{\"folderId\":\"f1\"}}}"))}\n")
+}
+
+test "source organization placement and folder helpers" {
+    let org = so_base_org()
+    let p = placement_of(org, "s1")
+    match p {
+        .Some { value: placement } => {
+            std.test.assert_eq_str("placement folder", placement.folder_id() ?? "", "f2")
+            std.test.assert_eq_str("placement name", placement.name() ?? "", "Source One")
+        },
+        .None => assert false,
+    }
+    std.test.assert_msg(placement_of(org, "missing").is_none(), "missing placement")
+    let lone_org = so_org("{\"version\":1,\"folders\":[],\"placements\":{\"\\ud800\":{\"folderId\":null}}}")
+    std.test.assert_msg(placement_of(lone_org, "\u{E000}\u{E001}").is_some(), "lone key placement")
+    std.test.assert_msg(placement_of(lone_org, "\u{E000}\u{E002}").is_none(), "different lone key")
+
+    let ids = so_ids(["s1", "s2"])
+    std.test.assert_msg(!folder_is_empty(org, "f1", ids), "child folder makes non-empty")
+    std.test.assert_msg(!folder_is_empty(org, "f2", ids), "placed source makes non-empty")
+    std.test.assert_msg(folder_is_empty(org, "f2", so_ids(["s2"])), "stale placement ignored")
+    std.test.assert_msg(!folder_is_empty(org, "f1", so_ids(["s2"])), "child folder still non-empty")
+    std.test.assert_msg(folder_is_empty(org, "missing", ids), "missing folder empty")
+
+    std.test.assert_msg(can_move_folder(org, "f1", .None), "root move")
+    std.test.assert_msg(!can_move_folder(org, "f1", .Some { value: "f1" }), "self move")
+    std.test.assert_msg(!can_move_folder(org, "f1", .Some { value: "f2" }), "descendant move")
+    std.test.assert_msg(can_move_folder(org, "f2", .Some { value: "f1" }), "child to parent")
+    std.test.assert_msg(!can_move_folder(org, "f2", .Some { value: "missing" }), "missing parent")
+    let cycle = SourceOrganization { raw: so_parse("{\"version\":1,\"folders\":[{\"id\":\"a\",\"name\":\"A\",\"parentId\":\"b\",\"createdAt\":\"t\"},{\"id\":\"b\",\"name\":\"B\",\"parentId\":\"a\",\"createdAt\":\"t\"}],\"placements\":{}}") }
+    std.test.assert_msg(!can_move_folder(cycle, "x", .Some { value: "a" }), "cycle refused")
+}
+
+test "source organization folder cycle check is linear on deep chains" {
+    provide { std.sys.Clock.Live } {
+        let n: u64 = 10000u64
+        let folders: Vec<std.json.Value> = Vec.new()
+        for i in 0..n {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("id", json_str("f${i}")))
+            entries.push(("name", json_str("F")))
+            if i == 0u64 {
+                entries.push(("parentId", std.json.Value.Null))
+            } else {
+                entries.push(("parentId", json_str("f${i - 1u64}")))
+            }
+            entries.push(("createdAt", json_str("t")))
+            folders.push(json_object(entries))
+        }
+        let top: Vec<(str, std.json.Value)> = Vec.new()
+        top.push(("version", json_u64(1u64)))
+        top.push(("folders", json_list(folders)))
+        top.push(("placements", json_object(Vec.new<(str, std.json.Value)>())))
+        let org = so_org(write_json_compact(json_object(top)))
+        let timer = std.time.Timer.start()
+        let refused = can_move_folder(org, "f0", .Some { value: "f9999" })
+        let elapsed = timer.elapsed_ms()
+        std.test.assert_msg(!refused, "deep descendant refused")
+        std.test.assert_msg(elapsed < 1000u64, "deep chain check is linear")
+        let timer2 = std.time.Timer.start()
+        let allowed = can_move_folder(org, "f9999", .Some { value: "f0" })
+        let elapsed2 = timer2.elapsed_ms()
+        std.test.assert_msg(allowed, "ancestor allowed")
+        std.test.assert_msg(elapsed2 < 1000u64, "ancestor check is linear")
+    }
+}
+
+test "source organization place imported source reuses folders and preserves placement" {
+    let org = so_base_org()
+    let unchanged = place_imported_source(org, "s1", "a/b/c.txt", { => FolderSeed { id: "new", created_at: "t" } })
+    std.test.assert_eq_str("existing placement wins", serialize_source_organization(unchanged), serialize_source_organization(org))
+
+    let no_slash = place_imported_source(org, "s3", "file.txt", { => FolderSeed { id: "new", created_at: "t" } })
+    std.test.assert_eq_str("no slash", serialize_source_organization(no_slash), "${write_json_pretty(so_parse("{\"version\":1,\"extra\":true,\"folders\":[{\"id\":\"f1\",\"name\":\"Root\",\"parentId\":null,\"createdAt\":\"t1\",\"note\":\"keep\"},{\"id\":\"f2\",\"name\":\"Child\",\"parentId\":\"f1\",\"createdAt\":\"t2\"}],\"placements\":{\"s1\":{\"folderId\":\"f2\",\"name\":\"Source One\",\"other\":1},\"s2\":{\"folderId\":null},\"s3\":{\"folderId\":null}}}"))}\n")
+
+    let one = place_imported_source(org, "s3", "a/file.txt", { => FolderSeed { id: "new1", created_at: "t3" } })
+    std.test.assert_eq_str("one folder", serialize_source_organization(one), "${write_json_pretty(so_parse("{\"version\":1,\"extra\":true,\"folders\":[{\"id\":\"f1\",\"name\":\"Root\",\"parentId\":null,\"createdAt\":\"t1\",\"note\":\"keep\"},{\"id\":\"f2\",\"name\":\"Child\",\"parentId\":\"f1\",\"createdAt\":\"t2\"},{\"id\":\"new1\",\"createdAt\":\"t3\",\"name\":\"a\",\"parentId\":null,\"importPath\":\"a\"}],\"placements\":{\"s1\":{\"folderId\":\"f2\",\"name\":\"Source One\",\"other\":1},\"s2\":{\"folderId\":null},\"s3\":{\"folderId\":\"new1\"}}}"))}\n")
+
+    let reuse_org = so_org("{\"version\":1,\"folders\":[{\"id\":\"x\",\"name\":\"a\",\"parentId\":null,\"createdAt\":\"t\",\"importPath\":\"a\"},{\"id\":\"y\",\"name\":\"b\",\"parentId\":\"x\",\"createdAt\":\"t\",\"importPath\":\"a/b\"}],\"placements\":{}}")
+    let reused = place_imported_source(reuse_org, "s1", "a/b/c/d.txt", { => FolderSeed { id: "new2", created_at: "t4" } })
+    std.test.assert_eq_str("reuse deepest", serialize_source_organization(reused), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[{\"id\":\"x\",\"name\":\"a\",\"parentId\":null,\"createdAt\":\"t\",\"importPath\":\"a\"},{\"id\":\"y\",\"name\":\"b\",\"parentId\":\"x\",\"createdAt\":\"t\",\"importPath\":\"a/b\"},{\"id\":\"new2\",\"createdAt\":\"t4\",\"name\":\"c\",\"parentId\":\"y\",\"importPath\":\"a/b/c\"}],\"placements\":{\"s1\":{\"folderId\":\"new2\"}}}"))}\n")
+}
+
+test "source organization place imported source calls factory per folder" {
+    let n: u64 = 0u64
+    let org = so_org("{\"version\":1,\"folders\":[],\"placements\":{}}")
+    let out = place_imported_source(org, "s1", "a/b/c.txt", { =>
+        let id = "f${n}"
+        n += 1u64
+        FolderSeed { id, created_at: "t" }
+    })
+    std.test.assert_eq_str("multi folder", serialize_source_organization(out), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[{\"id\":\"f0\",\"createdAt\":\"t\",\"name\":\"a\",\"parentId\":null,\"importPath\":\"a\"},{\"id\":\"f1\",\"createdAt\":\"t\",\"name\":\"b\",\"parentId\":\"f0\",\"importPath\":\"a/b\"}],\"placements\":{\"s1\":{\"folderId\":\"f1\"}}}"))}\n")
+}
+
+test "source organization place imported source handles empty path segments" {
+    let org = so_org("{\"version\":1,\"folders\":[],\"placements\":{}}")
+    let out = place_imported_source(org, "s1", "/a/b.txt", { => FolderSeed { id: "f0", created_at: "t" } })
+    std.test.assert_eq_str("leading slash", serialize_source_organization(out), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[{\"id\":\"f0\",\"createdAt\":\"t\",\"name\":\"\",\"parentId\":null,\"importPath\":\"\"},{\"id\":\"f0\",\"createdAt\":\"t\",\"name\":\"a\",\"parentId\":\"f0\",\"importPath\":\"/a\"}],\"placements\":{\"s1\":{\"folderId\":\"f0\"}}}"))}\n")
+    let empty = place_imported_source(org, "s1", "", { => FolderSeed { id: "f0", created_at: "t" } })
+    std.test.assert_eq_str("empty path", serialize_source_organization(empty), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[],\"placements\":{\"s1\":{\"folderId\":null}}}"))}\n")
+}
+
+test "source organization can move folder refuses corrupt parent links" {
+    let corrupt = SourceOrganization { raw: so_parse("{\"version\":1,\"folders\":[{\"id\":\"a\",\"name\":\"A\",\"createdAt\":\"t\"},{\"id\":\"b\",\"name\":\"B\",\"parentId\":\"a\",\"createdAt\":\"t\"}],\"placements\":{}}") }
+    std.test.assert_msg(!can_move_folder(corrupt, "b", .Some { value: "a" }), "missing parentId refused")
+    let bad = SourceOrganization { raw: so_parse("{\"version\":1,\"folders\":[{\"id\":\"a\",\"name\":\"A\",\"parentId\":1,\"createdAt\":\"t\"},{\"id\":\"b\",\"name\":\"B\",\"parentId\":\"a\",\"createdAt\":\"t\"}],\"placements\":{}}") }
+    std.test.assert_msg(!can_move_folder(bad, "b", .Some { value: "a" }), "non-string parentId refused")
+}
+
+test "source organization apply preserves lone surrogate ids and names" {
+    let org = so_org("{\"version\":1,\"folders\":[{\"id\":\"\\ud800\",\"name\":\"A\",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{\"\\ud801\":{\"folderId\":\"\\ud800\"}}}")
+    let ids = so_ids(["\u{E000}\u{E002}"])
+    let renamed = so_apply(org, so_action("{\"action\":\"rename-folder\",\"id\":\"\\ud800\",\"name\":\"\\ud802\"}"), ids)
+    std.test.assert_eq_str("rename lone", serialize_source_organization(renamed), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[{\"id\":\"\\ud800\",\"name\":\"\\ud802\",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{\"\\ud801\":{\"folderId\":\"\\ud800\"}}}"))}\n")
+    let moved = so_apply(org, so_action("{\"action\":\"move\",\"kind\":\"source\",\"id\":\"\\ud801\",\"parentId\":null}"), ids)
+    std.test.assert_eq_str("move lone", serialize_source_organization(moved), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[{\"id\":\"\\ud800\",\"name\":\"A\",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{\"\\ud801\":{\"folderId\":null}}}"))}\n")
+    let deleted = so_apply(org, so_action("{\"action\":\"delete-folder\",\"id\":\"\\ud800\"}"), so_ids([]))
+    std.test.assert_eq_str("delete lone", serialize_source_organization(deleted), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[],\"placements\":{\"\\ud801\":{\"folderId\":null}}}"))}\n")
+}
+
+test "source organization move source orders integer-like placement keys like JS" {
+    let org = so_org("{\"version\":1,\"folders\":[],\"placements\":{\"a\":{\"folderId\":null},\"2\":{\"folderId\":null}}}")
+    let moved = so_apply(org, so_action("{\"action\":\"move\",\"kind\":\"source\",\"id\":\"0\",\"parentId\":null}"), so_ids(["0"]))
+    std.test.assert_eq_str("order", serialize_source_organization(moved), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[],\"placements\":{\"0\":{\"folderId\":null},\"2\":{\"folderId\":null},\"a\":{\"folderId\":null}}}"))}\n")
+}
