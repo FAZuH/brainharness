@@ -337,7 +337,7 @@ test "graph store keeps lone-surrogate source keys on rewrite" {
         assert std.text.contains(text, "\"\\ud801\": {")
         assert !std.text.contains(text, "\"\u{FFFD}\": {")
         let id800 = match parse_json("\"\\ud800\"") {
-            .Some { value } => value_as_internal_str(value) ?? "",
+            .Some { value } => value_as_str(value) ?? "",
             .None => "",
         }
         graph_store_append_source_usage(dir, id800, graph_test_usage(5.0f64))?
@@ -359,7 +359,7 @@ test "graph store positions preserve extra fields and lone-surrogate keys" {
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
         let id = match parse_json("\"\\ud800\"") {
-            .Some { value } => value_as_internal_str(value) ?? "",
+            .Some { value } => value_as_str(value) ?? "",
             .None => "",
         }
         let pos = match parse_json("{\"x\":1,\"y\":2,\"z\":3}") {

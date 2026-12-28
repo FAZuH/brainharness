@@ -31,8 +31,9 @@ fn jobs_valid_id(id: str) -> bool {
 }
 
 fn jobs_file(data_dir: str, id: str) -> Option<str> {
-    if !jobs_valid_id(id) { return .None }
-    .Some { value: std.path.join(jobs_dir(data_dir), "${id}.json") }
+    let plain = decode_internal_str(id)
+    if !jobs_valid_id(plain) { return .None }
+    .Some { value: std.path.join(jobs_dir(data_dir), "${plain}.json") }
 }
 
 fn jobs_truthy(v: std.json.Value) -> bool {
@@ -46,23 +47,6 @@ fn jobs_truthy(v: std.json.Value) -> bool {
         .Str { value } => !value.is_empty(),
         _ => true,
     }
-}
-
-fn jobs_object_set_internal(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
-    let entries: Vec<(str, std.json.Value)> = Vec.new()
-    let found = false
-    for entry in object_entries_internal(v) {
-        if entry.0 == key {
-            entries.push((key.clone(), value.clone()))
-            found = true
-        } else {
-            entries.push((entry.0.clone(), entry.1.clone()))
-        }
-    }
-    if !found {
-        entries.push((key.clone(), value.clone()))
-    }
-    json_object_internal(entries)
 }
 
 fn jobs_emit_changed(bus: EventBus, chat_id: Option<str>) {
@@ -81,7 +65,7 @@ fn jobs_write(data_dir: str, record: JobRecord) -> () needs { std.sys.Fs } fails
     }
     let file = match jobs_file(data_dir, id) {
         .Some { value } => value,
-        .None => fail std.sys.io(std.sys.IoKind.Invalid, id),
+        .None => fail std.sys.io(std.sys.IoKind.Invalid, decode_internal_str(id)),
     }
     let text = serialize_job(record)
     ensure_parent_dir(file)?
@@ -143,16 +127,16 @@ pub fn job_store_update(data_dir: str, bus: EventBus, id: str, patch: std.json.V
     let patch_updated: Option<std.json.Value> = .None
     match patch {
         .Object { .. } => {
-            for entry in object_entries_internal(patch) {
+            for entry in object_entries(patch) {
                 if entry.0 == "updatedAt" && !entry.1.is_null() {
                     patch_updated = .Some { value: entry.1.clone() }
                 }
-                next = jobs_object_set_internal(next, entry.0, entry.1)
+                next = object_set(next, entry.0, entry.1)
             }
         },
         .List { items } => {
             for i in 0..items.len() {
-                next = jobs_object_set_internal(next, "${i}", items.get(i).clone())
+                next = object_set(next, "${i}", items.get(i).clone())
             }
         },
         _ => {},
@@ -179,7 +163,7 @@ pub fn job_store_list(data_dir: str, chat_id: str) -> Vec<JobRecord> needs { std
     for entry in entries {
         if !entry.name.ends_with(".json") { continue }
         let id = entry.name[0..entry.name.len - 5u64]
-        let job = match job_store_get(data_dir, id) {
+        let job = match job_store_get(data_dir, encode_internal_str(id)) {
             .Some { value } => value,
             .None => continue,
         }

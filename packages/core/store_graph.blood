@@ -174,7 +174,7 @@ fn graph_entries_any(v: std.json.Value) -> Vec<(str, std.json.Value)> {
     let out: Vec<(str, std.json.Value)> = Vec.new()
     match v {
         .Object { .. } => {
-            for entry in object_entries_internal(v) {
+            for entry in object_entries(v) {
                 out.push((entry.0.clone(), entry.1.clone()))
             }
         },
@@ -214,7 +214,7 @@ fn graph_source_map_json(entries: Vec<(str, NotesSource)>) -> std.json.Value {
     for entry in entries {
         obj_entries.push((entry.0.clone(), entry.1.raw.clone()))
     }
-    json_object_internal(obj_entries)
+    json_object(obj_entries)
 }
 
 fn graph_write_source_map(data_dir: str, entries: Vec<(str, NotesSource)>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -225,7 +225,7 @@ fn graph_write_source_map(data_dir: str, entries: Vec<(str, NotesSource)>) -> ()
 }
 
 pub fn graph_store_upsert_source(data_dir: str, source: NotesSource) -> () needs { std.sys.Fs } fails { GraphFormatError, GraphStoreError, std.sys.IoError } {
-    let id = match obj_get_internal_str(source.raw, "id") {
+    let id = match obj_get_str(source.raw, "id") {
         .Some { value } => value,
         .None => fail GraphStoreError { reason: "source id missing" },
     }
@@ -354,9 +354,9 @@ pub fn graph_store_write_positions(data_dir: str, entries: Vec<(str, std.json.Va
         pos_entries.push((entry.0.clone(), entry.1.clone()))
     }
     let top: Vec<(str, std.json.Value)> = Vec.new()
-    top.push(("positions", json_object_internal(pos_entries)))
+    top.push(("positions", json_object(pos_entries)))
     top.push(("updatedAt", json_str(iso_now())))
-    write_file_atomic(file, write_json_pretty(json_object_internal(top)))?
+    write_file_atomic(file, write_json_pretty(json_object(top)))?
 }
 
 pub fn graph_store_read_render_settings(data_dir: str) -> Option<RenderSettings> needs { std.sys.Fs } fails { GraphFormatError } {
