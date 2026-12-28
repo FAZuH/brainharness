@@ -313,24 +313,165 @@ priv fn openapi_response(paths: core.Paths) -> Option<http.Response> needs { std
     }
 }
 
+priv fn is_single_dot_seg(seg: str) -> bool {
+    if seg == "." { return true }
+    if seg.len() == 3u64 {
+        return seg.byte(0u64) == 37u8 && lower_byte(seg.byte(1u64)) == 50u8 && lower_byte(seg.byte(2u64)) == 101u8
+    }
+    false
+}
+
+priv fn is_double_dot_seg(seg: str) -> bool {
+    if seg == ".." { return true }
+    if seg.len() == 4u64 {
+        let dot_pct = seg.byte(0u64) == 46u8 && seg.byte(1u64) == 37u8 && lower_byte(seg.byte(2u64)) == 50u8 && lower_byte(seg.byte(3u64)) == 101u8
+        let pct_dot = seg.byte(0u64) == 37u8 && lower_byte(seg.byte(1u64)) == 50u8 && lower_byte(seg.byte(2u64)) == 101u8 && seg.byte(3u64) == 46u8
+        return dot_pct || pct_dot
+    }
+    if seg.len() == 6u64 {
+        return seg.byte(0u64) == 37u8 && lower_byte(seg.byte(1u64)) == 50u8 && lower_byte(seg.byte(2u64)) == 101u8 && seg.byte(3u64) == 37u8 && lower_byte(seg.byte(4u64)) == 50u8 && lower_byte(seg.byte(5u64)) == 101u8
+    }
+    false
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
 priv fn normalize_api_path(raw: str) -> str {
-    let parts = std.text.split(raw, "/")
-    let stack: Vec<str> = Vec.new()
-    for part in parts {
-        if part.len == 0u64 || part == "." { continue }
-        if part == ".." {
-            if stack.len() > 0u64 {
-                let _: str = stack.pop() ?? ""
-            }
-        } else {
-            stack.push(part.clone())
+    let end = raw.len()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 63u8 || b == 35u8 {
+            end = i
+            break
         }
     }
-    let out = ""
-    for part in stack {
-        out = "${out}/${part}"
+    let path = raw[0..end]
+    if path.len() == 0u64 { return "/" }
+    let rest = if path.byte(0u64) == 47u8 { path[1..path.len()] } else { path }
+    let segs: Vec<str> = Vec.new()
+    let last_dot = false
+    let start = 0u64
+    let i = 0u64
+    while i <= rest.len() {
+        if i == rest.len() || rest.byte(i) == 47u8 {
+            let seg = rest[start..i]
+            if is_single_dot_seg(seg) {
+                last_dot = true
+            } else if is_double_dot_seg(seg) {
+                if segs.len() > 0u64 {
+                    let _: str = segs.pop() ?? ""
+                }
+                last_dot = true
+            } else {
+                segs.push(seg.clone())
+                last_dot = false
+            }
+            start = i + 1u64
+        }
+        i += 1u64
     }
-    if out.len == 0u64 { "/" } else { out }
+    let out: str = ""
+    for s in segs {
+        out.push("/")
+        out.push(s)
+    }
+    if out.len() == 0u64 { return "/" }
+    if last_dot && out.byte(out.len() - 1u64) != 47u8 {
+        out.push("/")
+    }
+    out
+}
+
+priv fn boot_data(paths: core.Paths) -> BootData needs { std.sys.Fs } {
+    let boot = boot_response(paths)
+    let mode = match core.obj_get_obj(boot, "theme") {
+        .Some { value } => core.obj_get_str(value, "mode") ?? "dark",
+        .None => "dark",
+    }
+    let vars: Vec<(str, str)> = Vec.new()
+    match core.obj_get_obj(boot, "vars") {
+        .Some { value } => {
+            for entry in core.object_entries(value) {
+                let v = entry.1.as_str() ?? ""
+                vars.push((entry.0.clone(), v))
+            }
+        },
+        .None => {},
+    }
+    let json = std.text.show(boot)
+    BootData { mode, vars, json }
+}
+
+priv fn static_to_http(move res: StaticResponse) -> http.Response {
+    let out = http.Response.bytes(res.status, res.body)
+    for h in res.headers {
+        out = out.with_header(h.0, h.1)
+    }
+    out
+}
+
+priv fn serve_static(req: StaticRequest, config: StaticConfig, boot: BootData) -> Option<http.Response> needs { std.sys.Fs } {
+    match handle(req, config, boot) {
+        .Some { value } => .Some(static_to_http(value)),
+        .None => .None,
+    }
+}
+
+priv fn respond(paths: core.Paths, raw_path: str, method: http.Method, if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let path = normalize_api_path(raw_path)
+    let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
+    if !is_api {
+        let method_name = if method is http.Method.Get { "GET" } else if method is http.Method.Head { "HEAD" } else { "OTHER" }
+        let sreq = StaticRequest {
+            method: method_name,
+            path: raw_path.clone(),
+            if_none_match: if_none_match.clone(),
+        }
+        return match serve_static(sreq, resolve_config(paths.root), boot_data(paths)) {
+            .Some { value } => value,
+            .None => http.Response.empty(404u16),
+        }
+    }
+    if !(method is http.Method.Get) && !(method is http.Method.Head) {
+        return http.Response.empty(404u16)
+    }
+    if path == "/api/boot" {
+        json_response(200u16, boot_response(paths)).with_header("Cache-Control", "no-store")
+    } else if path == "/api/settings" {
+        json_response(200u16, settings_response(paths)).with_header("Cache-Control", "no-store")
+    } else if path == "/api/themes" {
+        json_response(200u16, themes_response(paths))
+    } else if path == "/api/settings/prompts" {
+        json_response(200u16, prompts_response(paths))
+    } else if path == "/openapi.json" {
+        match openapi_response(paths) {
+            .Some { value } => value,
+            .None => http.Response.status(500u16),
+        }
+    } else {
+        http.Response.empty(404u16)
+    }
+}
+
+priv layer ServerHandler: http.ConnHandler needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let paths: core.Paths = core.resolve_paths()
+
+    fn check_head(head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        let _ = head
+        let _ = rx
+        let _ = date
+        let _ = tx
+        true
+    }
+
+    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let raw_path = std.bytes.to_str(http.path_bytes(rx, req.head)) ?? ""
+        let response = respond(paths, raw_path, req.head.method, http.request_header(req, rx, "if-none-match"))
+        let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+        http.write_response(mut tx, response, date, close, mode)
+    }
 }
 
 priv layer ServerExchange: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -344,31 +485,9 @@ priv layer ServerExchange: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sy
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let _ = meta
         let _ = body
-        if http.unmatched_response(req) is .Some(_) {
-            return http.Outcome.Reply(http.Response.empty(404u16))
-        }
         let raw_path = std.bytes.to_str(http.Request.path(req)) ?? ""
-        let path = normalize_api_path(raw_path)
-        if path == "/api/boot" {
-            let value = boot_response(paths)
-            http.Outcome.Reply(json_response(200u16, value).with_header("Cache-Control", "no-store"))
-        } else if path == "/api/settings" {
-            let value = settings_response(paths)
-            http.Outcome.Reply(json_response(200u16, value).with_header("Cache-Control", "no-store"))
-        } else if path == "/api/themes" {
-            let value = themes_response(paths)
-            http.Outcome.Reply(json_response(200u16, value))
-        } else if path == "/api/settings/prompts" {
-            let value = prompts_response(paths)
-            http.Outcome.Reply(json_response(200u16, value))
-        } else if path == "/openapi.json" {
-            match openapi_response(paths) {
-                .Some { value } => http.Outcome.Reply(value),
-                .None => http.Outcome.Reply(http.Response.status(500u16)),
-            }
-        } else {
-            http.Outcome.Reply(http.Response.empty(404u16))
-        }
+        let response = respond(paths, raw_path, http.Request.method(req), http.Request.header(req, "if-none-match"))
+        http.Outcome.Reply(response)
     }
 }
 
@@ -378,21 +497,6 @@ priv fn close_watch_quiet(move w: std.sys.SignalWatcher) -> bool needs { std.sys
         true
     } catch {
         std.sys.IoError { .. } => false,
-    }
-}
-
-priv layer ServerTicker(move watcher: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
-    defer close_watch_quiet(move watcher)
-
-    fn on_tick(now_ms: u64) -> http.TickAction {
-        let _ = now_ms
-        let pending: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(watcher)? } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        match pending {
-            .Some { .. } => http.TickAction.Stop,
-            .None => http.TickAction.Continue,
-        }
     }
 }
 
@@ -434,9 +538,9 @@ priv fn resolve_host(host: str) -> Result<u32, str> needs { std.sys.Dns } {
     .Err("invalid HOSTNAME: $host")
 }
 
-priv fn run_server() -> Result<u8, str>
-    needs { std.sys.Host, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane }
-    fails { std.sys.IoError, http.RouteConflict }
+priv fn run_server(watcher: std.sys.SignalWatcher) -> Result<u8, str>
+    needs { std.sys.Host, http.ConnHandler }
+    fails { std.sys.IoError }
 {
     let host = match std.sys.Env.var("HOSTNAME") {
         .Some { value } => if value.len > 0u64 { value } else { "127.0.0.1" },
@@ -461,7 +565,17 @@ priv fn run_server() -> Result<u8, str>
     let _ = std.sys.Stdio.write_out_or_broken_pipe("[brainharness-server] Listening on http://$url_host:$actual_port\n") catch {
         std.sys.IoError { .. } => false,
     }
-    http.serve_exchange_on(listener, http.ServeOptions { addr, tick_ms: .Some(100u64), drain_ms: 500u64 })?
+    let options = http.ServeOptions { addr, tick_ms: .None, drain_ms: 500u64 }
+    let (cycle, reactor, transport) = http.SignalCycle.open(listener, watcher, options)?
+    defer {
+        cycle.close(mut reactor)
+        reactor.close_sockets(transport)
+    }
+    while !reactor.is_drained() && !std.tasks.scope_cancelled() {
+        let now = cycle.begin(mut reactor, mut transport, watcher)?
+        reactor.dispatch_handler_service_sockets(transport, now)?
+        cycle.end(mut reactor, mut transport, now, http.TickAction.Continue)
+    }
     .Ok(0u8)
 }
 
@@ -474,19 +588,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return 1u8
         },
     }
+    defer close_watch_quiet(move watcher)
     let outcome: Result<u8, str> = try {
-        provide {
-            ServerExchange,
-            ServerTicker(move watcher),
-            http.SseHub.None,
-            http.WorkerLane.None,
-            http.PipeLane.None,
-        } {
-            run_server()?
+        provide { ServerHandler } {
+            run_server(watcher)?
         }
     } catch {
         std.sys.IoError { kind, .. } => .Err("$kind"),
-        _ => .Err("route conflict"),
     }
     match outcome {
         .Ok { value } => value,
@@ -567,11 +675,15 @@ test "parse_port matches old server defaults" {
     }
 }
 
-test "normalize_api_path ignores trailing and duplicate slashes" {
-    std.test.assert_eq_str("trailing", normalize_api_path("/api/boot/"), "/api/boot")
-    std.test.assert_eq_str("double", normalize_api_path("/api//boot"), "/api/boot")
+test "normalize_api_path matches URL dot-segment normalization" {
+    std.test.assert_eq_str("trailing", normalize_api_path("/api/boot/"), "/api/boot/")
+    std.test.assert_eq_str("double", normalize_api_path("/api//boot"), "/api//boot")
     std.test.assert_eq_str("dot", normalize_api_path("/api/./boot"), "/api/boot")
     std.test.assert_eq_str("dotdot", normalize_api_path("/api/../api/boot"), "/api/boot")
+    std.test.assert_eq_str("trailing dot", normalize_api_path("/api/boot/."), "/api/boot/")
+    std.test.assert_eq_str("encoded dotdot", normalize_api_path("/api/%2e%2e/api/boot"), "/api/boot")
+    std.test.assert_eq_str("encoded dot", normalize_api_path("/api/%2e/boot"), "/api/boot")
+    std.test.assert_eq_str("encoded trailing dot", normalize_api_path("/api/boot/%2e"), "/api/boot/")
     std.test.assert_eq_str("root", normalize_api_path("/"), "/")
 }
 

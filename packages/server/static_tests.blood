@@ -484,3 +484,29 @@ test "resolve_config collects fallback dirs" {
         assert config.fallback_dirs.len() == 3u64
     }
 }
+
+test "boot injection skips htmlx and self-closing html before real tag" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/static")?
+        std.sys.write_text("/static/index.html", "<htmlx><html/><html><head></head></html>")?
+        let config = StaticConfig { static_dir: "/static", fallback_dirs: Vec.new() }
+        let vars: Vec<(str, str)> = Vec.new()
+        vars.push(("--a", "1"))
+        let boot = BootData { mode: "dark", vars, json: "{\"x\":1}" }
+        let res = must_response(handle(get("/"), config, boot))
+        std.test.assert_eq_str("exact", body_text(res), "<htmlx><html/><html lang=\"en\" class=\"dark\" style=\"--a:1\"><head><script>window.__LH_BOOT__={\"x\":1};</script></head></html>")
+    }
+}
+
+test "boot injection treats form feed as whitespace after html" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/static")?
+        std.sys.write_text("/static/index.html", "<html\u{000c}data-x=\"1\"><head></head></html>")?
+        let config = StaticConfig { static_dir: "/static", fallback_dirs: Vec.new() }
+        let vars: Vec<(str, str)> = Vec.new()
+        vars.push(("--a", "1"))
+        let boot = BootData { mode: "dark", vars, json: "{\"x\":1}" }
+        let res = must_response(handle(get("/"), config, boot))
+        std.test.assert_eq_str("exact", body_text(res), "<html lang=\"en\" class=\"dark\" style=\"--a:1\"><head><script>window.__LH_BOOT__={\"x\":1};</script></head></html>")
+    }
+}

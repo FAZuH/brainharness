@@ -352,28 +352,32 @@ fn inject_boot(html: str, boot: BootData) -> str {
 
     let out: str = ""
     let replaced = false
-    match find_ci(html, "<html", 0u64) {
-        .Some { value } => {
-            let after = value + 5u64
-            let valid = after < html.len() && (html.byte(after) == 62u8 || html.byte(after) == 32u8 || html.byte(after) == 9u8 || html.byte(after) == 10u8 || html.byte(after) == 13u8)
-            if valid {
-                let close = match find_ci(html, ">", after) {
-                    .Some { value } => value,
-                    .None => html.len(),
-                }
-                if close < html.len() {
-                    out.push(html[0..value])
-                    out.push("<html lang=\"en\" class=\"")
-                    out.push(escape_attr(boot.mode))
-                    out.push("\" style=\"")
-                    out.push(escape_attr(inline_style))
-                    out.push("\">")
-                    out.push(html[close + 1u64..html.len()])
-                    replaced = true
-                }
+    let search_from = 0u64
+    while !replaced && search_from < html.len() {
+        let value = match find_ci(html, "<html", search_from) {
+            .Some { value } => value,
+            .None => break,
+        }
+        let after = value + 5u64
+        let valid = after < html.len() && (html.byte(after) == 62u8 || html.byte(after) == 32u8 || html.byte(after) == 9u8 || html.byte(after) == 10u8 || html.byte(after) == 11u8 || html.byte(after) == 12u8 || html.byte(after) == 13u8)
+        if valid {
+            let close = match find_ci(html, ">", after) {
+                .Some { value } => value,
+                .None => html.len(),
             }
-        },
-        .None => {},
+            if close < html.len() {
+                out.push(html[0..value])
+                out.push("<html lang=\"en\" class=\"")
+                out.push(escape_attr(boot.mode))
+                out.push("\" style=\"")
+                out.push(escape_attr(inline_style))
+                out.push("\">")
+                out.push(html[close + 1u64..html.len()])
+                replaced = true
+                break
+            }
+        }
+        search_from = value + 1u64
     }
     if !replaced {
         out.push(html)
