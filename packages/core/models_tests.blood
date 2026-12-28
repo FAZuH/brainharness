@@ -1,0 +1,100 @@
+namespace core
+
+test "load_model_levels reads the generated table" {
+    provide { std.sys.SystemFs } {
+        let levels = load_model_levels("packages/schema/data")
+        assert levels.providers.len() == 44u64
+        let flash = supported_levels(levels, "openrouter", "deepseek/deepseek-v4.1-flash")
+        match flash {
+            .Some { value } => {
+                assert value.len() == 4u64
+                std.test.assert_eq_str("0", value.get(0u64)?, "off")
+                std.test.assert_eq_str("1", value.get(1u64)?, "low")
+                std.test.assert_eq_str("2", value.get(2u64)?, "high")
+                std.test.assert_eq_str("3", value.get(3u64)?, "max")
+            },
+            .None => assert false,
+        }
+        assert supported_levels(levels, "openrouter", "nope/nope") == .None
+        assert supported_levels(levels, "nope", "x") == .None
+    }
+}
+
+test "load_model_levels returns an empty table for missing or corrupt files" {
+    provide { std.sys.MemFs } {
+        let missing = load_model_levels("/missing")
+        assert missing.providers.len() == 0u64
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/model-levels.json", std.bytes.of_str("{bad"))?
+        let corrupt = load_model_levels("/data")
+        assert corrupt.providers.len() == 0u64
+        std.sys.Fs.write("/data/model-levels.json", std.bytes.of_str("{\"p\":{\"m\":[\"off\",\"high\"]},\"bad\":1}"))?
+        let partial = load_model_levels("/data")
+        assert partial.providers.len() == 1u64
+        let lv = supported_levels(partial, "p", "m")
+        match lv {
+            .Some { value } => {
+                assert value.len() == 2u64
+                std.test.assert_eq_str("0", value.get(0u64)?, "off")
+                std.test.assert_eq_str("1", value.get(1u64)?, "high")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "first_composer_model reads the strong slot" {
+    provide { std.sys.SystemFs } {
+        let levels = load_model_levels("packages/schema/data")
+        let record = std.json.Value.parse("{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"low\"}}")?
+        let display = first_composer_model(.Some(record), levels)
+        match display.model {
+            .Some { value } => {
+                std.test.assert_eq_str("provider", value.provider, "openrouter")
+                std.test.assert_eq_str("id", value.id, "deepseek/deepseek-v4.1-flash")
+            },
+            .None => assert false,
+        }
+        match display.thinking_level {
+            .Some { value } => std.test.assert_eq_str("level", value, "low"),
+            .None => assert false,
+        }
+        match display.levels {
+            .Some { value } => {
+                assert value.len() == 4u64
+                std.test.assert_eq_str("last", value.get(3u64)?, "max")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "first_composer_model handles absent and malformed models" {
+    provide { std.sys.SystemFs } {
+        let levels = load_model_levels("packages/schema/data")
+        let none = first_composer_model(.None, levels)
+        assert none.model == .None
+        assert none.thinking_level == .None
+        assert none.levels == .None
+        let empty = std.json.Value.parse("{}")?
+        let e = first_composer_model(.Some(empty), levels)
+        assert e.model == .None
+        let no_model = std.json.Value.parse("{\"strong\":{\"thinkingLevel\":\"low\"}}")?
+        let nm = first_composer_model(.Some(no_model), levels)
+        assert nm.model == .None
+        let bad_level = std.json.Value.parse("{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"bogus\"}}")?
+        let bl = first_composer_model(.Some(bad_level), levels)
+        assert bl.thinking_level == .None
+        match bl.model {
+            .Some { .. } => {},
+            .None => assert false,
+        }
+        let unknown_model = std.json.Value.parse("{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"unknown/model\"}}}")?
+        let um = first_composer_model(.Some(unknown_model), levels)
+        assert um.levels == .None
+        match um.model {
+            .Some { .. } => {},
+            .None => assert false,
+        }
+    }
+}

@@ -1,0 +1,50 @@
+namespace core
+
+test "read_auth_vars reads a flat string map and skips custom stt" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"DEEPGRAM_API_KEY\":\"dg\",\"LH_CUSTOM_STT_AUTH\":\"secret\",\"NUM\":1,\"BOOL\":true,\"NULL\":null,\"OBJ\":{},\"EMPTY\":\"\"}"))?
+        let vars = read_auth_vars(test_paths("/data/settings.json"))
+        assert vars.len() == 2u64
+        assert vars.lookup("DEEPGRAM_API_KEY") == .Some("dg")
+        assert vars.lookup("EMPTY") == .Some("")
+        assert vars.lookup("LH_CUSTOM_STT_AUTH") == .None
+        assert vars.lookup("NUM") == .None
+        assert vars.lookup("BOOL") == .None
+        assert vars.lookup("NULL") == .None
+        assert vars.lookup("OBJ") == .None
+    }
+}
+
+test "read_auth_vars returns empty for missing, corrupt or non-object files" {
+    provide { std.sys.MemFs } {
+        let missing = read_auth_vars(test_paths("/data/settings.json"))
+        assert missing.len() == 0u64
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{bad"))?
+        let corrupt = read_auth_vars(test_paths("/data/settings.json"))
+        assert corrupt.len() == 0u64
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("[\"x\"]"))?
+        let array = read_auth_vars(test_paths("/data/settings.json"))
+        assert array.len() == 0u64
+    }
+}
+
+test "key_value prefers env unless env keys are ignored" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"DEEPGRAM_API_KEY\":\"from-file\",\"OPENAI_API_KEY\":\"file-openai\",\"__learnharness_custom_provider_binding\":\"binding\"}"))?
+        let paths = test_paths("/data/settings.json")
+        std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
+        std.sys.Env.Test.set("DEEPGRAM_API_KEY", "from-env")
+        assert key_value(paths, "DEEPGRAM_API_KEY") == .Some("from-env")
+        assert key_value(paths, "OPENAI_API_KEY") == .Some("file-openai")
+        assert key_value(paths, "MISSING_KEY") == .None
+        assert key_value(paths, "__learnharness_custom_provider_binding") == .None
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        assert key_value(paths, "DEEPGRAM_API_KEY") == .Some("from-file")
+        assert key_value(paths, "__learnharness_custom_provider_binding") == .None
+        std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
+        std.sys.Env.Test.unset("DEEPGRAM_API_KEY")
+    }
+}

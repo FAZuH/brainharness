@@ -37,7 +37,7 @@ import { MenuShell } from "@/components/menu-shell";
 import { notifySettingsSaved } from "@/components/settings-signal";
 import { DictationLanguageSetting } from "@/components/dictation-language";
 import { useDictationLanguage } from "@/components/dictation-preference";
-import { CustomDictationSettings, DictationEngineSetting, GroqDictationModelSetting, ParakeetDictationSettings } from "./dictation-settings";
+import { CustomDictationSettings, DictationEngineSetting, GroqDictationModelSetting } from "./dictation-settings";
 import { apiFetch } from "@/lib/api-client";
 
 /** One pi-ai provider with plain API-key auth (the Platform seam —
@@ -647,7 +647,7 @@ export function KeysSection({
 				})}
 				<CustomDictationSettings shown={engine === "custom"} expanded={openRow === CUSTOM_DICTATION_ROW}
 					onToggle={() => toggleDictationEditor(CUSTOM_DICTATION_ROW)} onFold={() => foldDictationEditor(CUSTOM_DICTATION_ROW)} />
-				{engine === "parakeet" ? <ParakeetDictationSettings /> : engine != null && <>
+				{engine != null && <>
 					{engine === "groq" && <GroqDictationModelSetting />}
 					<DictationLanguageSetting />
 					{engine === "deepgram" && <p data-testid="dictation-setup-hint" className="px-1 text-[11px] leading-relaxed text-muted-foreground/70">

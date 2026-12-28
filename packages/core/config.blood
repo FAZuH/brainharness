@@ -1,0 +1,82 @@
+namespace core
+
+pub struct Paths {
+    pub root: str,
+    pub data: str,
+    pub settings_file: str,
+    pub prompts_override_dir: str,
+    pub themes_dir: str,
+    pub auth_file: str,
+    pub prompts_dir: str,
+    pub shared_data_dir: str,
+}
+
+pub fn env_keys_ignored() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("LH_IGNORE_ENV_KEYS") {
+        .Some { value } => value == "1",
+        .None => false,
+    }
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn first_existing(candidates: Vec<str>) -> str needs { std.sys.Fs } {
+    for candidate in candidates {
+        if path_exists(candidate) { return candidate.clone() }
+    }
+    match candidates.get_view(0u64) {
+        .Some { value } => value.to_owned(),
+        .None => "",
+    }
+}
+
+fn abs_lexical(value: str) -> str needs { std.sys.Fs } {
+    if std.path.is_abs(value) { return std.path.normalize(value) }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+    std.path.normalize(std.path.join(cwd, value))
+}
+
+pub fn resolve_paths() -> Paths needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let root = match std.sys.Env.var_non_empty("LH_SERVER_ROOT") {
+        .Some { value } => abs_lexical(value),
+        .None => {
+            let exe = (try std.sys.Process.self_path()).ok() ?? ""
+            if exe.len == 0u64 {
+                "."
+            } else {
+                match std.path.parent_view(exe) {
+                    .Some { value } => if value.len == 0u64 { "." } else { value.to_owned() },
+                    .None => ".",
+                }
+            }
+        },
+    }
+    let data = match std.sys.Env.var_non_empty("LH_DATA_DIR") {
+        .Some { value } => abs_lexical(value),
+        .None => std.path.join(root, "data"),
+    }
+    let auth = match std.sys.Env.var_non_empty("LH_AUTH_FILE") {
+        .Some { value } => abs_lexical(value),
+        .None => std.path.join(root, "auth.json"),
+    }
+    let prompt_candidates: Vec<str> = Vec.new()
+    prompt_candidates.push(std.path.join(root, "packages/core/prompts"))
+    prompt_candidates.push(std.path.join(root, "prompts"))
+    let prompts_dir = first_existing(prompt_candidates)
+    let data_candidates: Vec<str> = Vec.new()
+    data_candidates.push(std.path.join(root, "packages/schema/data"))
+    data_candidates.push(std.path.join(root, "schema-data"))
+    let shared_data_dir = first_existing(data_candidates)
+    Paths {
+        root,
+        data,
+        settings_file: std.path.join(data, "settings.json"),
+        prompts_override_dir: std.path.join(data, "prompts"),
+        themes_dir: std.path.join(data, "themes"),
+        auth_file: auth,
+        prompts_dir,
+        shared_data_dir,
+    }
+}

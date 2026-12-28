@@ -1,0 +1,136 @@
+namespace core
+
+fn golden_must_defaults(v: Option<SettingsDefaults>) -> SettingsDefaults {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            SettingsDefaults {
+                version: 0u64,
+                factory: std.json.Value.Null,
+                model_slots: Vec.new<str>(),
+                background_model_roles: Vec.new<str>(),
+                role_slot: std.Map.new<str, str>(),
+                disclosures: std.Map.new<str, Disclosure>(),
+                default_thinking_order: Vec.new<str>(),
+                cache_retentions: Vec.new<str>(),
+                transcript_width: TranscriptWidth { min_rem: 0u64, max_rem: 0u64, step_rem: 1u64 },
+                extraction_chunk_tokens_floor: 0u64,
+                compaction_threshold_floor: 0u64,
+            }
+        },
+    }
+}
+
+fn golden_must_dictation(v: Option<DictationData>) -> DictationData {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            DictationData {
+                engines: Vec.new<DictationEngine>(),
+                groq_models: Vec.new<str>(),
+                languages: Vec.new<DictationLanguage>(),
+                batch_languages: Vec.new<DictationLanguage>(),
+            }
+        },
+    }
+}
+
+fn golden_must_catalog(v: Option<ThemeCatalog>) -> ThemeCatalog {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            ThemeCatalog { color_keys: Vec.new<str>(), override_keys: Vec.new<str>(), themes: Vec.new<Theme>() }
+        },
+    }
+}
+
+fn golden_must_theme(v: Option<Theme>) -> Theme {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            Theme {
+                id: "".clone(),
+                name: "".clone(),
+                mode: "dark".clone(),
+                colors: ThemeColors {
+                    background: "".clone(),
+                    accent: "".clone(),
+                    surface: "".clone(),
+                    bold: "".clone(),
+                    border: "".clone(),
+                    italic: "".clone(),
+                    text: "".clone(),
+                    code: "".clone(),
+                    text_muted: "".clone(),
+                    error: "".clone(),
+                    success: "".clone(),
+                    warning: "".clone(),
+                },
+                builtin: false,
+            }
+        },
+    }
+}
+
+test "golden boot values match section 3" {
+    provide { std.sys.SystemFs } {
+        let defaults = golden_must_defaults(load_settings_defaults("packages/schema/data"))
+        let dictation = golden_must_dictation(load_dictation_data("packages/schema/data"))
+        let paths = test_paths("tests/fixtures/golden-data/settings.json")
+        let snap = read_settings_snapshot(paths, dictation)
+        assert snap.dictation_routing_valid
+        let record = match snap.settings {
+            .Some { value } => value,
+            .None => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        let eff = resolve_settings(.Some(record.clone()), defaults, dictation)
+        assert slots_configured(obj_get_obj(record, "models"))
+        assert eff.graph.rendering
+        let levels = load_model_levels("packages/schema/data")
+        let display = first_composer_model(obj_get_obj(record, "models"), levels)
+        match display.model {
+            .Some { value } => {
+                std.test.assert_eq_str("provider", value.provider, "openrouter")
+                std.test.assert_eq_str("id", value.id, "deepseek/deepseek-v4.1-flash")
+            },
+            .None => assert false,
+        }
+        match display.thinking_level {
+            .Some { value } => std.test.assert_eq_str("thinking", value, "low"),
+            .None => assert false,
+        }
+        match display.levels {
+            .Some { value } => {
+                assert value.len() == 4u64
+                std.test.assert_eq_str("level 0", value.get(0u64)?, "off")
+                std.test.assert_eq_str("level 1", value.get(1u64)?, "low")
+                std.test.assert_eq_str("level 2", value.get(2u64)?, "high")
+                std.test.assert_eq_str("level 3", value.get(3u64)?, "max")
+            },
+            .None => assert false,
+        }
+        let catalog = golden_must_catalog(load_theme_catalog("packages/schema/data"))
+        let customs: Vec<Theme> = Vec.new()
+        let theme = golden_must_theme(resolve_theme(catalog, .Some(eff.appearance.theme.clone()), customs))
+        std.test.assert_eq_str("theme id", theme.id, "default")
+        std.test.assert_eq_str("theme name", theme.name, "Default")
+        std.test.assert_eq_str("theme mode", theme.mode, "dark")
+        assert theme.builtin
+        let colors = effective_colors(ThemeFile { name: theme.name.clone(), mode: theme.mode.clone(), colors: theme.colors.clone() }, .None)
+        let vars = theme_vars(colors, theme.mode)
+        assert vars.len() == 26u64
+        std.test.assert_eq_str("var 0 name", vars.get(0u64)?.0, "--background")
+        std.test.assert_eq_str("var 0 value", vars.get(0u64)?.1, "#141414")
+        std.test.assert_eq_str("var 1 name", vars.get(1u64)?.0, "--foreground")
+        std.test.assert_eq_str("var 1 value", vars.get(1u64)?.1, "#e6e6e6")
+        let engine = selected_dictation_engine(dictation, .None, false)
+        assert engine == .None
+    }
+}

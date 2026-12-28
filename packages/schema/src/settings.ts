@@ -41,6 +41,7 @@ import { parseFileAccessSettings, type FileAccessSettings } from "./file-access.
 import { parsePluginKindId } from "./session-kinds.ts";
 import { COLOR_OVERRIDE_KEYS, isThemeId, type AppearanceColorOverrides } from "./themes.ts";
 import type { KeyAction } from "./keyboard-actions.ts";
+import settingsDefaults from "../data/settings-defaults.json" with { type: "json" };
 
 /** The schema version this code understands. Bump ONLY for breaking shape
  *  changes (a field renamed/meaning changed); pure additions never bump. */
@@ -333,17 +334,7 @@ export function slotsConfigured(models: ModelsSettings | undefined): boolean {
 /** Which slot a role draws from (model slots wave, 2026-09-20). Includes the
  *  conversation pair and pdfReader (not BackgroundModelRoles — the slot
  *  tier spans every role; only background roles surface per-role overrides). */
-export const ROLE_SLOT: Readonly<Record<ModelRole, ModelSlotName>> = {
-	prober: "strong",
-	teacher: "strong",
-	researcher: "cheap",
-	demoBuilder: "cheap",
-	extractor: "cheap",
-	auditor: "cheap",
-	visualMaker: "vision",
-	pdfReader: "vision",
-	sideQuestion: "strong", // the conversation chain, like prober/teacher (resolveSideQuestionSpec)
-};
+export const ROLE_SLOT: Readonly<Record<ModelRole, ModelSlotName>> = settingsDefaults.roleSlot as Record<ModelRole, ModelSlotName>;
 
 /** General settings — app-level behavior. Version DISPLAY and plans login
  *  live outside the record (package.json / auth.json) by owner decision. */
@@ -615,30 +606,7 @@ export interface FactorySettings {
 	compaction: Required<CompactionSettings>;
 }
 
-export const FACTORY_SETTINGS: FactorySettings = {
-	version: CURRENT_SETTINGS_VERSION,
-	agent: { workerRequestConcurrency: 8 },
-	general: { autoUpdate: true },
-	dictation: { engine: "deepgram", language: "en", customBaseUrl: "", customModel: "", groqModel: "whisper-large-v3-turbo" },
-	appearance: {
-		theme: "default",
-		background: null, // null = the active theme's background
-		colors: {}, // no overrides: every color is the theme's
-		fontFamily: null, // Source Sans 3
-		proseFontSize: 16,
-		codeLigatures: false,
-		sessionNameSerif: true,
-		compactSessionList: false,
-		transcriptMaxWidth: null, // Full
-		adaptiveQuestions: true,
-		mdRendering: { headingWeight: 900, boldColor: null, italicColor: null },
-		expandByDefault: Object.fromEntries(
-			DISCLOSURE_KINDS.map((kind) => [kind, DISCLOSURES[kind].expandByDefault]),
-		) as Record<DisclosureKind, boolean>,
-	},
-	graph: { enabled: true, rendering: true, extractionChunkTokens: 4096 },
-	compaction: { thresholdTokens: 150_000, includeReasoning: false },
-};
+export const FACTORY_SETTINGS: FactorySettings = settingsDefaults.factory as FactorySettings;
 
 /** The chunk budget's validated floor (GraphSettings.extractionChunkTokens
  *  — see its doc for the penny-batch rationale; the settings PUT names this

@@ -1,0 +1,272 @@
+namespace core
+
+fn resolve_must_defaults(v: Option<SettingsDefaults>) -> SettingsDefaults {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            SettingsDefaults {
+                version: 0u64,
+                factory: std.json.Value.Null,
+                model_slots: Vec.new<str>(),
+                background_model_roles: Vec.new<str>(),
+                role_slot: std.Map.new<str, str>(),
+                disclosures: std.Map.new<str, Disclosure>(),
+                default_thinking_order: Vec.new<str>(),
+                cache_retentions: Vec.new<str>(),
+                transcript_width: TranscriptWidth { min_rem: 0u64, max_rem: 0u64, step_rem: 1u64 },
+                extraction_chunk_tokens_floor: 0u64,
+                compaction_threshold_floor: 0u64,
+            }
+        },
+    }
+}
+
+fn resolve_must_dictation(v: Option<DictationData>) -> DictationData {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            DictationData {
+                engines: Vec.new<DictationEngine>(),
+                groq_models: Vec.new<str>(),
+                languages: Vec.new<DictationLanguage>(),
+                batch_languages: Vec.new<DictationLanguage>(),
+            }
+        },
+    }
+}
+
+fn resolve_must_record(v: Option<std.json.Value>) -> std.json.Value {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+test "resolve_settings resolves the golden record" {
+    provide { std.sys.SystemFs } {
+        let defaults = resolve_must_defaults(load_settings_defaults("packages/schema/data"))
+        let dictation = resolve_must_dictation(load_dictation_data("packages/schema/data"))
+        let record = resolve_must_record(read_settings(test_paths("tests/fixtures/golden-data/settings.json"), dictation))
+        let eff = resolve_settings(.Some(record), defaults, dictation)
+        assert eff.general.auto_update
+        std.test.assert_eq_str("dictation engine", eff.dictation.engine, "deepgram")
+        std.test.assert_eq_str("dictation language", eff.dictation.language, "en")
+        std.test.assert_eq_str("custom base", eff.dictation.custom_base_url, "")
+        std.test.assert_eq_str("custom model", eff.dictation.custom_model, "")
+        std.test.assert_eq_str("groq model", eff.dictation.groq_model, "whisper-large-v3-turbo")
+        assert eff.agent.worker_request_concurrency == 8u64
+        assert eff.agent.tools.lookup("explain") == .Some(false)
+        assert eff.agent.prompts.lookup("anything") == .None
+        assert eff.agent.search_engine == .None
+        assert eff.agent.graph_tools_enabled == .None
+        let researcher = eff.agent.models.lookup("researcher") ?? .None
+        match researcher {
+            .Some { value } => {
+                std.test.assert_eq_str("researcher provider", value.provider, "openrouter")
+                std.test.assert_eq_str("researcher id", value.id, "deepseek/deepseek-v4.1-flash")
+                assert value.thinking_level == .Some("low")
+            },
+            .None => assert false,
+        }
+        let visual = eff.agent.models.lookup("visualMaker") ?? .None
+        match visual {
+            .Some { value } => {
+                std.test.assert_eq_str("visual id", value.id, "qwen/qwen3.8-max-0902")
+                assert value.thinking_level == .Some("low")
+            },
+            .None => assert false,
+        }
+        let side = eff.agent.models.lookup("sideQuestion") ?? .None
+        match side {
+            .Some { value } => std.test.assert_eq_str("side id", value.id, "deepseek/deepseek-v4.1-flash"),
+            .None => assert false,
+        }
+        let strong = eff.models.strong ?? EffectiveSlot { provider: "", id: "", thinking_level: .None, cache_retention: .None }
+        std.test.assert_eq_str("strong provider", strong.provider, "openrouter")
+        std.test.assert_eq_str("strong id", strong.id, "deepseek/deepseek-v4.1-flash")
+        assert strong.thinking_level == .Some("low")
+        assert strong.cache_retention == .None
+        let vision = eff.models.vision ?? EffectiveSlot { provider: "", id: "", thinking_level: .None, cache_retention: .None }
+        std.test.assert_eq_str("vision id", vision.id, "qwen/qwen3.8-max-0902")
+        std.test.assert_eq_str("theme", eff.appearance.theme, "default")
+        assert eff.appearance.background == .None
+        assert eff.appearance.colors.lookup("surface") == .None
+        assert eff.appearance.font_family == .None
+        assert eff.appearance.prose_font_size == 16u64
+        assert !eff.appearance.code_ligatures
+        assert eff.appearance.session_name_serif
+        assert !eff.appearance.compact_session_list
+        assert eff.appearance.transcript_max_width == .None
+        assert eff.appearance.adaptive_questions
+        assert eff.appearance.heading_weight == 900u64
+        assert eff.appearance.bold_color == .None
+        assert eff.appearance.italic_color == .None
+        assert eff.appearance.expand_by_default.lookup("userThinking") == .Some(true)
+        assert eff.appearance.expand_by_default.lookup("why") == .Some(false)
+        assert eff.appearance.expand_by_default.lookup("agentThinking") == .Some(false)
+        assert eff.graph.enabled
+        assert eff.graph.rendering
+        assert eff.graph.extraction_chunk_tokens == 4096u64
+        assert eff.compaction.threshold_tokens == 50000u64
+        assert !eff.compaction.include_reasoning
+        std.test.assert_eq_str("cp base", eff.custom_provider.base_url, "")
+        assert eff.custom_provider.models.len() == 0u64
+        assert object_entries(eff.custom_provider.overrides).len() == 0u64
+        assert eff.custom_provider.manual_models.len() == 0u64
+    }
+}
+
+test "resolve_settings with no record uses factory defaults" {
+    provide { std.sys.SystemFs } {
+        let defaults = resolve_must_defaults(load_settings_defaults("packages/schema/data"))
+        let dictation = resolve_must_dictation(load_dictation_data("packages/schema/data"))
+        let eff = resolve_settings(.None, defaults, dictation)
+        assert eff.general.auto_update
+        std.test.assert_eq_str("engine", eff.dictation.engine, "deepgram")
+        assert eff.agent.worker_request_concurrency == 8u64
+        assert eff.models.strong == .None
+        assert eff.models.cheap == .None
+        assert eff.models.vision == .None
+        assert eff.agent.models.lookup("researcher") == .Some(.None)
+        std.test.assert_eq_str("theme", eff.appearance.theme, "default")
+        assert eff.appearance.prose_font_size == 16u64
+        assert eff.appearance.heading_weight == 900u64
+        assert eff.appearance.expand_by_default.lookup("userThinking") == .Some(true)
+        assert eff.graph.enabled
+        assert eff.graph.rendering
+        assert eff.graph.extraction_chunk_tokens == 4096u64
+        assert eff.compaction.threshold_tokens == 150000u64
+        assert !eff.compaction.include_reasoning
+    }
+}
+
+test "resolve_settings sanitizes stored values" {
+    provide { std.sys.SystemFs } {
+        let defaults = resolve_must_defaults(load_settings_defaults("packages/schema/data"))
+        let dictation = resolve_must_dictation(load_dictation_data("packages/schema/data"))
+        let raw = "{\"version\":1,\"general\":{\"autoUpdate\":false},\"dictation\":{\"engine\":\"parakeet\",\"language\":\"xx\",\"customBaseUrl\":\"http://localhost:8000/v1/\",\"customModel\":\"  m  \",\"groqModel\":\"bad\"},\"agent\":{\"workerRequestConcurrency\":0,\"search\":{\"engine\":\"tavily\"},\"graphTools\":{\"enabled\":false},\"models\":{\"researcher\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"r\"},\"thinkingLevel\":\"high\"},\"auditor\":{\"model\":{\"provider\":\"openrouter\"},\"thinkingLevel\":\"low\"}}},\"appearance\":{\"theme\":\"Bad Theme\",\"background\":\"red\",\"colors\":{\"surface\":\"#111\",\"accent\":\"bad\"},\"fontFamily\":\"   \",\"proseFontSize\":30,\"transcriptMaxWidth\":46,\"mdRendering\":{\"headingWeight\":1000,\"boldColor\":\"#abc\",\"italicColor\":\"bad\"}},\"graph\":{\"enabled\":false,\"rendering\":false,\"extractionChunkTokens\":100},\"compaction\":{\"thresholdTokens\":1000,\"includeReasoning\":true}}"
+        let record = std.json.Value.parse(raw)?
+        let eff = resolve_settings(.Some(record), defaults, dictation)
+        assert !eff.general.auto_update
+        std.test.assert_eq_str("engine fallback", eff.dictation.engine, "deepgram")
+        std.test.assert_eq_str("language fallback", eff.dictation.language, "en")
+        std.test.assert_eq_str("base normalized", eff.dictation.custom_base_url, "http://localhost:8000/v1")
+        std.test.assert_eq_str("model trimmed", eff.dictation.custom_model, "m")
+        std.test.assert_eq_str("groq fallback", eff.dictation.groq_model, "whisper-large-v3-turbo")
+        assert eff.agent.worker_request_concurrency == 8u64
+        assert eff.agent.search_engine == .Some("tavily")
+        assert eff.agent.graph_tools_enabled == .Some(false)
+        let researcher = eff.agent.models.lookup("researcher") ?? .None
+        match researcher {
+            .Some { value } => {
+                std.test.assert_eq_str("researcher id", value.id, "r")
+                assert value.thinking_level == .Some("high")
+            },
+            .None => assert false,
+        }
+        let auditor = eff.agent.models.lookup("auditor") ?? .None
+        match auditor {
+            .Some { .. } => assert false,
+            .None => {},
+        }
+        std.test.assert_eq_str("theme fallback", eff.appearance.theme, "default")
+        assert eff.appearance.background == .None
+        assert eff.appearance.colors.lookup("surface") == .Some(.Some("#111"))
+        assert eff.appearance.colors.lookup("accent") == .Some(.None)
+        assert eff.appearance.font_family == .None
+        assert eff.appearance.prose_font_size == 24u64
+        assert eff.appearance.transcript_max_width == .Some(46u64)
+        assert eff.appearance.heading_weight == 900u64
+        assert eff.appearance.bold_color == .Some("#abc")
+        assert eff.appearance.italic_color == .None
+        assert !eff.graph.enabled
+        assert !eff.graph.rendering
+        assert eff.graph.extraction_chunk_tokens == 500u64
+        assert eff.compaction.threshold_tokens == 32000u64
+        assert eff.compaction.include_reasoning
+    }
+}
+
+test "resolve_settings ignores transcript width when step is zero" {
+    provide { std.sys.SystemFs } {
+        let loaded = resolve_must_defaults(load_settings_defaults("packages/schema/data"))
+        let defaults = SettingsDefaults {
+            version: loaded.version,
+            factory: loaded.factory,
+            model_slots: loaded.model_slots,
+            background_model_roles: loaded.background_model_roles,
+            role_slot: loaded.role_slot,
+            disclosures: loaded.disclosures,
+            default_thinking_order: loaded.default_thinking_order,
+            cache_retentions: loaded.cache_retentions,
+            transcript_width: TranscriptWidth { min_rem: 46u64, max_rem: 120u64, step_rem: 0u64 },
+            extraction_chunk_tokens_floor: loaded.extraction_chunk_tokens_floor,
+            compaction_threshold_floor: loaded.compaction_threshold_floor,
+        }
+        let dictation = resolve_must_dictation(load_dictation_data("packages/schema/data"))
+        let raw = "{\"version\":1,\"appearance\":{\"transcriptMaxWidth\":46}}"
+        let record = std.json.Value.parse(raw)?
+        let eff = resolve_settings(.Some(record), defaults, dictation)
+        assert eff.appearance.transcript_max_width == .None
+    }
+}
+
+test "resolve_settings sanitizes custom provider" {
+    provide { std.sys.SystemFs } {
+        let defaults = resolve_must_defaults(load_settings_defaults("packages/schema/data"))
+        let dictation = resolve_must_dictation(load_dictation_data("packages/schema/data"))
+        let raw = "{\"version\":1,\"customProvider\":{\"baseUrl\":\"http://localhost:8000/v1/\",\"models\":[{\"id\":\" m1 \",\"image\":true,\"reasoning\":false,\"context\":100,\"maxTokens\":0},{\"id\":\"m1\",\"reasoning\":true},{\"id\":\"\"},{\"id\":\"m2\"}],\"overrides\":{\" m1 \":{\"context\":100,\"reasoning\":true},\"m2\":{\"context\":0},\"\":{\"context\":1}},\"manualModels\":\"a, b a\"}}"
+        let record = std.json.Value.parse(raw)?
+        let eff = resolve_settings(.Some(record), defaults, dictation)
+        std.test.assert_eq_str("base", eff.custom_provider.base_url, "http://localhost:8000/v1")
+        assert eff.custom_provider.models.len() == 2u64
+        let m1 = eff.custom_provider.models.get(0u64)?
+        std.test.assert_eq_str("m1 id", obj_get_str(m1, "id") ?? "", "m1")
+        assert obj_get(m1, "image") == .None
+        assert obj_get_bool(m1, "reasoning") == .Some(true)
+        assert obj_get(m1, "context") == .None
+        assert obj_get(m1, "maxTokens") == .None
+        let m2 = eff.custom_provider.models.get(1u64)?
+        std.test.assert_eq_str("m2 id", obj_get_str(m2, "id") ?? "", "m2")
+        let overrides = object_entries(eff.custom_provider.overrides)
+        assert overrides.len() == 1u64
+        std.test.assert_eq_str("override key", overrides.get(0u64)?.0, "m1")
+        let pin = overrides.get(0u64)?.1
+        assert obj_get_u64(pin, "context") == .Some(100u64)
+        assert obj_get_bool(pin, "reasoning") == .Some(true)
+        assert eff.custom_provider.manual_models.len() == 2u64
+        std.test.assert_eq_str("manual 0", eff.custom_provider.manual_models.get(0u64)?, "a")
+        std.test.assert_eq_str("manual 1", eff.custom_provider.manual_models.get(1u64)?, "b")
+    }
+}
+
+test "resolve_settings handles slot cache retention and invalid overrides" {
+    provide { std.sys.SystemFs } {
+        let defaults = resolve_must_defaults(load_settings_defaults("packages/schema/data"))
+        let dictation = resolve_must_dictation(load_dictation_data("packages/schema/data"))
+        let raw = "{\"version\":1,\"models\":{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"s\"},\"thinkingLevel\":\"max\",\"cacheRetention\":\"long\"},\"cheap\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"c\"},\"cacheRetention\":\"bogus\"},\"vision\":{\"thinkingLevel\":\"low\"}},\"agent\":{\"models\":{\"researcher\":{\"thinkingLevel\":\"minimal\"}}}}"
+        let record = std.json.Value.parse(raw)?
+        let eff = resolve_settings(.Some(record), defaults, dictation)
+        let strong = eff.models.strong ?? EffectiveSlot { provider: "", id: "", thinking_level: .None, cache_retention: .None }
+        std.test.assert_eq_str("strong id", strong.id, "s")
+        assert strong.thinking_level == .Some("max")
+        assert strong.cache_retention == .Some("long")
+        let cheap = eff.models.cheap ?? EffectiveSlot { provider: "", id: "", thinking_level: .None, cache_retention: .None }
+        std.test.assert_eq_str("cheap id", cheap.id, "c")
+        assert cheap.cache_retention == .None
+        assert eff.models.vision == .None
+        let researcher = eff.agent.models.lookup("researcher") ?? .None
+        match researcher {
+            .Some { value } => {
+                std.test.assert_eq_str("borrows cheap", value.id, "c")
+                assert value.thinking_level == .Some("minimal")
+            },
+            .None => assert false,
+        }
+    }
+}

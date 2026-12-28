@@ -1,0 +1,290 @@
+namespace core
+
+fn test_colors() -> ThemeColors {
+    ThemeColors {
+        background: "#141414",
+        accent: "#8d8d8d",
+        surface: "#1c1c1c",
+        bold: "#e6e6e6",
+        border: "#434343",
+        italic: "#e6e6e6",
+        text: "#e6e6e6",
+        code: "#e6e6e6",
+        text_muted: "#8d8d8d",
+        error: "#ef4444",
+        success: "#22c55e",
+        warning: "#f59e0b",
+    }
+}
+
+fn must_catalog(v: Option<ThemeCatalog>) -> ThemeCatalog {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            ThemeCatalog { color_keys: Vec.new<str>(), override_keys: Vec.new<str>(), themes: Vec.new<Theme>() }
+        },
+    }
+}
+
+fn must_theme(v: Option<Theme>) -> Theme {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            Theme { id: "".clone(), name: "".clone(), mode: "dark".clone(), colors: test_colors(), builtin: false }
+        },
+    }
+}
+
+fn test_catalog() -> ThemeCatalog {
+    let themes: Vec<Theme> = Vec.new()
+    themes.push(Theme {
+        id: "default",
+        name: "Default",
+        mode: "dark",
+        colors: test_colors(),
+        builtin: true,
+    })
+    let color_keys: Vec<str> = Vec.new()
+    color_keys.push("background")
+    let override_keys: Vec<str> = Vec.new()
+    override_keys.push("surface")
+    ThemeCatalog { color_keys, override_keys, themes }
+}
+
+test "load_theme_catalog reads the shared builtin themes" {
+    provide { std.sys.SystemFs } {
+        let catalog = must_catalog(load_theme_catalog("packages/schema/data"))
+        assert catalog.themes.len() == 11u64
+        assert catalog.color_keys.len() == 12u64
+        assert catalog.override_keys.len() == 9u64
+        let first = catalog.themes.get(0u64)?
+        std.test.assert_eq_str("id", first.id, "default")
+        std.test.assert_eq_str("name", first.name, "Default")
+        std.test.assert_eq_str("mode", first.mode, "dark")
+        assert first.builtin
+        std.test.assert_eq_str("background", first.colors.background, "#141414")
+        let last = catalog.themes.get(10u64)?
+        std.test.assert_eq_str("last id", last.id, "nvchad-onedark")
+        assert is_builtin_theme_id(catalog, "rose-pine")
+        assert !is_builtin_theme_id(catalog, "nope")
+    }
+}
+
+test "load_theme_catalog returns none for missing or corrupt files" {
+    provide { std.sys.MemFs } {
+        assert load_theme_catalog("/missing") == .None
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/themes.json", std.bytes.of_str("{not json"))?
+        assert load_theme_catalog("/data") == .None
+        std.sys.Fs.write("/data/themes.json", std.bytes.of_str("{\"colorKeys\":[],\"overrideKeys\":[],\"themes\":[]}"))?
+        let catalog = must_catalog(load_theme_catalog("/data"))
+        assert catalog.themes.len() == 0u64
+    }
+}
+
+test "theme_vars produces the 26 css variables" {
+    let c = test_colors()
+    let vars = theme_vars(c, "dark")
+    assert vars.len() == 26u64
+    std.test.assert_eq_str("background", vars.get(0u64)?.1, "#141414")
+    std.test.assert_eq_str("foreground", vars.get(1u64)?.1, "#e6e6e6")
+    std.test.assert_eq_str("accent hover", vars.get(12u64)?.1, "#2a2a2a")
+    std.test.assert_eq_str("lh accent", vars.get(18u64)?.1, "#8d8d8d")
+    let light = theme_vars(c, "light")
+    std.test.assert_eq_str("light accent hover", light.get(12u64)?.1, "#0e0e0e")
+}
+
+test "shift_hex clamps and expands short hex" {
+    std.test.assert_eq_str("dark hover", shift_hex("#1c1c1c", 14i64), "#2a2a2a")
+    std.test.assert_eq_str("clamp low", shift_hex("#000000", -14i64), "#000000")
+    std.test.assert_eq_str("clamp high", shift_hex("#ffffff", 14i64), "#ffffff")
+    std.test.assert_eq_str("short", shift_hex("#abc", 14i64), "#b8c9da")
+}
+
+test "shift_hex matches the old server on corrupt colors" {
+    std.test.assert_eq_str("empty", shift_hex("", 14i64), "#NaNNaNNaN")
+    std.test.assert_eq_str("hash", shift_hex("#", 14i64), "#NaNNaNNaN")
+    std.test.assert_eq_str("one digit", shift_hex("#1", 14i64), "#0fNaNNaN")
+    std.test.assert_eq_str("two digits", shift_hex("#12", 14i64), "#20NaNNaN")
+    std.test.assert_eq_str("three digits", shift_hex("#123", 14i64), "#1f3041")
+    std.test.assert_eq_str("four digits", shift_hex("#1234", 14i64), "#2042NaN")
+    std.test.assert_eq_str("five digits", shift_hex("#12345", 14i64), "#204213")
+    std.test.assert_eq_str("seven digits", shift_hex("#1234567", 14i64), "#204264")
+    std.test.assert_eq_str("bad digits", shift_hex("#gggggg", 14i64), "#NaNNaNNaN")
+    std.test.assert_eq_str("partial digits", shift_hex("#1g2g3g", 14i64), "#0f1011")
+    std.test.assert_eq_str("space", shift_hex("# 12", 14i64), "#NaN1f30")
+    std.test.assert_eq_str("plus", shift_hex("#+1", 14i64), "#0fNaNNaN")
+    std.test.assert_eq_str("minus", shift_hex("#-1", 14i64), "#0dNaNNaN")
+    std.test.assert_eq_str("0x short", shift_hex("#0x1", 14i64), "#0eNaN1f")
+    std.test.assert_eq_str("0x long", shift_hex("#0x1234", 14i64), "#NaN2042")
+    std.test.assert_eq_str("no hash", shift_hex("abc", 14i64), "#caNaNNaN")
+    std.test.assert_eq_str("no hash short", shift_hex("abcd", 14i64), "#c9daeb")
+    std.test.assert_eq_str("unicode", shift_hex("#ééé", 14i64), "#NaNNaNNaN")
+    std.test.assert_eq_str("astral", shift_hex("#😀", 14i64), "#NaNNaNNaN")
+}
+
+test "theme_vars does not trap on a corrupt surface color" {
+    let c = ThemeColors {
+        background: "#141414", accent: "#8d8d8d", surface: "", bold: "#e6e6e6",
+        border: "#434343", italic: "#e6e6e6", text: "#e6e6e6", code: "#e6e6e6",
+        text_muted: "#8d8d8d", error: "#ef4444", success: "#22c55e", warning: "#f59e0b",
+    }
+    let vars = theme_vars(c, "dark")
+    std.test.assert_eq_str("accent hover", vars.get(12u64)?.1, "#NaNNaNNaN")
+}
+
+test "resolve_theme falls back to default" {
+    let catalog = test_catalog()
+    let customs: Vec<Theme> = Vec.new()
+    let by_id = must_theme(resolve_theme(catalog, .Some("default"), customs))
+    std.test.assert_eq_str("id", by_id.id, "default")
+    let unknown = must_theme(resolve_theme(catalog, .Some("nope"), customs))
+    std.test.assert_eq_str("fallback", unknown.id, "default")
+    let absent = must_theme(resolve_theme(catalog, .None, customs))
+    std.test.assert_eq_str("absent", absent.id, "default")
+    let empty = ThemeCatalog { color_keys: Vec.new<str>(), override_keys: Vec.new<str>(), themes: Vec.new<Theme>() }
+    assert resolve_theme(empty, .Some("default"), customs) == .None
+}
+
+test "resolve_theme finds a custom theme" {
+    let catalog = test_catalog()
+    let customs: Vec<Theme> = Vec.new()
+    customs.push(Theme {
+        id: "my-theme",
+        name: "My Theme",
+        mode: "light",
+        colors: test_colors(),
+        builtin: false,
+    })
+    let found = must_theme(resolve_theme(catalog, .Some("my-theme"), customs))
+    std.test.assert_eq_str("id", found.id, "my-theme")
+    assert !found.builtin
+}
+
+test "parse_theme_file validates and reports exact errors" {
+    let slug_map: std.Map<str, str> = std.Map.new<str, str>()
+    let bad = std.json.Value.parse("[]")?
+    match parse_theme_file(bad, slug_map) {
+        .Err { error } => std.test.assert_eq_str("non-object", error, "theme must be a JSON object"),
+        .Ok { .. } => assert false,
+    }
+    let no_name = std.json.Value.parse("{\"mode\":\"dark\"}")?
+    match parse_theme_file(no_name, slug_map) {
+        .Err { error } => std.test.assert_eq_str("name", error, "name must be a non-empty string"),
+        .Ok { .. } => assert false,
+    }
+    let blank_name = std.json.Value.parse("{\"name\":\"   \",\"mode\":\"dark\"}")?
+    match parse_theme_file(blank_name, slug_map) {
+        .Err { error } => std.test.assert_eq_str("blank name", error, "name must be a non-empty string"),
+        .Ok { .. } => assert false,
+    }
+    let no_alnum = std.json.Value.parse("{\"name\":\"---\",\"mode\":\"dark\"}")?
+    match parse_theme_file(no_alnum, slug_map) {
+        .Err { error } => std.test.assert_eq_str("no alnum", error, "name must contain a letter or digit"),
+        .Ok { .. } => assert false,
+    }
+    let bad_mode = std.json.Value.parse("{\"name\":\"X\",\"mode\":\"blue\"}")?
+    match parse_theme_file(bad_mode, slug_map) {
+        .Err { error } => std.test.assert_eq_str("mode", error, "mode must be \"dark\" or \"light\""),
+        .Ok { .. } => assert false,
+    }
+    let no_colors = std.json.Value.parse("{\"name\":\"X\",\"mode\":\"dark\"}")?
+    match parse_theme_file(no_colors, slug_map) {
+        .Err { error } => std.test.assert_eq_str("colors", error, "colors must be an object"),
+        .Ok { .. } => assert false,
+    }
+    let bad_color = std.json.Value.parse("{\"name\":\"X\",\"mode\":\"dark\",\"colors\":{\"background\":\"red\"}}")?
+    match parse_theme_file(bad_color, slug_map) {
+        .Err { error } => std.test.assert_eq_str("color", error, "colors.background must be a #hex color"),
+        .Ok { .. } => assert false,
+    }
+    let valid = std.json.Value.parse("{\"name\":\"  My Theme  \",\"mode\":\"light\",\"extra\":1,\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}")?
+    match parse_theme_file(valid, slug_map) {
+        .Ok { value } => {
+            std.test.assert_eq_str("trimmed name", value.name, "My Theme")
+            std.test.assert_eq_str("mode", value.mode, "light")
+            std.test.assert_eq_str("background", value.colors.background, "#111")
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "theme_id_from_name slugs unicode names" {
+    provide { std.sys.SystemFs } {
+        let slug_map = load_slug_map("packages/schema/data")
+        std.test.assert_eq_str("rose", theme_id_from_name("Rosé Pine Moon", slug_map), "rose-pine-moon")
+        std.test.assert_eq_str("frappe", theme_id_from_name("Catppuccin Frappé", slug_map), "catppuccin-frappe")
+        std.test.assert_eq_str("punct", theme_id_from_name("  Hello, World!  ", slug_map), "hello-world")
+        std.test.assert_eq_str("empty", theme_id_from_name("---", slug_map), "")
+        std.test.assert_eq_str("digits", theme_id_from_name("Theme 42", slug_map), "theme-42")
+        let long = theme_id_from_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", slug_map)
+        assert long.len == 64u64
+        std.test.assert_eq_str("digraph d", theme_id_from_name("\u{01C6}", slug_map), "")
+        std.test.assert_eq_str("digraph lj", theme_id_from_name("\u{01C9}", slug_map), "")
+        std.test.assert_eq_str("digraph nj", theme_id_from_name("\u{01CC}", slug_map), "")
+    }
+}
+
+test "theme_id_from_name handles multi-letter slug mappings" {
+    let slug_map: std.Map<str, str> = std.Map.new<str, str>()
+    slug_map.insert("1000", "dz")
+    slug_map.insert("1001", "a-b")
+    slug_map.insert("1002", "")
+    std.test.assert_eq_str("digraph", theme_id_from_name("a \u{3E8} b", slug_map), "a-dz-b")
+    std.test.assert_eq_str("mixed", theme_id_from_name("x\u{3E9}y", slug_map), "xa-by")
+    std.test.assert_eq_str("empty keeps run", theme_id_from_name("a\u{3EA}b", slug_map), "ab")
+    std.test.assert_eq_str("digraph only", theme_id_from_name("\u{3E8}", slug_map), "dz")
+}
+
+test "is_theme_id enforces the slug grammar" {
+    assert is_theme_id("default")
+    assert is_theme_id("rose-pine-moon")
+    assert is_theme_id("a1-b2")
+    assert !is_theme_id("")
+    assert !is_theme_id("-a")
+    assert !is_theme_id("a-")
+    assert !is_theme_id("a--b")
+    assert !is_theme_id("A")
+    assert !is_theme_id("a_b")
+    assert !is_theme_id("a/b")
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert !is_theme_id(long)
+}
+
+test "effective_colors applies appearance overrides" {
+    let theme = ThemeFile { name: "Default", mode: "dark", colors: test_colors() }
+    let none = effective_colors(theme, .None)
+    std.test.assert_eq_str("no override", none.background, "#141414")
+    let appearance = std.json.Value.parse("{\"background\":\"#000000\",\"mdRendering\":{\"boldColor\":\"#111111\",\"italicColor\":\"#222222\"},\"colors\":{\"surface\":\"#333333\",\"accent\":\"bad\",\"text\":\"#444444\"}}")?
+    let out = effective_colors(theme, .Some(appearance))
+    std.test.assert_eq_str("background", out.background, "#000000")
+    std.test.assert_eq_str("bold", out.bold, "#111111")
+    std.test.assert_eq_str("italic", out.italic, "#222222")
+    std.test.assert_eq_str("surface", out.surface, "#333333")
+    std.test.assert_eq_str("accent invalid ignored", out.accent, "#8d8d8d")
+    std.test.assert_eq_str("text", out.text, "#444444")
+}
+
+test "list_custom_themes skips invalid and builtin ids and sorts" {
+    provide { std.sys.MemFs } {
+        let catalog = test_catalog()
+        let slug_map: std.Map<str, str> = std.Map.new<str, str>()
+        std.sys.Fs.make_dir_all("/themes")?
+        let valid = "{\"name\":\"Zeta\",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}"
+        std.sys.Fs.write("/themes/zeta.json", std.bytes.of_str(valid))?
+        std.sys.Fs.write("/themes/alpha.json", std.bytes.of_str(valid))?
+        std.sys.Fs.write("/themes/broken.json", std.bytes.of_str("{oops"))?
+        std.sys.Fs.write("/themes/default.json", std.bytes.of_str(valid))?
+        std.sys.Fs.write("/themes/notes.txt", std.bytes.of_str("ignore"))?
+        let themes = list_custom_themes("/themes", catalog, slug_map)
+        assert themes.len() == 2u64
+        std.test.assert_eq_str("first", themes.get(0u64)?.id, "alpha")
+        std.test.assert_eq_str("second", themes.get(1u64)?.id, "zeta")
+        assert !themes.get(0u64)?.builtin
+        assert read_custom_theme("/themes", "default", catalog, slug_map) == .None
+        assert read_custom_theme("/themes", "broken", catalog, slug_map) == .None
+        assert read_custom_theme("/themes", "../zeta", catalog, slug_map) == .None
+    }
+}

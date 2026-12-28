@@ -1,0 +1,688 @@
+namespace core
+
+pub struct EffectiveGeneral {
+    pub auto_update: bool,
+}
+
+pub struct EffectiveDictation {
+    pub engine: str,
+    pub language: str,
+    pub custom_base_url: str,
+    pub custom_model: str,
+    pub groq_model: str,
+}
+
+@derive(std.Eq)
+pub struct EffectiveModelSpec {
+    pub provider: str,
+    pub id: str,
+    pub thinking_level: Option<str>,
+}
+
+@derive(std.Eq)
+pub struct EffectiveSlot {
+    pub provider: str,
+    pub id: str,
+    pub thinking_level: Option<str>,
+    pub cache_retention: Option<str>,
+}
+
+pub struct EffectiveAgent {
+    pub worker_request_concurrency: u64,
+    pub models: std.Map<str, Option<EffectiveModelSpec>>,
+    pub tools: std.Map<str, bool>,
+    pub prompts: std.Map<str, bool>,
+    pub search_engine: Option<str>,
+    pub graph_tools_enabled: Option<bool>,
+}
+
+pub struct EffectiveModels {
+    pub strong: Option<EffectiveSlot>,
+    pub cheap: Option<EffectiveSlot>,
+    pub vision: Option<EffectiveSlot>,
+}
+
+pub struct EffectiveAppearance {
+    pub theme: str,
+    pub background: Option<str>,
+    pub colors: std.Map<str, Option<str>>,
+    pub font_family: Option<str>,
+    pub prose_font_size: u64,
+    pub code_ligatures: bool,
+    pub session_name_serif: bool,
+    pub compact_session_list: bool,
+    pub transcript_max_width: Option<u64>,
+    pub adaptive_questions: bool,
+    pub heading_weight: u64,
+    pub bold_color: Option<str>,
+    pub italic_color: Option<str>,
+    pub expand_by_default: std.Map<str, bool>,
+}
+
+pub struct EffectiveGraph {
+    pub enabled: bool,
+    pub rendering: bool,
+    pub extraction_chunk_tokens: u64,
+}
+
+pub struct EffectiveCompaction {
+    pub threshold_tokens: u64,
+    pub include_reasoning: bool,
+}
+
+pub struct EffectiveCustomProvider {
+    pub base_url: str,
+    pub models: Vec<std.json.Value>,
+    pub overrides: std.json.Value,
+    pub manual_models: Vec<str>,
+}
+
+pub struct EffectiveSettings {
+    pub general: EffectiveGeneral,
+    pub dictation: EffectiveDictation,
+    pub agent: EffectiveAgent,
+    pub models: EffectiveModels,
+    pub appearance: EffectiveAppearance,
+    pub graph: EffectiveGraph,
+    pub compaction: EffectiveCompaction,
+    pub custom_provider: EffectiveCustomProvider,
+}
+
+pub fn is_thinking_level(value: str) -> bool {
+    match value {
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => true,
+        _ => false,
+    }
+}
+
+fn is_search_engine_id(value: str) -> bool {
+    match value {
+        "tavily" | "brave" | "exa" | "firecrawl" | "ollama" | "deepseek-search" => true,
+        _ => false,
+    }
+}
+
+fn opt_str(v: Option<std.json.Value>) -> Option<str> {
+    match v {
+        .Some { value } => value.as_str(),
+        .None => .None,
+    }
+}
+
+fn opt_bool(v: Option<std.json.Value>) -> Option<bool> {
+    match v {
+        .Some { value } => value.as_bool(),
+        .None => .None,
+    }
+}
+
+fn opt_u64(v: Option<std.json.Value>) -> Option<u64> {
+    match v {
+        .Some { value } => value.as_u64(),
+        .None => .None,
+    }
+}
+
+fn opt_f64(v: Option<std.json.Value>) -> Option<f64> {
+    match v {
+        .Some { value } => value.as_f64(),
+        .None => .None,
+    }
+}
+
+fn opt_obj(v: Option<std.json.Value>) -> Option<std.json.Value> {
+    match v {
+        .Some { value } => if value.is_object() { .Some(value.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+fn nested(rec: std.json.Value, key: str) -> std.json.Value {
+    match obj_get_obj(rec, key) {
+        .Some { value } => value,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn bool_or(v: Option<std.json.Value>, fallback: bool) -> bool {
+    match opt_bool(v) {
+        .Some { value } => value,
+        .None => fallback,
+    }
+}
+
+fn str_or(v: Option<std.json.Value>, fallback: str) -> str {
+    match opt_str(v) {
+        .Some { value } => value,
+        .None => fallback.clone(),
+    }
+}
+
+fn hex_or_none(v: Option<std.json.Value>) -> Option<str> {
+    match opt_str(v) {
+        .Some { value } => if is_hex_color(value) { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+fn clamp_round(v: f64, lo: f64, hi: f64) -> u64 {
+    let r = std.f64.round(v)
+    let c = std.f64.clamp(r, lo, hi)
+    c.to_u64()
+}
+
+fn is_transcript_max_width(v: std.json.Value, tw: TranscriptWidth) -> Option<u64> {
+    let f = match v.as_f64() { .Some { value } => value, .None => return .None }
+    if !std.f64.is_finite(f) || std.f64.floor(f) != f || f < 0.0f64 { return .None }
+    let n = f.to_u64()
+    if n < tw.min_rem || n > tw.max_rem { return .None }
+    if tw.step_rem == 0u64 { return .None }
+    if (n - tw.min_rem) % tw.step_rem != 0u64 { return .None }
+    .Some(n)
+}
+
+fn valid_model(v: Option<std.json.Value>) -> Option<(str, str)> {
+    let m = match opt_obj(v) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let provider = match obj_get_str(m, "provider") { .Some { value } => value, .None => return .None }
+    let id = match obj_get_str(m, "id") { .Some { value } => value, .None => return .None }
+    .Some((provider, id))
+}
+
+fn normalize_base_url(raw: str) -> str {
+    let value = raw.trim()
+    if value.len == 0u64 { return "" }
+    let b: [u8] = value
+    for i in 0..b.len {
+        if b[i] == 63u8 || b[i] == 35u8 { return "" }
+    }
+    let u = try { std.url.parse(value)? } catch { std.Malformed { .. } => return "" }
+    let href = u.href()
+    if !(href.starts_with("http://") || href.starts_with("https://")) { return "" }
+    if u.username().len > 0u64 || u.password().len > 0u64 { return "" }
+    let out: str = href
+    loop {
+        if out.ends_with("/") && out.len > 1u64 {
+            out = out[0u64..out.len - 1u64].clone()
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn positive_int(v: std.json.Value) -> Option<u64> {
+    let f = match v.as_f64() { .Some { value } => value, .None => return .None }
+    if !std.f64.is_finite(f) || std.f64.floor(f) != f || f <= 0.0f64 { return .None }
+    .Some(f.to_u64())
+}
+
+fn sanitize_custom_models(v: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let arr = match v {
+        .Some { value } => value,
+        .None => return out,
+    }
+    if !arr.is_array() { return out }
+    let n = list_len(arr)
+    for i in 0..n {
+        let item = match list_at(arr, i) { .Some { value } => value, .None => continue }
+        if !item.is_object() { continue }
+        let id = match obj_get_str(item, "id") { .Some { value } => value.trim(), .None => continue }
+        if id.len == 0u64 { continue }
+        let o = std.json.object()
+        o.push("id", json_str(id))
+        if obj_get_bool(item, "image") == .Some(true) { o.push("image", json_bool(true)) }
+        if obj_get_bool(item, "reasoning") == .Some(true) { o.push("reasoning", json_bool(true)) }
+        match obj_get(item, "context") {
+            .Some { value } => match positive_int(value) {
+                .Some { value: n } => o.push("context", json_u64(n)),
+                .None => {},
+            },
+            .None => {},
+        }
+        match obj_get(item, "maxTokens") {
+            .Some { value } => match positive_int(value) {
+                .Some { value: n } => o.push("maxTokens", json_u64(n)),
+                .None => {},
+            },
+            .None => {},
+        }
+        let model = o.finish()
+        let replaced = false
+        for j in 0..out.len() {
+            match out.get_view(j) {
+                .Some { value: existing } => {
+                    if obj_get_str(existing, "id") == .Some(id.clone()) {
+                        let _ = (try out.set(j, model.clone())).ok()
+                        replaced = true
+                        break
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !replaced { out.push(model) }
+    }
+    out
+}
+
+fn sanitize_custom_overrides(v: Option<std.json.Value>) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    let obj = match opt_obj(v) {
+        .Some { value } => value,
+        .None => return json_object(entries),
+    }
+    for entry in object_entries(obj) {
+        let id = entry.0.trim()
+        if id.len == 0u64 { continue }
+        if !entry.1.is_object() { continue }
+        let pin = std.json.object()
+        match obj_get(entry.1, "context") {
+            .Some { value } => match positive_int(value) {
+                .Some { value: n } => pin.push("context", json_u64(n)),
+                .None => {},
+            },
+            .None => {},
+        }
+        match obj_get(entry.1, "maxTokens") {
+            .Some { value } => match positive_int(value) {
+                .Some { value: n } => pin.push("maxTokens", json_u64(n)),
+                .None => {},
+            },
+            .None => {},
+        }
+        match obj_get_bool(entry.1, "reasoning") {
+            .Some { value } => pin.push("reasoning", json_bool(value)),
+            .None => {},
+        }
+        let pin_v = pin.finish()
+        if object_entries(pin_v).len() > 0u64 {
+            let replaced = false
+            for j in 0..entries.len() {
+                match entries.get_view(j) {
+                    .Some { value: existing } => {
+                        if existing.0 == id {
+                            let _ = (try entries.set(j, (id.clone(), pin_v.clone()))).ok()
+                            replaced = true
+                            break
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if !replaced { entries.push((id, pin_v)) }
+        }
+    }
+    json_object(entries)
+}
+
+fn bool_map(v: Option<std.json.Value>) -> std.Map<str, bool> {
+    let out: std.Map<str, bool> = std.Map.new<str, bool>()
+    let obj = match opt_obj(v) {
+        .Some { value } => value,
+        .None => return out,
+    }
+    for entry in object_entries(obj) {
+        match entry.1.as_bool() {
+            .Some { value } => out.insert(entry.0.clone(), value),
+            .None => {},
+        }
+    }
+    out
+}
+
+fn parse_model_ids(v: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let value = match v {
+        .Some { value } => value,
+        .None => return out,
+    }
+    if value.is_array() {
+        let n = list_len(value)
+        for i in 0..n {
+            match list_at(value, i) {
+                .Some { value: item } => match item.as_str() {
+                    .Some { value: s } => {
+                        let t = s.trim()
+                        if t.len > 0u64 && !vec_contains(out, t) { out.push(t) }
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+    } else {
+        match value.as_str() {
+            .Some { value: s } => {
+                let b: [u8] = s
+                let start: u64 = 0u64
+                for i in 0..b.len + 1u64 {
+                    let is_sep = i == b.len || b[i] == 44u8 || b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8
+                    if is_sep {
+                        if i > start {
+                            let part = s[start..i].trim()
+                            if part.len > 0u64 && !vec_contains(out, part) { out.push(part) }
+                        }
+                        start = i + 1u64
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+fn vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+fn resolve_model_spec(role: str, override: Option<std.json.Value>, slots: std.json.Value, defaults: SettingsDefaults) -> Option<EffectiveModelSpec> {
+    let slot_name = match defaults.role_slot.lookup(role) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let slot = match obj_get_obj(slots, slot_name) {
+        .Some { value } => value,
+        .None => std.json.Value.Null,
+    }
+    let override_obj = match opt_obj(override) {
+        .Some { value } => value,
+        .None => std.json.Value.Null,
+    }
+    let override_model = valid_model(obj_get(override_obj, "model"))
+    let slot_model = valid_model(obj_get(slot, "model"))
+    let model = match override_model {
+        .Some { value } => Option<(str, str)>.Some(value),
+        .None => slot_model,
+    }
+    let (provider, id) = match model {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let override_level = match obj_get_str(override_obj, "thinkingLevel") {
+        .Some { value } => if is_thinking_level(value) { Option<str>.Some(value) } else { Option<str>.None },
+        .None => Option<str>.None,
+    }
+    let slot_level = match obj_get_str(slot, "thinkingLevel") {
+        .Some { value } => if is_thinking_level(value) { Option<str>.Some(value) } else { Option<str>.None },
+        .None => Option<str>.None,
+    }
+    let thinking_level = match override_level {
+        .Some { value } => Option<str>.Some(value),
+        .None => slot_level,
+    }
+    .Some(EffectiveModelSpec { provider, id, thinking_level })
+}
+
+fn resolve_slot(slot: Option<std.json.Value>, defaults: SettingsDefaults) -> Option<EffectiveSlot> {
+    let s = match opt_obj(slot) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let (provider, id) = match valid_model(obj_get(s, "model")) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let thinking_level = match obj_get_str(s, "thinkingLevel") {
+        .Some { value } => if is_thinking_level(value) { Option<str>.Some(value) } else { Option<str>.None },
+        .None => Option<str>.None,
+    }
+    let cache_retention = match obj_get_str(s, "cacheRetention") {
+        .Some { value } => {
+            let ok = false
+            for r in defaults.cache_retentions {
+                if r == value { ok = true }
+            }
+            if ok { Option<str>.Some(value) } else { Option<str>.None }
+        },
+        .None => Option<str>.None,
+    }
+    .Some(EffectiveSlot { provider, id, thinking_level, cache_retention })
+}
+
+pub fn resolve_settings(record: Option<std.json.Value>, defaults: SettingsDefaults, dictation: DictationData) -> EffectiveSettings {
+    let rec = match record {
+        .Some { value } => value,
+        .None => std.json.Value.Null,
+    }
+    let factory = defaults.factory
+    let agent = nested(rec, "agent")
+    let models_section = nested(rec, "models")
+    let appearance = nested(rec, "appearance")
+    let md = nested(appearance, "mdRendering")
+    let graph = nested(rec, "graph")
+    let compaction = nested(rec, "compaction")
+    let custom_provider = nested(rec, "customProvider")
+    let general = nested(rec, "general")
+    let rec_dictation = nested(rec, "dictation")
+
+    let factory_general = nested(factory, "general")
+    let factory_dictation = nested(factory, "dictation")
+    let factory_agent = nested(factory, "agent")
+    let factory_appearance = nested(factory, "appearance")
+    let factory_md = nested(factory_appearance, "mdRendering")
+    let factory_graph = nested(factory, "graph")
+    let factory_compaction = nested(factory, "compaction")
+
+    let auto_update = bool_or(obj_get(general, "autoUpdate"), bool_or(obj_get(factory_general, "autoUpdate"), true))
+
+    let engine = match obj_get_str(rec_dictation, "engine") {
+        .Some { value } => if is_dictation_engine_id(dictation, value) { value } else { str_or(obj_get(factory_dictation, "engine"), "deepgram") },
+        .None => str_or(obj_get(factory_dictation, "engine"), "deepgram"),
+    }
+    let language = match obj_get_str(rec_dictation, "language") {
+        .Some { value } => if is_dictation_language(dictation, value) { value } else { str_or(obj_get(factory_dictation, "language"), "en") },
+        .None => str_or(obj_get(factory_dictation, "language"), "en"),
+    }
+    let custom_base_url = match obj_get_str(rec_dictation, "customBaseUrl") {
+        .Some { value } => if value.len <= 2048u64 { normalize_base_url(value) } else { str_or(obj_get(factory_dictation, "customBaseUrl"), "") },
+        .None => str_or(obj_get(factory_dictation, "customBaseUrl"), ""),
+    }
+    let custom_model = match obj_get_str(rec_dictation, "customModel") {
+        .Some { value } => if value.len <= 256u64 { value.trim() } else { str_or(obj_get(factory_dictation, "customModel"), "") },
+        .None => str_or(obj_get(factory_dictation, "customModel"), ""),
+    }
+    let groq_model = match obj_get_str(rec_dictation, "groqModel") {
+        .Some { value } => if is_groq_dictation_model(dictation, value) { value } else { str_or(obj_get(factory_dictation, "groqModel"), "whisper-large-v3-turbo") },
+        .None => str_or(obj_get(factory_dictation, "groqModel"), "whisper-large-v3-turbo"),
+    }
+
+    let worker_request_concurrency = match obj_get(agent, "workerRequestConcurrency") {
+        .Some { value } => match positive_int(value) {
+            .Some { value: n } => if n <= 9007199254740991u64 { n } else { opt_u64(obj_get(factory_agent, "workerRequestConcurrency")) ?? 8u64 },
+            .None => opt_u64(obj_get(factory_agent, "workerRequestConcurrency")) ?? 8u64,
+        },
+        .None => opt_u64(obj_get(factory_agent, "workerRequestConcurrency")) ?? 8u64,
+    }
+
+    let agent_models = nested(agent, "models")
+    let models_map: std.Map<str, Option<EffectiveModelSpec>> = std.Map.new<str, Option<EffectiveModelSpec>>()
+    for role in defaults.background_model_roles {
+        let override = obj_get(agent_models, role)
+        let spec = resolve_model_spec(role, override, models_section, defaults)
+        models_map.insert(role.clone(), spec)
+    }
+    let tools = bool_map(obj_get(agent, "tools"))
+    let prompts = bool_map(obj_get(agent, "prompts"))
+    let search_engine = match obj_get_obj(agent, "search") {
+        .Some { value } => match obj_get_str(value, "engine") {
+            .Some { value: e } => if is_search_engine_id(e) { Option<str>.Some(e) } else { Option<str>.None },
+            .None => Option<str>.None,
+        },
+        .None => Option<str>.None,
+    }
+    let graph_tools_enabled = match obj_get_obj(agent, "graphTools") {
+        .Some { value } => match obj_get(value, "enabled") {
+            .Some { value: e } => e.as_bool(),
+            .None => Option<bool>.None,
+        },
+        .None => Option<bool>.None,
+    }
+
+    let strong = resolve_slot(obj_get(models_section, "strong"), defaults)
+    let cheap = resolve_slot(obj_get(models_section, "cheap"), defaults)
+    let vision = resolve_slot(obj_get(models_section, "vision"), defaults)
+
+    let theme = match obj_get_str(appearance, "theme") {
+        .Some { value } => if is_theme_id(value) { value } else { str_or(obj_get(factory_appearance, "theme"), "default") },
+        .None => str_or(obj_get(factory_appearance, "theme"), "default"),
+    }
+    let background = match obj_get(appearance, "background") {
+        .Some { value } => hex_or_none(.Some(value)),
+        .None => hex_or_none(obj_get(factory_appearance, "background")),
+    }
+    let colors: std.Map<str, Option<str>> = std.Map.new<str, Option<str>>()
+    match obj_get_obj(appearance, "colors") {
+        .Some { value } => {
+            let keys: [str; 9] = ["surface", "border", "text", "textMuted", "accent", "code", "error", "success", "warning"]
+            for key in keys {
+                match obj_get(value, key) {
+                    .Some { value: c } => {
+                        let hex = match c.as_str() {
+                            .Some { value: s } => if is_hex_color(s) { Option<str>.Some(s) } else { Option<str>.None },
+                            .None => Option<str>.None,
+                        }
+                        colors.insert(key.clone(), hex)
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let font_family = match obj_get(appearance, "fontFamily") {
+        .Some { value } => match value.as_str() {
+            .Some { value: s } => if s.trim().len > 0u64 { Option<str>.Some(s) } else { Option<str>.None },
+            .None => Option<str>.None,
+        },
+        .None => opt_str(obj_get(factory_appearance, "fontFamily")),
+    }
+    let prose_font_size = match opt_f64(obj_get(appearance, "proseFontSize")) {
+        .Some { value } => if std.f64.is_finite(value) { clamp_round(value, 12.0f64, 24.0f64) } else { opt_u64(obj_get(factory_appearance, "proseFontSize")) ?? 16u64 },
+        .None => opt_u64(obj_get(factory_appearance, "proseFontSize")) ?? 16u64,
+    }
+    let code_ligatures = bool_or(obj_get(appearance, "codeLigatures"), bool_or(obj_get(factory_appearance, "codeLigatures"), false))
+    let session_name_serif = bool_or(obj_get(appearance, "sessionNameSerif"), bool_or(obj_get(factory_appearance, "sessionNameSerif"), true))
+    let compact_session_list = bool_or(obj_get(appearance, "compactSessionList"), bool_or(obj_get(factory_appearance, "compactSessionList"), false))
+    let transcript_max_width = match obj_get(appearance, "transcriptMaxWidth") {
+        .Some { value } => is_transcript_max_width(value, defaults.transcript_width),
+        .None => match obj_get(factory_appearance, "transcriptMaxWidth") {
+            .Some { value } => is_transcript_max_width(value, defaults.transcript_width),
+            .None => Option<u64>.None,
+        },
+    }
+    let adaptive_questions = bool_or(obj_get(appearance, "adaptiveQuestions"), bool_or(obj_get(factory_appearance, "adaptiveQuestions"), true))
+    let heading_weight = match opt_f64(obj_get(md, "headingWeight")) {
+        .Some { value } => if std.f64.is_finite(value) { clamp_round(value, 100.0f64, 900.0f64) } else { opt_u64(obj_get(factory_md, "headingWeight")) ?? 900u64 },
+        .None => opt_u64(obj_get(factory_md, "headingWeight")) ?? 900u64,
+    }
+    let bold_color = match obj_get(md, "boldColor") {
+        .Some { value } => hex_or_none(.Some(value)),
+        .None => hex_or_none(obj_get(factory_md, "boldColor")),
+    }
+    let italic_color = match obj_get(md, "italicColor") {
+        .Some { value } => hex_or_none(.Some(value)),
+        .None => hex_or_none(obj_get(factory_md, "italicColor")),
+    }
+    let expand_by_default: std.Map<str, bool> = std.Map.new<str, bool>()
+    let stored_expand = obj_get_obj(appearance, "expandByDefault")
+    let factory_expand = obj_get_obj(factory_appearance, "expandByDefault")
+    for entry in defaults.disclosures.entries() {
+        let kind = entry.0
+        let factory_value = entry.1.expand_by_default
+        let value = match stored_expand {
+            .Some { value: se } => match obj_get_bool(se, kind) {
+                .Some { value: b } => b,
+                .None => match factory_expand {
+                    .Some { value: fe } => bool_or(obj_get(fe, kind), factory_value),
+                    .None => factory_value,
+                },
+            },
+            .None => match factory_expand {
+                .Some { value: fe } => bool_or(obj_get(fe, kind), factory_value),
+                .None => factory_value,
+            },
+        }
+        expand_by_default.insert(kind.clone(), value)
+    }
+
+    let graph_enabled = bool_or(obj_get(graph, "enabled"), bool_or(obj_get(factory_graph, "enabled"), true))
+    let graph_rendering = bool_or(obj_get(graph, "rendering"), bool_or(obj_get(factory_graph, "rendering"), true))
+    let extraction_chunk_tokens = match opt_f64(obj_get(graph, "extractionChunkTokens")) {
+        .Some { value } => {
+            if std.f64.is_finite(value) && value > 0.0f64 {
+                let floored = std.f64.floor(value).to_u64()
+                if floored < defaults.extraction_chunk_tokens_floor { defaults.extraction_chunk_tokens_floor } else { floored }
+            } else {
+                opt_u64(obj_get(factory_graph, "extractionChunkTokens")) ?? 4096u64
+            }
+        },
+        .None => opt_u64(obj_get(factory_graph, "extractionChunkTokens")) ?? 4096u64,
+    }
+
+    let threshold_tokens = match opt_f64(obj_get(compaction, "thresholdTokens")) {
+        .Some { value } => {
+            if std.f64.is_finite(value) && value > 0.0f64 {
+                let floored = std.f64.floor(value).to_u64()
+                if floored < defaults.compaction_threshold_floor { defaults.compaction_threshold_floor } else { floored }
+            } else {
+                opt_u64(obj_get(factory_compaction, "thresholdTokens")) ?? 150000u64
+            }
+        },
+        .None => opt_u64(obj_get(factory_compaction, "thresholdTokens")) ?? 150000u64,
+    }
+    let include_reasoning = bool_or(obj_get(compaction, "includeReasoning"), bool_or(obj_get(factory_compaction, "includeReasoning"), false))
+
+    let cp_base_url = match obj_get_str(custom_provider, "baseUrl") {
+        .Some { value } => normalize_base_url(value),
+        .None => "",
+    }
+    let cp_models = sanitize_custom_models(obj_get(custom_provider, "models"))
+    let cp_overrides = sanitize_custom_overrides(obj_get(custom_provider, "overrides"))
+    let cp_manual = parse_model_ids(obj_get(custom_provider, "manualModels"))
+
+    EffectiveSettings {
+        general: EffectiveGeneral { auto_update },
+        dictation: EffectiveDictation { engine, language, custom_base_url, custom_model, groq_model },
+        agent: EffectiveAgent {
+            worker_request_concurrency,
+            models: models_map,
+            tools,
+            prompts,
+            search_engine,
+            graph_tools_enabled,
+        },
+        models: EffectiveModels { strong, cheap, vision },
+        appearance: EffectiveAppearance {
+            theme,
+            background,
+            colors,
+            font_family,
+            prose_font_size,
+            code_ligatures,
+            session_name_serif,
+            compact_session_list,
+            transcript_max_width,
+            adaptive_questions,
+            heading_weight,
+            bold_color,
+            italic_color,
+            expand_by_default,
+        },
+        graph: EffectiveGraph { enabled: graph_enabled, rendering: graph_rendering, extraction_chunk_tokens },
+        compaction: EffectiveCompaction { threshold_tokens, include_reasoning },
+        custom_provider: EffectiveCustomProvider {
+            base_url: cp_base_url,
+            models: cp_models,
+            overrides: cp_overrides,
+            manual_models: cp_manual,
+        },
+    }
+}

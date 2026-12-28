@@ -1,0 +1,90 @@
+namespace core
+
+fn dictation_must_data(v: Option<DictationData>) -> DictationData {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            DictationData {
+                engines: Vec.new<DictationEngine>(),
+                groq_models: Vec.new<str>(),
+                languages: Vec.new<DictationLanguage>(),
+                batch_languages: Vec.new<DictationLanguage>(),
+            }
+        },
+    }
+}
+
+test "load_dictation_data reads the shared table without parakeet" {
+    provide { std.sys.SystemFs } {
+        let d = dictation_must_data(load_dictation_data("packages/schema/data"))
+        assert d.engines.len() == 4u64
+        std.test.assert_eq_str("engine 0", d.engines.get(0u64)?.id, "deepgram")
+        std.test.assert_eq_str("engine 0 key", d.engines.get(0u64)?.key_id ?? "", "DEEPGRAM_API_KEY")
+        std.test.assert_eq_str("engine 1", d.engines.get(1u64)?.id, "custom")
+        assert d.engines.get(1u64)?.key_id == .None
+        std.test.assert_eq_str("engine 2", d.engines.get(2u64)?.id, "openai")
+        std.test.assert_eq_str("engine 3", d.engines.get(3u64)?.id, "groq")
+        assert !is_dictation_engine_id(d, "parakeet")
+        assert is_dictation_engine_id(d, "deepgram")
+        assert is_dictation_engine_id(d, "custom")
+        assert is_dictation_engine_id(d, "openai")
+        assert is_dictation_engine_id(d, "groq")
+        assert !is_dictation_engine_id(d, "bogus")
+        assert d.groq_models.len() == 2u64
+        std.test.assert_eq_str("groq 0", d.groq_models.get(0u64)?, "whisper-large-v3-turbo")
+        std.test.assert_eq_str("groq 1", d.groq_models.get(1u64)?, "whisper-large-v3")
+        assert is_groq_dictation_model(d, "whisper-large-v3-turbo")
+        assert !is_groq_dictation_model(d, "whisper-1")
+        assert is_dictation_language(d, "en")
+        assert is_dictation_language(d, "multi")
+        assert is_dictation_language(d, "en-US")
+        assert !is_dictation_language(d, "xx")
+        assert d.languages.len() > 50u64
+        assert d.batch_languages.len() > 10u64
+        assert d.batch_languages.len() < d.languages.len()
+    }
+}
+
+test "load_dictation_data returns none for missing or corrupt files" {
+    provide { std.sys.MemFs } {
+        match load_dictation_data("/missing") {
+            .None => {},
+            .Some { .. } => assert false,
+        }
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/dictation.json", std.bytes.of_str("{bad"))?
+        match load_dictation_data("/data") {
+            .None => {},
+            .Some { .. } => assert false,
+        }
+        std.sys.Fs.write("/data/dictation.json", std.bytes.of_str("{\"engines\":[]}"))?
+        match load_dictation_data("/data") {
+            .None => {},
+            .Some { .. } => assert false,
+        }
+    }
+}
+
+test "selected_dictation_engine treats parakeet as unset" {
+    provide { std.sys.SystemFs } {
+        let d = dictation_must_data(load_dictation_data("packages/schema/data"))
+        assert selected_dictation_engine(d, .Some("deepgram"), false) == .Some("deepgram")
+        assert selected_dictation_engine(d, .Some("groq"), false) == .Some("groq")
+        assert selected_dictation_engine(d, .Some("custom"), false) == .Some("custom")
+        assert selected_dictation_engine(d, .Some("parakeet"), false) == .None
+        assert selected_dictation_engine(d, .Some("parakeet"), true) == .Some("deepgram")
+        assert selected_dictation_engine(d, .Some("bogus"), false) == .Some("bogus")
+        assert selected_dictation_engine(d, .Some("bogus"), true) == .Some("bogus")
+        assert selected_dictation_engine(d, .None, false) == .None
+        assert selected_dictation_engine(d, .None, true) == .Some("deepgram")
+    }
+}
+
+test "batch_dictation_language_hint strips region suffixes" {
+    assert batch_dictation_language_hint("multi") == .None
+    assert batch_dictation_language_hint("en") == .Some("en")
+    assert batch_dictation_language_hint("en-US") == .Some("en")
+    assert batch_dictation_language_hint("zh-Hans-CN") == .Some("zh")
+    assert batch_dictation_language_hint("") == .Some("")
+}

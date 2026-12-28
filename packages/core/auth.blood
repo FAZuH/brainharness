@@ -1,0 +1,33 @@
+namespace core
+
+pub const CUSTOM_STT_AUTH: str = "LH_CUSTOM_STT_AUTH";
+pub const CUSTOM_AUTH_BINDING: str = "__learnharness_custom_provider_binding";
+
+pub fn read_auth_vars(paths: Paths) -> std.Map<str, str> needs { std.sys.Fs } {
+    let out: std.Map<str, str> = std.Map.new<str, str>()
+    let text = match read_text_file(paths.auth_file) {
+        .Some { value } => value,
+        .None => return out,
+    }
+    let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return out }
+    if !parsed.is_object() { return out }
+    for entry in object_entries(parsed) {
+        if entry.0 == CUSTOM_STT_AUTH { continue }
+        match entry.1.as_str() {
+            .Some { value } => out.insert(entry.0.clone(), value),
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn key_value(paths: Paths, id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if id == CUSTOM_AUTH_BINDING { return .None }
+    if env_keys_ignored() {
+        return read_auth_vars(paths).lookup(id)
+    }
+    match std.sys.Env.var(id) {
+        .Some { value } => .Some(value),
+        .None => read_auth_vars(paths).lookup(id),
+    }
+}

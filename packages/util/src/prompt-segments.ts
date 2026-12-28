@@ -13,8 +13,10 @@
  * (e.g. 20-teaching.md). POSIX-relative, no traversal, no nesting.
  */
 
+import promptGrammar from "../../schema/data/prompt-grammar.json" with { type: "json" };
+
 /** A prompt fragment: numeric order key + .md (e.g. 20-teaching.md). Nothing else loads. */
-export const FRAGMENT_RE = /^\d+-[\w.-]+\.md$/;
+export const FRAGMENT_RE = new RegExp(promptGrammar.fragmentPattern);
 
 /** Which agent's prompt directory to compose. */
 /** Practice (2026-10-04): composes ONLY its own directory — no shared
@@ -43,8 +45,8 @@ export interface PromptSegmentInfo {
  *  doc). Exported for the routes, which also check membership in the
  *  CURRENT source segment list. */
 export function isValidSegmentPath(segmentPath: string): boolean {
-	if (segmentPath === "system-prompt.md") return true;
-	const m = /^(prober|teacher|practice|shared)\/([\w.-]+\.md)$/.exec(segmentPath);
+	if (segmentPath === promptGrammar.baseSegmentPath) return true;
+	const m = new RegExp(promptGrammar.segmentPathPattern).exec(segmentPath);
 	if (!m || m[2] === undefined) return false;
 	return FRAGMENT_RE.test(m[2]);
 }

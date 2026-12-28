@@ -1,0 +1,81 @@
+namespace core
+
+pub struct ModelLevels {
+    pub providers: std.Map<str, std.Map<str, Vec<str>>>,
+}
+
+@derive(std.Eq)
+pub struct ModelRef {
+    pub provider: str,
+    pub id: str,
+}
+
+pub struct ModelDisplay {
+    pub model: Option<ModelRef>,
+    pub thinking_level: Option<str>,
+    pub levels: Option<Vec<str>>,
+}
+
+pub fn load_model_levels(shared_data_dir: str) -> ModelLevels needs { std.sys.Fs } {
+    let providers: std.Map<str, std.Map<str, Vec<str>>> = std.Map.new<str, std.Map<str, Vec<str>>>()
+    let root = match read_json_file(std.path.join(shared_data_dir, "model-levels.json")) {
+        .Some { value } => value,
+        .None => return ModelLevels { providers },
+    }
+    for provider_entry in object_entries(root) {
+        if !provider_entry.1.is_object() { continue }
+        let models: std.Map<str, Vec<str>> = std.Map.new<str, Vec<str>>()
+        for model_entry in object_entries(provider_entry.1) {
+            match parse_str_list(model_entry.1) {
+                .Some { value } => models.insert(model_entry.0.clone(), value),
+                .None => {},
+            }
+        }
+        providers.insert(provider_entry.0.clone(), models)
+    }
+    ModelLevels { providers }
+}
+
+pub fn supported_levels(levels: ModelLevels, provider: str, id: str) -> Option<Vec<str>> {
+    let models = match levels.providers.lookup(provider) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    models.lookup(id)
+}
+
+pub fn first_composer_model(models: Option<std.json.Value>, levels: ModelLevels) -> ModelDisplay {
+    let m = match models {
+        .Some { value } => value,
+        .None => return ModelDisplay { model: .None, thinking_level: .None, levels: .None },
+    }
+    if !m.is_object() {
+        return ModelDisplay { model: .None, thinking_level: .None, levels: .None }
+    }
+    let strong = match obj_get_obj(m, "strong") {
+        .Some { value } => value,
+        .None => return ModelDisplay { model: .None, thinking_level: .None, levels: .None },
+    }
+    let model_obj = match obj_get_obj(strong, "model") {
+        .Some { value } => value,
+        .None => return ModelDisplay { model: .None, thinking_level: .None, levels: .None },
+    }
+    let provider = match obj_get_str(model_obj, "provider") {
+        .Some { value } => value,
+        .None => return ModelDisplay { model: .None, thinking_level: .None, levels: .None },
+    }
+    let id = match obj_get_str(model_obj, "id") {
+        .Some { value } => value,
+        .None => return ModelDisplay { model: .None, thinking_level: .None, levels: .None },
+    }
+    let thinking_level = match obj_get_str(strong, "thinkingLevel") {
+        .Some { value } => if is_thinking_level(value) { Option<str>.Some(value) } else { Option<str>.None },
+        .None => Option<str>.None,
+    }
+    let lv = supported_levels(levels, provider, id)
+    ModelDisplay {
+        model: .Some(ModelRef { provider, id }),
+        thinking_level,
+        levels: lv,
+    }
+}

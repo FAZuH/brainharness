@@ -1,0 +1,20 @@
+{
+	"fragmentPattern": "^\\d+-[\\w.-]+\\.md$",
+	"segmentPathPattern": "^(prober|teacher|practice|shared)\\/([\\w.-]+\\.md)$",
+	"baseSegmentPath": "system-prompt.md",
+	"practiceSharedFragments": [
+		"10-voice.md",
+		"15-accuracy.md",
+		"16-mental-model.md",
+		"17-learning-evidence.md",
+		"18-saved-session-evidence.md",
+		"35-side-conversations.md",
+		"40-formatting.md"
+	],
+	"savedSessionEvidenceFile": "18-saved-session-evidence.md",
+	"agents": [
+		"prober",
+		"teacher",
+		"practice"
+	]
+}

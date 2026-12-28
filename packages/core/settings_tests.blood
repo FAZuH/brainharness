@@ -1,0 +1,276 @@
+namespace core
+
+fn test_dictation() -> DictationData {
+    let engines: Vec<DictationEngine> = Vec.new()
+    engines.push(DictationEngine { id: "deepgram", label: "Deepgram", key_id: .Some("DEEPGRAM_API_KEY") })
+    engines.push(DictationEngine { id: "custom", label: "Custom", key_id: .None })
+    engines.push(DictationEngine { id: "openai", label: "OpenAI", key_id: .Some("OPENAI_API_KEY") })
+    engines.push(DictationEngine { id: "groq", label: "Groq", key_id: .Some("GROQ_API_KEY") })
+    let groq_models: Vec<str> = Vec.new()
+    groq_models.push("whisper-large-v3-turbo")
+    groq_models.push("whisper-large-v3")
+    let languages: Vec<DictationLanguage> = Vec.new()
+    languages.push(DictationLanguage { code: "en", label: "English" })
+    languages.push(DictationLanguage { code: "multi", label: "Multilingual" })
+    let batch: Vec<DictationLanguage> = Vec.new()
+    batch.push(DictationLanguage { code: "en", label: "English" })
+    DictationData { engines, groq_models, languages, batch_languages: batch }
+}
+
+fn test_paths(settings_file: str) -> Paths {
+    Paths {
+        root: "/",
+        data: "/data",
+        settings_file: settings_file.clone(),
+        prompts_override_dir: "/data/prompts",
+        themes_dir: "/data/themes",
+        auth_file: "/auth.json",
+        prompts_dir: "/prompts",
+        shared_data_dir: "/shared",
+    }
+}
+
+fn must_defaults(v: Option<SettingsDefaults>) -> SettingsDefaults {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            SettingsDefaults {
+                version: 0u64,
+                factory: std.json.Value.Null,
+                model_slots: Vec.new<str>(),
+                background_model_roles: Vec.new<str>(),
+                role_slot: std.Map.new<str, str>(),
+                disclosures: std.Map.new<str, Disclosure>(),
+                default_thinking_order: Vec.new<str>(),
+                cache_retentions: Vec.new<str>(),
+                transcript_width: TranscriptWidth { min_rem: 0u64, max_rem: 0u64, step_rem: 1u64 },
+                extraction_chunk_tokens_floor: 0u64,
+                compaction_threshold_floor: 0u64,
+            }
+        },
+    }
+}
+
+test "load_settings_defaults reads the shared defaults" {
+    provide { std.sys.SystemFs } {
+        let d = must_defaults(load_settings_defaults("packages/schema/data"))
+        assert d.version == 1u64
+        assert d.model_slots.len() == 3u64
+        assert d.background_model_roles.len() == 6u64
+        std.test.assert_eq_str("prober slot", d.role_slot.lookup("prober") ?? "", "strong")
+        std.test.assert_eq_str("researcher slot", d.role_slot.lookup("researcher") ?? "", "cheap")
+        std.test.assert_eq_str("visual slot", d.role_slot.lookup("visualMaker") ?? "", "vision")
+        let user_thinking = d.disclosures.lookup("userThinking") ?? Disclosure { expand_by_default: false, action: "", label: "" }
+        assert user_thinking.expand_by_default
+        std.test.assert_eq_str("action", user_thinking.action, "toggle-user-thinking")
+        assert d.default_thinking_order.len() == 6u64
+        std.test.assert_eq_str("first thinking", d.default_thinking_order.get(0u64)?, "medium")
+        assert d.cache_retentions.len() == 3u64
+        assert d.transcript_width.min_rem == 46u64
+        assert d.transcript_width.max_rem == 120u64
+        assert d.transcript_width.step_rem == 2u64
+        assert d.extraction_chunk_tokens_floor == 500u64
+        assert d.compaction_threshold_floor == 32000u64
+        let factory = d.factory
+        let appearance = obj_get_obj(factory, "appearance") ?? std.json.Value.Null
+        std.test.assert_eq_str("theme", obj_get_str(appearance, "theme") ?? "", "default")
+        let graph = obj_get_obj(factory, "graph") ?? std.json.Value.Null
+        assert obj_get_bool(graph, "rendering") == .Some(true)
+        let compaction = obj_get_obj(factory, "compaction") ?? std.json.Value.Null
+        assert obj_get_u64(compaction, "thresholdTokens") == .Some(150000u64)
+    }
+}
+
+test "load_settings_defaults returns none for missing or corrupt files" {
+    provide { std.sys.MemFs } {
+        match load_settings_defaults("/missing") {
+            .None => {},
+            .Some { .. } => assert false,
+        }
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/settings-defaults.json", std.bytes.of_str("{bad"))?
+        match load_settings_defaults("/data") {
+            .None => {},
+            .Some { .. } => assert false,
+        }
+        std.sys.Fs.write("/data/settings-defaults.json", std.bytes.of_str("{\"version\":1}"))?
+        match load_settings_defaults("/data") {
+            .None => {},
+            .Some { .. } => assert false,
+        }
+    }
+}
+
+test "read_settings_snapshot reads the golden settings record" {
+    provide { std.sys.SystemFs } {
+        let dictation = load_dictation_data("packages/schema/data") ?? test_dictation()
+        let paths = test_paths("tests/fixtures/golden-data/settings.json")
+        let snap = read_settings_snapshot(paths, dictation)
+        assert snap.dictation_routing_valid
+        let record = match snap.settings {
+            .Some { value } => value,
+            .None => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        assert obj_get_u64(record, "version") == .Some(1u64)
+        let agent = obj_get_obj(record, "agent") ?? std.json.Value.Null
+        let tools = obj_get_obj(agent, "tools") ?? std.json.Value.Null
+        assert obj_get_bool(tools, "explain") == .Some(false)
+        let models = obj_get_obj(record, "models") ?? std.json.Value.Null
+        let strong = obj_get_obj(models, "strong") ?? std.json.Value.Null
+        let model = obj_get_obj(strong, "model") ?? std.json.Value.Null
+        std.test.assert_eq_str("provider", obj_get_str(model, "provider") ?? "", "openrouter")
+        std.test.assert_eq_str("id", obj_get_str(model, "id") ?? "", "deepseek/deepseek-v4.1-flash")
+        std.test.assert_eq_str("level", obj_get_str(strong, "thinkingLevel") ?? "", "low")
+        let compaction = obj_get_obj(record, "compaction") ?? std.json.Value.Null
+        assert obj_get_u64(compaction, "thresholdTokens") == .Some(50000u64)
+    }
+}
+
+test "read_settings_snapshot preserves unknown keys and number text" {
+    provide { std.sys.MemFs } {
+        let dictation = test_dictation()
+        std.sys.Fs.make_dir_all("/data")?
+        let raw = "{\"version\":1,\"unknown\":{\"n\":1.50},\"chat\":{\"x\":1},\"dictation\":{\"engine\":\"parakeet\",\"language\":\"en\"},\"agent\":{\"fileAccess\":{\"restricted\":\"yes\"}}}"
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str(raw))?
+        let snap = read_settings_snapshot(test_paths("/data/settings.json"), dictation)
+        assert snap.dictation_routing_valid
+        let record = match snap.settings {
+            .Some { value } => value,
+            .None => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        assert obj_get(record, "chat") == .None
+        let unknown = obj_get_obj(record, "unknown") ?? std.json.Value.Null
+        match obj_get(unknown, "n") {
+            .Some { value } => match value {
+                .Number { value: num } => std.test.assert_eq_str("number text", num.text, "1.50"),
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let d = obj_get_obj(record, "dictation") ?? std.json.Value.Null
+        assert obj_get(d, "engine") == .None
+        std.test.assert_eq_str("language kept", obj_get_str(d, "language") ?? "", "en")
+        let agent = obj_get_obj(record, "agent") ?? std.json.Value.Null
+        let fa = obj_get_obj(agent, "fileAccess") ?? std.json.Value.Null
+        assert obj_get_bool(fa, "restricted") == .Some(true)
+        let folders = obj_get_list(fa, "folders") ?? std.json.Value.Null
+        assert list_len(folders) == 0u64
+    }
+}
+
+test "read_settings_snapshot handles missing and corrupt files" {
+    provide { std.sys.MemFs } {
+        let dictation = test_dictation()
+        std.sys.Fs.make_dir_all("/data")?
+        let missing = read_settings_snapshot(test_paths("/data/settings.json"), dictation)
+        assert missing.settings == .None
+        assert missing.dictation_routing_valid
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{not json"))?
+        let corrupt = read_settings_snapshot(test_paths("/data/settings.json"), dictation)
+        assert corrupt.settings == .None
+        assert !corrupt.dictation_routing_valid
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("[]"))?
+        let array = read_settings_snapshot(test_paths("/data/settings.json"), dictation)
+        assert array.settings == .None
+        assert !array.dictation_routing_valid
+    }
+}
+
+test "dictation_routing_valid validates the raw engine" {
+    let dictation = test_dictation()
+    let absent = std.json.Value.parse("{}")?
+    assert dictation_routing_valid(absent, dictation)
+    let no_engine = std.json.Value.parse("{\"dictation\":{}}")?
+    assert dictation_routing_valid(no_engine, dictation)
+    let deepgram = std.json.Value.parse("{\"dictation\":{\"engine\":\"deepgram\"}}")?
+    assert dictation_routing_valid(deepgram, dictation)
+    let parakeet = std.json.Value.parse("{\"dictation\":{\"engine\":\"parakeet\"}}")?
+    assert dictation_routing_valid(parakeet, dictation)
+    let bogus = std.json.Value.parse("{\"dictation\":{\"engine\":\"bogus\"}}")?
+    assert !dictation_routing_valid(bogus, dictation)
+    let bad_dictation = std.json.Value.parse("{\"dictation\":\"x\"}")?
+    assert !dictation_routing_valid(bad_dictation, dictation)
+    let bad_engine = std.json.Value.parse("{\"dictation\":{\"engine\":1}}")?
+    assert !dictation_routing_valid(bad_engine, dictation)
+}
+
+test "parse_file_access_settings validates strictly" {
+    let bad = std.json.Value.parse("[]")?
+    let r1 = parse_file_access_settings(bad)
+    assert !r1.ok
+    std.test.assert_eq_str("not object", r1.error, "fileAccess must be an object")
+    let extra = std.json.Value.parse("{\"restricted\":true,\"x\":1}")?
+    let r2 = parse_file_access_settings(extra)
+    assert !r2.ok
+    std.test.assert_eq_str("extra", r2.error, "fileAccess contains unsupported fields")
+    let bad_restricted = std.json.Value.parse("{\"restricted\":\"yes\"}")?
+    let r3 = parse_file_access_settings(bad_restricted)
+    assert !r3.ok
+    std.test.assert_eq_str("restricted", r3.error, "fileAccess.restricted must be a boolean")
+    let bad_folders = std.json.Value.parse("{\"folders\":\"x\"}")?
+    let r4 = parse_file_access_settings(bad_folders)
+    assert !r4.ok
+    std.test.assert_eq_str("folders", r4.error, "fileAccess.folders must be an array")
+    let bad_entry = std.json.Value.parse("{\"folders\":[\"relative\"]}")?
+    let r5 = parse_file_access_settings(bad_entry)
+    assert !r5.ok
+    std.test.assert_eq_str("entry", r5.error, "fileAccess.folders entries must be absolute paths (or start with ~/), without NUL characters")
+    let good = std.json.Value.parse("{\"restricted\":true,\"folders\":[\" /a \",\"/a\",\"~/b\",\"C:\\\\c\"]}")?
+    let r6 = parse_file_access_settings(good)
+    assert r6.ok
+    assert r6.settings.restricted
+    assert r6.settings.folders.len() == 3u64
+    std.test.assert_eq_str("first", r6.settings.folders.get(0u64)?, "/a")
+    std.test.assert_eq_str("second", r6.settings.folders.get(1u64)?, "~/b")
+    std.test.assert_eq_str("third", r6.settings.folders.get(2u64)?, "C:\\c")
+}
+
+test "file_access_from_record reports malformed policy" {
+    let absent = std.json.Value.parse("{}")?
+    let r1 = file_access_from_record(absent)
+    assert r1.ok
+    assert !r1.settings.restricted
+    let no_fa = std.json.Value.parse("{\"agent\":{}}")?
+    assert file_access_from_record(no_fa).ok
+    let bad_agent = std.json.Value.parse("{\"agent\":\"x\"}")?
+    let r2 = file_access_from_record(bad_agent)
+    assert !r2.ok
+    std.test.assert_eq_str("error", r2.error, FILE_ACCESS_ERROR)
+    let bad_fa = std.json.Value.parse("{\"agent\":{\"fileAccess\":{\"restricted\":\"yes\"}}}")?
+    assert !file_access_from_record(bad_fa).ok
+    let relative = std.json.Value.parse("{\"agent\":{\"fileAccess\":{\"restricted\":true,\"folders\":[\"rel\"]}}}")?
+    assert !file_access_from_record(relative).ok
+    let good = std.json.Value.parse("{\"agent\":{\"fileAccess\":{\"restricted\":true,\"folders\":[\"/a\"]}}}")?
+    let r3 = file_access_from_record(good)
+    assert r3.ok
+    assert r3.settings.restricted
+    assert r3.settings.folders.len() == 1u64
+}
+
+test "settings_are_absent distinguishes missing from present" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        assert settings_are_absent("/data/settings.json")
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{}"))?
+        assert !settings_are_absent("/data/settings.json")
+        std.sys.Fs.write("/data/notdir", std.bytes.of_str("x"))?
+        assert !settings_are_absent("/data/notdir/settings.json")
+    }
+}
+
+test "slots_configured requires all three slots with models" {
+    let golden = std.json.Value.parse("{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"a\"}},\"cheap\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"a\"}},\"vision\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"b\"}}}")?
+    assert slots_configured(.Some(golden))
+    let missing = std.json.Value.parse("{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"a\"}},\"cheap\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"a\"}}}")?
+    assert !slots_configured(.Some(missing))
+    let bad_model = std.json.Value.parse("{\"strong\":{\"model\":{}},\"cheap\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"a\"}},\"vision\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"b\"}}}")?
+    assert !slots_configured(.Some(bad_model))
+    assert !slots_configured(.None)
+}

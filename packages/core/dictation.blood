@@ -1,0 +1,146 @@
+namespace core
+
+pub struct DictationEngine {
+    pub id: str,
+    pub label: str,
+    pub key_id: Option<str>,
+}
+
+pub struct DictationLanguage {
+    pub code: str,
+    pub label: str,
+}
+
+pub struct DictationData {
+    pub engines: Vec<DictationEngine>,
+    pub groq_models: Vec<str>,
+    pub languages: Vec<DictationLanguage>,
+    pub batch_languages: Vec<DictationLanguage>,
+}
+
+fn parse_languages(v: std.json.Value) -> Option<Vec<DictationLanguage>> {
+    if !v.is_array() { return .None }
+    let out: Vec<DictationLanguage> = Vec.new()
+    let n = list_len(v)
+    for i in 0..n {
+        let item = match list_at(v, i) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        let code = match obj_get_str(item, "code") {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        let label = match obj_get_str(item, "label") {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        out.push(DictationLanguage { code, label })
+    }
+    .Some(out)
+}
+
+pub fn load_dictation_data(shared_data_dir: str) -> Option<DictationData> needs { std.sys.Fs } {
+    let root = match read_json_file(std.path.join(shared_data_dir, "dictation.json")) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let engines_v = match obj_get_list(root, "engines") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let engines: Vec<DictationEngine> = Vec.new()
+    let en = list_len(engines_v)
+    for i in 0..en {
+        let item = match list_at(engines_v, i) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        let id = match obj_get_str(item, "id") {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        let label = match obj_get_str(item, "label") {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        let key_id = obj_get_str(item, "keyId")
+        engines.push(DictationEngine { id, label, key_id })
+    }
+    let groq_v = match obj_get_list(root, "groqModels") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let groq_models: Vec<str> = Vec.new()
+    let gn = list_len(groq_v)
+    for i in 0..gn {
+        let item = match list_at(groq_v, i) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        match item.as_str() {
+            .Some { value } => groq_models.push(value),
+            .None => return .None,
+        }
+    }
+    let languages_v = match obj_get_list(root, "languages") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let languages = match parse_languages(languages_v) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let batch_v = match obj_get_list(root, "batchLanguages") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let batch_languages = match parse_languages(batch_v) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    .Some(DictationData { engines, groq_models, languages, batch_languages })
+}
+
+pub fn is_dictation_engine_id(data: DictationData, value: str) -> bool {
+    for engine in data.engines {
+        if engine.id == value { return true }
+    }
+    false
+}
+
+pub fn is_groq_dictation_model(data: DictationData, value: str) -> bool {
+    for model in data.groq_models {
+        if model == value { return true }
+    }
+    false
+}
+
+pub fn is_dictation_language(data: DictationData, value: str) -> bool {
+    for language in data.languages {
+        if language.code == value { return true }
+    }
+    false
+}
+
+pub fn selected_dictation_engine(data: DictationData, engine: Option<str>, deepgram_key_present: bool) -> Option<str> {
+    match engine {
+        .Some { value } => if value == "parakeet" { fallback_dictation_engine(deepgram_key_present) } else { .Some(value.clone()) },
+        .None => fallback_dictation_engine(deepgram_key_present),
+    }
+}
+
+fn fallback_dictation_engine(deepgram_key_present: bool) -> Option<str> {
+    if deepgram_key_present { .Some("deepgram") } else { .None }
+}
+
+pub fn batch_dictation_language_hint(language: str) -> Option<str> {
+    if language == "multi" { return .None }
+    let bytes: [u8] = language
+    for i in 0..bytes.len {
+        if bytes[i] == 45u8 {
+            return .Some(language[0u64..i].clone())
+        }
+    }
+    .Some(language.clone())
+}

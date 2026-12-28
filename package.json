@@ -29,6 +29,7 @@
 		"build:app": "npm exec --workspace=@brainharness/app vite build",
 		"codegen": "tsx packages/client/scripts/generate.ts",
 		"codegen:check": "npm run codegen && git diff --exit-code -- packages/client/src/promise/generated packages/client/src/effect/generated",
+		"generate:blood-data": "tsx scripts/generate-blood-data.ts",
 		"test": "NODE_ENV=test tsx --test tests/*.test.ts tests/*.test.tsx",
 		"test:contract": "node tests/contract/run.mjs",
 		"lint": "eslint .",

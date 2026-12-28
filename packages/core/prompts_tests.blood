@@ -1,0 +1,261 @@
+namespace core
+
+fn prompts_must_grammar(v: Option<PromptGrammar>) -> PromptGrammar {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            PromptGrammar {
+                base_segment_path: "".clone(),
+                practice_shared_fragments: Vec.new<str>(),
+                saved_session_evidence_file: "".clone(),
+                agents: Vec.new<str>(),
+            }
+        },
+    }
+}
+
+test "load_prompt_grammar reads the shared grammar" {
+    provide { std.sys.SystemFs } {
+        let g = prompts_must_grammar(load_prompt_grammar("packages/schema/data"))
+        std.test.assert_eq_str("base", g.base_segment_path, "system-prompt.md")
+        std.test.assert_eq_str("evidence", g.saved_session_evidence_file, "18-saved-session-evidence.md")
+        assert g.practice_shared_fragments.len() == 7u64
+        std.test.assert_eq_str("first shared", g.practice_shared_fragments.get(0u64)?, "10-voice.md")
+        std.test.assert_eq_str("last shared", g.practice_shared_fragments.get(6u64)?, "40-formatting.md")
+        assert g.agents.len() == 3u64
+        std.test.assert_eq_str("agent 0", g.agents.get(0u64)?, "prober")
+        std.test.assert_eq_str("agent 1", g.agents.get(1u64)?, "teacher")
+        std.test.assert_eq_str("agent 2", g.agents.get(2u64)?, "practice")
+    }
+}
+
+test "load_prompt_grammar returns none for missing or corrupt files" {
+    provide { std.sys.MemFs } {
+        match load_prompt_grammar("/missing") {
+            .None => {},
+            .Some { .. } => assert false,
+        }
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/prompt-grammar.json", std.bytes.of_str("{bad"))?
+        match load_prompt_grammar("/data") {
+            .None => {},
+            .Some { .. } => assert false,
+        }
+        std.sys.Fs.write("/data/prompt-grammar.json", std.bytes.of_str("{\"baseSegmentPath\":\"system-prompt.md\"}"))?
+        match load_prompt_grammar("/data") {
+            .None => {},
+            .Some { .. } => assert false,
+        }
+    }
+}
+
+test "is_fragment_name matches the numeric prefix grammar" {
+    assert is_fragment_name("10-voice.md")
+    assert is_fragment_name("00-base.md")
+    assert is_fragment_name("18-saved-session-evidence.md")
+    assert is_fragment_name("1-a.b_c-d.md")
+    assert !is_fragment_name("voice.md")
+    assert !is_fragment_name("10-.md")
+    assert !is_fragment_name("10-voice.txt")
+    assert !is_fragment_name("10-voice.md.bak")
+    assert !is_fragment_name("10-vo ice.md")
+    assert !is_fragment_name("10-voice")
+    assert !is_fragment_name("")
+    assert !is_fragment_name("10-a/b.md")
+}
+
+test "is_valid_segment_path accepts base, agent and shared paths" {
+    provide { std.sys.SystemFs } {
+        let g = prompts_must_grammar(load_prompt_grammar("packages/schema/data"))
+        assert is_valid_segment_path("system-prompt.md", g)
+        assert is_valid_segment_path("prober/10-probe-doctrine.md", g)
+        assert is_valid_segment_path("teacher/05-method.md", g)
+        assert is_valid_segment_path("practice/00-base.md", g)
+        assert is_valid_segment_path("shared/10-voice.md", g)
+        assert !is_valid_segment_path("side-chat/00-base.md", g)
+        assert !is_valid_segment_path("free/10-x.md", g)
+        assert !is_valid_segment_path("teacher/voice.md", g)
+        assert !is_valid_segment_path("teacher/10-x.txt", g)
+        assert !is_valid_segment_path("teacher/sub/10-x.md", g)
+        assert !is_valid_segment_path("teacher/", g)
+        assert !is_valid_segment_path("", g)
+        assert !is_valid_segment_path("../system-prompt.md", g)
+        assert !is_valid_segment_path("system-prompt.md/", g)
+    }
+}
+
+test "list_source_segments orders base, agent fragments, shared fragments" {
+    provide { std.sys.SystemFs } {
+        let g = prompts_must_grammar(load_prompt_grammar("packages/schema/data"))
+        let prober = list_source_segments("prober", "packages/core/prompts", g)
+        assert prober.len() == 12u64
+        std.test.assert_eq_str("prober base", prober.get(0u64)?.path, "system-prompt.md")
+        assert prober.get(0u64)?.shared
+        std.test.assert_eq_str("prober own", prober.get(1u64)?.path, "prober/10-probe-doctrine.md")
+        assert !prober.get(1u64)?.shared
+        std.test.assert_eq_str("prober shared first", prober.get(2u64)?.path, "shared/10-voice.md")
+        assert prober.get(2u64)?.shared
+        std.test.assert_eq_str("prober shared last", prober.get(11u64)?.path, "shared/40-formatting.md")
+        let teacher = list_source_segments("teacher", "packages/core/prompts", g)
+        assert teacher.len() == 19u64
+        std.test.assert_eq_str("teacher base", teacher.get(0u64)?.path, "system-prompt.md")
+        std.test.assert_eq_str("teacher own first", teacher.get(1u64)?.path, "teacher/05-method.md")
+        std.test.assert_eq_str("teacher own last", teacher.get(8u64)?.path, "teacher/55-images.md")
+        std.test.assert_eq_str("teacher shared first", teacher.get(9u64)?.path, "shared/10-voice.md")
+        let practice = list_source_segments("practice", "packages/core/prompts", g)
+        assert practice.len() == 9u64
+        std.test.assert_eq_str("practice own first", practice.get(0u64)?.path, "practice/00-base.md")
+        assert !practice.get(0u64)?.shared
+        std.test.assert_eq_str("practice own last", practice.get(1u64)?.path, "practice/10-doctrine.md")
+        std.test.assert_eq_str("practice shared first", practice.get(2u64)?.path, "shared/10-voice.md")
+        assert practice.get(2u64)?.shared
+        std.test.assert_eq_str("practice shared last", practice.get(8u64)?.path, "shared/40-formatting.md")
+        let free = list_source_segments("free", "packages/core/prompts", g)
+        assert free.len() == 1u64
+        std.test.assert_eq_str("free base", free.get(0u64)?.path, "system-prompt.md")
+    }
+}
+
+test "list_source_segments tolerates a missing prompts directory" {
+    provide { std.sys.MemFs } {
+        let g = PromptGrammar {
+            base_segment_path: "system-prompt.md",
+            practice_shared_fragments: Vec.new<str>(),
+            saved_session_evidence_file: "18-saved-session-evidence.md",
+            agents: Vec.new<str>(),
+        }
+        let prober = list_source_segments("prober", "/nope", g)
+        assert prober.len() == 1u64
+        std.test.assert_eq_str("base", prober.get(0u64)?.path, "system-prompt.md")
+        let practice = list_source_segments("practice", "/nope", g)
+        assert practice.len() == 0u64
+    }
+}
+
+test "effective_prompt_segments applies switches and overrides" {
+    provide { std.sys.MemFs } {
+        let g = PromptGrammar {
+            base_segment_path: "system-prompt.md",
+            practice_shared_fragments: Vec.new<str>(),
+            saved_session_evidence_file: "18-saved-session-evidence.md",
+            agents: Vec.new<str>(),
+        }
+        g.agents.push("prober")
+        g.agents.push("teacher")
+        g.agents.push("practice")
+        std.sys.Fs.make_dir_all("/prompts/prober")?
+        std.sys.Fs.make_dir_all("/prompts/shared")?
+        std.sys.Fs.make_dir_all("/overrides/prober")?
+        std.sys.Fs.write("/prompts/system-prompt.md", std.bytes.of_str("BASE"))?
+        std.sys.Fs.write("/prompts/prober/10-probe.md", std.bytes.of_str("PROBE"))?
+        std.sys.Fs.write("/prompts/shared/10-voice.md", std.bytes.of_str("VOICE"))?
+        std.sys.Fs.write("/overrides/prober/10-probe.md", std.bytes.of_str("OVERRIDE"))?
+        let switches: std.Map<str, bool> = std.Map.new<str, bool>()
+        switches.insert("prober/10-probe.md", true)
+        switches.insert("shared/10-voice.md", true)
+        let segments = effective_prompt_segments("prober", switches, "/prompts", "/overrides", g)
+        assert segments.len() == 3u64
+        let base = segments.get(0u64)?
+        std.test.assert_eq_str("base path", base.path, "system-prompt.md")
+        std.test.assert_eq_str("base source", base.source_text, "BASE")
+        assert base.override_text == .None
+        assert !base.enabled
+        assert base.shared
+        let probe = segments.get(1u64)?
+        std.test.assert_eq_str("probe path", probe.path, "prober/10-probe.md")
+        std.test.assert_eq_str("probe source", probe.source_text, "PROBE")
+        match probe.override_text {
+            .Some { value } => std.test.assert_eq_str("probe override", value, "OVERRIDE"),
+            .None => assert false,
+        }
+        assert probe.enabled
+        assert !probe.shared
+        let voice = segments.get(2u64)?
+        std.test.assert_eq_str("voice path", voice.path, "shared/10-voice.md")
+        assert voice.override_text == .None
+        assert !voice.enabled
+        assert voice.shared
+    }
+}
+
+test "effective_prompt_segments reports empty source on read error" {
+    provide { std.sys.MemFs } {
+        let g = PromptGrammar {
+            base_segment_path: "system-prompt.md",
+            practice_shared_fragments: Vec.new<str>(),
+            saved_session_evidence_file: "18-saved-session-evidence.md",
+            agents: Vec.new<str>(),
+        }
+        std.sys.Fs.make_dir_all("/prompts/prober")?
+        std.sys.Fs.write("/prompts/prober/10-probe.md", std.bytes.of_str("PROBE"))?
+        let switches: std.Map<str, bool> = std.Map.new<str, bool>()
+        let segments = effective_prompt_segments("prober", switches, "/prompts", "/overrides", g)
+        assert segments.len() == 2u64
+        let base = segments.get(0u64)?
+        std.test.assert_eq_str("missing base source", base.source_text, "")
+        let probe = segments.get(1u64)?
+        std.test.assert_eq_str("probe source", probe.source_text, "PROBE")
+    }
+}
+
+test "read_prompt_override rejects invalid paths" {
+    provide { std.sys.MemFs } {
+        let g = PromptGrammar {
+            base_segment_path: "system-prompt.md",
+            practice_shared_fragments: Vec.new<str>(),
+            saved_session_evidence_file: "18-saved-session-evidence.md",
+            agents: Vec.new<str>(),
+        }
+        g.agents.push("prober")
+        std.sys.Fs.make_dir_all("/overrides")?
+        std.sys.Fs.write("/overrides/system-prompt.md", std.bytes.of_str("OV"))?
+        match read_prompt_override("/overrides", "system-prompt.md", g) {
+            .Some { value } => std.test.assert_eq_str("override", value, "OV"),
+            .None => assert false,
+        }
+        assert read_prompt_override("/overrides", "../system-prompt.md", g) == .None
+        assert read_prompt_override("/overrides", "prober/10-x.md", g) == .None
+    }
+}
+
+test "all_segment_paths and list_overrides enumerate valid files" {
+    provide { std.sys.MemFs } {
+        let g = PromptGrammar {
+            base_segment_path: "system-prompt.md",
+            practice_shared_fragments: Vec.new<str>(),
+            saved_session_evidence_file: "18-saved-session-evidence.md",
+            agents: Vec.new<str>(),
+        }
+        g.agents.push("prober")
+        g.agents.push("teacher")
+        std.sys.Fs.make_dir_all("/prompts/prober")?
+        std.sys.Fs.make_dir_all("/prompts/teacher")?
+        std.sys.Fs.make_dir_all("/prompts/shared")?
+        std.sys.Fs.write("/prompts/system-prompt.md", std.bytes.of_str("B"))?
+        std.sys.Fs.write("/prompts/prober/10-probe.md", std.bytes.of_str("P"))?
+        std.sys.Fs.write("/prompts/teacher/10-teach.md", std.bytes.of_str("T"))?
+        std.sys.Fs.write("/prompts/shared/10-voice.md", std.bytes.of_str("V"))?
+        std.sys.Fs.write("/prompts/shared/notes.txt", std.bytes.of_str("x"))?
+        let paths = all_segment_paths("/prompts", g)
+        assert paths.len() == 4u64
+        std.test.assert_eq_str("0", paths.get(0u64)?, "prober/10-probe.md")
+        std.test.assert_eq_str("1", paths.get(1u64)?, "shared/10-voice.md")
+        std.test.assert_eq_str("2", paths.get(2u64)?, "system-prompt.md")
+        std.test.assert_eq_str("3", paths.get(3u64)?, "teacher/10-teach.md")
+        std.sys.Fs.make_dir_all("/overrides/prober")?
+        std.sys.Fs.make_dir_all("/overrides/shared")?
+        std.sys.Fs.write("/overrides/system-prompt.md", std.bytes.of_str("O"))?
+        std.sys.Fs.write("/overrides/prober/10-probe.md", std.bytes.of_str("O"))?
+        std.sys.Fs.write("/overrides/shared/10-voice.md", std.bytes.of_str("O"))?
+        std.sys.Fs.write("/overrides/shared/notes.txt", std.bytes.of_str("x"))?
+        std.sys.Fs.write("/overrides/prober/voice.md", std.bytes.of_str("x"))?
+        let overrides = list_overrides("/overrides", g)
+        assert overrides.len() == 3u64
+        std.test.assert_eq_str("o0", overrides.get(0u64)?, "prober/10-probe.md")
+        std.test.assert_eq_str("o1", overrides.get(1u64)?, "shared/10-voice.md")
+        std.test.assert_eq_str("o2", overrides.get(2u64)?, "system-prompt.md")
+        let missing = list_overrides("/missing", g)
+        assert missing.len() == 0u64
+    }
+}

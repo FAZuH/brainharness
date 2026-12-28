@@ -1,0 +1,167 @@
+namespace core
+
+pub fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+pub fn read_json_file(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text = match read_text_file(path) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { NotFound {} => .None }
+}
+
+pub fn obj_get_str(v: std.json.Value, key: str) -> Option<str> {
+    match obj_get(v, key) {
+        .Some { value } => value.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn obj_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match obj_get(v, key) {
+        .Some { value } => value.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn obj_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match obj_get(v, key) {
+        .Some { value } => value.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn obj_get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match obj_get(v, key) {
+        .Some { value } => value.as_f64(),
+        .None => .None,
+    }
+}
+
+pub fn obj_get_obj(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj_get(v, key) {
+        .Some { value } => if value.is_object() { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn obj_get_list(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj_get(v, key) {
+        .Some { value } => if value.is_array() { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0u64,
+    }
+}
+
+pub fn list_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    match v {
+        .List { items } => if i < items.len() { .Some(items.get(i).clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn object_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                out.push((keys.get(i).clone(), values.get(i).clone()))
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn object_without(v: std.json.Value, drop_key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) != drop_key {
+                    o.push(keys.get(i), values.get(i).clone())
+                }
+            }
+            o.finish()
+        },
+        _ => v.clone(),
+    }
+}
+
+pub fn object_set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { .. } => {
+            let o = std.json.object()
+            let pending: Option<std.json.Value> = .Some(value.clone())
+            for entry in object_entries(v) {
+                if entry.0 == key {
+                    match pending {
+                        .Some { value: val } => {
+                            o.push(key, val)
+                            pending = .None
+                        },
+                        .None => {},
+                    }
+                } else {
+                    o.push(entry.0, entry.1)
+                }
+            }
+            match pending {
+                .Some { value: val } => o.push(key, val),
+                .None => {},
+            }
+            o.finish()
+        },
+        _ => {
+            let o = std.json.object()
+            o.push(key, value)
+            o.finish()
+        },
+    }
+}
+
+pub fn json_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn json_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn json_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn json_null() -> std.json.Value {
+    std.json.Value.Null
+}
+
+pub fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items {
+        b.push(item.clone())
+    }
+    std.json.Value.List { items: b }
+}
+
+pub fn json_object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for entry in entries {
+        o.push(entry.0, entry.1)
+    }
+    o.finish()
+}

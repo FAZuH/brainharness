@@ -1,0 +1,76 @@
+namespace core
+
+test "env_keys_ignored reads LH_IGNORE_ENV_KEYS" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
+        assert !env_keys_ignored()
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "0")
+        assert !env_keys_ignored()
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        assert env_keys_ignored()
+        std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
+    }
+}
+
+test "resolve_paths defaults under LH_SERVER_ROOT" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/srv/lh")
+        std.sys.Env.Test.unset("LH_DATA_DIR")
+        std.sys.Env.Test.unset("LH_AUTH_FILE")
+        let p = resolve_paths()
+        std.test.assert_eq_str("root", p.root, "/srv/lh")
+        std.test.assert_eq_str("data", p.data, "/srv/lh/data")
+        std.test.assert_eq_str("settings", p.settings_file, "/srv/lh/data/settings.json")
+        std.test.assert_eq_str("overrides", p.prompts_override_dir, "/srv/lh/data/prompts")
+        std.test.assert_eq_str("themes", p.themes_dir, "/srv/lh/data/themes")
+        std.test.assert_eq_str("auth", p.auth_file, "/srv/lh/auth.json")
+        std.test.assert_eq_str("prompts", p.prompts_dir, "/srv/lh/packages/core/prompts")
+        std.test.assert_eq_str("shared", p.shared_data_dir, "/srv/lh/packages/schema/data")
+        std.sys.Env.Test.unset("LH_SERVER_ROOT")
+    }
+}
+
+test "resolve_paths honors LH_DATA_DIR and LH_AUTH_FILE" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/srv/lh")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/var/lh-data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/etc/lh/auth.json")
+        let p = resolve_paths()
+        std.test.assert_eq_str("data", p.data, "/var/lh-data")
+        std.test.assert_eq_str("settings", p.settings_file, "/var/lh-data/settings.json")
+        std.test.assert_eq_str("auth", p.auth_file, "/etc/lh/auth.json")
+        std.sys.Env.Test.unset("LH_SERVER_ROOT")
+        std.sys.Env.Test.unset("LH_DATA_DIR")
+        std.sys.Env.Test.unset("LH_AUTH_FILE")
+    }
+}
+
+test "resolve_paths picks existing prompt and data directories" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/srv/lh")
+        std.sys.Env.Test.unset("LH_DATA_DIR")
+        std.sys.Env.Test.unset("LH_AUTH_FILE")
+        std.sys.Fs.make_dir_all("/srv/lh/prompts")?
+        std.sys.Fs.make_dir_all("/srv/lh/schema-data")?
+        let p = resolve_paths()
+        std.test.assert_eq_str("prompts", p.prompts_dir, "/srv/lh/prompts")
+        std.test.assert_eq_str("shared", p.shared_data_dir, "/srv/lh/schema-data")
+        std.sys.Env.Test.unset("LH_SERVER_ROOT")
+    }
+}
+
+test "resolve_paths resolves relative env paths against cwd" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.SystemFs } {
+        let cwd = std.sys.Fs.resolve(".")?
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "rel-root")
+        std.sys.Env.Test.set("LH_DATA_DIR", "rel-data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "rel-auth.json")
+        let p = resolve_paths()
+        std.test.assert_eq_str("root", p.root, std.path.join(cwd, "rel-root"))
+        std.test.assert_eq_str("data", p.data, std.path.join(cwd, "rel-data"))
+        std.test.assert_eq_str("auth", p.auth_file, std.path.join(cwd, "rel-auth.json"))
+        std.sys.Env.Test.unset("LH_SERVER_ROOT")
+        std.sys.Env.Test.unset("LH_DATA_DIR")
+        std.sys.Env.Test.unset("LH_AUTH_FILE")
+    }
+}

@@ -1,0 +1,529 @@
+namespace core
+
+@derive(std.Eq)
+pub struct ThemeColors {
+    pub background: str,
+    pub accent: str,
+    pub surface: str,
+    pub bold: str,
+    pub border: str,
+    pub italic: str,
+    pub text: str,
+    pub code: str,
+    pub text_muted: str,
+    pub error: str,
+    pub success: str,
+    pub warning: str,
+}
+
+@derive(std.Eq)
+pub struct Theme {
+    pub id: str,
+    pub name: str,
+    pub mode: str,
+    pub colors: ThemeColors,
+    pub builtin: bool,
+}
+
+pub struct ThemeFile {
+    pub name: str,
+    pub mode: str,
+    pub colors: ThemeColors,
+}
+
+@derive(std.Eq)
+pub struct ThemeCatalog {
+    pub color_keys: Vec<str>,
+    pub override_keys: Vec<str>,
+    pub themes: Vec<Theme>,
+}
+
+pub fn ThemeColors.get(c: ThemeColors, key: str) -> str {
+    match key {
+        "background" => c.background.clone(),
+        "accent" => c.accent.clone(),
+        "surface" => c.surface.clone(),
+        "bold" => c.bold.clone(),
+        "border" => c.border.clone(),
+        "italic" => c.italic.clone(),
+        "text" => c.text.clone(),
+        "code" => c.code.clone(),
+        "textMuted" => c.text_muted.clone(),
+        "error" => c.error.clone(),
+        "success" => c.success.clone(),
+        "warning" => c.warning.clone(),
+        _ => "",
+    }
+}
+
+pub fn ThemeColors.set(mut c: ThemeColors, key: str, value: str) {
+    match key {
+        "background" => c.background = value.clone(),
+        "accent" => c.accent = value.clone(),
+        "surface" => c.surface = value.clone(),
+        "bold" => c.bold = value.clone(),
+        "border" => c.border = value.clone(),
+        "italic" => c.italic = value.clone(),
+        "text" => c.text = value.clone(),
+        "code" => c.code = value.clone(),
+        "textMuted" => c.text_muted = value.clone(),
+        "error" => c.error = value.clone(),
+        "success" => c.success = value.clone(),
+        "warning" => c.warning = value.clone(),
+        _ => {},
+    }
+}
+
+pub fn is_hex_color(value: str) -> bool {
+    let b: [u8] = value
+    if b.len != 4u64 && b.len != 7u64 { return false }
+    if b[0u64] != 35u8 { return false }
+    for i in 1..b.len {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+fn js_hex_digit(c: u8) -> Option<u64> {
+    if c >= 48u8 && c <= 57u8 { return .Some((c - 48u8).to_u64()) }
+    if c >= 65u8 && c <= 70u8 { return .Some((c - 55u8).to_u64()) }
+    if c >= 97u8 && c <= 102u8 { return .Some((c - 87u8).to_u64()) }
+    .None
+}
+
+fn js_parse_int_hex(s: str) -> Option<i64> {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8 {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    let negative = false
+    if i < b.len && (b[i] == 43u8 || b[i] == 45u8) {
+        negative = b[i] == 45u8
+        i = i + 1u64
+    }
+    if i + 1u64 < b.len && b[i] == 48u8 && (b[i + 1u64] == 120u8 || b[i + 1u64] == 88u8) {
+        i = i + 2u64
+    }
+    let value: i64 = 0i64
+    let digits: u64 = 0u64
+    while i < b.len {
+        match js_hex_digit(b[i]) {
+            .Some { value: d } => {
+                if value < 1000000000000000i64 {
+                    value = value * 16i64 + d.to_i64()
+                }
+                digits = digits + 1u64
+                i = i + 1u64
+            },
+            .None => break,
+        }
+    }
+    if digits == 0u64 { return .None }
+    if negative { .Some(-value) } else { .Some(value) }
+}
+
+fn utf16_units(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for c in std.text.chars(s) {
+        if c < 128u32 {
+            let one: str = ""
+            one.push_byte(c.to_u8())
+            out.push(one)
+        } else if c <= 0xFFFFu32 {
+            out.push("\u{FFFD}")
+        } else {
+            out.push("\u{FFFD}")
+            out.push("\u{FFFD}")
+        }
+    }
+    out
+}
+
+fn utf16_slice(units: Vec<str>, start: u64, end: u64) -> str {
+    let out: str = ""
+    let n = units.len()
+    let stop = if end < n { end } else { n }
+    let i = start
+    while i < stop {
+        match units.get_view(i) {
+            .Some { value } => out.push(value),
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn shift_component(v: Option<i64>, add: i64) -> str {
+    match v {
+        .Some { value } => {
+            let shifted = value + add
+            let clamped: i64 = if shifted < 0i64 { 0i64 } else if shifted > 255i64 { 255i64 } else { shifted }
+            let digits: view str = "0123456789abcdef"
+            let hi: u64 = (clamped / 16i64).to_u64()
+            let lo: u64 = (clamped % 16i64).to_u64()
+            let out: str = ""
+            out.push(digits[hi..hi + 1u64])
+            out.push(digits[lo..lo + 1u64])
+            out
+        },
+        .None => "NaN",
+    }
+}
+
+pub fn shift_hex(hex: str, add: i64) -> str {
+    let out: str = "#"
+    let units = utf16_units(hex)
+    if units.len() == 4u64 {
+        for i in 1..4u64 {
+            let c = match units.get_view(i) { .Some { value } => value.to_owned(), .None => "" }
+            let doubled = "${c}${c}"
+            out.push(shift_component(js_parse_int_hex(doubled), add))
+        }
+    } else {
+        out.push(shift_component(js_parse_int_hex(utf16_slice(units, 1u64, 3u64)), add))
+        out.push(shift_component(js_parse_int_hex(utf16_slice(units, 3u64, 5u64)), add))
+        out.push(shift_component(js_parse_int_hex(utf16_slice(units, 5u64, 7u64)), add))
+    }
+    out
+}
+
+pub fn theme_vars(c: ThemeColors, mode: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    out.push(("--background", c.background.clone()))
+    out.push(("--foreground", c.text.clone()))
+    out.push(("--card", c.surface.clone()))
+    out.push(("--card-foreground", c.text.clone()))
+    out.push(("--popover", c.surface.clone()))
+    out.push(("--popover-foreground", c.text.clone()))
+    out.push(("--primary", c.text.clone()))
+    out.push(("--primary-foreground", c.background.clone()))
+    out.push(("--secondary", c.surface.clone()))
+    out.push(("--secondary-foreground", c.text.clone()))
+    out.push(("--muted", c.surface.clone()))
+    out.push(("--muted-foreground", c.text_muted.clone()))
+    let step: i64 = if mode == "dark" { 14i64 } else { -14i64 }
+    out.push(("--accent", shift_hex(c.surface, step)))
+    out.push(("--accent-foreground", c.text.clone()))
+    out.push(("--destructive", c.error.clone()))
+    out.push(("--border", c.border.clone()))
+    out.push(("--input", c.border.clone()))
+    out.push(("--ring", c.accent.clone()))
+    out.push(("--lh-accent", c.accent.clone()))
+    out.push(("--lh-line-strong", c.text.clone()))
+    out.push(("--lh-ink-strong", c.bold.clone()))
+    out.push(("--lh-ink-italic", c.italic.clone()))
+    out.push(("--lh-ink-code", c.code.clone()))
+    out.push(("--lh-error", c.error.clone()))
+    out.push(("--lh-success", c.success.clone()))
+    out.push(("--lh-warning", c.warning.clone()))
+    out
+}
+
+fn parse_colors(v: std.json.Value) -> Option<ThemeColors> {
+    if !v.is_object() { return .None }
+    let background = match obj_get_str(v, "background") { .Some { value } => value, .None => return .None }
+    let accent = match obj_get_str(v, "accent") { .Some { value } => value, .None => return .None }
+    let surface = match obj_get_str(v, "surface") { .Some { value } => value, .None => return .None }
+    let bold = match obj_get_str(v, "bold") { .Some { value } => value, .None => return .None }
+    let border = match obj_get_str(v, "border") { .Some { value } => value, .None => return .None }
+    let italic = match obj_get_str(v, "italic") { .Some { value } => value, .None => return .None }
+    let text = match obj_get_str(v, "text") { .Some { value } => value, .None => return .None }
+    let code = match obj_get_str(v, "code") { .Some { value } => value, .None => return .None }
+    let text_muted = match obj_get_str(v, "textMuted") { .Some { value } => value, .None => return .None }
+    let error = match obj_get_str(v, "error") { .Some { value } => value, .None => return .None }
+    let success = match obj_get_str(v, "success") { .Some { value } => value, .None => return .None }
+    let warning = match obj_get_str(v, "warning") { .Some { value } => value, .None => return .None }
+    .Some(ThemeColors { background, accent, surface, bold, border, italic, text, code, text_muted, error, success, warning })
+}
+
+fn parse_str_list(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = Vec.new()
+    let n = list_len(v)
+    for i in 0..n {
+        let item = match list_at(v, i) { .Some { value } => value, .None => return .None }
+        match item.as_str() {
+            .Some { value } => out.push(value),
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+pub fn load_theme_catalog(shared_data_dir: str) -> Option<ThemeCatalog> needs { std.sys.Fs } {
+    let root = match read_json_file(std.path.join(shared_data_dir, "themes.json")) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let color_keys = match obj_get(root, "colorKeys") {
+        .Some { value } => match parse_str_list(value) { .Some { value } => value, .None => return .None },
+        .None => return .None,
+    }
+    let override_keys = match obj_get(root, "overrideKeys") {
+        .Some { value } => match parse_str_list(value) { .Some { value } => value, .None => return .None },
+        .None => return .None,
+    }
+    let themes_v = match obj_get_list(root, "themes") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let themes: Vec<Theme> = Vec.new()
+    let n = list_len(themes_v)
+    for i in 0..n {
+        let item = match list_at(themes_v, i) { .Some { value } => value, .None => return .None }
+        let id = match obj_get_str(item, "id") { .Some { value } => value, .None => return .None }
+        let name = match obj_get_str(item, "name") { .Some { value } => value, .None => return .None }
+        let mode = match obj_get_str(item, "mode") { .Some { value } => value, .None => return .None }
+        let builtin = match obj_get_bool(item, "builtin") { .Some { value } => value, .None => return .None }
+        let colors_v = match obj_get_obj(item, "colors") { .Some { value } => value, .None => return .None }
+        let colors = match parse_colors(colors_v) { .Some { value } => value, .None => return .None }
+        themes.push(Theme { id, name, mode, colors, builtin })
+    }
+    .Some(ThemeCatalog { color_keys, override_keys, themes })
+}
+
+pub fn load_slug_map(shared_data_dir: str) -> std.Map<str, str> needs { std.sys.Fs } {
+    let out: std.Map<str, str> = std.Map.new<str, str>()
+    let root = match read_json_file(std.path.join(shared_data_dir, "theme-slug-map.json")) {
+        .Some { value } => value,
+        .None => return out,
+    }
+    for entry in object_entries(root) {
+        if entry.1.is_str() {
+            match entry.1.as_str() {
+                .Some { value } => out.insert(entry.0.clone(), value.clone()),
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8)
+}
+
+pub fn theme_id_from_name(name: str, slug_map: std.Map<str, str>) -> str {
+    let out: str = ""
+    let pending_dash = false
+    for c in std.text.chars(name) {
+        if c < 128u32 {
+            let b: u8 = c.to_u8()
+            let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if is_ascii_alnum(lower) {
+                if pending_dash && out.len > 0u64 {
+                    out.push("-")
+                }
+                pending_dash = false
+                out.push_byte(lower)
+            } else {
+                pending_dash = true
+            }
+        } else {
+            let key: str = ""
+            std.text.push_u64(mut key, c.to_u64())
+            match slug_map.lookup(key) {
+                .Some { value } => {
+                    if value.len == 0u64 {
+                        // combining mark: dropped, does not break a run
+                    } else {
+                        for vc in std.text.chars(value) {
+                            if vc < 128u32 {
+                                let vb: u8 = vc.to_u8()
+                                let vlower: u8 = if vb >= 65u8 && vb <= 90u8 { vb + 32u8 } else { vb }
+                                if is_ascii_alnum(vlower) {
+                                    if pending_dash && out.len > 0u64 {
+                                        out.push("-")
+                                    }
+                                    pending_dash = false
+                                    out.push_byte(vlower)
+                                } else {
+                                    pending_dash = true
+                                }
+                            } else {
+                                pending_dash = true
+                            }
+                        }
+                    }
+                },
+                .None => pending_dash = true,
+            }
+        }
+    }
+    if out.len > 64u64 {
+        out = out[0u64..64u64].clone()
+    }
+    // trim leading/trailing dashes
+    let b: [u8] = out
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end && b[start] == 45u8 { start = start + 1u64 }
+    while end > start && b[end - 1u64] == 45u8 { end = end - 1u64 }
+    out[start..end].clone()
+}
+
+pub fn is_theme_id(value: str) -> bool {
+    let b: [u8] = value
+    if b.len == 0u64 || b.len > 64u64 { return false }
+    let prev_dash = true
+    for i in 0..b.len {
+        let c = b[i]
+        if is_ascii_alnum(c) {
+            prev_dash = false
+        } else if c == 45u8 {
+            if prev_dash { return false }
+            prev_dash = true
+        } else {
+            return false
+        }
+    }
+    !prev_dash
+}
+
+pub fn is_builtin_theme_id(catalog: ThemeCatalog, id: str) -> bool {
+    for theme in catalog.themes {
+        if theme.id == id { return true }
+    }
+    false
+}
+
+pub fn resolve_theme(catalog: ThemeCatalog, id: Option<str>, customs: Vec<Theme>) -> Option<Theme> {
+    match id {
+        .Some { value } => {
+            if value.len > 0u64 {
+                for theme in catalog.themes {
+                    if theme.id == value { return .Some(theme.clone()) }
+                }
+                for theme in customs {
+                    if theme.id == value { return .Some(theme.clone()) }
+                }
+            }
+        },
+        .None => {},
+    }
+    match catalog.themes.get_view(0u64) {
+        .Some { value } => .Some(value.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn parse_theme_file(raw: std.json.Value, slug_map: std.Map<str, str>) -> Result<ThemeFile, str> {
+    if !raw.is_object() { return .Err("theme must be a JSON object") }
+    let name = match obj_get_str(raw, "name") {
+        .Some { value } => value,
+        .None => return .Err("name must be a non-empty string"),
+    }
+    let trimmed = name.trim()
+    if trimmed.len == 0u64 { return .Err("name must be a non-empty string") }
+    if theme_id_from_name(trimmed, slug_map).len == 0u64 {
+        return .Err("name must contain a letter or digit")
+    }
+    let mode = match obj_get_str(raw, "mode") {
+        .Some { value } => value,
+        .None => return .Err("mode must be \"dark\" or \"light\""),
+    }
+    if mode != "dark" && mode != "light" {
+        return .Err("mode must be \"dark\" or \"light\"")
+    }
+    let colors_v = match obj_get_obj(raw, "colors") {
+        .Some { value } => value,
+        .None => return .Err("colors must be an object"),
+    }
+    let keys: [str; 12] = ["background", "accent", "surface", "bold", "border", "italic", "text", "code", "textMuted", "error", "success", "warning"]
+    let colors = ThemeColors {
+        background: "", accent: "", surface: "", bold: "", border: "", italic: "",
+        text: "", code: "", text_muted: "", error: "", success: "", warning: "",
+    }
+    for key in keys {
+        let value = match obj_get_str(colors_v, key) {
+            .Some { value } => value,
+            .None => return .Err("colors.${key} must be a #hex color"),
+        }
+        if !is_hex_color(value) {
+            return .Err("colors.${key} must be a #hex color")
+        }
+        colors.set(key, value)
+    }
+    .Ok(ThemeFile { name: trimmed, mode, colors })
+}
+
+pub fn effective_colors(theme: ThemeFile, appearance: Option<std.json.Value>) -> ThemeColors {
+    let out = theme.colors.clone()
+    let app = match appearance {
+        .Some { value } => value,
+        .None => return out,
+    }
+    if !app.is_object() { return out }
+    match obj_get_str(app, "background") {
+        .Some { value } => if is_hex_color(value) { out.set("background", value) },
+        .None => {},
+    }
+    match obj_get_obj(app, "mdRendering") {
+        .Some { value } => {
+            match obj_get_str(value, "boldColor") {
+                .Some { value } => if is_hex_color(value) { out.set("bold", value) },
+                .None => {},
+            }
+            match obj_get_str(value, "italicColor") {
+                .Some { value } => if is_hex_color(value) { out.set("italic", value) },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match obj_get_obj(app, "colors") {
+        .Some { value } => {
+            let keys: [str; 9] = ["surface", "border", "text", "textMuted", "accent", "code", "error", "success", "warning"]
+            for key in keys {
+                match obj_get_str(value, key) {
+                    .Some { value } => if is_hex_color(value) { out.set(key, value) },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn read_custom_theme(themes_dir: str, id: str, catalog: ThemeCatalog, slug_map: std.Map<str, str>) -> Option<Theme> needs { std.sys.Fs } {
+    if !is_theme_id(id) || is_builtin_theme_id(catalog, id) { return .None }
+    let path = std.path.join(themes_dir, "${id}.json")
+    let raw = match read_json_file(path) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    match parse_theme_file(raw, slug_map) {
+        .Ok { value } => .Some(Theme { id: id.clone(), name: value.name, mode: value.mode, colors: value.colors, builtin: false }),
+        .Err { .. } => .None,
+    }
+}
+
+pub fn list_custom_themes(themes_dir: str, catalog: ThemeCatalog, slug_map: std.Map<str, str>) -> Vec<Theme> needs { std.sys.Fs } {
+    let out: Vec<Theme> = Vec.new()
+    let entries = try { std.sys.Fs.list(themes_dir)? } catch { std.sys.IoError { .. } => return out }
+    let ids: Vec<str> = Vec.new()
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            let id = entry.name[0u64..entry.name.len - 5u64].clone()
+            ids.push(id)
+        }
+    }
+    ids.sort()
+    for id in ids {
+        match read_custom_theme(themes_dir, id, catalog, slug_map) {
+            .Some { value } => out.push(value),
+            .None => {},
+        }
+    }
+    out
+}

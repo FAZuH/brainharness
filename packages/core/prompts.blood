@@ -1,0 +1,221 @@
+namespace core
+
+pub struct PromptGrammar {
+    pub base_segment_path: str,
+    pub practice_shared_fragments: Vec<str>,
+    pub saved_session_evidence_file: str,
+    pub agents: Vec<str>,
+}
+
+pub struct SourceSegment {
+    pub path: str,
+    pub shared: bool,
+    pub file: str,
+}
+
+pub struct PromptSegmentInfo {
+    pub path: str,
+    pub source_text: str,
+    pub override_text: Option<str>,
+    pub enabled: bool,
+    pub shared: bool,
+}
+
+pub fn load_prompt_grammar(shared_data_dir: str) -> Option<PromptGrammar> needs { std.sys.Fs } {
+    let root = match read_json_file(std.path.join(shared_data_dir, "prompt-grammar.json")) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let base_segment_path = match obj_get_str(root, "baseSegmentPath") { .Some { value } => value, .None => return .None }
+    let practice_shared_fragments = match obj_get(root, "practiceSharedFragments") {
+        .Some { value } => match parse_str_list(value) { .Some { value } => value, .None => return .None },
+        .None => return .None,
+    }
+    let saved_session_evidence_file = match obj_get_str(root, "savedSessionEvidenceFile") { .Some { value } => value, .None => return .None }
+    let agents = match obj_get(root, "agents") {
+        .Some { value } => match parse_str_list(value) { .Some { value } => value, .None => return .None },
+        .None => return .None,
+    }
+    .Some(PromptGrammar { base_segment_path, practice_shared_fragments, saved_session_evidence_file, agents })
+}
+
+fn is_word_dot_dash(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 46u8 || c == 45u8
+}
+
+pub fn is_fragment_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len < 5u64 { return false }
+    if !name.ends_with(".md") { return false }
+    let body_len = b.len - 3u64
+    let i: u64 = 0u64
+    while i < body_len && b[i] >= 48u8 && b[i] <= 57u8 {
+        i = i + 1u64
+    }
+    if i == 0u64 { return false }
+    if i >= body_len || b[i] != 45u8 { return false }
+    i = i + 1u64
+    if i >= body_len { return false }
+    while i < body_len {
+        if !is_word_dot_dash(b[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn is_valid_segment_path(segment_path: str, grammar: PromptGrammar) -> bool {
+    if segment_path == grammar.base_segment_path { return true }
+    let b: [u8] = segment_path
+    let slash: u64 = b.len
+    for i in 0..b.len {
+        if b[i] == 47u8 {
+            slash = i
+            break
+        }
+    }
+    if slash == b.len { return false }
+    let prefix = segment_path[0u64..slash]
+    let ok_prefix = false
+    for agent in grammar.agents {
+        if agent == prefix { ok_prefix = true }
+    }
+    if prefix == "shared" { ok_prefix = true }
+    if !ok_prefix { return false }
+    let rest = segment_path[slash + 1u64..b.len]
+    if rest.len == 0u64 { return false }
+    for i in 0..rest.len {
+        let rb: [u8] = rest
+        if rb[i] == 47u8 { return false }
+    }
+    is_fragment_name(rest)
+}
+
+fn join_segment_path(base: str, segment_path: str) -> str {
+    let parts = std.text.split(segment_path, "/")
+    let out = base.clone()
+    for part in parts {
+        out = std.path.join(out, part.clone())
+    }
+    out
+}
+
+pub fn read_prompt_override(override_dir: str, segment_path: str, grammar: PromptGrammar) -> Option<str> needs { std.sys.Fs } {
+    if !is_valid_segment_path(segment_path, grammar) { return .None }
+    read_text_file(join_segment_path(override_dir, segment_path))
+}
+
+fn list_fragment_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for entry in entries {
+        if is_fragment_name(entry.name) {
+            out.push(entry.name.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn list_source_segments(agent: str, prompts_dir: str, grammar: PromptGrammar) -> Vec<SourceSegment> needs { std.sys.Fs } {
+    let segments: Vec<SourceSegment> = Vec.new()
+    if agent != "practice" {
+        segments.push(SourceSegment {
+            path: grammar.base_segment_path.clone(),
+            shared: true,
+            file: std.path.join(prompts_dir, grammar.base_segment_path),
+        })
+    }
+    if agent == "free" { return segments }
+    let dir = std.path.join(prompts_dir, agent)
+    if path_exists(dir) {
+        for f in list_fragment_names(dir) {
+            segments.push(SourceSegment {
+                path: "${agent}/${f}",
+                shared: false,
+                file: std.path.join(dir, f),
+            })
+        }
+    }
+    let shared_dir = std.path.join(prompts_dir, "shared")
+    if path_exists(shared_dir) {
+        for f in list_fragment_names(shared_dir) {
+            let allowed = true
+            if agent == "practice" {
+                allowed = false
+                for name in grammar.practice_shared_fragments {
+                    if name == f { allowed = true }
+                }
+            }
+            if allowed {
+                segments.push(SourceSegment {
+                    path: "shared/${f}",
+                    shared: true,
+                    file: std.path.join(shared_dir, f),
+                })
+            }
+        }
+    }
+    segments
+}
+
+fn read_segment(segment: SourceSegment, switches: std.Map<str, bool>, override_dir: str, grammar: PromptGrammar) -> PromptSegmentInfo needs { std.sys.Fs } {
+    let source_text = match read_text_file(segment.file) {
+        .Some { value } => value,
+        .None => "",
+    }
+    let override_text = read_prompt_override(override_dir, segment.path, grammar)
+    let switch_on = match switches.lookup(segment.path) {
+        .Some { value } => value,
+        .None => false,
+    }
+    let enabled = switch_on && override_text.is_some()
+    PromptSegmentInfo {
+        path: segment.path.clone(),
+        source_text,
+        override_text,
+        enabled,
+        shared: segment.shared,
+    }
+}
+
+pub fn effective_prompt_segments(agent: str, switches: std.Map<str, bool>, prompts_dir: str, override_dir: str, grammar: PromptGrammar) -> Vec<PromptSegmentInfo> needs { std.sys.Fs } {
+    let out: Vec<PromptSegmentInfo> = Vec.new()
+    for segment in list_source_segments(agent, prompts_dir, grammar) {
+        out.push(read_segment(segment, switches, override_dir, grammar))
+    }
+    out
+}
+
+pub fn all_segment_paths(prompts_dir: str, grammar: PromptGrammar) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    for agent in grammar.agents {
+        for segment in list_source_segments(agent, prompts_dir, grammar) {
+            let seen = false
+            for existing in out {
+                if existing == segment.path { seen = true }
+            }
+            if !seen { out.push(segment.path.clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+fn walk_overrides(dir: str, prefix: str, grammar: PromptGrammar, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let rel = if prefix.len == 0u64 { entry.name.clone() } else { "${prefix}/${entry.name}" }
+        if entry.kind is std.sys.FileKind.Dir {
+            walk_overrides(std.path.join(dir, entry.name), rel, grammar, mut out)
+        } else if entry.kind is std.sys.FileKind.File && entry.name.ends_with(".md") && is_valid_segment_path(rel, grammar) {
+            out.push(rel)
+        }
+    }
+}
+
+pub fn list_overrides(override_dir: str, grammar: PromptGrammar) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    walk_overrides(override_dir, "", grammar, mut out)
+    out.sort()
+    out
+}
