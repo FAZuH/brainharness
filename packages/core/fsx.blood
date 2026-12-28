@@ -1,0 +1,208 @@
+namespace core
+
+fn parent_or_dot(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some { value } => if value.len == 0u64 { "." } else { value.to_owned() },
+        .None => ".",
+    }
+}
+
+fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_or_dot(path))?
+}
+
+fn force_file_mode(f: std.sys.AtomicFile, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bfd = std.sys.AtomicFile.borrow_fd(f)
+    let raw: i32 = std.os.BorrowedFd.raw_fd(bfd)
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let res: Option<std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, mode)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    match res {
+        .Some { value: e } => {
+            let notsup: std.sys.IoKind = std.sys.io_of(std.os.ENOTSUP, "").kind
+            if e.kind != notsup { fail e }
+        },
+        .None => {},
+    }
+}
+
+fn commit_atomic(move f: std.sys.AtomicFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res: Result<(), std.sys.AtomicCommitError> = try {
+        std.sys.AtomicFile.commit_durable_staged(move f, .Stable)?
+        std.Result.Ok { value: () }
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    match res {
+        std.Result.Ok { .. } => {},
+        std.Result.Err { error } => {
+            if !std.sys.AtomicCommitError.is_published(error) {
+                fail std.sys.AtomicCommitError.into_io_error(move error)
+            }
+        },
+    }
+}
+
+fn write_file_atomic_inner(path: str, text: str, create_mode: u32, exact_mode: Option<u32>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, create_mode)?
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.AtomicFile.write_all(f, bytes.view_of())?
+        match exact_mode {
+            .Some { value: m } => force_file_mode(f, m)?,
+            .None => {},
+        }
+    } catch {
+        e => {
+            std.sys.AtomicFile.abort(move f)
+            fail e
+        },
+    }
+    commit_atomic(move f)?
+}
+
+pub fn write_file_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file_atomic_inner(path, text, 438u32, .None)?
+}
+
+pub fn write_file_atomic_strict(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file_atomic_inner(path, text, 384u32, .Some { value: 384u32 })?
+}
+
+pub fn write_file_atomic_mode(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file_atomic_inner(path, text, mode, .Some { value: mode })?
+}
+
+pub fn remove_leftover_temps(file: str) -> u64 needs { std.sys.Fs } {
+    let dir: str = parent_or_dot(file)
+    let base: str = match std.path.file_name_view(file) {
+        .Some { value } => value.to_owned(),
+        .None => return 0u64,
+    }
+    let old_prefix: str = base.clone()
+    old_prefix.push(".tmp-")
+    let blood_prefix: str = "."
+    blood_prefix.push(base)
+    blood_prefix.push(".blood-tmp-")
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0u64 }
+    let removed: u64 = 0u64
+    for entry in entries {
+        if entry.name.starts_with(old_prefix) || entry.name.starts_with(blood_prefix) {
+            let p = std.path.join(dir, entry.name)
+            let ok: u64 = try { std.sys.Fs.remove(p)?; 1u64 } catch { std.sys.IoError { .. } => 0u64 }
+            removed += ok
+        }
+    }
+    removed
+}
+
+fn js_ws_len_at(bytes: [u8], at: u64) -> u64 {
+    if at >= bytes.len { return 0u64 }
+    let b0: u8 = bytes[at]
+    if b0 == 0x20u8 || b0 == 0x09u8 || b0 == 0x0au8 || b0 == 0x0bu8 || b0 == 0x0cu8 || b0 == 0x0du8 { return 1u64 }
+    if b0 == 0xc2u8 && at + 1u64 < bytes.len && bytes[at + 1u64] == 0xa0u8 { return 2u64 }
+    if b0 == 0xe1u8 && at + 2u64 < bytes.len && bytes[at + 1u64] == 0x9au8 && bytes[at + 2u64] == 0x80u8 { return 3u64 }
+    if b0 == 0xe2u8 && at + 2u64 < bytes.len {
+        let b1: u8 = bytes[at + 1u64]
+        let b2: u8 = bytes[at + 2u64]
+        if b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8au8) || b2 == 0xa8u8 || b2 == 0xa9u8 || b2 == 0xafu8) { return 3u64 }
+        if b1 == 0x81u8 && b2 == 0x9fu8 { return 3u64 }
+    }
+    if b0 == 0xe3u8 && at + 2u64 < bytes.len && bytes[at + 1u64] == 0x80u8 && bytes[at + 2u64] == 0x80u8 { return 3u64 }
+    if b0 == 0xefu8 && at + 2u64 < bytes.len && bytes[at + 1u64] == 0xbbu8 && bytes[at + 2u64] == 0xbfu8 { return 3u64 }
+    0u64
+}
+
+fn js_ws_len_before(bytes: [u8], hi: u64) -> u64 {
+    if hi == 0u64 { return 0u64 }
+    let last: u8 = bytes[hi - 1u64]
+    if last < 0x80u8 {
+        if last == 0x20u8 || last == 0x09u8 || last == 0x0au8 || last == 0x0bu8 || last == 0x0cu8 || last == 0x0du8 { return 1u64 }
+        return 0u64
+    }
+    if hi >= 2u64 && bytes[hi - 2u64] == 0xc2u8 && last == 0xa0u8 { return 2u64 }
+    if hi >= 3u64 {
+        let b0: u8 = bytes[hi - 3u64]
+        let b1: u8 = bytes[hi - 2u64]
+        let b2: u8 = last
+        if b0 == 0xe1u8 && b1 == 0x9au8 && b2 == 0x80u8 { return 3u64 }
+        if b0 == 0xe2u8 && b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8au8) || b2 == 0xa8u8 || b2 == 0xa9u8 || b2 == 0xafu8) { return 3u64 }
+        if b0 == 0xe2u8 && b1 == 0x81u8 && b2 == 0x9fu8 { return 3u64 }
+        if b0 == 0xe3u8 && b1 == 0x80u8 && b2 == 0x80u8 { return 3u64 }
+        if b0 == 0xefu8 && b1 == 0xbbu8 && b2 == 0xbfu8 { return 3u64 }
+    }
+    0u64
+}
+
+pub fn read_jsonl_lines(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = Vec.new()
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return out }
+    let bytes: [u8] = raw.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len {
+        if i == bytes.len || bytes[i] == 0x0au8 {
+            let lo: u64 = start
+            let hi: u64 = i
+            while lo < hi {
+                let n: u64 = js_ws_len_at(bytes, lo)
+                if n == 0u64 || lo + n > hi { break }
+                lo += n
+            }
+            while hi > lo {
+                let n: u64 = js_ws_len_before(bytes, hi)
+                if n == 0u64 || hi - n < lo { break }
+                hi -= n
+            }
+            if hi > lo {
+                let line: str = std.text.from_utf8_lossy(bytes[lo..hi])
+                match parse_json(line) {
+                    .Some { value } => out.push(value),
+                    .None => {},
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn append_jsonl_line(path: str, record: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent_dir(path)?
+    let line: str = write_json_compact(record)
+    line.push("\n")
+    let bytes = std.bytes.of_str(line)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 438u32)?
+    try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+pub fn write_jsonl_atomic(path: str, records: Vec<std.json.Value>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent_dir(path)?
+    let body: str = ""
+    for i in 0..records.len() {
+        if i > 0u64 {
+            body.push("\n")
+        }
+        let rec = records.get(i) ?? std.json.Value.Null
+        body.push(write_json_compact(rec))
+    }
+    if records.len() > 0u64 {
+        body.push("\n")
+    }
+    write_file_atomic(path, body)?
+    let _ = remove_leftover_temps(path)
+}

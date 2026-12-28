@@ -1,0 +1,306 @@
+namespace core
+
+fn jsonx_parse(text: str) -> std.json.Value {
+    match parse_json(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+fn jsonx_number_cases() -> Vec<(f64, str)> {
+    let cases: Vec<(f64, str)> = Vec.new()
+    cases.push((0.0, "0"))
+    cases.push((-0.0, "0"))
+    cases.push((1.0, "1"))
+    cases.push((-1.0, "-1"))
+    cases.push((0.1, "0.1"))
+    cases.push((0.2, "0.2"))
+    cases.push((0.3, "0.3"))
+    cases.push((1.5, "1.5"))
+    cases.push((-1.5, "-1.5"))
+    cases.push((100.0, "100"))
+    cases.push((1e16, "10000000000000000"))
+    cases.push((1e20, "100000000000000000000"))
+    cases.push((1e21, "1e+21"))
+    cases.push((1e22, "1e+22"))
+    cases.push((1e-5, "0.00001"))
+    cases.push((1e-6, "0.000001"))
+    cases.push((1e-7, "1e-7"))
+    cases.push((1.5e-7, "1.5e-7"))
+    cases.push((1.234e-6, "0.000001234"))
+    cases.push((123456789012345680000.0, "123456789012345680000"))
+    cases.push((5e-324, "5e-324"))
+    cases.push((1.7976931348623157e308, "1.7976931348623157e+308"))
+    cases.push((1.2345678901234567e-10, "1.2345678901234568e-10"))
+    cases.push((9007199254740991.0, "9007199254740991"))
+    cases.push((9007199254740992.0, "9007199254740992"))
+    cases.push((9007199254740993.0, "9007199254740992"))
+    cases.push((0.000001234, "0.000001234"))
+    cases.push((2.2250738585072014e-308, "2.2250738585072014e-308"))
+    cases.push((3.141592653589793, "3.141592653589793"))
+    cases.push((1.0 / 3.0, "0.3333333333333333"))
+    cases.push((123.456, "123.456"))
+    cases.push((1e15, "1000000000000000"))
+    cases.push((1e17, "100000000000000000"))
+    cases.push((1e18, "1000000000000000000"))
+    cases.push((1e19, "10000000000000000000"))
+    cases.push((1e-4, "0.0001"))
+    cases.push((1e-3, "0.001"))
+    cases.push((1e-8, "1e-8"))
+    cases.push((1e-9, "1e-9"))
+    cases.push((1e-10, "1e-10"))
+    cases.push((1e-323, "1e-323"))
+    cases.push((1e-324, "0"))
+    cases
+}
+
+test "js_number matches JavaScript JSON.stringify" {
+    for c in jsonx_number_cases() {
+        std.test.assert_eq_str("number", js_number(c.0), c.1)
+    }
+    std.test.assert_eq_str("nan", js_number(0.0 / 0.0), "null")
+    std.test.assert_eq_str("inf", js_number(1.0 / 0.0), "null")
+    std.test.assert_eq_str("ninf", js_number(-1.0 / 0.0), "null")
+}
+
+test "js_number_text normalizes parsed JSON number text" {
+    let cases: Vec<(str, str)> = Vec.new()
+    cases.push(("1.0", "1"))
+    cases.push(("1e2", "100"))
+    cases.push(("-0", "0"))
+    cases.push(("1e21", "1e+21"))
+    cases.push(("1e-7", "1e-7"))
+    cases.push(("0.000001", "0.000001"))
+    cases.push(("1e400", "null"))
+    cases.push(("-1e400", "null"))
+    cases.push(("123456789012345678901234567890", "1.2345678901234568e+29"))
+    cases.push(("1.7976931348623157e308", "1.7976931348623157e+308"))
+    cases.push(("5e-324", "5e-324"))
+    cases.push(("1e-400", "0"))
+    for c in cases {
+        std.test.assert_eq_str(c.0, js_number_text(c.0), c.1)
+    }
+}
+
+test "write_json_string escapes like JavaScript JSON.stringify" {
+    for i in 0..32u64 {
+        let b: u8 = i.to_u8()
+        let expected: str = match i {
+            0u64 => "\"\\u0000\"",
+            1u64 => "\"\\u0001\"",
+            2u64 => "\"\\u0002\"",
+            3u64 => "\"\\u0003\"",
+            4u64 => "\"\\u0004\"",
+            5u64 => "\"\\u0005\"",
+            6u64 => "\"\\u0006\"",
+            7u64 => "\"\\u0007\"",
+            8u64 => "\"\\b\"",
+            9u64 => "\"\\t\"",
+            10u64 => "\"\\n\"",
+            11u64 => "\"\\u000b\"",
+            12u64 => "\"\\f\"",
+            13u64 => "\"\\r\"",
+            14u64 => "\"\\u000e\"",
+            15u64 => "\"\\u000f\"",
+            16u64 => "\"\\u0010\"",
+            17u64 => "\"\\u0011\"",
+            18u64 => "\"\\u0012\"",
+            19u64 => "\"\\u0013\"",
+            20u64 => "\"\\u0014\"",
+            21u64 => "\"\\u0015\"",
+            22u64 => "\"\\u0016\"",
+            23u64 => "\"\\u0017\"",
+            24u64 => "\"\\u0018\"",
+            25u64 => "\"\\u0019\"",
+            26u64 => "\"\\u001a\"",
+            27u64 => "\"\\u001b\"",
+            28u64 => "\"\\u001c\"",
+            29u64 => "\"\\u001d\"",
+            30u64 => "\"\\u001e\"",
+            31u64 => "\"\\u001f\"",
+            _ => "",
+        }
+        std.test.assert_eq_str("control", write_json_string_bytes([b]), expected)
+    }
+    std.test.assert_eq_str("quote", write_json_string("a\"b\\c"), "\"a\\\"b\\\\c\"")
+    std.test.assert_eq_str("del", write_json_string("\u{7F}"), "\"\u{7F}\"")
+    std.test.assert_eq_str("non-ascii", write_json_string("café 日本語 😀"), "\"café 日本語 😀\"")
+    std.test.assert_eq_str("line separators", write_json_string("a\u{2028}b\u{2029}c"), "\"a\u{2028}b\u{2029}c\"")
+    std.test.assert_eq_str("raw sentinel", write_json_string("\u{E000}\u{E001}"), "\"\u{E000}\u{E001}\"")
+    std.test.assert_eq_str("lone high", write_json_string_bytes([0xEDu8, 0xA0u8, 0x80u8]), "\"\\ud800\"")
+    std.test.assert_eq_str("lone low", write_json_string_bytes([0xEDu8, 0xB0u8, 0x80u8]), "\"\\udc00\"")
+    std.test.assert_eq_str("surrogate pair", write_json_string_bytes([0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8]), "\"😀\"")
+    std.test.assert_eq_str("valid emoji", write_json_string_bytes([0xF0u8, 0x9Fu8, 0x98u8, 0x80u8]), "\"😀\"")
+    std.test.assert_eq_str("invalid bytes", write_json_string_bytes([0xFFu8, 0xF0u8, 0x80u8, 0x80u8, 0x80u8]), "\"\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\"")
+    std.test.assert_eq_str("overlong", write_json_string_bytes([0xC0u8, 0xAFu8]), "\"\u{FFFD}\u{FFFD}\"")
+    std.test.assert_eq_str("too large", write_json_string_bytes([0xF4u8, 0x90u8, 0x80u8, 0x80u8]), "\"\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\"")
+}
+
+test "write_json_pretty and compact match JavaScript layout" {
+    provide { std.sys.SystemFs } {
+        let input = std.sys.Fs.read_text("tests/fixtures/json-writer/input.json")?
+        let pretty = std.sys.Fs.read_text("tests/fixtures/json-writer/expected-pretty.json")?
+        let compact = std.sys.Fs.read_text("tests/fixtures/json-writer/expected-compact.json")?
+        let v = jsonx_parse(input)
+        std.test.assert_eq_str("pretty", write_json_pretty(v), pretty)
+        std.test.assert_eq_str("compact", write_json_compact(v), compact)
+    }
+}
+
+test "write_json_pretty preserves key order and empty containers" {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("z", json_u64(1u64)))
+    entries.push(("a", json_list(Vec.new<std.json.Value>())))
+    entries.push(("m", json_object(Vec.new<(str, std.json.Value)>())))
+    let v = json_object(entries)
+    std.test.assert_eq_str("pretty", write_json_pretty(v), "{\n\t\"z\": 1,\n\t\"a\": [],\n\t\"m\": {}\n}")
+    std.test.assert_eq_str("pretty line", write_json_pretty_line(v), "{\n\t\"z\": 1,\n\t\"a\": [],\n\t\"m\": {}\n}\n")
+    std.test.assert_eq_str("compact", write_json_compact(v), "{\"z\":1,\"a\":[],\"m\":{}}")
+}
+
+test "golden JSON and JSONL files rewrite byte-identically" {
+    provide { std.sys.SystemFs } {
+        let files: Vec<str> = Vec.new()
+        files.push("tests/fixtures/golden-data/graph/positions.json")
+        files.push("tests/fixtures/golden-data/graph/render-settings.json")
+        files.push("tests/fixtures/golden-data/graph/sources.json")
+        files.push("tests/fixtures/golden-data/settings.json")
+        files.push("tests/fixtures/golden-data/chats/chat_mv27rrra_feff23b6.json")
+        files.push("tests/fixtures/golden-data/chats/chat_mv293wv5_10656952.json")
+        files.push("tests/fixtures/golden-data/jobs/job_murepie2_9d791321.json")
+        files.push("tests/fixtures/golden-data/jobs/job_mux5xn7v_b49f3458.json")
+        files.push("tests/fixtures/golden-data/jobs/job_mv282vv0_e7b89c9b.json")
+        files.push("tests/fixtures/golden-data/jobs/job_mv28p0fs_0a16b76e.json")
+        files.push("tests/fixtures/golden-data/jobs/job_mv28tfii_2a54290a.json")
+        for f in files {
+            let text = std.sys.Fs.read_text(f)?
+            let v = jsonx_parse(text)
+            std.test.assert_eq_str(f, write_json_pretty(v), text)
+        }
+        let jsonl: Vec<str> = Vec.new()
+        jsonl.push("tests/fixtures/golden-data/graph/nodes.jsonl")
+        jsonl.push("tests/fixtures/golden-data/graph/chains.jsonl")
+        jsonl.push("tests/fixtures/golden-data/graph/sessions.jsonl")
+        jsonl.push("tests/fixtures/golden-data/graph/coverage.jsonl")
+        for f in jsonl {
+            let text = std.sys.Fs.read_text(f)?
+            let lines = text.split("\n")
+            let out: str = ""
+            let first = true
+            for line in lines {
+                let t = line.trim()
+                if t.len() > 0u64 {
+                    let v = jsonx_parse(t)
+                    if !first {
+                        out.push("\n")
+                    }
+                    first = false
+                    out.push(write_json_compact(v))
+                }
+            }
+            if !first {
+                out.push("\n")
+            }
+            std.test.assert_eq_str(f, out, text)
+        }
+    }
+}
+
+test "lone surrogates and sentinel content round-trip byte-identically" {
+    provide { std.sys.SystemFs } {
+        let input = std.sys.Fs.read_text("tests/fixtures/json-writer/surrogates-input.json")?
+        let expected_pretty = std.sys.Fs.read_text("tests/fixtures/json-writer/surrogates-expected-pretty.json")?
+        let expected_compact = std.sys.Fs.read_text("tests/fixtures/json-writer/surrogates-expected-compact.json")?
+        let v = match read_json_file("tests/fixtures/json-writer/surrogates-input.json") {
+            .Ok { value } => value,
+            _ => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        std.test.assert_eq_str("pretty", write_json_pretty(v), expected_pretty)
+        std.test.assert_eq_str("compact", write_json_compact(v), expected_compact)
+        std.test.assert_eq_str("input", write_json_pretty(v), input)
+    }
+}
+
+test "value_as_str decodes sentinel and lone surrogates predictably" {
+    let v = jsonx_parse("{\"a\":\"\\ud800\",\"b\":\"\\ue000\",\"c\":\"\\ue000\\ue001\",\"d\":\"\\ud83d\\ude00\"}")
+    std.test.assert_eq_str("lone", obj_get_str(v, "a") ?? "", "\u{FFFD}")
+    std.test.assert_eq_str("sentinel", obj_get_str(v, "b") ?? "", "\u{E000}")
+    std.test.assert_eq_str("sentinel pair", obj_get_str(v, "c") ?? "", "\u{E000}\u{E001}")
+    std.test.assert_eq_str("pair", obj_get_str(v, "d") ?? "", "😀")
+    std.test.assert_eq_str("rewrite", write_json_compact(v), "{\"a\":\"\\ud800\",\"b\":\"\u{E000}\",\"c\":\"\u{E000}\u{E001}\",\"d\":\"😀\"}")
+}
+
+test "json_str and object keys do not collide with sentinel content" {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("k\u{E000}", json_str("v\u{E000}\u{E001}")))
+    entries.push(("plain", json_str("\u{E000}\u{E000}\u{E001}")))
+    let v = json_object(entries)
+    std.test.assert_eq_str("compact", write_json_compact(v), "{\"k\u{E000}\":\"v\u{E000}\u{E001}\",\"plain\":\"\u{E000}\u{E000}\u{E001}\"}")
+    std.test.assert_eq_str("lookup", obj_get_str(v, "k\u{E000}") ?? "", "v\u{E000}\u{E001}")
+    let entries2 = object_entries(v)
+    assert entries2.len() == 2u64
+    let first = entries2.get(0u64)?
+    std.test.assert_eq_str("key", first.0, "k\u{E000}")
+}
+
+test "sentinel encoding does not collide with legitimate keys" {
+    let v = jsonx_parse("{\"\\ud800\":\"surrogate\",\"\u{E000}\u{E001}\":\"legit\"}")
+    std.test.assert_eq_str("legit lookup", obj_get_str(v, "\u{E000}\u{E001}") ?? "", "legit")
+    let without = object_without(v, "\u{E000}\u{E001}")
+    std.test.assert_eq_str("without", write_json_compact(without), "{\"\\ud800\":\"surrogate\"}")
+    let set = object_set(v, "\u{E000}\u{E001}", json_str("new"))
+    std.test.assert_eq_str("set", write_json_compact(set), "{\"\\ud800\":\"surrogate\",\"\u{E000}\u{E001}\":\"new\"}")
+}
+
+test "read_json_file decodes invalid UTF-8 lossily" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("{\"a\":\"")
+        b.push_byte(0xffu8)
+        b.push_str("\"}")
+        std.sys.Fs.write("/data/bad.json", b.into_vec())?
+        match read_json_file("/data/bad.json") {
+            .Ok { value } => std.test.assert_eq_str("lossy", obj_get_str(value, "a") ?? "", "\u{FFFD}"),
+            _ => assert false,
+        }
+    }
+}
+
+test "read_json_file distinguishes missing, invalid and ok" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        assert read_json_file("/data/missing.json") is JsonRead.Missing
+        std.sys.Fs.write("/data/corrupt.json", std.bytes.of_str("{"))?
+        assert read_json_file("/data/corrupt.json") is JsonRead.Invalid
+        let deep: str = ""
+        for _ in 0..200u64 {
+            deep.push("[")
+        }
+        for _ in 0..200u64 {
+            deep.push("]")
+        }
+        std.sys.Fs.write("/data/deep.json", std.bytes.of_str(deep))?
+        assert read_json_file("/data/deep.json") is JsonRead.Invalid
+        let ok_deep: str = ""
+        for _ in 0..127u64 {
+            ok_deep.push("[")
+        }
+        for _ in 0..127u64 {
+            ok_deep.push("]")
+        }
+        std.sys.Fs.write("/data/deep127.json", std.bytes.of_str(ok_deep))?
+        assert read_json_file("/data/deep127.json") is JsonRead.Ok { .. }
+        std.sys.Fs.write("/data/ok.json", std.bytes.of_str("{\"a\":1}"))?
+        match read_json_file("/data/ok.json") {
+            .Ok { value } => std.test.assert_eq_str("ok", write_json_compact(value), "{\"a\":1}"),
+            _ => assert false,
+        }
+    }
+}

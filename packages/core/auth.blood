@@ -9,11 +9,14 @@ pub fn read_auth_vars(paths: Paths) -> std.Map<str, str> needs { std.sys.Fs } {
         .Some { value } => value,
         .None => return out,
     }
-    let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return out }
+    let parsed = match parse_json(text) {
+        .Some { value } => value,
+        .None => return out,
+    }
     if !parsed.is_object() { return out }
     for entry in object_entries(parsed) {
         if entry.0 == CUSTOM_STT_AUTH { continue }
-        match entry.1.as_str() {
+        match value_as_str(entry.1) {
             .Some { value } => out.insert(entry.0.clone(), value),
             .None => {},
         }

@@ -1,0 +1,231 @@
+namespace core
+
+priv layer UmaskFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        return std.sys.Fs.open_mode_os(path, how, 0u32)?
+    }
+    ..
+}
+
+priv layer ExpectMode438Fs: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if mode != 438u32 {
+            fail std.sys.io(std.sys.IoKind.Invalid, path.display_safe())
+        }
+        return std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+priv layer FailSyncDirFs: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, dir.display_safe())
+    }
+    ..
+}
+
+priv layer FailRenameFs: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn rename_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, from.display_safe())
+    }
+    ..
+}
+
+priv layer FailSyncFs: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, "")
+    }
+    ..
+}
+
+fn fsx_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for entry in entries {
+        out.push(entry.name.clone())
+    }
+    out
+}
+
+test "write_file_atomic replaces content and leaves no temp" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        write_file_atomic("/data/a.json", "first")?
+        std.test.assert_eq_str("first", std.sys.Fs.read_text("/data/a.json")?, "first")
+        write_file_atomic("/data/a.json", "second")?
+        std.test.assert_eq_str("second", std.sys.Fs.read_text("/data/a.json")?, "second")
+        let names = fsx_names("/data")
+        assert names.len() == 1u64
+        std.test.assert_eq_str("name", names.get(0u64)?, "a.json")
+        write_file_atomic_strict("/data/secret.json", "s")?
+        std.test.assert_eq_str("strict", std.sys.Fs.read_text("/data/secret.json")?, "s")
+        write_file_atomic_mode("/data/mode.json", "m", 384u32)?
+        std.test.assert_eq_str("mode", std.sys.Fs.read_text("/data/mode.json")?, "m")
+    }
+}
+
+test "write_file_atomic does not create missing parent directories" {
+    provide { std.sys.MemFs } {
+        let failed = try {
+            write_file_atomic("/missing/a.json", "x")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert failed
+    }
+}
+
+test "remove_leftover_temps removes old and Blood temp names only" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/chats")?
+        std.sys.Fs.write("/data/chats/chat_x.json", std.bytes.of_str("keep"))?
+        std.sys.Fs.write("/data/chats/chat_x.json.tmp-abc", std.bytes.of_str("old"))?
+        std.sys.Fs.write("/data/chats/.chat_x.json.blood-tmp-12-3", std.bytes.of_str("blood"))?
+        std.sys.Fs.write("/data/chats/chat_y.json.tmp-abc", std.bytes.of_str("other"))?
+        std.sys.Fs.write("/data/chats/chat_x.json.bak", std.bytes.of_str("bak"))?
+        let _ = remove_leftover_temps("/data/chats/chat_x.json")
+        let names = fsx_names("/data/chats")
+        assert names.len() == 3u64
+        assert names.contains("chat_x.json")
+        assert names.contains("chat_y.json.tmp-abc")
+        assert names.contains("chat_x.json.bak")
+        let _ = remove_leftover_temps("/no/such/dir/file.json")
+    }
+}
+
+test "read_jsonl_lines handles missing, corrupt and blank lines" {
+    provide { std.sys.MemFs } {
+        assert read_jsonl_lines("/data/missing.jsonl").len() == 0u64
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/mixed.jsonl", std.bytes.of_str("{\"a\":1}\nnot json\n\n  {\"b\":2}  \r\n"))?
+        let lines = read_jsonl_lines("/data/mixed.jsonl")
+        assert lines.len() == 2u64
+        std.test.assert_eq_str("first", write_json_compact(lines.get(0u64)?), "{\"a\":1}")
+        std.test.assert_eq_str("second", write_json_compact(lines.get(1u64)?), "{\"b\":2}")
+        std.sys.Fs.write("/data/badutf8.jsonl", [0x7bu8, 0x22u8, 0x61u8, 0x22u8, 0x3au8, 0x31u8, 0x7du8, 0x0au8, 0xffu8, 0xfeu8, 0x0au8])?
+        let valid = read_jsonl_lines("/data/badutf8.jsonl")
+        assert valid.len() == 1u64
+        std.test.assert_eq_str("valid", write_json_compact(valid.get(0u64)?), "{\"a\":1}")
+    }
+}
+
+test "append_jsonl_line creates parents and appends compact lines" {
+    provide { std.sys.MemFs } {
+        let first = json_object({
+            let e: Vec<(str, std.json.Value)> = Vec.new()
+            e.push(("a", json_u64(1u64)))
+            e
+        })
+        let second = json_object({
+            let e: Vec<(str, std.json.Value)> = Vec.new()
+            e.push(("b", json_str("x")))
+            e
+        })
+        append_jsonl_line("/data/graph/nodes.jsonl", first)?
+        append_jsonl_line("/data/graph/nodes.jsonl", second)?
+        std.test.assert_eq_str("bytes", std.sys.Fs.read_text("/data/graph/nodes.jsonl")?, "{\"a\":1}\n{\"b\":\"x\"}\n")
+        let lines = read_jsonl_lines("/data/graph/nodes.jsonl")
+        assert lines.len() == 2u64
+        std.test.assert_eq_str("second", write_json_compact(lines.get(1u64)?), "{\"b\":\"x\"}")
+    }
+}
+
+test "write_jsonl_atomic writes trailing newline, empty file and cleans temps" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/graph")?
+        std.sys.Fs.write("/data/graph/nodes.jsonl.tmp-old", std.bytes.of_str("old"))?
+        std.sys.Fs.write("/data/graph/.nodes.jsonl.blood-tmp-1-2", std.bytes.of_str("blood"))?
+        let records: Vec<std.json.Value> = Vec.new()
+        records.push(json_u64(1u64))
+        records.push(json_str("two"))
+        write_jsonl_atomic("/data/graph/nodes.jsonl", records)?
+        std.test.assert_eq_str("bytes", std.sys.Fs.read_text("/data/graph/nodes.jsonl")?, "1\n\"two\"\n")
+        let names = fsx_names("/data/graph")
+        assert names.len() == 1u64
+        std.test.assert_eq_str("only target", names.get(0u64)?, "nodes.jsonl")
+        let empty: Vec<std.json.Value> = Vec.new()
+        write_jsonl_atomic("/data/graph/empty.jsonl", empty)?
+        std.test.assert_eq_str("empty", std.sys.Fs.read_text("/data/graph/empty.jsonl")?, "")
+        assert read_jsonl_lines("/data/graph/empty.jsonl").len() == 0u64
+    }
+}
+
+test "atomic write error means target untouched; post-rename dir sync failure is success" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/a.json", std.bytes.of_str("old"))?
+        provide { FailRenameFs } {
+            let failed = try {
+                write_file_atomic("/data/a.json", "new")?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            assert failed
+        }
+        std.test.assert_eq_str("rename failure untouched", std.sys.Fs.read_text("/data/a.json")?, "old")
+        provide { FailSyncFs } {
+            let failed = try {
+                write_file_atomic("/data/a.json", "new")?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            assert failed
+        }
+        std.test.assert_eq_str("sync failure untouched", std.sys.Fs.read_text("/data/a.json")?, "old")
+        provide { FailSyncDirFs } {
+            write_file_atomic("/data/a.json", "new")?
+        }
+        std.test.assert_eq_str("dir sync failure published", std.sys.Fs.read_text("/data/a.json")?, "new")
+        let names = fsx_names("/data")
+        assert names.len() == 1u64
+        std.test.assert_eq_str("only target", names.get(0u64)?, "a.json")
+    }
+}
+
+test "jsonl read then atomic write round-trips lone surrogates byte-identically" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fsx_jsonl")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = "tests/fixtures/json-writer/surrogates.jsonl"
+        let expected: str = std.sys.Fs.read_text(src)?
+        let lines = read_jsonl_lines(src)
+        assert lines.len() == 2u64
+        let out: str = std.path.join(dir, "out.jsonl")
+        write_jsonl_atomic(out, lines)?
+        std.test.assert_eq_str("roundtrip", std.sys.Fs.read_text(out)?, expected)
+        let ws = read_jsonl_lines("tests/fixtures/json-writer/surrogates-ws.jsonl")
+        assert ws.len() == 2u64
+        std.test.assert_eq_str("ws0", write_json_compact(ws.get(0u64)?), "{\"a\":\"\\ud800\",\"\\udc00\":\"\u{E000}\u{E001}\"}")
+        std.test.assert_eq_str("ws1", write_json_compact(ws.get(1u64)?), "{\"b\":\"\u{E000}\",\"c\":\"😀\"}")
+    }
+}
+
+test "strict atomic write forces 0600 even when create mode is fully masked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fsx_mode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        provide { UmaskFs } {
+            let strict: str = std.path.join(dir, "secret.json")
+            write_file_atomic_strict(strict, "s")?
+            assert (std.sys.Fs.stat(strict)?.mode & 4095u16) == 384u16
+            let normal: str = std.path.join(dir, "normal.json")
+            write_file_atomic(normal, "n")?
+            assert (std.sys.Fs.stat(normal)?.mode & 4095u16) == 0u16
+        }
+        provide { ExpectMode438Fs } {
+            let normal: str = std.path.join(dir, "normal2.json")
+            write_file_atomic(normal, "n")?
+            let jsonl: str = std.path.join(dir, "lines.jsonl")
+            append_jsonl_line(jsonl, json_u64(1u64))?
+            std.test.assert_eq_str("append", std.sys.Fs.read_text(jsonl)?, "1\n")
+        }
+    }
+}

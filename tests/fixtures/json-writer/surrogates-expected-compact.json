@@ -1,0 +1,1 @@
+{"loneHigh":"a\ud800b","loneLow":"a\udc00b","pair":"a😀b","key\ud800":"value","\udc00key":"value2","sentinel":"","sentinelPair":"","sentinelThenSurrogate":"\ud800","surrogateThenSentinel":"\ud800","sentinelRun":"","literalE001":"","mixed":"x\ud800\udc00y","nested":{"\ud800":["\udc00","",""]}}

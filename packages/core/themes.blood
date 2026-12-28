@@ -251,7 +251,7 @@ fn parse_str_list(v: std.json.Value) -> Option<Vec<str>> {
     let n = list_len(v)
     for i in 0..n {
         let item = match list_at(v, i) { .Some { value } => value, .None => return .None }
-        match item.as_str() {
+        match value_as_str(item) {
             .Some { value } => out.push(value),
             .None => return .None,
         }
@@ -261,8 +261,8 @@ fn parse_str_list(v: std.json.Value) -> Option<Vec<str>> {
 
 pub fn load_theme_catalog(shared_data_dir: str) -> Option<ThemeCatalog> needs { std.sys.Fs } {
     let root = match read_json_file(std.path.join(shared_data_dir, "themes.json")) {
-        .Some { value } => value,
-        .None => return .None,
+        .Ok { value } => value,
+        _ => return .None,
     }
     let color_keys = match obj_get(root, "colorKeys") {
         .Some { value } => match parse_str_list(value) { .Some { value } => value, .None => return .None },
@@ -294,12 +294,12 @@ pub fn load_theme_catalog(shared_data_dir: str) -> Option<ThemeCatalog> needs { 
 pub fn load_slug_map(shared_data_dir: str) -> std.Map<str, str> needs { std.sys.Fs } {
     let out: std.Map<str, str> = std.Map.new<str, str>()
     let root = match read_json_file(std.path.join(shared_data_dir, "theme-slug-map.json")) {
-        .Some { value } => value,
-        .None => return out,
+        .Ok { value } => value,
+        _ => return out,
     }
     for entry in object_entries(root) {
         if entry.1.is_str() {
-            match entry.1.as_str() {
+            match value_as_str(entry.1) {
                 .Some { value } => out.insert(entry.0.clone(), value.clone()),
                 .None => {},
             }
@@ -499,8 +499,8 @@ pub fn read_custom_theme(themes_dir: str, id: str, catalog: ThemeCatalog, slug_m
     if !is_theme_id(id) || is_builtin_theme_id(catalog, id) { return .None }
     let path = std.path.join(themes_dir, "${id}.json")
     let raw = match read_json_file(path) {
-        .Some { value } => value,
-        .None => return .None,
+        .Ok { value } => value,
+        _ => return .None,
     }
     match parse_theme_file(raw, slug_map) {
         .Ok { value } => .Some(Theme { id: id.clone(), name: value.name, mode: value.mode, colors: value.colors, builtin: false }),

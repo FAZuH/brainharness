@@ -19,8 +19,8 @@ pub struct ModelDisplay {
 pub fn load_model_levels(shared_data_dir: str) -> ModelLevels needs { std.sys.Fs } {
     let providers: std.Map<str, std.Map<str, Vec<str>>> = std.Map.new<str, std.Map<str, Vec<str>>>()
     let root = match read_json_file(std.path.join(shared_data_dir, "model-levels.json")) {
-        .Some { value } => value,
-        .None => return ModelLevels { providers },
+        .Ok { value } => value,
+        _ => return ModelLevels { providers },
     }
     for provider_entry in object_entries(root) {
         if !provider_entry.1.is_object() { continue }

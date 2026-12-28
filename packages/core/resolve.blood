@@ -104,7 +104,7 @@ fn is_search_engine_id(value: str) -> bool {
 
 fn opt_str(v: Option<std.json.Value>) -> Option<str> {
     match v {
-        .Some { value } => value.as_str(),
+        .Some { value } => value_as_str(value),
         .None => .None,
     }
 }
@@ -275,10 +275,11 @@ fn sanitize_custom_overrides(v: Option<std.json.Value>) -> std.json.Value {
         .Some { value } => value,
         .None => return json_object(entries),
     }
-    for entry in object_entries(obj) {
+    for entry in object_entries_internal(obj) {
         let id = entry.0.trim()
         if id.len == 0u64 { continue }
         if !entry.1.is_object() { continue }
+        let out_key: str = id.clone()
         let pin = std.json.object()
         match obj_get(entry.1, "context") {
             .Some { value } => match positive_int(value) {
@@ -304,8 +305,8 @@ fn sanitize_custom_overrides(v: Option<std.json.Value>) -> std.json.Value {
             for j in 0..entries.len() {
                 match entries.get_view(j) {
                     .Some { value: existing } => {
-                        if existing.0 == id {
-                            let _ = (try entries.set(j, (id.clone(), pin_v.clone()))).ok()
+                        if existing.0.trim() == id {
+                            let _ = (try entries.set(j, (out_key.clone(), pin_v.clone()))).ok()
                             replaced = true
                             break
                         }
@@ -313,10 +314,10 @@ fn sanitize_custom_overrides(v: Option<std.json.Value>) -> std.json.Value {
                     .None => {},
                 }
             }
-            if !replaced { entries.push((id, pin_v)) }
+            if !replaced { entries.push((out_key, pin_v)) }
         }
     }
-    json_object(entries)
+    json_object_internal(entries)
 }
 
 fn bool_map(v: Option<std.json.Value>) -> std.Map<str, bool> {
@@ -344,7 +345,7 @@ fn parse_model_ids(v: Option<std.json.Value>) -> Vec<str> {
         let n = list_len(value)
         for i in 0..n {
             match list_at(value, i) {
-                .Some { value: item } => match item.as_str() {
+                .Some { value: item } => match value_as_str(item) {
                     .Some { value: s } => {
                         let t = s.trim()
                         if t.len > 0u64 && !vec_contains(out, t) { out.push(t) }
@@ -355,7 +356,7 @@ fn parse_model_ids(v: Option<std.json.Value>) -> Vec<str> {
             }
         }
     } else {
-        match value.as_str() {
+        match value_as_str(value) {
             .Some { value: s } => {
                 let b: [u8] = s
                 let start: u64 = 0u64
@@ -545,7 +546,7 @@ pub fn resolve_settings(record: Option<std.json.Value>, defaults: SettingsDefaul
             for key in keys {
                 match obj_get(value, key) {
                     .Some { value: c } => {
-                        let hex = match c.as_str() {
+                        let hex = match value_as_str(c) {
                             .Some { value: s } => if is_hex_color(s) { Option<str>.Some(s) } else { Option<str>.None },
                             .None => Option<str>.None,
                         }
@@ -558,7 +559,7 @@ pub fn resolve_settings(record: Option<std.json.Value>, defaults: SettingsDefaul
         .None => {},
     }
     let font_family = match obj_get(appearance, "fontFamily") {
-        .Some { value } => match value.as_str() {
+        .Some { value } => match value_as_str(value) {
             .Some { value: s } => if s.trim().len > 0u64 { Option<str>.Some(s) } else { Option<str>.None },
             .None => Option<str>.None,
         },

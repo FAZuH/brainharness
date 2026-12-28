@@ -23,8 +23,8 @@ pub struct PromptSegmentInfo {
 
 pub fn load_prompt_grammar(shared_data_dir: str) -> Option<PromptGrammar> needs { std.sys.Fs } {
     let root = match read_json_file(std.path.join(shared_data_dir, "prompt-grammar.json")) {
-        .Some { value } => value,
-        .None => return .None,
+        .Ok { value } => value,
+        _ => return .None,
     }
     let base_segment_path = match obj_get_str(root, "baseSegmentPath") { .Some { value } => value, .None => return .None }
     let practice_shared_fragments = match obj_get(root, "practiceSharedFragments") {

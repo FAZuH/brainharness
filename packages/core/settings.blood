@@ -46,8 +46,8 @@ pub const FILE_ACCESS_ERROR: str = "File-access configuration cannot be read rel
 
 pub fn load_settings_defaults(shared_data_dir: str) -> Option<SettingsDefaults> needs { std.sys.Fs } {
     let root = match read_json_file(std.path.join(shared_data_dir, "settings-defaults.json")) {
-        .Some { value } => value,
-        .None => return .None,
+        .Ok { value } => value,
+        _ => return .None,
     }
     let version = match obj_get_u64(root, "version") { .Some { value } => value, .None => return .None }
     let factory = match obj_get_obj(root, "factory") { .Some { value } => value, .None => return .None }
@@ -62,7 +62,7 @@ pub fn load_settings_defaults(shared_data_dir: str) -> Option<SettingsDefaults> 
     let role_slot_v = match obj_get_obj(root, "roleSlot") { .Some { value } => value, .None => return .None }
     let role_slot: std.Map<str, str> = std.Map.new<str, str>()
     for entry in object_entries(role_slot_v) {
-        match entry.1.as_str() {
+        match value_as_str(entry.1) {
             .Some { value } => role_slot.insert(entry.0.clone(), value),
             .None => return .None,
         }
@@ -153,7 +153,7 @@ pub fn parse_file_access_settings(raw: std.json.Value) -> FileAccessResult {
             let n = list_len(value)
             for i in 0..n {
                 let item = match list_at(value, i) { .Some { value } => value, .None => return FileAccessResult { ok: false, settings: fail.settings, error: "fileAccess.folders entries must be absolute paths (or start with ~/), without NUL characters" } }
-                let entry = match item.as_str() { .Some { value } => value, .None => return FileAccessResult { ok: false, settings: fail.settings, error: "fileAccess.folders entries must be absolute paths (or start with ~/), without NUL characters" } }
+                let entry = match value_as_str(item) { .Some { value } => value, .None => return FileAccessResult { ok: false, settings: fail.settings, error: "fileAccess.folders entries must be absolute paths (or start with ~/), without NUL characters" } }
                 let trimmed = entry.trim()
                 if !is_file_access_folder(trimmed) {
                     return FileAccessResult { ok: false, settings: fail.settings, error: "fileAccess.folders entries must be absolute paths (or start with ~/), without NUL characters" }
@@ -252,7 +252,7 @@ pub fn dictation_routing_valid(raw: std.json.Value, dictation: DictationData) ->
         .Some { value } => value,
         .None => return true,
     }
-    match engine.as_str() {
+    match value_as_str(engine) {
         .Some { value } => {
             if value == "parakeet" { return true }
             is_dictation_engine_id(dictation, value)
@@ -263,18 +263,18 @@ pub fn dictation_routing_valid(raw: std.json.Value, dictation: DictationData) ->
 
 fn sanitize_dictation_minimal(v: std.json.Value, dictation: DictationData) -> std.json.Value {
     let o = std.json.object()
-    for entry in object_entries(v) {
+    for entry in object_entries_internal(v) {
         if entry.0 == "engine" {
-            match entry.1.as_str() {
+            match value_as_str(entry.1) {
                 .Some { value } => {
                     if is_dictation_engine_id(dictation, value) {
-                        o.push(entry.0.clone(), entry.1.clone())
+                        o.push(entry.0, entry.1)
                     }
                 },
                 .None => {},
             }
         } else {
-            o.push(entry.0.clone(), entry.1.clone())
+            o.push(entry.0, entry.1)
         }
     }
     o.finish()
@@ -359,9 +359,9 @@ pub fn sanitize_settings_minimal(parsed: std.json.Value, dictation: DictationDat
         .Some { value } => if value.is_object() { o.push("compaction", value) },
         .None => {},
     }
-    for entry in object_entries(parsed) {
+    for entry in object_entries_internal(parsed) {
         if entry.0 == "chat" || is_known_top_key(entry.0) { continue }
-        o.push(entry.0.clone(), entry.1.clone())
+        o.push(entry.0, entry.1)
     }
     let out = o.finish()
     let fa = file_access_from_record(parsed)
@@ -390,15 +390,13 @@ pub fn sanitize_settings_minimal(parsed: std.json.Value, dictation: DictationDat
 }
 
 pub fn read_settings_snapshot(paths: Paths, dictation: DictationData) -> SettingsSnapshot needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text(paths.settings_file)? } catch {
-        std.sys.IoError { kind, .. } => {
-            let absent = kind is std.sys.IoKind.NotFound && settings_are_absent(paths.settings_file)
+    let parsed = match read_json_file(paths.settings_file) {
+        .Ok { value } => value,
+        .Missing => {
+            let absent = settings_are_absent(paths.settings_file)
             return SettingsSnapshot { settings: .None, dictation_routing_valid: absent }
         },
-        std.Malformed { .. } => return SettingsSnapshot { settings: .None, dictation_routing_valid: false },
-    }
-    let parsed = try { std.json.Value.parse(text)? } catch {
-        std.json.Bad { .. } => return SettingsSnapshot { settings: .None, dictation_routing_valid: false },
+        .Invalid => return SettingsSnapshot { settings: .None, dictation_routing_valid: false },
     }
     if !parsed.is_object() {
         return SettingsSnapshot { settings: .None, dictation_routing_valid: false }

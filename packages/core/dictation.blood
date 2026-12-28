@@ -42,8 +42,8 @@ fn parse_languages(v: std.json.Value) -> Option<Vec<DictationLanguage>> {
 
 pub fn load_dictation_data(shared_data_dir: str) -> Option<DictationData> needs { std.sys.Fs } {
     let root = match read_json_file(std.path.join(shared_data_dir, "dictation.json")) {
-        .Some { value } => value,
-        .None => return .None,
+        .Ok { value } => value,
+        _ => return .None,
     }
     let engines_v = match obj_get_list(root, "engines") {
         .Some { value } => value,
@@ -78,7 +78,7 @@ pub fn load_dictation_data(shared_data_dir: str) -> Option<DictationData> needs 
             .Some { value } => value,
             .None => return .None,
         }
-        match item.as_str() {
+        match value_as_str(item) {
             .Some { value } => groq_models.push(value),
             .None => return .None,
         }

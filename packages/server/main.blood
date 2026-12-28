@@ -184,17 +184,13 @@ priv fn boot_response(paths: core.Paths) -> std.json.Value needs { std.sys.Fs } 
 }
 
 priv fn file_access_error(paths: core.Paths) -> Option<str> needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text(paths.settings_file)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is std.sys.IoKind.NotFound && core.settings_are_absent(paths.settings_file) {
-                return .None
-            }
+    let parsed = match core.read_json_file(paths.settings_file) {
+        .Ok { value } => value,
+        .Missing => {
+            if core.settings_are_absent(paths.settings_file) { return .None }
             return .Some(core.FILE_ACCESS_ERROR)
         },
-        std.Malformed { .. } => return .Some(core.FILE_ACCESS_ERROR),
-    }
-    let parsed = try { std.json.Value.parse(text)? } catch {
-        std.json.Bad { .. } => return .Some(core.FILE_ACCESS_ERROR),
+        .Invalid => return .Some(core.FILE_ACCESS_ERROR),
     }
     let fa = core.file_access_from_record(parsed)
     if fa.ok { .None } else { .Some(core.FILE_ACCESS_ERROR) }
@@ -305,6 +301,10 @@ priv fn prompts_response(paths: core.Paths) -> std.json.Value needs { std.sys.Fs
     o.finish()
 }
 
+priv fn json_response(status: u16, value: std.json.Value) -> http.Response {
+    http.Response.text(status, core.write_json_compact(value)).with_content_type("application/json")
+}
+
 priv fn openapi_response(paths: core.Paths) -> Option<http.Response> needs { std.sys.Fs } {
     let path = std.path.join(paths.root, "packages/server/openapi.json")
     match core.read_text_file(path) {
@@ -351,16 +351,16 @@ priv layer ServerExchange: http.Exchange needs { std.sys.Fs, std.sys.Env, std.sy
         let path = normalize_api_path(raw_path)
         if path == "/api/boot" {
             let value = boot_response(paths)
-            http.Outcome.Reply(http.Response.json(200u16, value).with_header("Cache-Control", "no-store"))
+            http.Outcome.Reply(json_response(200u16, value).with_header("Cache-Control", "no-store"))
         } else if path == "/api/settings" {
             let value = settings_response(paths)
-            http.Outcome.Reply(http.Response.json(200u16, value).with_header("Cache-Control", "no-store"))
+            http.Outcome.Reply(json_response(200u16, value).with_header("Cache-Control", "no-store"))
         } else if path == "/api/themes" {
             let value = themes_response(paths)
-            http.Outcome.Reply(http.Response.json(200u16, value))
+            http.Outcome.Reply(json_response(200u16, value))
         } else if path == "/api/settings/prompts" {
             let value = prompts_response(paths)
-            http.Outcome.Reply(http.Response.json(200u16, value))
+            http.Outcome.Reply(json_response(200u16, value))
         } else if path == "/openapi.json" {
             match openapi_response(paths) {
                 .Some { value } => http.Outcome.Reply(value),
@@ -573,4 +573,20 @@ test "normalize_api_path ignores trailing and duplicate slashes" {
     std.test.assert_eq_str("dot", normalize_api_path("/api/./boot"), "/api/boot")
     std.test.assert_eq_str("dotdot", normalize_api_path("/api/../api/boot"), "/api/boot")
     std.test.assert_eq_str("root", normalize_api_path("/"), "/")
+}
+
+test "settings route preserves lone surrogate and literal U+E000" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs, ServerExchange } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"general\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}}"))?
+            let res = http.call_exchange(http.TestReq.get("/api/settings"))
+            let body = res.body_text()?
+            std.test.assert_eq_str("body", body, "{\"settings\":{\"version\":1,\"general\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}},\"dictationEngine\":null}")
+        }
+    }
 }
