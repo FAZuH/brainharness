@@ -160,7 +160,7 @@ async function probeWorker(root, inputBytes, options, responseType) {
 		void import(workerData.entry).then(() => post({ type: workerData.readyType }));
 	`, {
 		eval: true,
-		workerData: { root, responseType, readyType, entry: pathToFileURL(path.join(root, "src/agent/image-processing/resize-worker.mjs")).href },
+		workerData: { root, responseType, readyType, entry: pathToFileURL(path.join(root, "workers/image-processing/resize-worker.mjs")).href },
 	});
 	try {
 		return await new Promise((resolve, reject) => {
@@ -195,7 +195,7 @@ async function probe(standalone) {
 	const root = fs.realpathSync(standalone);
 	const guards = installGuards(createRequire(import.meta.url), root);
 	try {
-		const entry = pathToFileURL(path.join(root, "src/agent/image-processing/resize-core.mjs"));
+		const entry = pathToFileURL(path.join(root, "workers/image-processing/resize-core.mjs"));
 		const { resizeImageInProcess, IMAGE_RESIZE_WORKER_RESPONSE_TYPE } = await import(entry.href);
 		assert.equal(typeof resizeImageInProcess, "function");
 		assert.equal(IMAGE_RESIZE_WORKER_RESPONSE_TYPE, "pi:image-resize-response");
@@ -220,7 +220,7 @@ async function main() {
 		assert.ok(args[index + 1] && !args[index + 1].startsWith("--"), `${name} requires a path`);
 		return path.resolve(args[index + 1]);
 	};
-	verifyImageRuntime(value("--standalone", path.resolve(import.meta.dirname, "../.next/standalone")), value("--runtime", process.execPath));
+	verifyImageRuntime(value("--standalone", path.resolve(import.meta.dirname, "../dist/server")), value("--runtime", process.execPath));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

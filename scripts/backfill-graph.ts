@@ -5,12 +5,12 @@
  *
  *   npx tsx --env-file=.env.local scripts/backfill-graph.ts
  */
-import { chatStore } from "../src/store/chats.ts";
-import { graphStore } from "../src/store/graph.ts";
-import { graphCoverage } from "../src/store/coverage.ts";
-import { createExtractionPipeline } from "../src/agent/subagents/extraction.ts";
-import { getGraph } from "../src/core/graph.ts";
-import { effectiveSettings } from "../src/server/stores.ts";
+import { chatStore } from "@brainharness/core/store/chats";
+import { graphStore } from "@brainharness/core/store/graph";
+import { graphCoverage } from "@brainharness/core/store/coverage";
+import { createExtractionPipeline } from "@brainharness/core/agent/subagents/extraction";
+import { getGraph } from "@brainharness/core/graph";
+import { effectiveSettings } from "@brainharness/server/runtime/stores";
 
 async function main() {
 	const only = process.argv[2]; // optional: extract just one chat id

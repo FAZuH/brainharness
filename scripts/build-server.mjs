@@ -1,204 +1,404 @@
 /**
- * build-server.mjs — curate the Electron shell's server payload.
+ * build-server.mjs — assemble the standalone Effect server payload in dist/server/.
  *
- * `next build` (output: "standalone") produces .next/standalone/ with
- * server.js + the traced node_modules subset, but leaves two pieces
- * outside that the docs require us to copy: public/ and .next/static/.
- * This script finishes the job and sanity-checks the result — including
- * the exclusion that keeps the repo's real data/ OUT of the bundle
- * (see next.config.ts outputFileTracingExcludes). It also removes exact
- * build-only paths the tracer sweeps in: plugin authoring projects,
- * old installers and the development Electron runtime. Broad trace exclusions break externals.
+ * Bundles packages/server/src/index.ts with esbuild (externalizing npm deps),
+ * copies the built Vite SPA (packages/app/dist → dist/server/web), core plugins,
+ * authoring kit, prompts, unbundled worker scripts, and a symlink-free runtime
+ * node_modules closure. Keeps all data/secret/repo-leak safety refusals.
+ *
+ * Usage:
+ *   node scripts/build-server.mjs [--assets-only]
+ *
+ * --assets-only skips failing on a missing packages/server/src/index.ts or
+ * packages/app/dist/ so asset staging and node_modules closure checks can run
+ * before the server/app entrypoints are built.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as esbuild from "esbuild";
 import { validateCorePackages } from "./build-core-plugins.mjs";
 import { buildPluginAuthoring } from "./build-plugin-authoring.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const STANDALONE = path.join(ROOT, ".next", "standalone");
-
-const copyTree = (from, to) => {
-	fs.cpSync(from, to, { recursive: true });
-};
+const OUT = path.join(ROOT, "dist", "server");
+const OUT_MODULES = path.join(OUT, "node_modules");
+const ROOT_MODULES = path.join(ROOT, "node_modules");
+const ASSETS_ONLY = process.argv.includes("--assets-only");
 
 const exists = (p) => fs.existsSync(p);
+const copyTree = (from, to, opts = {}) => {
+	fs.cpSync(from, to, { recursive: true, ...opts });
+};
 
-if (!exists(path.join(STANDALONE, "server.js"))) {
-	console.error("[build-server] .next/standalone/server.js missing — run `next build` first (output: 'standalone').");
-	process.exit(1);
-}
-
-// 1) Static assets: public/ → standalone/public, .next/static → standalone/.next/static
-const staticFrom = path.join(ROOT, ".next", "static");
-const staticTo = path.join(STANDALONE, ".next", "static");
-if (!exists(staticFrom)) {
-	console.error("[build-server] .next/static missing — the build looks incomplete.");
-	process.exit(1);
-}
-copyTree(staticFrom, staticTo);
-if (exists(path.join(ROOT, "public"))) {
-	copyTree(path.join(ROOT, "public"), path.join(STANDALONE, "public"));
-}
-
-// 2) Safety: the repo's real data/ must NEVER ride along in the bundle.
-const leakedData = path.join(STANDALONE, "data");
-if (exists(leakedData)) {
-	console.error("[build-server] REFUSING: standalone contains a data/ directory — repo session data would ship in the app.");
-	console.error("             Check outputFileTracingExcludes in next.config.ts.");
-	process.exit(1);
-}
-
-// 2b) Safety: the repo's dev SECRETS must never ride along either — the
-// same trace sweep that catches data/ shipped the repo-root auth.json
-// (the DEV BYOK key store, 0600) byte-identical into the DMG (caught in
-// the 2026-10-08 payload audit; excluded in next.config.ts — this guard
-// makes a regression loud instead of silent).
-const subscriptionSecrets = fs.readdirSync(STANDALONE).filter((name) => /^(chatgpt|github-copilot|xai)-credentials\.json/.test(name));
-for (const secret of ["auth.json", ...subscriptionSecrets, ".env", ".env.local"]) {
-	if (exists(path.join(STANDALONE, secret))) {
-		console.error(`[build-server] REFUSING: standalone contains ${secret} — dev secrets would ship in the app.`);
-		console.error("             Check outputFileTracingExcludes in next.config.ts.");
+function refuseIfSymlink(target) {
+	if (fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+		console.error(`[build-server] REFUSING: symlinked output path: ${target}`);
 		process.exit(1);
 	}
 }
 
-// Assemble plugin assets only after refusing unsafe traced data/credentials.
-// Runtime native plugin loader is deliberately outside Next's module graph.
-// Copy it explicitly: external plugin entries must be loaded by native Node,
-// not interpreted as build-time imports by webpack/Turbopack.
-copyTree(path.join(ROOT, "scripts", "plugin-loader.cjs"), path.join(STANDALONE, "scripts", "plugin-loader.cjs"));
-try {
-	const core = path.join(ROOT, "core-plugins"), packagedCore = path.join(STANDALONE, "core-plugins");
-	validateCorePackages(ROOT, core);
-	fs.rmSync(packagedCore, { recursive: true, force: true });
-	copyTree(core, packagedCore);
-	validateCorePackages(ROOT, packagedCore);
-} catch (error) {
-	console.error("[build-server] REFUSING: Core plugin payload is missing or unsafe. Run npm run plugins:build-core.", error);
+function copyMatchingFiles(fromDir, toDir, predicate) {
+	fs.mkdirSync(toDir, { recursive: true });
+	for (const entry of fs.readdirSync(fromDir, { withFileTypes: true })) {
+		if (!entry.isFile() || !predicate(entry.name)) continue;
+		fs.copyFileSync(path.join(fromDir, entry.name), path.join(toDir, entry.name));
+	}
+}
+
+function readJson(file) {
+	return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+// Refuse symlinked dist/ or dist/server/ before wiping OUT.
+refuseIfSymlink(path.join(ROOT, "dist"));
+refuseIfSymlink(OUT);
+fs.rmSync(OUT, { recursive: true, force: true });
+fs.mkdirSync(OUT, { recursive: true });
+
+// 1) Bundle packages/server/src/index.ts → dist/server/index.js
+const serverEntry = path.join(ROOT, "packages", "server", "src", "index.ts");
+if (exists(serverEntry)) {
+	await esbuild.build({
+		entryPoints: [serverEntry],
+		bundle: true,
+		platform: "node",
+		format: "esm",
+		packages: "external",
+		target: "node22",
+		outfile: path.join(OUT, "index.js"),
+		banner: {
+			js: 'import { createRequire as __lhCreateRequire } from "node:module"; const require = __lhCreateRequire(import.meta.url);',
+		},
+		logLevel: "info",
+	});
+} else if (ASSETS_ONLY) {
+	console.warn("[build-server] WARN: packages/server/src/index.ts missing — skipping esbuild bundle (--assets-only).");
+} else {
+	console.error("[build-server] packages/server/src/index.ts missing — cannot bundle standalone server.");
 	process.exit(1);
 }
 
-// Reassemble from current source, never reuse a potentially stale dev download.
-// Ship the complete portable skill plus its static ZIP; no application toolchain.
+// 2) Built web client: packages/app/dist/ → dist/server/web/
+const webFrom = path.join(ROOT, "packages", "app", "dist");
+const webTo = path.join(OUT, "web");
+if (exists(webFrom)) {
+	copyTree(webFrom, webTo);
+} else if (ASSETS_ONLY) {
+	console.warn("[build-server] WARN: packages/app/dist/ missing — skipping web client copy (--assets-only).");
+	fs.mkdirSync(webTo, { recursive: true });
+} else {
+	console.error("[build-server] packages/app/dist/ missing — build packages/app first.");
+	process.exit(1);
+}
+
+// 3) Minimal server package.json + core-plugins.json + core-plugins/
+const rootPkg = readJson(path.join(ROOT, "package.json"));
+fs.writeFileSync(
+	path.join(OUT, "package.json"),
+	JSON.stringify({
+		name: rootPkg.name,
+		version: rootPkg.version,
+		private: true,
+		type: "module",
+		license: rootPkg.license,
+	}, null, "\t") + "\n",
+);
+fs.copyFileSync(path.join(ROOT, "core-plugins.json"), path.join(OUT, "core-plugins.json"));
+
+const coreFrom = path.join(ROOT, "core-plugins");
+const coreTo = path.join(OUT, "core-plugins");
+try {
+	validateCorePackages(ROOT, coreFrom);
+	copyTree(coreFrom, coreTo);
+	validateCorePackages(ROOT, coreTo);
+} catch (error) {
+	if (ASSETS_ONLY) {
+		console.warn("[build-server] WARN: core-plugins/ missing or invalid — skipping core plugin copy (--assets-only):", error.message);
+	} else {
+		console.error("[build-server] REFUSING: Core plugin payload is missing or unsafe. Run npm run plugins:build-core.", error);
+		process.exit(1);
+	}
+}
+
+// 4) Runtime native plugin loader (deliberately outside the server bundle).
+fs.mkdirSync(path.join(OUT, "scripts"), { recursive: true });
+fs.copyFileSync(path.join(ROOT, "scripts", "plugin-loader.cjs"), path.join(OUT, "scripts", "plugin-loader.cjs"));
+
+// 5) Prompts: system-prompt.md + prompts/**/* → dist/server/prompts/
+const promptsOut = path.join(OUT, "prompts");
+fs.mkdirSync(promptsOut, { recursive: true });
+fs.copyFileSync(
+	path.join(ROOT, "packages", "core", "src", "agent", "system-prompt.md"),
+	path.join(promptsOut, "system-prompt.md"),
+);
+copyTree(path.join(ROOT, "packages", "core", "src", "agent", "prompts"), promptsOut);
+
+// 6) Unbundled worker scripts → dist/server/workers/
+copyMatchingFiles(
+	path.join(ROOT, "packages", "core", "src", "agent", "image-processing"),
+	path.join(OUT, "workers", "image-processing"),
+	(name) => /\.mjs$/.test(name) || name === "LICENSE",
+);
+copyMatchingFiles(
+	path.join(ROOT, "packages", "server", "src", "runtime", "local-stt"),
+	path.join(OUT, "workers", "local-stt"),
+	(name) => /\.cjs$/.test(name),
+);
+copyMatchingFiles(
+	path.join(ROOT, "packages", "server", "src", "runtime", "session-query"),
+	path.join(OUT, "workers", "session-query"),
+	(name) => /\.cjs$/.test(name),
+);
+
+// 7) Complete portable plugin-authoring skill + static ZIP under dist/server/web/plugin-authoring/
 buildPluginAuthoring({ root: ROOT, standalone: true });
 
-// 2c) Payload curation (2026-10-11): the trace sweep can copy repo-root
-// plugins/ (authoring sources/tests), dist/ (previous installers), and the development Electron
-// runtime (the demo helper's dev-only require). Neither belongs in the
-// server: packaged helpers use process.execPath, the app's own binary.
-// Remove ONLY these standalone-root paths AFTER tracing — excluding a
-// generic dist/** earlier broke pi-ai / pi-agent-core's runtime dist/.
-// Never touch ROOT/dist or ROOT/node_modules/electron (the running app
-// and the build runtime); native canvas/resvg packages stay untouched.
-for (const extra of ["plugins", "dist", path.join("node_modules", "electron")]) {
-	const target = path.join(STANDALONE, extra);
-	if (exists(target)) {
-		fs.rmSync(target, { recursive: true, force: true });
-		console.log(`[build-server] removed build-only payload: ${extra}`);
+// 8) Stage runtime node_modules/ closure (REAL directories, never symlinks).
+const serverPkgPath = path.join(ROOT, "packages", "server", "package.json");
+const serverPkg = exists(serverPkgPath) ? readJson(serverPkgPath) : {};
+const SKIP_PACKAGES = new Set(["electron"]);
+
+const seedDeps = new Set([
+	"@earendil-works/pi-ai",
+	"@earendil-works/pi-agent-core",
+	"effect",
+	"@effect/platform-node",
+	"@effect/platform-node-shared",
+	"typebox",
+	"zod",
+	"jose",
+	"undici",
+	"nanoid",
+	"pdfjs-dist",
+	"@napi-rs/canvas",
+	"@silvia-odwyer/photon-node",
+	"@resvg/resvg-js",
+	"sherpa-onnx-node",
+	"@modelcontextprotocol/sdk",
+	"@mozilla/readability",
+	"linkedom",
+	"turndown",
+	"puppeteer-core",
+	"tokenlens",
+	"katex",
+	"mdast-util-from-markdown",
+	"mdast-util-math",
+	"micromark-extension-math",
+	"d3-force",
+	"gcp-metadata",
+	"json-bigint",
+	"bignumber.js",
+	...Object.keys(serverPkg.dependencies ?? {}),
+]);
+
+// Include installed platform-specific optional sibling packages explicitly.
+for (const [scope, prefix] of [["@napi-rs", "canvas-"], ["@resvg", "resvg-js-"]]) {
+	const dir = path.join(ROOT_MODULES, scope);
+	if (!exists(dir)) continue;
+	for (const name of fs.readdirSync(dir)) {
+		if (name.startsWith(prefix)) seedDeps.add(`${scope}/${name}`);
+	}
+}
+if (exists(ROOT_MODULES)) {
+	for (const name of fs.readdirSync(ROOT_MODULES)) {
+		if (name.startsWith("sherpa-onnx-")) seedDeps.add(name);
 	}
 }
 
-// A dynamic path can widen Turbopack's trace to the entire repository (#1206).
-// These repo-root entries are not runtime assets: application code is bundled
-// in .next, the desktop shell ships separately, and authoring docs have their
-// own curated directory. Fail instead of masking a trace regression by pruning.
-const curatedEntries = fs.readdirSync(STANDALONE).sort();
+function isWorkspacePackage(name) {
+	return name.startsWith("@brainharness/");
+}
+
+function resolvePackageDir(name, searchStart) {
+	let current = searchStart;
+	for (;;) {
+		const candidate = path.join(current, "node_modules", name);
+		if (exists(path.join(candidate, "package.json"))) return candidate;
+		if (current === ROOT) return null;
+		const parent = path.dirname(current);
+		if (parent === current) return null;
+		current = parent;
+	}
+}
+
+const copiedRealDirs = new Set();
+const queued = [];
+
+function enqueuePackage(name, searchStart, optional = false) {
+	if (!name || isWorkspacePackage(name) || SKIP_PACKAGES.has(name)) return;
+	const resolved = resolvePackageDir(name, searchStart);
+	if (!resolved) {
+		if (!optional) {
+			console.error(`[build-server] REFUSING: required runtime dependency missing: ${name} (from ${searchStart})`);
+			process.exit(1);
+		}
+		return;
+	}
+	const realDir = fs.realpathSync(resolved);
+	if (copiedRealDirs.has(realDir)) return;
+	copiedRealDirs.add(realDir);
+	queued.push({ name, resolved, realDir });
+}
+
+function scanNestedNodeModules(pkgDir) {
+	const nestedRoot = path.join(pkgDir, "node_modules");
+	if (!exists(nestedRoot) || !fs.statSync(nestedRoot).isDirectory()) return;
+	for (const entry of fs.readdirSync(nestedRoot, { withFileTypes: true })) {
+		if (entry.name === ".bin") continue;
+		const full = path.join(nestedRoot, entry.name);
+		if (entry.name.startsWith("@") && entry.isDirectory()) {
+			for (const scoped of fs.readdirSync(full, { withFileTypes: true })) {
+				if (scoped.name === ".bin") continue;
+				const scopedDir = path.join(full, scoped.name);
+				if (exists(path.join(scopedDir, "package.json"))) {
+					enqueueDepsFromManifest(scopedDir, scopedDir);
+					scanNestedNodeModules(scopedDir);
+				}
+			}
+		} else if (exists(path.join(full, "package.json"))) {
+			enqueueDepsFromManifest(full, full);
+			scanNestedNodeModules(full);
+		}
+	}
+}
+
+function enqueueDepsFromManifest(pkgDir, searchStart) {
+	const manifestPath = path.join(pkgDir, "package.json");
+	if (!exists(manifestPath)) return;
+	const manifest = readJson(manifestPath);
+	for (const dep of Object.keys(manifest.dependencies ?? {})) {
+		enqueuePackage(dep, searchStart, false);
+	}
+	for (const dep of Object.keys(manifest.optionalDependencies ?? {})) {
+		enqueuePackage(dep, searchStart, true);
+	}
+}
+
+fs.mkdirSync(OUT_MODULES, { recursive: true });
+for (const dep of seedDeps) enqueuePackage(dep, ROOT, false);
+
+let copiedTopLevelCount = 0;
+while (queued.length > 0) {
+	const { name, resolved, realDir } = queued.shift();
+	const relFromRootModules = path.relative(ROOT_MODULES, resolved);
+	const isTopLevel =
+		!path.isAbsolute(relFromRootModules) &&
+		!relFromRootModules.startsWith("..") &&
+		relFromRootModules === path.join(...name.split("/"));
+
+	if (isTopLevel) {
+		const dest = path.join(OUT_MODULES, name);
+		fs.mkdirSync(path.dirname(dest), { recursive: true });
+		copyTree(realDir, dest, {
+			dereference: true,
+			filter: (src) => {
+				const base = path.basename(src);
+				if (base === ".bin") return false;
+				return true;
+			},
+		});
+		copiedTopLevelCount++;
+	}
+
+	enqueueDepsFromManifest(realDir, resolved);
+	scanNestedNodeModules(resolved);
+}
+
+console.log(`[build-server] staged ${copiedTopLevelCount} top-level runtime packages (${copiedRealDirs.size} total resolved) into dist/server/node_modules`);
+
+// 9) Safety refusals: no learner data, dev secrets, build/repo directories, or electron runtime.
+if (exists(path.join(OUT, "data"))) {
+	console.error("[build-server] REFUSING: dist/server contains a data/ directory.");
+	process.exit(1);
+}
+for (const entry of fs.readdirSync(OUT)) {
+	if (
+		entry === "auth.json" ||
+		/^(chatgpt|github-copilot|xai)-credentials\.json/.test(entry) ||
+		/^\.env($|\.)/.test(entry)
+	) {
+		console.error(`[build-server] REFUSING: dist/server contains secret file: ${entry}`);
+		process.exit(1);
+	}
+	if (["AGENTS.md", "app", "components", "docs", "electron", "packages", "plugins", "tests"].includes(entry)) {
+		console.error(`[build-server] REFUSING: dist/server contains unexpected repository entry: ${entry}`);
+		process.exit(1);
+	}
+}
+if (exists(path.join(OUT_MODULES, "electron"))) {
+	console.error("[build-server] REFUSING: dist/server/node_modules contains dev electron runtime.");
+	process.exit(1);
+}
+
+const curatedEntries = fs.readdirSync(OUT).sort();
 console.log(`[build-server] curated payload roots (${curatedEntries.length}): ${curatedEntries.join(", ")}`);
-for (const extra of curatedEntries) {
-	if (["AGENTS.md", "app", "components", "docs", "electron", "tests"].includes(extra)) {
-		console.error(`[build-server] REFUSING: standalone contains unexpected repository entry: ${extra}`);
-		process.exit(1);
-	}
-}
 
-// 2d) External-module links (#897): Next links each externalized server
-// package into .next/node_modules/<name>-<hash>,
-// a symlink to the traced package. The Windows installer copies that link as
-// a plain directory, so the package then finds its dependencies only by
-// walking up to standalone/node_modules. That works when the target is a
-// top-level package there. A nested target (0.7.0: shiki under
-// @streamdown/code/node_modules) loses its sibling dependencies. The server
-// 500s on Windows while every symlink-preserving smoke passes.
-const externalLinks = (directory) =>
-	!exists(directory)
-		? []
-		: fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-				const full = path.join(directory, entry.name);
-				if (entry.isSymbolicLink()) return [full];
-				return entry.isDirectory() && entry.name.startsWith("@") ? externalLinks(full) : [];
-			});
-const tracedModules = path.join(fs.realpathSync(STANDALONE), "node_modules");
-for (const link of externalLinks(path.join(STANDALONE, ".next", "node_modules"))) {
-	let target;
-	try {
-		target = path.relative(tracedModules, fs.realpathSync(link));
-	} catch {
-		console.error(`[build-server] REFUSING: external module link ${path.relative(STANDALONE, link)} has an unresolvable target.`);
-		process.exit(1);
-	}
-	const parts = target.split(path.sep);
-	const topLevel = !path.isAbsolute(target) && parts[0] !== ".." && parts.length === (parts[0].startsWith("@") ? 2 : 1);
-	if (!topLevel) {
-		console.error(`[build-server] REFUSING: external module link ${path.relative(STANDALONE, link)} → node_modules/${target} is not a top-level package.`);
-		console.error("             Installers that copy links as directories leave it unable to load its nested dependencies.");
-		console.error("             Make the package resolvable from the project root (e.g. a direct dependency).");
-		process.exit(1);
-	}
-}
+// 10) Runtime asset sanity verification
+const sourceFiles = (directory, pattern) =>
+	fs.readdirSync(path.join(ROOT, directory), { withFileTypes: true })
+		.filter((entry) => entry.isFile() && pattern.test(entry.name))
+		.map((entry) => path.join(directory, entry.name));
 
-// 3) Sanity: prove the smaller trace still contains runtime-read assets.
-// Compare the dynamically discovered files with the build's source tree,
-// not the (possibly incomplete) traced tree. Do not require all source files.
-const sourceFiles = (directory, pattern) => fs.readdirSync(path.join(ROOT, directory), { withFileTypes: true })
-	.filter((entry) => entry.isFile() && pattern.test(entry.name))
-	.map((entry) => path.join(directory, entry.name));
 let requiredAssetCount = 0;
 const requireAsset = (asset) => {
-	if (!fs.statSync(path.join(STANDALONE, asset), { throwIfNoEntry: false })?.isFile()) {
-		console.error(`[build-server] runtime asset missing from the trace: ${asset}`);
+	const full = path.join(OUT, asset);
+	if (!fs.statSync(full, { throwIfNoEntry: false })?.isFile()) {
+		console.error(`[build-server] runtime asset missing from payload: ${asset}`);
 		process.exit(1);
 	}
 	requiredAssetCount++;
 };
-const promptDir = "src/agent/prompts";
+
 const pdfjs = "node_modules/pdfjs-dist";
 const photon = "node_modules/@silvia-odwyer/photon-node";
 const pi = "node_modules/@earendil-works/pi-ai/dist";
-for (const asset of [
+const promptDir = "packages/core/src/agent/prompts";
+
+const requiredAssets = [
+	"package.json",
+	"core-plugins.json",
 	"scripts/plugin-loader.cjs",
-	"src/server/session-query/worker.cjs", "src/server/session-query/sqlite.cjs", "src/server/session-query/grep.cjs",
-	"public/plugin-loader.js",
-	"public/fonts/cmunbx.ttf",
-	"public/siwc/chatgpt-logo-white.svg",
-	"public/worklets/pcm-capture.js",
-	"public/plugin-authoring/learnharness-plugins.zip",
-	"src/agent/system-prompt.md",
-	// Same fragment grammar as src/core/prompt-segments.ts; all five roles/appendices.
-	...["teacher", "prober", "practice", "shared", "side-chat"].flatMap((dir) => sourceFiles(`${promptDir}/${dir}`, /^\d+-[\w.-]+\.md$/)),
-	// All runtime imports select the explicit legacy .mjs subpath, not the
-	// package's default main. The worker is also a relative .mjs import.
-	`${pdfjs}/legacy/build/pdf.mjs`, `${pdfjs}/legacy/build/pdf.worker.mjs`,
+	"workers/session-query/worker.cjs",
+	"workers/session-query/sqlite.cjs",
+	"workers/session-query/grep.cjs",
+	"workers/image-processing/LICENSE",
+	...sourceFiles("packages/core/src/agent/image-processing", /\.mjs$/).map((f) => path.join("workers/image-processing", path.basename(f))),
+	"prompts/system-prompt.md",
+	...["teacher", "prober", "practice", "shared", "side-chat"].flatMap((dir) =>
+		sourceFiles(`${promptDir}/${dir}`, /^\d+-[\w.-]+\.md$/).map((f) => path.join("prompts", dir, path.basename(f))),
+	),
+	"web/plugin-authoring/learnharness-plugins.zip",
+	`${pdfjs}/legacy/build/pdf.mjs`,
+	`${pdfjs}/legacy/build/pdf.worker.mjs`,
 	...sourceFiles(`${pdfjs}/standard_fonts`, /\.(?:ttf|pfb)$/),
 	...["jbig2.wasm", "openjpeg.wasm", "qcms_bg.wasm", "jbig2_nowasm_fallback.js", "openjpeg_nowasm_fallback.js"].map((file) => `${pdfjs}/wasm/${file}`),
 	...["package.json", "index.js", "js-binding.js", "geometry.js", "load-image.js"].map((file) => `node_modules/@napi-rs/canvas/${file}`),
 	...["package.json", "index.js", "js-binding.js"].map((file) => `node_modules/@resvg/resvg-js/${file}`),
-	...sourceFiles("src/agent/image-processing", /\.mjs$/),
-	"src/agent/image-processing/LICENSE",
-	`${photon}/package.json`, `${photon}/photon_rs.js`, `${photon}/photon_rs_bg.wasm`,
+	`${photon}/package.json`,
+	`${photon}/photon_rs.js`,
+	`${photon}/photon_rs_bg.wasm`,
 	...sourceFiles("node_modules/@puppeteer/browsers/lib/browser-data", /\.js$/),
 	...sourceFiles(`${pi}/providers/data`, /\.json$/),
 	...["load", "github-copilot", "xai", "device-code", "trusted-url"].map((file) => `${pi}/auth/oauth/${file}.js`),
 	`${pi}/utils/sleep.js`,
 	...fs.globSync("node_modules/@earendil-works/pi-agent-core/dist/**/*.json", { cwd: ROOT }),
-	"node_modules/gcp-metadata/package.json", "node_modules/gcp-metadata/build/src/index.js", "node_modules/gcp-metadata/build/src/gcp-residency.js",
-	"node_modules/json-bigint/package.json", "node_modules/json-bigint/index.js", "node_modules/json-bigint/lib/parse.js", "node_modules/json-bigint/lib/stringify.js",
-	"node_modules/bignumber.js/package.json", "node_modules/bignumber.js/bignumber.js",
-].map((asset) => path.normalize(asset))) requireAsset(asset);
+	"node_modules/gcp-metadata/package.json",
+	"node_modules/gcp-metadata/build/src/index.js",
+	"node_modules/gcp-metadata/build/src/gcp-residency.js",
+	"node_modules/json-bigint/package.json",
+	"node_modules/json-bigint/index.js",
+	"node_modules/json-bigint/lib/parse.js",
+	"node_modules/json-bigint/lib/stringify.js",
+	"node_modules/bignumber.js/package.json",
+	"node_modules/bignumber.js/bignumber.js",
+];
 
-// Canvas and resvg load platform-specific optional packages. Read their
-// installed package manifests for the binary path (GNU/musl/MSVC variants,
-// and macOS universal when installed), rather than assume a host suffix.
+if (!ASSETS_ONLY) {
+	requiredAssets.unshift("index.js");
+}
+for (const asset of requiredAssets.map((a) => path.normalize(a))) requireAsset(asset);
+
+// Native platform sibling packages for canvas and resvg must be real directories.
 for (const [scope, name] of [["@napi-rs", "canvas"], ["@resvg", "resvg-js"]]) {
 	const directory = path.join("node_modules", scope);
 	const packages = fs.readdirSync(path.join(ROOT, directory)).filter((pkg) =>
@@ -209,16 +409,20 @@ for (const [scope, name] of [["@napi-rs", "canvas"], ["@resvg", "resvg-js"]]) {
 		process.exit(1);
 	}
 	for (const pkg of packages) {
+		const pkgDir = path.join(OUT, directory, pkg);
+		const stat = fs.lstatSync(pkgDir);
+		if (!stat.isDirectory() || stat.isSymbolicLink()) {
+			console.error(`[build-server] REFUSING: ${path.join(directory, pkg)} is not a real directory.`);
+			process.exit(1);
+		}
 		const manifest = path.join(directory, pkg, "package.json");
 		requireAsset(manifest);
-		const { main } = JSON.parse(fs.readFileSync(path.join(ROOT, manifest), "utf8"));
+		const { main } = readJson(path.join(ROOT, manifest));
 		requireAsset(path.join(directory, pkg, main));
 	}
 }
 
-// The native dictation worker is outside Next's module graph. The pinned
-// addon expects its platform package as a sibling; check the actual closure
-// (including the shared libraries) rather than merely the .node entrypoint.
+// Native dictation worker + real sibling sherpa-onnx packages.
 const sherpaPlatform = `sherpa-onnx-${process.platform === "win32" ? "win" : process.platform}-${process.arch}`;
 const sherpaLibs = process.platform === "win32"
 	? ["onnxruntime_providers_shared.dll", "onnxruntime.dll", "sherpa-onnx-c-api.dll", "sherpa-onnx-cxx-api.dll"]
@@ -230,11 +434,12 @@ const sherpaFiles = [
 	"streaming-asr.js", "types.js", "vad.js",
 ];
 for (const asset of [
-	"src/server/local-stt/worker.cjs", "src/server/local-stt/split.cjs",
+	"workers/local-stt/worker.cjs",
+	"workers/local-stt/split.cjs",
 	...sherpaFiles.map((name) => `node_modules/sherpa-onnx-node/${name}`),
 	...["sherpa-onnx.node", "package.json", ...sherpaLibs].map((name) => `node_modules/${sherpaPlatform}/${name}`),
 ]) {
-	const target = path.join(STANDALONE, asset);
+	const target = path.join(OUT, asset);
 	if (!exists(target) || !fs.lstatSync(target).isFile()) {
 		console.error(`[build-server] native dictation asset missing or not a regular file: ${asset}`);
 		process.exit(1);
@@ -242,16 +447,12 @@ for (const asset of [
 	requiredAssetCount++;
 }
 for (const pkg of ["sherpa-onnx-node", sherpaPlatform]) {
-	if (!fs.lstatSync(path.join(STANDALONE, "node_modules", pkg)).isDirectory()) {
+	const stat = fs.lstatSync(path.join(OUT_MODULES, pkg));
+	if (!stat.isDirectory() || stat.isSymbolicLink()) {
 		console.error(`[build-server] REFUSING: node_modules/${pkg} is not a real directory; installer link flattening would break its sibling lookup.`);
 		process.exit(1);
 	}
 }
-const hashedModules = path.join(STANDALONE, ".next", "node_modules");
-if (exists(hashedModules) && fs.readdirSync(hashedModules).some((name) => name.startsWith("sherpa-onnx"))) {
-	console.error("[build-server] REFUSING: app bundle imports sherpa-onnx; only the unbundled worker may load it.");
-	process.exit(1);
-}
 
-console.log(`[build-server] verified ${requiredAssetCount} required runtime files (core packages validated separately)`);
-console.log("[build-server] server payload ready:", STANDALONE);
+console.log(`[build-server] verified ${requiredAssetCount} required runtime files`);
+console.log("[build-server] server payload ready:", OUT);

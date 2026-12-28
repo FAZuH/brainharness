@@ -1,11 +1,11 @@
 # electron-builder config — LearnHarness desktop (macOS arm64; Windows/Linux x64).
 #
 # Shape (fact-checked 2026-09-17):
-#   - the app's real server (.next/standalone, curated by
+#   - the app's real server (dist/server, curated by
 #     scripts/build-server.mjs) ships via extraResources — OUTSIDE the asar,
 #     because native .node/dylib can't dlopen from a read-only archive and
-#     server.js process.chdir()s into its own dir;
-#   - the asar holds only the shell (electron/main.cjs + package.json);
+#     index.js runs relative to its own dir;
+#   - the asar holds only the shell (packages/desktop/main.cjs + package.json);
 #   - signed + notarized since 2026-10-08 (Developer ID Application cert in
 #     the login keychain; notary credentials in the LH_NOTARY keychain
 #     profile; the profile + team env vars are baked into desktop:dist).
@@ -52,7 +52,7 @@ files:
   # restructures the repo. app.asar.unpacked dies with it: the natives
   # were only unpacked because their packages were packed.
   - "!**/*"
-  - electron/**/*
+  - packages/desktop/**/*
   - package.json
   # Auto-update (Wave C, 2026-10-10): electron-updater + its runtime tree
   # re-included explicitly. The negation above excludes node_modules, and
@@ -96,23 +96,21 @@ extraResources:
     to: licenses/onnxruntime.txt
   - from: docs/licenses/onnxruntime-third-party.txt
     to: licenses/onnxruntime-third-party.txt
-  # Copy from the PARENT dir (.next), not .next/standalone itself:
+  # Copy from the PARENT dir (dist), not dist/server itself:
   # electron-builder hard-excludes a copy's root node_modules and the
-  # default no-filter pattern is a literal path match (empirically both
-  # node_modules/ and .next/ were silently dropped → server died on
-  # "Cannot find module 'next'"). With `from: .next` the filter's
-  # relative paths start with standalone/, dodging the root-node_modules
-  # rule, and the explicit wildcard (minimatch dot:true) reaches
-  # standalone/.next and standalone/node_modules.
-  - from: .next
-    to: server
+  # default no-filter pattern is a literal path match. With `from: dist`
+  # and `to: .`, the filter's relative paths start with server/, dodging
+  # the root-node_modules rule, and the explicit wildcard reaches
+  # server/node_modules and all server assets at <resourcesPath>/server/.
+  - from: dist
+    to: .
     filter:
-      - "standalone/**/*"
+      - "server/**/*"
 mac:
   # The backend's --require runs before Next loads. Keep this resource
   # outside app.asar so early Node-mode loading needs no ASAR support.
   extraResources:
-    - from: electron/server-title-guard.cjs
+    - from: packages/desktop/server-title-guard.cjs
       to: server-title-guard.cjs
   icon: build/icon.icon
   # zip rides next to dmg (flipped 2026-10-08): Squirrel.Mac — Electron's

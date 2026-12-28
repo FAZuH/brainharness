@@ -14,9 +14,9 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createExtractionPipeline } from "../src/agent/subagents/extraction.ts";
-import { getGraph } from "../src/core/graph.ts";
-import { effectiveSettings, stores } from "../src/server/stores.ts";
+import { createExtractionPipeline } from "@brainharness/core/agent/subagents/extraction";
+import { getGraph } from "@brainharness/core/graph";
+import { effectiveSettings, stores } from "@brainharness/server/runtime/stores";
 
 async function main() {
 	const dir = process.argv[2] ?? "real-data-extraction/learn-sessions";

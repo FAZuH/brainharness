@@ -118,7 +118,7 @@ async function importPayload(standalone, pdf = false) {
 		assert.ok(relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative),
 			`dependency escaped standalone payload: ${file}`);
 	};
-	const require = createRequire(path.join(root, "server.js"));
+	const require = createRequire(path.join(root, "index.js"));
 	const entry = require.resolve("puppeteer-core");
 	inside(entry); // require.resolve must not silently fall back to checkout node_modules.
 	const pdfEntries = pdf ? {
@@ -235,7 +235,7 @@ async function browserProbe(puppeteer) {
 		// Import the actual production functions, not an independently implemented
 		// isolation recipe. Payload-only import tracing was checked separately.
 		const { tsImport } = await import("tsx/esm/api");
-		const { loadIsolatedPage, runDemoOnPage } = await tsImport("../src/agent/subagents/headless.ts", import.meta.url);
+		const { loadIsolatedPage, runDemoOnPage } = await tsImport("../packages/core/src/agent/subagents/headless.ts", import.meta.url);
 		const cleanup = await loadIsolatedPage(page, '<!doctype html><meta charset="utf-8"><button id="increment">Increment</button><output id="count">0</output><script>document.querySelector("#increment").onclick = () => { document.querySelector("#count").textContent = "1"; };</script>');
 		assert.equal(await page.$eval("#count", (element) => element.textContent), "0");
 		await page.click("#increment");
@@ -316,7 +316,7 @@ async function main() {
 		assert.ok(args[index + 1] && !args[index + 1].startsWith("--"), `${name} requires a path`);
 		return path.resolve(args[index + 1]);
 	};
-	verifyDemoRuntime(value("--standalone", path.resolve(import.meta.dirname, "../.next/standalone")), value("--runtime", process.execPath), args.includes("--browser"), { pdf: args.includes("--pdf") });
+	verifyDemoRuntime(value("--standalone", path.resolve(import.meta.dirname, "../dist/server")), value("--runtime", process.execPath), args.includes("--browser"), { pdf: args.includes("--pdf") });
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

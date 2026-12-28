@@ -11,8 +11,8 @@
  * between build-server.mjs and electron-builder so a broken payload fails
  * in seconds, not after a full packaging pass.
  *
- * What it does: spawns .next/standalone/server.js exactly the way the
- * Electron shell does (electron/main.cjs) — with --electron it uses
+ * What it does: spawns dist/server/index.js exactly the way the
+ * Electron shell does (packages/desktop/main.cjs) — with --electron it uses
  * Electron's bundled Node via ELECTRON_RUN_AS_NODE, otherwise host Node —
  * 127.0.0.1 on a kernel-assigned
  * free port, NODE_ENV=production, a THROWAWAY LH_DATA_DIR and an EMPTY
@@ -38,7 +38,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const SOURCE_STANDALONE = path.join(ROOT, ".next", "standalone");
+const SOURCE_STANDALONE = path.join(ROOT, "dist", "server");
 const ISOLATED_MODE = process.argv.includes("--isolated");
 const BROWSER_MODE = process.argv.includes("--browser");
 let isolatedRoot;
@@ -50,8 +50,8 @@ const BOOT_TIMEOUT_MS = 30_000;
 /** GET-only probes — the routes that exercised today's failure class. */
 const PROBES = ["/api/graph", "/api/models", "/api/settings", "/api/plugins"];
 
-if (!fs.existsSync(path.join(SOURCE_STANDALONE, "server.js"))) {
-	console.error("[smoke-server] .next/standalone/server.js missing — run next build first.");
+if (!fs.existsSync(path.join(SOURCE_STANDALONE, "index.js"))) {
+	console.error("[smoke-server] dist/server/index.js missing — run node scripts/build-server.mjs first.");
 	process.exit(1);
 }
 
@@ -89,10 +89,10 @@ async function main() {
 		isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-isolated-server-"));
 		// Preserve Next's relative external-package links. cpSync otherwise
 		// rewrites them to absolute links back into the original checkout.
-		fs.cpSync(SOURCE_STANDALONE, path.join(isolatedRoot, "standalone"), { recursive: true, verbatimSymlinks: true });
+		fs.cpSync(SOURCE_STANDALONE, path.join(isolatedRoot, "server"), { recursive: true, verbatimSymlinks: true });
 	}
-	const standalone = isolatedRoot ? path.join(isolatedRoot, "standalone") : SOURCE_STANDALONE;
-	const server = path.join(standalone, "server.js");
+	const standalone = isolatedRoot ? path.join(isolatedRoot, "server") : SOURCE_STANDALONE;
+	const server = path.join(standalone, "index.js");
 	// HTTP boot alone never imports the dynamically loaded demo/PDF engines.
 	// Fail before packaging if their standalone dependency graphs are incomplete.
 	verifyDemoRuntime(standalone, RUNTIME, false, { pdf: true });

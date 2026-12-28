@@ -3,8 +3,8 @@
  *
  * What this process is and is not:
  *   IS:  a thin launcher + security guard around the app's real server —
- *        `next build`'s standalone server.js (Next 16), spawned as a child
- *        on 127.0.0.1 with the BYOK auth file and the LH_DATA_DIR seam.
+ *        the standalone Effect server (`dist/server/index.js`), spawned as a
+ *        child on 127.0.0.1 with the BYOK auth file and the LH_DATA_DIR seam.
  *   NOT: a host for any app logic. Everything — teacher turns, extraction,
  *        the graph — runs in the Next server, unchanged.
  *
@@ -71,13 +71,14 @@ function applyChrome(win) {
 	if (process.platform !== "darwin") win.setTitleBarOverlay(colors);
 }
 
-/** The packaged standalone server (extraResources → Resources/server).
+/** The packaged standalone server (extraResources → Resources/server/index.js).
+ *  LH_SERVER_ENTRY overrides the path for unpackaged verification.
  *  In dev LH_DEV_URL short-circuits everything: no spawn, no packaging —
- *  the window points at the running `next dev` server (full HMR). */
+ *  the window points at the running dev server (full HMR). */
 function serverEntry() {
-	// extraResources ships the whole .next payload under server/standalone/
-	// (copied from .next with an explicit filter — see electron-builder.yml).
-	return path.join(process.resourcesPath, "server", "standalone", "server.js");
+	if (process.env.LH_SERVER_ENTRY) return path.resolve(process.env.LH_SERVER_ENTRY);
+	// extraResources ships the standalone server under server/ (see electron-builder.yml).
+	return path.join(process.resourcesPath, "server", "index.js");
 }
 
 // ─── Single instance: two instances would fight over the data dir ─────────
@@ -236,7 +237,7 @@ function startServer(port) {
 			// Only the macOS backend needs this: Next's native title setter
 			// otherwise checks this Node-mode process in as a foreground app.
 			process.platform === "darwin"
-				? ["--require", path.join(process.resourcesPath, "server-title-guard.cjs"), serverEntry()]
+				? ["--require", process.env.LH_SERVER_ENTRY ? path.join(__dirname, "server-title-guard.cjs") : path.join(process.resourcesPath, "server-title-guard.cjs"), serverEntry()]
 				: [serverEntry()],
 			{
 				cwd: path.dirname(serverEntry()),
@@ -718,7 +719,7 @@ async function main() {
 	// any native window, including the external development shell.
 	const dataDir = serverDataDir({
 		devUrl: process.env.LH_DEV_URL, env: process.env,
-		packagedDataDir: DATA_DIR(), repoRoot: path.join(__dirname, ".."),
+		packagedDataDir: DATA_DIR(), repoRoot: path.join(__dirname, "..", ".."),
 	});
 	appearance = readAppearance(dataDir);
 	nativeTheme.themeSource = themeSourceFor(appearance.mode);

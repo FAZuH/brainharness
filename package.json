@@ -14,7 +14,7 @@
 	"workspaces": [
 		"packages/*"
 	],
-	"main": "electron/main.cjs",
+	"main": "packages/desktop/main.cjs",
 	"scripts": {
 		"dev": "npm run plugins:build-core && npm run plugins:build-authoring && next dev -H localhost",
 		"build": "npm run plugins:build-core && npm run plugins:build-authoring && node scripts/build-next.mjs",

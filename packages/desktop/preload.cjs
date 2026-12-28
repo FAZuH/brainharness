@@ -1,7 +1,7 @@
 /*
  * Preload (2026-09-17, narrow-window wave): the ONLY bridge between the
  * sandboxed renderer and the main process. contextIsolation + sandbox are
- * on (electron/main.cjs), so this file is the renderer's entire access to
+ * on (packages/desktop/main.cjs), so this file is the renderer's entire access to
  * Electron — keep it a minimal, explicit API surface.
  *
  *   window.lh.platform — read-only OS identity for native window-control
