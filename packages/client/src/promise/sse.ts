@@ -42,7 +42,7 @@ export async function* readSse(
 	};
 
 	const abort = () => {
-		void reader.cancel(options?.signal?.reason);
+		void reader.cancel(options?.signal?.reason).catch(() => {});
 	};
 	options?.signal?.addEventListener("abort", abort, { once: true });
 
@@ -112,7 +112,7 @@ export async function* readNdjson<T = unknown>(
 	let buffer = "";
 
 	const abort = () => {
-		void reader.cancel(options?.signal?.reason);
+		void reader.cancel(options?.signal?.reason).catch(() => {});
 	};
 	options?.signal?.addEventListener("abort", abort, { once: true });
 
