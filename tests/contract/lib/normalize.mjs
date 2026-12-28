@@ -30,9 +30,15 @@ function header(response, name) {
 	return response.headers[name.toLowerCase()] ?? null;
 }
 
+export function assertContentType(response, mediaType) {
+	const value = header(response, "content-type") ?? "";
+	const type = value.split(";")[0].trim().toLowerCase();
+	assert.equal(type, mediaType.toLowerCase(), `expected content-type ${mediaType}, got ${value || "<missing>"}`);
+}
+
 export function assertJsonResponse(response, status = 200) {
 	assert.equal(response.status, status);
-	assert.match(header(response, "content-type") ?? "", /^application\/json\b/);
+	assertContentType(response, "application/json");
 }
 
 export function assertClose(actual, expected, epsilon = 1e-9) {

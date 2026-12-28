@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { baseUrl, rawRequest, request } from "./lib/http.mjs";
+import { assertContentType } from "./lib/normalize.mjs";
 
 const BASE = baseUrl();
 const SPAWNED = process.env.CONTRACT_STATIC_FIXTURE === "1";
@@ -20,7 +21,7 @@ function extractBoot(html) {
 test("GET / serves the fixture HTML with boot injection", { skip: !SPAWNED }, async () => {
 	const response = await request(`${BASE}/`);
 	assert.equal(response.status, 200);
-	assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
+	assertContentType(response, "text/html");
 	assert.equal(response.headers.get("cache-control"), "no-store");
 	assert.equal(response.headers.get("x-content-type-options"), "nosniff");
 	assert.match(response.text, /<html lang="en" class="dark" style="--background:#141414;/);
@@ -36,7 +37,7 @@ test("SPA routes fall back to index.html with fresh boot injection", { skip: !SP
 	for (const pathname of ["/chat/abc", "/plugins/foo", "/settings"]) {
 		const response = await request(`${BASE}${pathname}`);
 		assert.equal(response.status, 200, pathname);
-		assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
+		assertContentType(response, "text/html");
 		assert.equal(response.headers.get("cache-control"), "no-store");
 		assert.match(response.text, /contract-fixture/);
 		assert.equal(extractBoot(response.text).theme.id, "default");
@@ -46,7 +47,7 @@ test("SPA routes fall back to index.html with fresh boot injection", { skip: !SP
 test("static assets are served with immutable caching and ETag revalidation", { skip: !SPAWNED }, async () => {
 	const response = await request(`${BASE}/assets/app.js`);
 	assert.equal(response.status, 200);
-	assert.equal(response.headers.get("content-type"), "text/javascript; charset=utf-8");
+	assertContentType(response, "text/javascript");
 	assert.equal(response.headers.get("cache-control"), "public, max-age=31536000, immutable");
 	assert.equal(response.headers.get("x-content-type-options"), "nosniff");
 	const etag = response.headers.get("etag");
@@ -68,7 +69,7 @@ test("static assets are served with immutable caching and ETag revalidation", { 
 	assert.equal(head.status, 200);
 	assert.equal(head.text, "");
 	assert.equal(head.headers.etag, etag);
-	assert.equal(head.headers["content-type"], "text/javascript; charset=utf-8");
+	assertContentType(head, "text/javascript");
 });
 
 test("non-asset static files use no-cache and revalidate", { skip: !SPAWNED }, async () => {

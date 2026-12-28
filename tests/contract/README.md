@@ -2,32 +2,32 @@
 
 Talks to a running BrainHarness server over HTTP only. It imports no
 `@brainharness/*` package and nothing from `packages/`, so it can run against
-the old TypeScript server or a future replacement.
+the TypeScript server from a `main` checkout or the Blood server.
 
 ## Run
 
+There is no default server on this branch. Point the runner at a server
+command (or an already-running server):
+
 ```sh
-npm run test:contract
+npm run test:contract -- --server-cmd "tsx /path/to/main-checkout/packages/server/src/index.ts"
+node tests/contract/run.mjs --server-cmd "tsx /path/to/main-checkout/packages/server/src/index.ts"
+CONTRACT_SERVER_CMD="tsx /path/to/main-checkout/packages/server/src/index.ts" npm run test:contract
 ```
 
-Without arguments the runner starts the old TypeScript server from source
-(`tsx packages/server/src/index.ts`) on free loopback ports:
+The TypeScript server lives in a `main` checkout. The runner starts the
+command on free loopback ports with:
 
 - one browser-only instance (`LH_DESKTOP_SERVER` unset), with
   `LH_ALLOWED_HOSTS=contract-allowed.example`;
 - one desktop-mode instance (`LH_DESKTOP_SERVER=1`, 64-character
   `LH_DESKTOP_API_SECRET`).
 
-Start any other server command with the same env and both instances:
-
-```sh
-node tests/contract/run.mjs --server-cmd "tsx packages/server/src/index.ts"
-CONTRACT_SERVER_CMD="tsx packages/server/src/index.ts" npm run test:contract
-```
-
-The command runs with the isolated PATH below (only `node` and `tsx` shims);
-use an absolute path for any other binary. All cases, including access-guard
-and static-SPA, run this way.
+The command runs with the isolated PATH below (only `node` and `tsx` shims),
+so `tsx` works as written; use an absolute path for any other binary. All
+cases, including access-guard and static-SPA, run this way. Without
+`--server-cmd`/`CONTRACT_SERVER_CMD` or `--base-url`/`CONTRACT_BASE_URL`, the
+runner exits with an error explaining how to point it at the server.
 
 Against an already-running server:
 
@@ -36,10 +36,19 @@ node tests/contract/run.mjs --base-url http://127.0.0.1:3001
 # or CONTRACT_BASE_URL=http://127.0.0.1:3001 npm run test:contract
 ```
 
-In external mode the read-only cases run against that server. Access-guard
-and static-SPA cases run only if `CONTRACT_DESKTOP_BASE_URL`,
-`CONTRACT_DESKTOP_SECRET`, and `CONTRACT_STATIC_FIXTURE=1` are already set in
-the environment; the runner does not clear them.
+In external mode the read-only, plugin-document, and access-guard cases run
+against that server. Access-guard and static-SPA cases run only if
+`CONTRACT_DESKTOP_BASE_URL`, `CONTRACT_DESKTOP_SECRET`, and
+`CONTRACT_STATIC_FIXTURE=1` are already set in the environment; the runner
+does not clear them. Mutating cases and dropped-route cases are skipped in
+external mode because they need fresh golden-data copies.
+
+## Server kind
+
+`--server ts|blood` (or `CONTRACT_SERVER_KIND=ts|blood`, default `ts`)
+declares the target server kind. `blood` enables the dropped-route cases in
+`dropped-routes.test.mjs`; with `ts` they are skipped and counted as skipped.
+Dropped-route cases also require spawned mode (fresh golden-data copies).
 
 ## Isolation
 
@@ -84,13 +93,61 @@ and network are never used.
   and driving 304, 404/405, encoded traversal, API paths excluded from
   fallback. Exact ETag values are never asserted; `text/plain` content types
   are matched case-insensitively with any charset spelling.
+- `writes-chats.test.mjs`: chat create/rename/delete (`preserve`/`purge`),
+  per-chat settings, artifact-ui invert persistence, dismiss on a seeded
+  dangling question, steer validation and no-live-turn 409.
+- `writes-themes-settings.test.mjs`: custom theme create/delete, settings
+  section writes and validation, prompt override PUT/DELETE.
+- `writes-graph.test.mjs`: positions, render settings, source organization
+  actions, folder deletion scope, node deletion, source deletion.
+- `writes-providers.test.mjs`: key set/delete, custom STT key, subscription
+  controls and browser route, custom-provider ETag/If-Match and validation
+  in browser and desktop modes. ChatGPT login/cancel effects are confirmed
+  with a later `GET /api/subscriptions` (`pending` then `error`); native
+  cancel leaves state unchanged and disconnect advances the provider epoch.
+- `errors.test.mjs`: 404 empty bodies, malformed JSON 400s, and the
+  400/404/405/409/413/415/503 matrix.
+- `multipart-import.test.mjs`: `POST /api/graph/import` no-key refusal,
+  missing files, malformed multipart, unsupported type, binary text.
+- `plugin-documents.test.mjs`: OPTIONS 204 + `Allow`, 405 on other methods,
+  unknown-plugin POST JSON error, browser cross-site 403, desktop header 403.
+- `dropped-routes.test.mjs` (Blood only): dropped plugin/local-STT reads and
+  actions, parakeet transcription refusal, parakeet settings refusal, saved
+  parakeet engine treated as unset.
+
+## Fresh copies for mutating cases
+
+Mutating cases spawn their own server per case on a fresh copy of
+`tests/fixtures/golden-data` under the run's temp root, using the runner's
+resolved `--server-cmd`. The original fixture directory is never written.
+Test-spawned servers are non-detached so the runner's process-group kill
+cleans them up on SIGINT/SIGTERM.
+
+Refusal and validation write cases re-read the affected resource (or the
+case's data copy) afterwards and assert it is unchanged, so a server that
+writes and then returns an error fails.
 
 The runner snapshots `tests/fixtures/golden-data` before and after the run and
-fails if any byte changed. It also snapshots each instance's data copy after
-startup and fails if a read-only run mutates it. SIGINT/SIGTERM kills the test
-child and servers and removes the temp root.
+fails if any byte changed. It also snapshots each shared instance's data copy
+after startup and fails if a read-only run mutates it. SIGINT/SIGTERM kills
+the test child and servers and removes the temp root.
+
+## Limits
+
+- 412 and 499 are not asserted: 412 needs a live agent turn (LLM), and 499
+  is only returned to an aborted client.
+- On the TS server, a custom-provider body over 64 KiB returns 499 with an
+  empty body instead of 413 (suspected server bug); 413 is covered through
+  `POST /api/subscriptions`.
+- On the TS server, `DELETE /api/chats/:id` with a missing or bad `mode`
+  returns 400 with an empty body (Effect query validation before the
+  handler); the case asserts status 400 and that the chat still exists.
+- On the TS server, `POST /api/chats` with malformed JSON falls back to `{}`
+  and returns 200; this is not asserted.
+- Exact ETag values are never asserted; only presence, quoting, and change
+  across mutations.
 
 ## Not covered here
 
-Mutating endpoints, SSE streams, fake AI/CLI/credential providers, and
-browser/desktop UI flows belong to later PRs.
+SSE streams, fake AI/CLI/credential providers, and browser/desktop UI flows
+belong to later PRs.

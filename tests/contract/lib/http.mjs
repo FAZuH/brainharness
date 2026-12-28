@@ -1,5 +1,6 @@
 import * as http from "node:http";
 import * as https from "node:https";
+import { assertJsonResponse } from "./normalize.mjs";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
@@ -25,6 +26,24 @@ export async function request(url, init = {}) {
 		}
 	}
 	return { status: response.status, headers: response.headers, text, body };
+}
+
+export function call(base, method, pathname, { body, headers = {}, raw = false } = {}) {
+	const init = { method, headers: { ...headers } };
+	if (body !== undefined) {
+		if (raw) init.body = body;
+		else {
+			init.body = typeof body === "string" ? body : JSON.stringify(body);
+			if (!init.headers["content-type"]) init.headers["content-type"] = "application/json";
+		}
+	}
+	return request(`${base}${pathname}`, init);
+}
+
+export async function getJson(base, pathname, options) {
+	const response = await call(base, "GET", pathname, options);
+	assertJsonResponse(response);
+	return response.body;
 }
 
 export function rawRequest(base, options = {}) {

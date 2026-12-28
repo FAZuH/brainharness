@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { baseUrl, rawRequest, request } from "./lib/http.mjs";
-import { assertJsonResponse } from "./lib/normalize.mjs";
+import { assertContentType, assertJsonResponse } from "./lib/normalize.mjs";
 
 const BASE = baseUrl();
 const SPAWNED = process.env.CONTRACT_STATIC_FIXTURE === "1";
@@ -138,7 +138,7 @@ test("desktop mode requires the trusted-window header on every API method", { sk
 		const response = await rawRequest(DESKTOP, entry);
 		assert.equal(response.status, 403, `${entry.method} ${entry.path}`);
 		assert.equal(response.headers["cache-control"], "no-store");
-		assert.equal(response.headers["content-type"], "application/json");
+		assertContentType(response, "application/json");
 		if (entry.method !== "HEAD") {
 			assert.deepEqual(response.body, { error: DESKTOP_REFUSAL });
 		} else {

@@ -16,21 +16,27 @@ import {
 const CONTRACT_DIR = import.meta.dirname;
 
 function usage() {
-	console.log(`Usage: node tests/contract/run.mjs [--base-url <url> | --server-cmd "<cmd>"]
+	console.log(`Usage: node tests/contract/run.mjs [--base-url <url> | --server-cmd "<cmd>"] [--server ts|blood]
 
-Without --base-url or --server-cmd (or CONTRACT_BASE_URL / CONTRACT_SERVER_CMD),
-starts the old TypeScript server from source on free loopback ports with isolated
-HOME/XDG/PATH, copies of tests/fixtures/golden-data, empty auth files,
+There is no default server on this branch. Pass --server-cmd (or
+CONTRACT_SERVER_CMD) to start a server command on free loopback ports with
+isolated HOME/XDG/PATH, copies of tests/fixtures/golden-data, empty auth files,
 LH_IGNORE_ENV_KEYS=1 and TZ=UTC: one browser-only instance and one desktop-mode
-instance.
+instance. The TypeScript server lives in a main checkout, for example:
 
---server-cmd / CONTRACT_SERVER_CMD starts that command instead of the TS server,
-with the same env and both instances. The command runs with an isolated PATH
-containing only node and tsx shims; use an absolute path for other binaries.
+  node tests/contract/run.mjs --server-cmd "tsx /path/to/main-checkout/packages/server/src/index.ts"
+
+The command runs with an isolated PATH containing only node and tsx shims; use
+an absolute path for other binaries.
+
+--server / CONTRACT_SERVER_KIND declares the target server kind. "blood" enables
+the dropped-route cases (skipped by default and counted as skipped); "ts" is the
+default.
 
 --base-url / CONTRACT_BASE_URL runs against an already-running server. Access-guard
 and static-SPA tests run only when CONTRACT_DESKTOP_BASE_URL / CONTRACT_STATIC_FIXTURE
-are set in the environment.
+are set in the environment. Mutating cases and dropped-route cases are skipped in
+external mode because they need fresh golden-data copies.
 
 On Linux, spawned servers run in a user network namespace with loopback only.`);
 }
@@ -44,6 +50,7 @@ function fail(message) {
 function parseArgs(argv) {
 	let baseUrl = (process.env.CONTRACT_BASE_URL ?? "").trim();
 	let serverCmd = (process.env.CONTRACT_SERVER_CMD ?? "").trim();
+	let serverKind = (process.env.CONTRACT_SERVER_KIND ?? "ts").trim().toLowerCase();
 	let baseUrlFlag = false;
 	let serverCmdFlag = false;
 
@@ -69,6 +76,14 @@ function parseArgs(argv) {
 			if (!value) fail("--server-cmd requires a value");
 			serverCmd = value;
 			serverCmdFlag = true;
+		} else if (arg === "--server") {
+			const value = argv[++i];
+			if (!value || value.startsWith("--") || !value.trim()) fail("--server requires a value");
+			serverKind = value.trim().toLowerCase();
+		} else if (arg.startsWith("--server=")) {
+			const value = arg.slice("--server=".length).trim().toLowerCase();
+			if (!value) fail("--server requires a value");
+			serverKind = value;
 		} else if (arg === "--help" || arg === "-h") {
 			usage();
 			process.exit(0);
@@ -77,12 +92,18 @@ function parseArgs(argv) {
 		}
 	}
 
+	if (serverKind !== "ts" && serverKind !== "blood") fail(`--server must be "ts" or "blood", got "${serverKind}"`);
 	if (baseUrlFlag && serverCmdFlag) fail("choose either --base-url or --server-cmd, not both");
 	if (baseUrlFlag) serverCmd = "";
 	if (serverCmdFlag) baseUrl = "";
 	if (baseUrl && serverCmd) fail("choose either CONTRACT_BASE_URL or CONTRACT_SERVER_CMD, not both");
+	if (!baseUrl && !serverCmd) {
+		fail(
+			'no server target: this branch has no default server. Pass --server-cmd "tsx /path/to/main-checkout/packages/server/src/index.ts" (or CONTRACT_SERVER_CMD) to run the TypeScript server from a main checkout, or --base-url <url> (or CONTRACT_BASE_URL) for an already-running server.',
+		);
+	}
 
-	return { baseUrl: baseUrl.replace(/\/+$/, ""), serverCmd };
+	return { baseUrl: baseUrl.replace(/\/+$/, ""), serverCmd, serverKind };
 }
 
 async function maybeReexecInSandbox(args) {
@@ -226,8 +247,12 @@ try {
 	let dataSnapshots = [];
 
 	if (args.baseUrl) {
-		console.log(`[contract] target ${args.baseUrl} (external)`);
-		testEnv = { ...process.env, CONTRACT_BASE_URL: args.baseUrl };
+		console.log(`[contract] target ${args.baseUrl} (external, server kind ${args.serverKind})`);
+		testEnv = {
+			...process.env,
+			CONTRACT_BASE_URL: args.baseUrl,
+			CONTRACT_SERVER_KIND: args.serverKind,
+		};
 	} else {
 		root = fs.mkdtempSync(path.join(os.tmpdir(), "bh-contract-"));
 		const logDir = path.join(root, "logs");
@@ -237,7 +262,7 @@ try {
 
 		const browserInstance = prepareInstance(root, "browser");
 		const desktopInstance = prepareInstance(root, "desktop");
-		const command = args.serverCmd || undefined;
+		const command = args.serverCmd;
 
 		const browser = await startServer({
 			name: "browser",
@@ -269,6 +294,7 @@ try {
 
 		console.log(`[contract] browser ${browser.url} (log ${browser.logPath})`);
 		console.log(`[contract] desktop ${desktop.url} (log ${desktop.logPath})`);
+		console.log(`[contract] server kind ${args.serverKind}`);
 		testEnv = {
 			...process.env,
 			CONTRACT_BASE_URL: browser.url,
@@ -276,6 +302,9 @@ try {
 			CONTRACT_DESKTOP_SECRET: secret,
 			CONTRACT_STATIC_FIXTURE: "1",
 			CONTRACT_TMP_ROOT: root,
+			CONTRACT_SPAWNED: "1",
+			CONTRACT_SERVER_CMD: args.serverCmd,
+			CONTRACT_SERVER_KIND: args.serverKind,
 		};
 	}
 
@@ -318,6 +347,7 @@ if (!shuttingDown) {
 	}
 }
 
+// A signal handler owns cleanup and the exit code; wait for it instead of exiting 0.
 if (shuttingDown) await new Promise(() => {});
 process.exit(exitCode);
 

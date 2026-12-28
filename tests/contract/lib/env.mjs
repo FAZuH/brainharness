@@ -9,7 +9,6 @@ export const ROOT = path.resolve(import.meta.dirname, "..", "..", "..");
 export const GOLDEN_DATA = path.join(ROOT, "tests", "fixtures", "golden-data");
 export const STATIC_FIXTURE = path.join(ROOT, "tests", "contract", "fixtures", "static");
 export const TSX = path.join(ROOT, "node_modules", ".bin", "tsx");
-export const SERVER_ENTRY = path.join(ROOT, "packages", "server", "src", "index.ts");
 
 export function snapshotDir(dir) {
 	const files = {};
@@ -120,26 +119,20 @@ function probe(url) {
 	});
 }
 
-export async function startServer({ name, instance, extraEnv = {}, logDir, command, onSpawn }) {
+export async function startServer({ name, instance, extraEnv = {}, logDir, command, onSpawn, detached = true }) {
+	if (!command) throw new Error("startServer requires a server command");
 	const port = await freePort();
 	const url = `http://127.0.0.1:${port}`;
 	const env = isolatedEnv(instance, { PORT: String(port), HOSTNAME: "127.0.0.1", ...extraEnv });
 	const logPath = path.join(logDir, `${name}.log`);
 	const logStream = fs.createWriteStream(logPath);
-	const child = command
-		? spawn(command, {
-				cwd: ROOT,
-				env,
-				detached: true,
-				shell: true,
-				stdio: ["ignore", "pipe", "pipe"],
-			})
-		: spawn(TSX, [SERVER_ENTRY], {
-				cwd: ROOT,
-				env,
-				detached: true,
-				stdio: ["ignore", "pipe", "pipe"],
-			});
+	const child = spawn(command, {
+		cwd: ROOT,
+		env,
+		detached,
+		shell: true,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
 	let logTail = "";
 	const keep = (chunk) => {
 		logStream.write(chunk);
@@ -153,6 +146,11 @@ export async function startServer({ name, instance, extraEnv = {}, logDir, comma
 		exited = true;
 		exitCode = code;
 	});
+	child.on("error", (error) => {
+		exited = true;
+		exitCode = exitCode ?? 1;
+		logTail = `${logTail}\n${error.message}`.slice(-4000);
+	});
 
 	const handle = {
 		name,
@@ -161,7 +159,7 @@ export async function startServer({ name, instance, extraEnv = {}, logDir, comma
 		child,
 		logPath,
 		async stop() {
-			await stopProcess(child);
+			await stopProcess(child, detached);
 			logStream.end();
 		},
 	};
@@ -170,7 +168,10 @@ export async function startServer({ name, instance, extraEnv = {}, logDir, comma
 	const deadline = Date.now() + 30_000;
 	let ready = false;
 	while (Date.now() < deadline) {
-		if (exited) throw new Error(`${name} server exited early (code ${exitCode})\n${logTail}`);
+		if (exited) {
+			logStream.end();
+			throw new Error(`${name} server exited early (code ${exitCode})\n${logTail}`);
+		}
 		const status = await probe(`${url}/api/boot`);
 		if (status > 0) {
 			ready = true;
@@ -179,14 +180,53 @@ export async function startServer({ name, instance, extraEnv = {}, logDir, comma
 		await new Promise((resolve) => setTimeout(resolve, 100));
 	}
 	if (!ready) {
-		await stopProcess(child);
+		await stopProcess(child, detached);
+		logStream.end();
 		throw new Error(`${name} server did not become ready within 30s\n${logTail}`);
 	}
 
 	return handle;
 }
 
-function stopProcess(child) {
+let caseCounter = 0;
+
+/** Start a server on a fresh copy of the golden data for one mutating case.
+ * The server is non-detached so the runner's process-group kill reaches it. */
+export async function startCaseServer(name, { desktop = false, extraEnv = {}, mutate } = {}) {
+	const root = process.env.CONTRACT_TMP_ROOT;
+	if (!root) throw new Error("CONTRACT_TMP_ROOT is not set; run via tests/contract/run.mjs");
+	const casesRoot = path.join(root, "cases");
+	const logDir = path.join(casesRoot, "logs");
+	fs.mkdirSync(logDir, { recursive: true });
+	const id = `${name.replace(/[^A-Za-z0-9_-]+/g, "-")}-${process.pid}-${++caseCounter}`;
+	const instance = prepareInstance(casesRoot, id);
+	mutate?.(instance);
+	const secret = "a".repeat(64);
+	const handle = await startServer({
+		name: id,
+		instance,
+		extraEnv: {
+			...(desktop ? { LH_DESKTOP_SERVER: "1", LH_DESKTOP_API_SECRET: secret } : {}),
+			...extraEnv,
+		},
+		logDir,
+		command: process.env.CONTRACT_SERVER_CMD || undefined,
+		detached: false,
+	});
+	return { ...handle, instance, desktopSecret: desktop ? secret : undefined };
+}
+
+export async function withCaseServer(name, options, fn) {
+	const server = await startCaseServer(name, options);
+	try {
+		return await fn(server);
+	} finally {
+		await server.stop();
+		fs.rmSync(server.instance.instanceRoot, { recursive: true, force: true });
+	}
+}
+
+function stopProcess(child, detached = true) {
 	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
 	return new Promise((resolve) => {
 		let timer;
@@ -195,26 +235,28 @@ function stopProcess(child) {
 			resolve();
 		};
 		child.once("exit", done);
-		try {
-			process.kill(-child.pid, "SIGTERM");
-		} catch {
-			try {
-				child.kill("SIGTERM");
-			} catch {
-				done();
-				return;
-			}
-		}
-		timer = setTimeout(() => {
-			try {
-				process.kill(-child.pid, "SIGKILL");
-			} catch {
+		const kill = (signal) => {
+			if (detached) {
 				try {
-					child.kill("SIGKILL");
+					process.kill(-child.pid, signal);
+					return true;
 				} catch {
-					/* already gone */
+					/* fall back to the direct child */
 				}
 			}
+			try {
+				child.kill(signal);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		if (!kill("SIGTERM")) {
+			done();
+			return;
+		}
+		timer = setTimeout(() => {
+			kill("SIGKILL");
 			resolve();
 		}, 3000);
 		timer.unref();
