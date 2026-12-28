@@ -74,3 +74,72 @@ test "resolve_paths resolves relative env paths against cwd" {
         std.sys.Env.Test.unset("LH_AUTH_FILE")
     }
 }
+
+test "discover_root_from accepts packaged layout next to the executable" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pkg/bin/prompts")?
+        std.sys.Fs.make_dir_all("/pkg/bin/schema-data")?
+        std.test.assert_eq_str("packaged", discover_root_from("/pkg/bin"), "/pkg/bin")
+    }
+}
+
+test "discover_root_from rejects packaged names that are files or incomplete" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pkgfile/bin")?
+        std.sys.Fs.write("/pkgfile/bin/prompts", std.bytes.of_str(""))?
+        std.sys.Fs.write("/pkgfile/bin/schema-data", std.bytes.of_str(""))?
+        std.test.assert_eq_str("files", discover_root_from("/pkgfile/bin"), "/pkgfile/bin")
+        std.sys.Fs.make_dir_all("/partial/bin/prompts")?
+        std.test.assert_eq_str("partial", discover_root_from("/partial/bin"), "/partial/bin")
+    }
+}
+
+test "discover_root_from walks up for the repo layout" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/dist/server")?
+        std.sys.Fs.write("/repo/workspace.blood", std.bytes.of_str(""))?
+        std.sys.Fs.make_dir_all("/repo/packages/core/prompts")?
+        std.sys.Fs.make_dir_all("/repo/packages/schema/data")?
+        std.test.assert_eq_str("root", discover_root_from("/repo/dist/server"), "/repo")
+        std.test.assert_eq_str("fallback", discover_root_from("/elsewhere/bin"), "/elsewhere/bin")
+    }
+}
+
+test "discover_root_from rejects repo layout with wrong kinds or missing parts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/badws/dist/server")?
+        std.sys.Fs.make_dir_all("/badws/workspace.blood")?
+        std.sys.Fs.make_dir_all("/badws/packages/core/prompts")?
+        std.sys.Fs.make_dir_all("/badws/packages/schema/data")?
+        std.test.assert_eq_str("workspace dir", discover_root_from("/badws/dist/server"), "/badws/dist/server")
+        std.sys.Fs.make_dir_all("/missing/dist/server")?
+        std.sys.Fs.write("/missing/workspace.blood", std.bytes.of_str(""))?
+        std.sys.Fs.make_dir_all("/missing/packages/core/prompts")?
+        std.test.assert_eq_str("missing data", discover_root_from("/missing/dist/server"), "/missing/dist/server")
+    }
+}
+
+test "discover_root_from ignores stray prompts folders in shared parents" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/shared/bin")?
+        std.sys.Fs.make_dir_all("/tmp/shared/prompts")?
+        std.sys.Fs.make_dir_all("/tmp/shared/schema-data")?
+        std.test.assert_eq_str("stray packaged", discover_root_from("/tmp/shared/bin"), "/tmp/shared/bin")
+        std.sys.Fs.make_dir_all("/tmp/other/bin")?
+        std.sys.Fs.make_dir_all("/tmp/other/prompts")?
+        std.test.assert_eq_str("stray prompts", discover_root_from("/tmp/other/bin"), "/tmp/other/bin")
+    }
+}
+
+test "resolve_paths prefers LH_SERVER_ROOT over discovery" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/override")
+        std.sys.Env.Test.unset("LH_DATA_DIR")
+        std.sys.Env.Test.unset("LH_AUTH_FILE")
+        std.sys.Fs.make_dir_all("/prompts")?
+        std.sys.Fs.make_dir_all("/schema-data")?
+        let p = resolve_paths()
+        std.test.assert_eq_str("root", p.root, "/override")
+        std.sys.Env.Test.unset("LH_SERVER_ROOT")
+    }
+}

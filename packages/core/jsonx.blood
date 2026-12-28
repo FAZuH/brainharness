@@ -1,7 +1,8 @@
 namespace core
 
 pub fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
-    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
 }
 
 pub fn read_json_file(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {

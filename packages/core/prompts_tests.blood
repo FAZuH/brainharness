@@ -259,3 +259,24 @@ test "all_segment_paths and list_overrides enumerate valid files" {
         assert missing.len() == 0u64
     }
 }
+
+test "read_prompt_override decodes invalid utf8 lossily" {
+    provide { std.sys.MemFs } {
+        let g = PromptGrammar {
+            base_segment_path: "system-prompt.md",
+            practice_shared_fragments: Vec.new<str>(),
+            saved_session_evidence_file: "18-saved-session-evidence.md",
+            agents: Vec.new<str>(),
+        }
+        std.sys.Fs.make_dir_all("/overrides")?
+        let bytes: Vec<u8> = std.bytes.of_str("")
+        bytes.push(0u8)
+        bytes.push(255u8)
+        bytes.push(254u8)
+        std.sys.Fs.write("/overrides/system-prompt.md", bytes)?
+        match read_prompt_override("/overrides", "system-prompt.md", g) {
+            .Some { value } => std.test.assert_eq_str("lossy", value, "\u{0}\u{FFFD}\u{FFFD}"),
+            .None => assert false,
+        }
+    }
+}
