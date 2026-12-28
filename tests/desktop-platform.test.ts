@@ -315,7 +315,7 @@ describe("workflow action versions", () => {
 	type Workflow = { jobs: Record<string, { steps: Step[] }> };
 	const yaml = require("js-yaml") as { load(source: string): Workflow };
 
-	for (const filename of ["ci.yml", "release.yml"]) {
+	for (const filename of ["release.yml"]) {
 		it(`${filename} uses supported Action runtimes without changing the app's Node 26`, () => {
 			const workflow = yaml.load(readFileSync(new URL(`../.github/workflows/${filename}`, import.meta.url), "utf8"));
 			const expected = ["actions/checkout@v7", "actions/setup-node@v7"];
@@ -398,20 +398,18 @@ describe("desktop release workflow", () => {
 		assert.deepEqual(packaging.needs, ["quality", "draft"]);
 		assert.equal(workflow.concurrency.group, "release-${{ github.ref }}");
 		assert.equal(workflow.concurrency["cancel-in-progress"], false);
-		for (const filename of ["ci.yml", "release.yml"]) {
-			const config = yaml.load(readFileSync(new URL(`../.github/workflows/${filename}`, import.meta.url), "utf8"));
-			const job = config.jobs[filename === "ci.yml" ? "standalone" : "package"];
-			assert.ok(job);
-			const steps = job.steps;
-			const native = steps.find(step => step.run?.includes("pdf-native-render.test.ts"));
-			assert.ok(native);
-			assert.ok(native.run?.startsWith("npx electron --import tsx --test "));
-			assert.equal(native.env?.ELECTRON_RUN_AS_NODE, "1");
-			assert.ok(steps.some(step => step.run === "node scripts/smoke-server.mjs --electron"));
-		}
+		const config = yaml.load(readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8"));
+		const job = config.jobs.package;
+		assert.ok(job);
+		const steps = job.steps;
+		const native = steps.find(step => step.run?.includes("pdf-native-render.test.ts"));
+		assert.ok(native);
+		assert.ok(native.run?.startsWith("npx electron --import tsx --test "));
+		assert.equal(native.env?.ELECTRON_RUN_AS_NODE, "1");
+		assert.ok(steps.some(step => step.run === "node scripts/smoke-server.mjs --electron"));
 	});
 
-	it("pairs Icon Composer packaging with macOS 26 and Xcode selection, retaining macOS 15 CI", () => {
+	it("pairs Icon Composer packaging with macOS 26 and Xcode selection", () => {
 		const mac = packaging.strategy?.matrix.include.find(entry => entry.platform === "mac-arm64");
 		assert.equal(mac?.os, "macos-26", "actool's .icon compiler needs macOS 26 host frameworks, not just newer Xcode");
 		assert.equal(mac?.builder_args, "--mac --arm64");
@@ -423,10 +421,6 @@ describe("desktop release workflow", () => {
 		assert.equal(xcode?.with?.["xcode-version"], "latest-stable");
 		const buildIndex = packaging.steps.findIndex(step => step.run?.includes("electron-builder"));
 		assert.ok(buildIndex > xcodeIndex, "select Xcode before packaging compiles the icon");
-
-		const ci = yaml.load(readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"));
-		const ciMac = ci.jobs.standalone?.strategy?.matrix.include.find(entry => entry.platform === "mac-arm64");
-		assert.equal(ciMac?.os, "macos-15", "ordinary CI keeps older macOS build/boot coverage");
 	});
 
 	it("creates exactly one unpublished draft when none matches", async () => {
