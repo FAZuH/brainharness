@@ -1,71 +1,146 @@
 import { defineConfig, globalIgnores } from "eslint/config";
-import nextPlugin from "@next/eslint-plugin-next";
 import tsParser from "@typescript-eslint/parser";
 import importPlugin from "eslint-plugin-import";
 
 /**
- * ESLint with one job here: ENFORCE THE IMPORT LAW (the shell/core
- * architecture, docs/architecture.md). Everything else stays out of the
- * way — this is not a style linter.
+ * Enforce the OpenCode-style client–server package DAG:
  *
- *   components/**  →  "@/src/core"  (the pure core barrel) — ONLY
- *   app/**         →  "@/src/core" + "@/src/server" (the server barrel) — ONLY
- *   src/core/**    →  never imports src/agent, src/server, src/store (pure
- *                    core: adapters implement core/ports.ts, never the reverse)
- *   src/agent/**   →  never imports src/server, src/store (dependencies —
- *                    the storage ports, the composition — arrive via
- *                    factories/closures from the chat-handler)
- *
- * tests/ and scripts/ are internal — unrestricted.
+ *   @brainharness/schema    -> never util, protocol, client, core, server, sdk, app, desktop
+ *   @brainharness/util      -> only schema
+ *   @brainharness/protocol  -> only schema
+ *   @brainharness/client    -> only schema, protocol (promise root: zero effect)
+ *   @brainharness/app       -> only schema, util, client (NEVER core, server, sdk, desktop runtime)
+ *   @brainharness/core/agent -> never core/store or server
  */
-
 export default defineConfig([
-	// electron/** — the desktop shell: plain Node, no framework, outside the
-// import law (same rationale as scripts/).
-	globalIgnores([".next/**", "node_modules/**", "data/**", "next-env.d.ts", "scripts/**", "electron/**", "dist/**"]),
+	globalIgnores([
+		"node_modules/**",
+		"dist/**",
+		"data/**",
+		"core-plugins/**",
+		"plugins/**",
+		"scripts/**",
+		"tests/**",
+		"packages/desktop/**",
+		"packages/app/dist/**",
+		"packages/client/src/promise/generated/**",
+		"packages/client/src/effect/generated/**",
+	]),
 	{
-		files: ["**/*.{js,mjs,ts,tsx}"],
+		files: ["packages/**/*.{ts,tsx}"],
 		languageOptions: {
 			parser: tsParser,
 			parserOptions: { ecmaVersion: "latest", sourceType: "module" },
 		},
-		plugins: { "@next/next": nextPlugin, import: importPlugin },
+		plugins: { import: importPlugin },
 		settings: {
 			"import/resolver": { typescript: { alwaysTryTypes: true } },
 		},
 		rules: {
-			...nextPlugin.configs.recommended.rules,
-			"import/no-restricted-paths": [
+			"no-restricted-imports": [
 				"error",
 				{
-					zones: [
+					patterns: [],
+				},
+			],
+		},
+	},
+	{
+		files: ["packages/schema/src/**/*.{ts,tsx}"],
+		rules: {
+			"no-restricted-imports": [
+				"error",
+				{
+					patterns: [
+						{ group: ["node:*"], message: "@brainharness/schema must be browser-safe (no node:* imports)." },
 						{
-							target: "./components",
-							from: "./src",
-							// NOTE: the plugin resolves `except` relative to the zone's `from` path.
-							except: ["./core/index.ts"],
-							message:
-								"Browser shell imports ONLY the pure core barrel: `from \"@/src/core\"` (architecture: docs/architecture.md).",
+							group: ["@brainharness/util*", "@brainharness/protocol*", "@brainharness/client*", "@brainharness/core*", "@brainharness/server*", "@brainharness/sdk*", "@brainharness/app*"],
+							message: "@brainharness/schema is the bottom layer and cannot import higher packages.",
 						},
+					],
+				},
+			],
+		},
+	},
+	{
+		files: ["packages/util/src/**/*.{ts,tsx}"],
+		rules: {
+			"no-restricted-imports": [
+				"error",
+				{
+					patterns: [
+						{ group: ["node:*"], message: "@brainharness/util must be browser-safe (no node:* imports)." },
 						{
-							target: "./app",
-							from: "./src",
-							except: ["./core/index.ts", "./server/index.ts"],
-							message:
-								"app/ (transport + server components) imports ONLY the barrels: `@/src/core` and `@/src/server` (architecture: docs/architecture.md).",
+							group: ["@brainharness/protocol*", "@brainharness/client*", "@brainharness/core*", "@brainharness/server*", "@brainharness/sdk*", "@brainharness/app*"],
+							message: "@brainharness/util may only depend on @brainharness/schema.",
 						},
+					],
+				},
+			],
+		},
+	},
+	{
+		files: ["packages/protocol/src/**/*.{ts,tsx}"],
+		rules: {
+			"no-restricted-imports": [
+				"error",
+				{
+					patterns: [
+						{ group: ["node:*"], message: "@brainharness/protocol must be browser-safe (no node:* imports)." },
 						{
-							target: "./src/core",
-							from: ["./src/agent", "./src/server", "./src/store"],
-							message:
-								"Pure core never imports IO layers (agent/server/store): adapters implement core/ports.ts, and the composition root (src/server/stores.ts) passes them in (architecture: docs/architecture.md).",
+							group: ["@brainharness/util*", "@brainharness/client*", "@brainharness/core*", "@brainharness/server*", "@brainharness/sdk*", "@brainharness/app*"],
+							message: "@brainharness/protocol may only depend on @brainharness/schema.",
 						},
+					],
+				},
+			],
+		},
+	},
+	{
+		files: ["packages/client/src/promise/**/*.{ts,tsx}"],
+		rules: {
+			"no-restricted-imports": [
+				"error",
+				{
+					patterns: [
+						{ group: ["effect", "effect/*"], message: "@brainharness/client Promise root must have zero Effect runtime dependency." },
+						{ group: ["node:*"], message: "@brainharness/client must be browser-safe (no node:* imports)." },
 						{
-							target: "./src/agent",
-							from: ["./src/server", "./src/store"],
-							message:
-								"The agent layer receives its dependencies (storage ports via factories/closures) — it never imports the server layer or store adapters (architecture: docs/architecture.md).",
+							group: ["@brainharness/util*", "@brainharness/core*", "@brainharness/server*", "@brainharness/sdk*", "@brainharness/app*"],
+							message: "@brainharness/client may only depend on @brainharness/schema and @brainharness/protocol.",
 						},
+					],
+				},
+			],
+		},
+	},
+	{
+		files: ["packages/app/src/**/*.{ts,tsx}"],
+		rules: {
+			"no-restricted-imports": [
+				"error",
+				{
+					patterns: [
+						{ group: ["node:*"], message: "@brainharness/app must be browser-safe (no node:* imports)." },
+						{ group: ["next", "next/*"], message: "Next.js has been removed from @brainharness/app." },
+						{
+							group: ["@brainharness/core*", "@brainharness/server*", "@brainharness/sdk*"],
+							message: "@brainharness/app may only depend on @brainharness/schema, @brainharness/util, and @brainharness/client.",
+						},
+					],
+				},
+			],
+		},
+	},
+	{
+		files: ["packages/core/src/agent/**/*.{ts,tsx}"],
+		rules: {
+			"no-restricted-imports": [
+				"error",
+				{
+					patterns: [
+						{ group: ["@brainharness/server*", "@brainharness/sdk*", "@brainharness/app*"], message: "The agent layer cannot import server, sdk, or app." },
+						{ group: ["**/store/*"], message: "The agent layer receives storage ports via injection, never importing store adapters." },
 					],
 				},
 			],

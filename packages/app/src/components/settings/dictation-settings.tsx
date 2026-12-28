@@ -10,6 +10,7 @@ import { SettingsMenuTrigger, SettingsRow } from "./controls";
 import { MenuShell } from "@/components/menu-shell";
 import { useInteractionLayers, useOptionalInteractionLayers } from "@/components/interaction-layers";
 import { isInteractionScopeEligible } from "@/components/plugin-input-focus";
+import { apiFetch } from "@/lib/api-client";
 
 /** Small fixed catalog, using the same shell and keyboard behavior as the
  * other settings menus. No search box needed for two or five choices. */
@@ -104,7 +105,7 @@ export function ParakeetDictationSettings() {
 			if (mutating.current) { timer = setTimeout(poll, 1000); return; }
 			const gen = generation.current;
 			try {
-				const response = await fetch("/api/stt/local");
+				const response = await apiFetch("/api/stt/local");
 				if (!response.ok) throw new Error("Could not check speech model");
 				const next = await response.json() as LocalSttStatus;
 				if (!cancelled && gen === generation.current) { setStatus(next); setError(null); }
@@ -121,7 +122,7 @@ export function ParakeetDictationSettings() {
 		const gen = ++generation.current;
 		setBusy(true); setError(null);
 		try {
-			const response = await fetch("/api/stt/local/model", { method });
+			const response = await apiFetch("/api/stt/local/model", { method });
 			if (!response.ok) throw new Error("Could not change speech model");
 			const next = await response.json() as LocalSttStatus;
 			if (mounted.current && gen === generation.current) setStatus(next);
@@ -177,7 +178,7 @@ export function CustomDictationSettings({ shown, expanded, onToggle, onFold }: {
 		if (busy) return;
 		let stale = false;
 		setPresent(null);
-		if (shown && savedUrl) void fetch("/api/stt/custom-key").then(async response => {
+		if (shown && savedUrl) void apiFetch("/api/stt/custom-key").then(async response => {
 			if (!response.ok) throw new Error();
 			const result = await response.json() as { keyPresent: boolean };
 			if (!stale) setPresent(result.keyPresent);
@@ -218,7 +219,7 @@ export function CustomDictationSettings({ shown, expanded, onToggle, onFold }: {
 		keyMutating.current = true;
 		setBusy(true); setError(null);
 		try {
-			const response = await fetch("/api/stt/custom-key", { method, headers: { "content-type": "application/json" }, body: JSON.stringify({ baseUrl: savedUrl, ...(method === "PUT" ? { key } : {}) }) });
+			const response = await apiFetch("/api/stt/custom-key", { method, headers: { "content-type": "application/json" }, body: JSON.stringify({ baseUrl: savedUrl, ...(method === "PUT" ? { key } : {}) }) });
 			const result = await response.json() as { keyPresent?: boolean; message?: string };
 			if (!response.ok || typeof result.keyPresent !== "boolean") throw new Error(result.message ?? "Could not save transcription server key");
 			setPresent(result.keyPresent); setKey("");

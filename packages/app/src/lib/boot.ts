@@ -1,5 +1,6 @@
 import type { BootSeed } from "@brainharness/schema/effect-schemas";
 import { BUILTIN_THEMES, effectiveColors, resolveTheme, themeVars } from "@brainharness/schema/themes";
+import { getApiClient } from "@/lib/api-client";
 
 declare global {
 	interface Window {
@@ -25,9 +26,7 @@ export function readInjectedBootSeed(): BootSeed | null {
 }
 
 export async function fetchBootSeed(): Promise<BootSeed> {
-	const res = await fetch("/api/boot", { cache: "no-store" });
-	if (!res.ok) throw new Error(`Failed to load boot seed (${res.status})`);
-	return (await res.json()) as BootSeed;
+	return (await getApiClient().boot.get()) as BootSeed;
 }
 
 export function applyThemeVarsToDocument(seed: BootSeed): void {

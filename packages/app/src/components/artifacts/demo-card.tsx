@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import type { ArtifactPartProps } from "@brainharness/schema/contracts/chat";
 import type { DemoResult } from "@brainharness/schema/contracts/jobs";
 import type { PluginSurfaceTarget } from "@brainharness/schema/plugin-ui";
+import { apiFetch } from "@/lib/api-client";
 
 /**
  * Demo artifact card (W6): while the part is input-available, a job activity
@@ -219,7 +220,7 @@ function DemoPresentation({ title, html, messageId, initialInverted, pageTarget,
 	const toggleInverted = (next: boolean) => {
 		setInverted(next);
 		if (sourcePending || !actions?.chatId || !messageId) return;
-		void fetch(`/api/chats/${actions.chatId}/artifact-ui`, {
+		void apiFetch(`/api/chats/${actions.chatId}/artifact-ui`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ input: { messageId, inverted: next } }),

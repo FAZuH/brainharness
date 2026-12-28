@@ -57,6 +57,7 @@ import { NativeSubscriptionBackgroundAccess, SubscriptionConnections } from "@/c
 import { defaultOrderLevel, populateLevel, THINKING_LABEL } from "@/components/thinking-default";
 import { ThinkingMenuList } from "@/components/settings/model-menu";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { apiFetch } from "@/lib/api-client";
 
 /** The pickers' slot identity — same roster language as the Agent
  *  section's slot rows. */
@@ -299,7 +300,7 @@ function OpenSetupDialog({ onClose, onDone }: SetupDialogProps) {
 
 	useEffect(() => {
 		let cancelled = false;
-		fetch("/api/keys")
+		apiFetch("/api/keys")
 			.then((r) => r.json())
 			.then((b: { providers?: ProviderKeyInfo[] }) => { if (!cancelled) setKeyProviders(b.providers ?? []); })
 			.catch(() => { if (!cancelled) setKeyProviders([]); });
@@ -375,7 +376,7 @@ function OpenSetupDialog({ onClose, onDone }: SetupDialogProps) {
 		if (!keyValue.trim()) return;
 		setKeySaving(true);
 		setKeyError(null);
-		const res = await fetch(`/api/keys/${encodeURIComponent(keyProvider.envVar)}`, {
+		const res = await apiFetch(`/api/keys/${encodeURIComponent(keyProvider.envVar)}`, {
 						method: "PUT",
 						headers: { "content-type": "application/json" },
 						body: JSON.stringify({ value: keyValue }),
@@ -405,7 +406,7 @@ function OpenSetupDialog({ onClose, onDone }: SetupDialogProps) {
 				...(level ? { thinkingLevel: level } : {}),
 			};
 		}
-		const res = await fetch("/api/settings/models", {
+		const res = await apiFetch("/api/settings/models", {
 			method: "PUT",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify(models),

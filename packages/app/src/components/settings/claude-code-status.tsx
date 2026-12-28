@@ -5,6 +5,7 @@ import { type UserSettings } from "@brainharness/schema/settings";
 import { notifySettingsSaved, useSettingsSaved } from "@/components/settings-signal";
 import { Button } from "@/components/ui/button";
 import { Toggle } from "./controls";
+import { apiFetch } from "@/lib/api-client";
 
 export function claudeCodeStatusLabel(status: ClaudeCodeStatus | null): string {
 	switch (status?.state) {
@@ -32,7 +33,7 @@ export function ClaudeCodeInstallationStatus() {
 		settingsRead.current = controller;
 		setLoaded(false);
 		try {
-			const response = await fetch("/api/settings", { cache: "no-store", signal: controller.signal });
+			const response = await apiFetch("/api/settings", { cache: "no-store", signal: controller.signal });
 			if (!response.ok) throw new Error("settings unavailable");
 			const body = await response.json() as { settings: UserSettings | null };
 			if (!controller.signal.aborted) {
@@ -57,7 +58,7 @@ export function ClaudeCodeInstallationStatus() {
 		setSaving(true);
 		setError(null);
 		try {
-			const response = await fetch("/api/settings/claudeCode", { method: "PUT", headers: { "Content-Type": "application/json" },
+			const response = await apiFetch("/api/settings/claudeCode", { method: "PUT", headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ enabled: next }), signal: controller.signal });
 			if (!response.ok) throw new Error("settings write failed");
 			const body = await response.json() as { settings: UserSettings };
@@ -80,7 +81,7 @@ export function ClaudeCodeInstallationStatus() {
 		request.current = controller;
 		setBusy(true);
 		try {
-			const response = await fetch("/api/claude-code", { cache: "no-store", signal: controller.signal, headers: { "x-learnharness-claude-code": "1" } });
+			const response = await apiFetch("/api/claude-code", { cache: "no-store", signal: controller.signal, headers: { "x-learnharness-claude-code": "1" } });
 			if (!response.ok) throw new Error("status unavailable");
 			const value = await response.json() as ClaudeCodeStatus;
 			if (!["not-found", "meets-minimum", "update-required", "version-unchecked"].includes(value.state)

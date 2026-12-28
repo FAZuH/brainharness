@@ -12,6 +12,7 @@ import { type SideChatMessage, type SideChatThread } from "@brainharness/schema/
 import { useServerEvent, useServerResync } from "./server-events";
 import type { FloatingFrame } from "./floating-window-geometry";
 import { sessionKindRefusal, type SessionKindAdmission } from "./session-kind-admission";
+import { apiFetch } from "@/lib/api-client";
 
 export type SideThreadAnchor = { kind: "range"; range: Range } | { kind: "element"; element: HTMLElement } | { kind: "composer" };
 export interface SidePassage { text: string; sourceMessageId: string; selector?: Omit<TextSelector, "text"> }
@@ -99,7 +100,7 @@ export function sideThreadReducer(state: SideThreadState | null, action: SideThr
 
 interface SideThreadList { threads: SideChatThread[]; answering: Record<string, string> }
 async function readThreads(chatId: string, signal?: AbortSignal): Promise<SideThreadList> {
-	const response = await fetch(`/api/chats/${chatId}/side-chats`, { cache: "no-store", signal });
+	const response = await apiFetch(`/api/chats/${chatId}/side-chats`, { cache: "no-store", signal });
 	if (!response.ok) throw new Error("The side conversations could not be read.");
 	const payload = await response.json() as SideThreadList;
 	if (!Array.isArray(payload?.threads) || !payload.answering || typeof payload.answering !== "object" || Array.isArray(payload.answering) ||
@@ -229,7 +230,7 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 		detach();
 		const controller = new AbortController(); const token = serial.current;
 		connection.current = { controller, token };
-		void fetch(`/api/chats/${chatId}/side-chats/${thread.id}`, { cache: "no-store", signal: controller.signal })
+		void apiFetch(`/api/chats/${chatId}/side-chats/${thread.id}`, { cache: "no-store", signal: controller.signal })
 			.then((response) => consume(response, thread.id, thread.anchor.messageId, token))
 			.catch((error) => { if (currentConnection(token)) dispatch({ type: "error", threadId: thread.id, error: String(error.message ?? error) }); });
 	}, [chatId, consume, currentConnection, detach, dispatch]);
@@ -327,7 +328,7 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 		dispatch({ type: "start", threadId: current.threadId });
 		try {
 			const refused = kindAdmission?.beginPost();
-			const response = await fetch(`/api/chats/${chatId}/side-chats`, {
+			const response = await apiFetch(`/api/chats/${chatId}/side-chats`, {
 				method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
 				body: JSON.stringify({ ...(existing ? { threadId: current.threadId } : { anchor: {
 					messageId: current.segmentId, partId: `${current.segmentId}-t0`, blockIndex: 0, blockText: "This teaching segment and its question.",
@@ -358,7 +359,7 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 	}, [chatId, cancelRestore, consume, currentConnection, detach, dispatch, refresh, kindAdmission]);
 	const stop = useCallback(() => {
 		const current = stateRef.current;
-		if (current) void fetch(`/api/chats/${chatId}/side-chats/${current.threadId}/stop`, { method: "POST" }).catch(() => {});
+		if (current) void apiFetch(`/api/chats/${chatId}/side-chats/${current.threadId}/stop`, { method: "POST" }).catch(() => {});
 	}, [chatId]);
 	const expand = useCallback(() => changeMode("panel"), [changeMode]);
 	const float = useCallback(() => changeMode("popover"), [changeMode]);

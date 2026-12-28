@@ -6,6 +6,7 @@ import type { ChatDeleteMode } from "@brainharness/schema/contracts/graph";
 import type { ChatListItem } from "@brainharness/schema/plugins";
 import type { FolderDeletionScope } from "@brainharness/util/session-folders";
 import type { ChatRecordView } from "@/components/session-kind-catalog";
+import { apiFetch } from "@/lib/api-client";
 
 /** The graph-traces checkbox copy (owner, 2026-09-24 flow rework — was
  *  the purge option's body in the two-button design): the
@@ -146,7 +147,7 @@ export function DeleteSessionDialog({
 		setBusy(true);
 		setFailure(null);
 		try {
-			const res = await fetch(`/api/chats/${chat.id}?mode=${mode}`, { method: "DELETE" });
+			const res = await apiFetch(`/api/chats/${chat.id}?mode=${mode}`, { method: "DELETE" });
 			const body = (await res.json()) as {
 				ok?: boolean;
 				error?: string;
@@ -327,7 +328,7 @@ export function DeleteFolderDialog({
 		setBusy(true);
 		setFailure(null);
 		try {
-			const res = await fetch(`/api/graph/sources/folders/${encodeURIComponent(folder.id)}?mode=${mode}`, {
+			const res = await apiFetch(`/api/graph/sources/folders/${encodeURIComponent(folder.id)}?mode=${mode}`, {
 				method: "DELETE",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify(folder.scope),

@@ -13,6 +13,7 @@ import { embedLearnerImage } from "@brainharness/util/learner-image-svg";
 import { type ArtifactPartProps } from "@brainharness/schema/contracts/chat";
 import { type VisualResult } from "@brainharness/schema/contracts/jobs";
 import { useImageSnapshot } from "./use-image-snapshot";
+import { apiFetch } from "@/lib/api-client";
 
 /**
  * Visual artifact card (W6 → ack protocol): the tool part's output is the
@@ -67,7 +68,7 @@ export function VisualOutputCard({
 	const toggleInverted = (next: boolean) => {
 		setInverted(next);
 		if (!actions?.chatId || !messageId) return;
-		void fetch(`/api/chats/${actions.chatId}/artifact-ui`, {
+		void apiFetch(`/api/chats/${actions.chatId}/artifact-ui`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ input: { messageId, inverted: next } }),

@@ -38,6 +38,7 @@ import { notifySettingsSaved } from "@/components/settings-signal";
 import { DictationLanguageSetting } from "@/components/dictation-language";
 import { useDictationLanguage } from "@/components/dictation-preference";
 import { CustomDictationSettings, DictationEngineSetting, GroqDictationModelSetting, ParakeetDictationSettings } from "./dictation-settings";
+import { apiFetch } from "@/lib/api-client";
 
 /** One pi-ai provider with plain API-key auth (the Platform seam —
  *  derived from pi-ai's own env-key table; no drift possible). */
@@ -63,7 +64,7 @@ interface CustomStatus {
 }
 
 async function readCustomStatus(inspectKey = false): Promise<CustomStatus> {
-	const response = await fetch(`/api/custom-provider${inspectKey ? "?authMode=apiKey" : ""}`);
+	const response = await apiFetch(`/api/custom-provider${inspectKey ? "?authMode=apiKey" : ""}`);
 	if (!response.ok) throw new Error("Unable to load custom configuration.");
 	const cp = await response.json() as Partial<CustomStatus>;
 	return { keyReuseRequired: Boolean(cp.keyReuseRequired), revision: response.headers.get("etag") ?? "", authMode: cp.authMode ?? "keyless", keySource: cp.keySource ?? "none", baseUrl: cp.baseUrl ?? "", models: cp.models ?? [], overrides: cp.overrides ?? {}, manualModels: cp.manualModels ?? [], keyPresent: Boolean(cp.keyPresent) };
@@ -442,7 +443,7 @@ export function KeysSection({
 
 	const reload = async () => {
 		try {
-			const body = (await fetch("/api/keys").then((r) => r.json())) as KeysResponse;
+			const body = (await apiFetch("/api/keys").then((r) => r.json())) as KeysResponse;
 			setStatuses(body.keys ?? []);
 			if (body.providers) setProviders(body.providers);
 		} catch {
@@ -476,7 +477,7 @@ export function KeysSection({
 	}, [initialRow, loading]);
 
 	async function saveKey(id: string, value: string): Promise<string | null> {
-		const res = await fetch(`/api/keys/${id}`, {
+		const res = await apiFetch(`/api/keys/${id}`, {
 			method: "PUT",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({ value }),
@@ -495,7 +496,7 @@ export function KeysSection({
 	}
 
 	async function deleteKey(id: string): Promise<string | null> {
-		const res = await fetch(`/api/keys/${id}`, { method: "DELETE" }).catch(() => null);
+		const res = await apiFetch(`/api/keys/${id}`, { method: "DELETE" }).catch(() => null);
 		if (!res) return "Could not confirm deletion. Check your connection and try again.";
 		if (!res.ok) {
 			const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
@@ -509,7 +510,7 @@ export function KeysSection({
 	/** Forget the custom endpoint (config + key server-side), same rhythm as
 	 *  deleteKey: fire, re-read, broadcast so the catalog narrows everywhere. */
 	async function disconnectCustom(revision: string): Promise<string | null> {
-		const res = await fetch("/api/custom-provider", { method: "DELETE", headers: { "content-type": "application/json", "if-match": revision }, body: JSON.stringify({}) }).catch(() => null);
+		const res = await apiFetch("/api/custom-provider", { method: "DELETE", headers: { "content-type": "application/json", "if-match": revision }, body: JSON.stringify({}) }).catch(() => null);
 		if (!res?.ok) return res ? ((await res.json().catch(() => ({}))).error ?? "Disconnect failed.") : "Disconnect failed. Check your connection.";
 		discardCustomEditor();
 		await reload();
@@ -916,7 +917,7 @@ function CustomEndpointEditor({
 		if (pinsBusy || busy || !dirty) return;
 		setPinsBusy(true);
 		setPinsError(null);
-		const res = await fetch("/api/custom-provider", {
+		const res = await apiFetch("/api/custom-provider", {
 			method: "PATCH",
 			headers: { "content-type": "application/json", "if-match": revision },
 			body: JSON.stringify({ overrides: pinsPayload(current) }),
@@ -941,7 +942,7 @@ function CustomEndpointEditor({
 		if (busy || pinsBusy || !canConnect) return;
 		setBusy(true);
 		setError(null);
-		const res = await fetch("/api/custom-provider", {
+		const res = await apiFetch("/api/custom-provider", {
 			method: "POST",
 			headers: { "content-type": "application/json", "if-match": revision },
 			body: JSON.stringify({ baseUrl, authMode, reuseKey, manualModels, ...(authMode === "apiKey" && keyTouched && key.trim() && keySource !== "env" ? { key } : {}) }),

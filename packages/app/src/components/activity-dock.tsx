@@ -9,6 +9,7 @@ import { isModelsRefusal, isProviderKeyRefusal } from "@brainharness/schema/sett
 import { subscriptionLabel, subscriptionLabels } from "@brainharness/util/prices";
 import { formatTokens, planCostLabel } from "@/components/usage-format";
 import { useServerEvent, useServerResync } from "@/components/server-events";
+import { apiFetch } from "@/lib/api-client";
 
 /**
  * THE BACKGROUND-AGENTS SECTION (owner, sidebar round — the successor of
@@ -126,7 +127,7 @@ export function ActivityProvider({ children }: { children: React.ReactNode }) {
 		let alive = true;
 		void (async () => {
 			try {
-				const res = await fetch("/api/activity");
+				const res = await apiFetch("/api/activity");
 				if (res.ok) {
 					const data = (await res.json()) as Partial<ActivityFeed>;
 					if (alive)
@@ -349,7 +350,7 @@ export function ActivitySection({ feed: feedProp }: { feed?: ActivityFeed }) {
 		const { setAbortStates: set } = abortRef.current;
 		set((s) => ({ ...s, [blob.id]: "pending" }));
 		try {
-			const res = await fetch("/api/activity/abort", {
+			const res = await apiFetch("/api/activity/abort", {
 				method: "POST",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({

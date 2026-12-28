@@ -6,6 +6,7 @@ import { notifySettingsSaved, useSettingsSaved } from "@/components/settings-sig
 import { checkAntigravityStatus } from "@/components/model-catalog";
 import { Button } from "@/components/ui/button";
 import { Toggle } from "./controls";
+import { apiFetch } from "@/lib/api-client";
 
 export function antigravityStatusLabel(status: AntigravityStatus | null): string {
 	switch (status?.state) {
@@ -33,7 +34,7 @@ export function AntigravityInstallationStatus() {
 		settingsRead.current = controller;
 		setLoaded(false);
 		try {
-			const response = await fetch("/api/settings", { cache: "no-store", signal: controller.signal });
+			const response = await apiFetch("/api/settings", { cache: "no-store", signal: controller.signal });
 			if (!response.ok) throw new Error("settings unavailable");
 			const body = await response.json() as { settings: UserSettings | null };
 			if (!controller.signal.aborted) {
@@ -58,7 +59,7 @@ export function AntigravityInstallationStatus() {
 		setSaving(true);
 		setError(null);
 		try {
-			const response = await fetch("/api/settings/antigravity", {
+			const response = await apiFetch("/api/settings/antigravity", {
 				method: "PUT",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ enabled: next }),

@@ -146,6 +146,7 @@ import { findPendingToolCall, toolQuestionKind } from "@brainharness/util/pendin
 import { phaseAt3, phaseTimeline } from "@brainharness/util/phases";
 import { ReadingThinkingField } from "@/components/reading-thinking";
 import { toggleAllDisclosures } from "@/components/disclosure-store";
+import { apiFetch } from "@/lib/api-client";
 
 /**
  * Width tokens (wave-5 reskin, owner decision): the teaching PROSE spans the
@@ -469,7 +470,7 @@ export function Chat({
 			const t = next.trim();
 			if (t === "" || t === titleText) return; // empty commit = discard
 			try {
-				const res = await fetch(`/api/chats/${chatId}`, {
+				const res = await apiFetch(`/api/chats/${chatId}`, {
 					method: "PUT",
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({ title: t }),
@@ -532,7 +533,7 @@ export function Chat({
 	// abort's own onFinish. Inert when nothing runs (busyRef gate).
 	const abortInFlightTurn = useCallback(() => {
 		if (localStreamRef.current) stop();
-		void fetch("/api/activity/abort", {
+		void apiFetch("/api/activity/abort", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ kind: "turn", id: chatId }),
@@ -1412,7 +1413,7 @@ export function Chat({
 		const ticket = ++reads.issued;
 		reads.pending.add(ticket);
 		if (checkOwed && !reads.checkOwedFrom) reads.checkOwedFrom = ticket;
-		void fetch(`/api/chats/${encodeURIComponent(chatId)}`, { cache: "no-store" })
+		void apiFetch(`/api/chats/${encodeURIComponent(chatId)}`, { cache: "no-store" })
 			.then((res) => (res.ok ? res.json() : null))
 			.then((body: { sessionKind?: { available: boolean; shape?: PluginSessionShape; reason?: string } } | null) => {
 				const next = body?.sessionKind;
@@ -1757,7 +1758,7 @@ export function Chat({
 	const fetchJobsRef = useRef<() => void>(() => {});
 	const fetchJobs = useCallback(async () => {
 		try {
-			const res = await fetch(`/api/jobs?chatId=${encodeURIComponent(chatId)}`);
+			const res = await apiFetch(`/api/jobs?chatId=${encodeURIComponent(chatId)}`);
 			if (!res.ok) return;
 			const data = (await res.json()) as { jobs?: DispatchJobStatus[]; turnInFlight?: boolean };
 			const list = data.jobs ?? [];

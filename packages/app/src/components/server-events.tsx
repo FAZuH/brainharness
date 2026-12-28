@@ -26,6 +26,7 @@
  */
 import { createContext, useContext, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { SERVER_EVENT_TYPES, type ServerEventType, type ServerEvents } from "@brainharness/schema/events";
+import { apiUrl } from "@/lib/api-client";
 
 /** The minimal source surface the provider consumes — EventSource behind
  *  this in production, fakes in tests. */
@@ -36,7 +37,7 @@ export interface NotifySource {
 }
 
 export function openEventsChannel(): NotifySource {
-	const es = new EventSource("/api/events");
+	const es = new EventSource(apiUrl("/api/events"));
 	return {
 		close: () => es.close(),
 		onOpen: (cb) => {

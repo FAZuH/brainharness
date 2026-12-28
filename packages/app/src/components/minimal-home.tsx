@@ -27,6 +27,7 @@ import { Hint } from "@/components/ui/hint";
 import type { ChatSummary } from "@brainharness/schema/contracts/chat";
 import type { GraphCostSummary } from "@brainharness/util/cost-summary";
 import type { GraphSnapshot } from "@brainharness/schema/plugins";
+import { apiFetch } from "@/lib/api-client";
 
 /** The quiet centered summary — a pure body (props in, markup out) so
  * the render suite can pin it statically. Very quiet by owner ruling:
@@ -102,15 +103,15 @@ export function MinimalHome({
 	const [chainsOpen, setChainsOpen] = useState(false);
 
 	const readState = useCallback(() => {
-		fetch("/api/graph")
+		apiFetch("/api/graph")
 			.then((res) => res.json() as Promise<GraphSnapshot>)
 			.then(setSnapshot)
 			.catch(() => {});
-		fetch("/api/graph/costs")
+		apiFetch("/api/graph/costs")
 			.then((res) => res.json() as Promise<GraphCostSummary>)
 			.then(setCosts)
 			.catch(() => {});
-		fetch("/api/chats")
+		apiFetch("/api/chats")
 			.then((res) => res.json() as Promise<{ chats: ChatSummary[] }>)
 			.then((body) => setChats(body.chats))
 			.catch(() => {});

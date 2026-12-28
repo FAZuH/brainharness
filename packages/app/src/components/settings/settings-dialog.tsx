@@ -56,6 +56,7 @@ import { PluginSettingsPage } from "./plugin-settings-page.tsx";
 import { usePlugins } from "@/components/plugins";
 import { ChatGPTUIProvider } from "./chatgpt-connection.tsx";
 import { NativeSubscriptionUIProvider } from "./subscription-connections.tsx";
+import { apiFetch } from "@/lib/api-client";
 
 /** Owner (2026-09-20): hints earn their place — mechanics-explaining
  *  prose is out; only the keyboard note stays (storage location is a
@@ -291,7 +292,7 @@ export function SettingsDialogBody({
 			setRecord(unchanged ? loaded : authority.record ?? loaded);
 			setFileAccessError(unchanged ? fileAccessError : authority.fileAccessError ?? null);
 		};
-		fetch("/api/settings")
+		apiFetch("/api/settings")
 			.then((r) =>
 				r.ok ? r.json() : Promise.reject(new Error(`status ${r.status}`)),
 			)
@@ -317,7 +318,7 @@ export function SettingsDialogBody({
 			authority.pendingWrites++;
 			setError(null);
 			try {
-				const res = await fetch(`/api/settings/${section}`, {
+				const res = await apiFetch(`/api/settings/${section}`, {
 					method: "PUT",
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify(body),

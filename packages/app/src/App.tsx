@@ -16,6 +16,7 @@ import { ComposerModelDisplay } from "@/components/model-picker";
 import { PluginViewScreen } from "@/components/plugin-view";
 import { serializeSessionSeed } from "@/components/session-seed";
 import { fallbackBootSeed, fetchBootSeed } from "@/lib/boot";
+import { getApiClient } from "@/lib/api-client";
 
 const BootContext = React.createContext<{
 	boot: BootSeed;
@@ -60,7 +61,7 @@ function NewSessionRoute() {
 		let cancelled = false;
 		void (async () => {
 			try {
-				const res = await fetch("/api/plugins", { cache: "no-store" });
+				const res = await getApiClient().plugins.list.raw();
 				const data = res.ok ? ((await res.json()) as { plugins?: PluginInfo[] }) : {};
 				const plugins = Array.isArray(data.plugins) ? data.plugins : [];
 				const parsed = parsePluginKindId(pluginKind);
@@ -145,7 +146,7 @@ function ChatRoute() {
 		setState({ status: "loading", id });
 		void (async () => {
 			try {
-				const res = await fetch(`/api/chats/${encodeURIComponent(id)}`, { cache: "no-store" });
+				const res = await getApiClient().chats.get.raw({ id });
 				if (cancelled) return;
 				if (res.status === 404) {
 					setState({ status: "not-found", id });

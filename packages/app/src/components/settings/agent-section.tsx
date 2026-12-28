@@ -72,6 +72,7 @@ import { SettingsGroup, SettingsRow, SettingsMenuTrigger, SettingsSegmentedContr
 import { ModelMenuList, ThinkingMenuList } from "./model-menu";
 import { ChatGPTBackgroundAccess } from "./chatgpt-connection";
 import { NativeSubscriptionBackgroundAccess } from "./subscription-connections";
+import { apiFetch } from "@/lib/api-client";
 
 /** One slot's display identity — the tier's roster as the row hint rides
  *  with the resolved default (owner: the hint ALWAYS names the default). */
@@ -401,7 +402,7 @@ export function AgentSection({
 	const interactions = useInteractionLayers();
 
 	const refreshSearch = () =>
-		fetch("/api/search")
+		apiFetch("/api/search")
 			.then((r) => r.json())
 			.then((body: { available: boolean; engine: string | null; reason: string }) => setSearch(body))
 			.catch(() => setSearch(null));
@@ -419,7 +420,7 @@ export function AgentSection({
 		promptRead.current = request;
 		if (!background) setPromptListStatus("loading");
 		try {
-			const res = await fetch("/api/settings/prompts", { signal: request.signal });
+			const res = await apiFetch("/api/settings/prompts", { signal: request.signal });
 			if (!res.ok) throw new Error(String(res.status));
 			const body: PromptView = await res.json();
 			if (request.signal.aborted) return;
@@ -442,7 +443,7 @@ export function AgentSection({
 
 	useEffect(() => {
 		void readPrompts();
-		fetch("/api/keys")
+		apiFetch("/api/keys")
 			.then((r) => r.json())
 			.then((body: { keys: { id: string; present: boolean }[] }) => {
 				const present: Partial<Record<SearchEngineId, boolean>> = {};
@@ -511,7 +512,7 @@ export function AgentSection({
 	async function saveSegment(path: string, text: string, writeText: boolean): Promise<PromptSaveOutcome> {
 		try {
 			if (writeText) {
-				const res = await fetch(`/api/settings/prompts/${path}`, {
+				const res = await apiFetch(`/api/settings/prompts/${path}`, {
 					method: "PUT",
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify({ text }),
@@ -538,7 +539,7 @@ export function AgentSection({
 	async function deleteSegment(path: string): Promise<PromptDeleteOutcome> {
 		let outcome: PromptDeleteOutcome = "delete-failed";
 		try {
-			const remove = async () => (await fetch(`/api/settings/prompts/${path}`, { method: "DELETE" })).ok;
+			const remove = async () => (await apiFetch(`/api/settings/prompts/${path}`, { method: "DELETE" })).ok;
 			outcome = onDeletePromptOverride ? await onDeletePromptOverride(path, remove) : await remove() ? "deleted" : "delete-failed";
 		} catch {
 			// The same UI handles rejected requests and non-OK responses.

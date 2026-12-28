@@ -9,6 +9,7 @@ import { formatTokens } from "@/components/usage-format";
 import { Hint } from "@/components/ui/hint";
 import { timeAgo } from "@/components/sidebar";
 import { resolveSettings } from "@brainharness/schema/settings-resolution";
+import { apiFetch } from "@/lib/api-client";
 
 /**
  * The extraction-coverage surfaces (extraction-UX redesign, owner-locked
@@ -63,7 +64,7 @@ export function ringBasis(coverage: SessionCoverage | null, graph: GraphRead | n
  *  nothing rather than a fake zero; the honest-render doctrine). */
 async function fetchCoverage(chatId: string): Promise<SessionCoverage | null> {
 	try {
-		const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}`);
+		const res = await apiFetch(`/api/chats/${encodeURIComponent(chatId)}`);
 		if (!res.ok) return null;
 		const body = (await res.json()) as { coverage?: SessionCoverage | null };
 		return body.coverage ?? null;
@@ -87,7 +88,7 @@ export interface GraphRead {
  *  raw settings delta to the factory-true graph section. */
 export async function fetchGraphRead(): Promise<GraphRead | null> {
 	try {
-		const res = await fetch("/api/settings");
+		const res = await apiFetch("/api/settings");
 		if (!res.ok) return null;
 		const body = (await res.json()) as { settings?: Parameters<typeof resolveSettings>[0] };
 		const graph = resolveSettings(body.settings ?? null).graph;
@@ -108,7 +109,7 @@ export type RequestExtractResult =
  *  4xx/5xx/network → { ok: false, error } */
 export async function requestExtract(chatId: string): Promise<RequestExtractResult> {
 	try {
-		const res = await fetch("/api/graph/coverage/extract", {
+		const res = await apiFetch("/api/graph/coverage/extract", {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({ chatId }),

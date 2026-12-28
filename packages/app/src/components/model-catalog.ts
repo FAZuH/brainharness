@@ -6,6 +6,7 @@ import { parseAntigravityVersion } from "@brainharness/schema/antigravity-versio
 import { type ModelCatalogHttpRefreshResponse, type ModelCatalogHttpResponse } from "@brainharness/schema/contracts/model-catalog-http";
 import { type ModelCatalogRefreshOutcome } from "@brainharness/schema/contracts/models";
 import { onSettingsSaved } from "@/components/settings-signal";
+import { apiFetch } from "@/lib/api-client";
 
 export const MODEL_CATALOG_LOAD_ERROR = "Model catalog could not be loaded. Check the connection and retry.";
 
@@ -59,7 +60,7 @@ function fetchCatalog(revalidate = false, discoverAntigravity = true): void {
 	const generation = catalogGeneration;
 	catalogError = false;
 	publishCatalog();
-	catalogInflight = fetch("/api/models")
+	catalogInflight = apiFetch("/api/models")
 		.then((r) => { if (!r.ok) throw new Error(`catalog request failed: ${r.status}`); return r.json() as Promise<ModelCatalogHttpResponse>; })
 		.then((c) => {
 			if (generation === catalogGeneration) acceptCatalog(c, discoverAntigravity);
@@ -84,7 +85,7 @@ export const CATALOG_REFRESH_MESSAGES: Record<ModelCatalogRefreshOutcome | "pend
  *  state), separate from ordinary reads/rereads. */
 export async function refreshRemoteModelCatalog() {
 	const generation = catalogGeneration;
-	const response = await fetch("/api/models", { method: "POST" });
+	const response = await apiFetch("/api/models", { method: "POST" });
 	if (!response.ok) throw new Error("Model catalog refresh failed");
 	const { outcome, catalog } = await response.json() as ModelCatalogHttpRefreshResponse;
 	if (generation === catalogGeneration) {

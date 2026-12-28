@@ -92,6 +92,7 @@ import { ChainTableOverlay } from "@/components/chain-table.tsx";
 import { ToolContentResponse } from "@/components/ai-elements/message";
 import { Hint } from "@/components/ui/hint";
 import { ARROW_LENGTH_LADDER, CHARGE_RANGE, CLUSTER_LABEL_SIZE_LADDER, CLUSTER_PULL_RANGE, DEPTH_BASE_RADIUS_RANGE, DEPTH_SPACING_RANGE, DEPTH_STRENGTH_RANGE, DEFAULT_RENDER_SETTINGS, EDGE_WIDTH_LADDER, GRAVITY_RANGE, LABEL_SIZE_LADDER, LABEL_ZOOM_LADDER, LINK_DISTANCE_RANGE, LINK_STRENGTH_RANGE, NODE_SIZE_LADDER, REGION_BITMAP_OPTIONS, REGION_BLUR_LADDER, fromLadderPosition, snapToLadder, toLadderPosition, REGION_DILATION_LADDER, REGION_EDGE_ALPHA_LADDER, VELOCITY_DECAY_RANGE, fromOffSliderPosition, fromSliderPosition, labelZoomDisplay, sanitizeRenderSettings, toOffSliderPosition, toSliderPosition } from "@brainharness/util/render-settings";
+import { apiFetch } from "@/lib/api-client";
 
 /** The uniform node look (no state classes — canvas wants hex, not oklch):
  *  the accent color, until the state model lands. */
@@ -988,14 +989,14 @@ export function GraphView({
 		setSettings(update);
 	};
 	const saveToServer = (s: RenderSettings) => {
-		fetch("/api/graph/render-settings", {
+		apiFetch("/api/graph/render-settings", {
 			method: "PUT",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify(s),
 		}).catch((err) => console.error("[graph] settings save failed:", err));
 	};
 	useEffect(() => {
-		fetch("/api/graph/render-settings")
+		apiFetch("/api/graph/render-settings")
 			.then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
 			.then((raw) => {
 				// Apply only if the user hasn't already moved a slider —
@@ -1078,7 +1079,7 @@ export function GraphView({
 	}, [chainSelectOpen]);
 	useEffect(() => {
 		let cancelled = false;
-		fetch("/api/graph")
+		apiFetch("/api/graph")
 			.then((res) => {
 				if (!res.ok) throw new Error(`Graph request failed (${res.status})`);
 				return res.json() as Promise<GraphSnapshot>;
@@ -1128,7 +1129,7 @@ export function GraphView({
 	const [pipelineRuns, setPipelineRuns] = useState<{ id: string; chatId: string; title: string; phase: string; startedAt: number }[]>([]);
 	const rowIdsRef = useRef<Set<string>>(new Set());
 	const readPipelineStatus = useCallback(() => {
-		fetch("/api/graph/status")
+		apiFetch("/api/graph/status")
 			.then((res) => res.json() as Promise<{ runs: typeof pipelineRuns }>)
 			.then(({ runs }) => {
 				setPipelineRuns(runs);
@@ -1170,7 +1171,7 @@ export function GraphView({
 	// the view — the pill just stays on its last numbers.
 	const [costs, setCosts] = useState<GraphCostSummary | null>(null);
 	const refreshCosts = useCallback(() => {
-		fetch("/api/graph/costs")
+		apiFetch("/api/graph/costs")
 			.then((res) => res.json() as Promise<GraphCostSummary>)
 			.then(setCosts)
 			.catch(() => {});
@@ -1378,7 +1379,7 @@ export function GraphView({
 				// Live physics settled: persist the new rest state. Fire-and-
 				// forget — the next snapshot fetch carries the ledger anyway.
 				onCommit: (positions) => {
-					void fetch("/api/graph/positions", {
+					void apiFetch("/api/graph/positions", {
 						method: "PUT",
 						headers: { "Content-Type": "application/json" },
 						body: JSON.stringify(positions),

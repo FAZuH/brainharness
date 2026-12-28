@@ -10,6 +10,7 @@ import { HostDialog } from "@/components/host-dialog";
 import { InteractionLayerOwner, useInteractionLayer, useInteractionLayers, useOptionalInteractionLayers, type InteractionLayer, type OpeningLease } from "@/components/interaction-layers";
 import { HostContentRootContext, HostRouteLifetimeContext, type HostRouteLifetime } from "./host-content-root";
 import { onRightPanelEntryHidden } from "./right-panel-state";
+import { apiFetch } from "@/lib/api-client";
 
 /** One replaceable selector slot in the shared controller, not a private stack. */
 const PICKER_SLOT = "knowledge-picker";
@@ -169,7 +170,7 @@ export function PluginKnowledgePicker({ value, onChange, disabled, signal, onErr
 		pending.current = request;
 		void (async () => {
 			try {
-				const response = await fetch("/api/graph", { signal: request.signal });
+				const response = await apiFetch("/api/graph", { signal: request.signal });
 				if (!response.ok) throw new Error("Could not read knowledge graph.");
 				const graph = await response.json() as GraphSnapshot;
 				if (!alive.current || signal.aborted || request.signal.aborted || pending.current !== request || latest.current.disabled || !owner.owns()) return;

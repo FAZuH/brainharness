@@ -3,6 +3,7 @@
 import { useContext, useEffect, useState } from "react";
 import { ChatActionsContext } from "@/components/chat";
 import type { ImageSnapshot } from "@brainharness/schema/contracts/chat";
+import { apiFetch } from "@/lib/api-client";
 
 export function useImageSnapshot(snapshotId?: string): { image?: ImageSnapshot; failed: boolean } {
 	const chatId = useContext(ChatActionsContext)?.chatId;
@@ -11,7 +12,7 @@ export function useImageSnapshot(snapshotId?: string): { image?: ImageSnapshot; 
 	useEffect(() => {
 		if (!key) return;
 		const controller = new AbortController();
-		void fetch(`/api/chats/${encodeURIComponent(chatId!)}/images/${encodeURIComponent(snapshotId!)}`, { signal: controller.signal, cache: "no-store" })
+		void apiFetch(`/api/chats/${encodeURIComponent(chatId!)}/images/${encodeURIComponent(snapshotId!)}`, { signal: controller.signal, cache: "no-store" })
 			.then(async (response) => {
 				if (!response.ok) throw new Error("Image snapshot unavailable");
 				const image = await response.json() as ImageSnapshot;

@@ -24,6 +24,7 @@ import type { ChatSettings } from "@brainharness/schema/contracts/chat";
 import { isPluginSessionKindId } from "@brainharness/schema/session-kinds";
 import { graphPicksFor, sessionKindOf } from "@/components/session-kind-catalog";
 import { useKindCatalog } from "@/components/session-kind-icon";
+import { apiFetch } from "@/lib/api-client";
 
 /** The draft's pick set (owner round 10): the SAME shape the home pick
  *  bar lifts — resolved nodes as the learner SAW them at pick time. */
@@ -326,7 +327,7 @@ export function NewSession({ initialConfigured, mode = "teach", initialKind }: {
 			setPickerOpen(true);
 			return;
 		}
-		void fetch("/api/graph")
+		void apiFetch("/api/graph")
 			.then((r) => r.json() as Promise<GraphSnapshot>)
 			.then((snap) => {
 				setSnapshot(snap);

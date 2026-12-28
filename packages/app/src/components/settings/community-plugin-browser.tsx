@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { COMMUNITY_CREDIT_URL, COMMUNITY_SECURITY_URL, communityListingReport, communityReadmeBase, communityReadmeImagePath, communitySource, type CommunityOffer, type CommunityReadme } from "@brainharness/schema/community-catalog";
 import { ThinSelect } from "./controls";
 import { PluginEnableControls } from "./plugin-enable-controls";
+import { apiFetch } from "@/lib/api-client";
 
 type CatalogSort = "name" | "downloads";
 const DEFAULT_CATALOG_SORT: CatalogSort = "downloads";
@@ -87,7 +88,7 @@ export function CommunityPluginBrowser({ onClose, onInstall, onUninstall, onOpen
 	const revision = JSON.stringify(snapshot.plugins.filter(plugin => plugin.info.origin === "community").map(({ info, busy }) => [info.id, info.revision, info.enabled, info.status, info.restartRequired, info.repository, busy]));
 	useEffect(() => {
 		const load = new AbortController();
-		void fetch("/api/plugin-catalog", { signal: load.signal }).then(async response => {
+		void apiFetch("/api/plugin-catalog", { signal: load.signal }).then(async response => {
 			const body = await response.json();
 			if (!response.ok) throw new Error(body.error || "Community catalog request failed.");
 			if (!load.signal.aborted) { setProblem(null); setCatalog({ offers: body.offers, completed, revision }); }
@@ -208,7 +209,7 @@ function PluginReadme({ id, sha256 }: { id: string; sha256: string }) {
 	const [attempt, retry] = useState(0);
 	useEffect(() => {
 		const load = new AbortController();
-		void fetch(`/api/plugin-catalog/${encodeURIComponent(id)}?sha256=${sha256}`, { signal: load.signal }).then(async response => {
+		void apiFetch(`/api/plugin-catalog/${encodeURIComponent(id)}?sha256=${sha256}`, { signal: load.signal }).then(async response => {
 			const body = await response.json();
 			if (!response.ok) throw new Error(body.error || "Could not load the plugin README.");
 			if (!load.signal.aborted) setSnapshot(body);

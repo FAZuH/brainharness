@@ -35,6 +35,7 @@ import { BUILTIN_THEMES, effectiveColors, resolveTheme, themeVars, type Rendered
 import { DISCLOSURE_KINDS, FACTORY_SETTINGS, type AppearanceSettings } from "@brainharness/schema/settings";
 import { resolveExpandByDefault } from "@brainharness/schema/settings-resolution";
 import { applyExpandByDefault } from "@/components/disclosure-store";
+import { apiFetch } from "@/lib/api-client";
 
 /** The resolved, fully-concrete appearance view (delta + factory merged). */
 export function resolveAppearance(delta: AppearanceSettings | undefined) {
@@ -231,7 +232,7 @@ export function AppearanceProvider({
 
 	const refreshThemes = useCallback(async () => {
 		try {
-			const res = await fetch("/api/themes");
+			const res = await apiFetch("/api/themes");
 			if (!res.ok) return;
 			const body = (await res.json()) as { themes?: Theme[] };
 			if (Array.isArray(body.themes)) setThemes(body.themes);

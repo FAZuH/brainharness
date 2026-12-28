@@ -23,6 +23,7 @@ import { Hint } from "@/components/ui/hint";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { apiFetch, chatMarkdownUrl, apiBaseUrl } from "@/lib/api-client";
 import { buildSessionTree, flattenSessionTree, folderDeletionScope, type FolderDeletionScope, type SessionTreeNode } from "@brainharness/util/session-folders";
 import { placementOf } from "@brainharness/schema/source-organization";
 import { useSourceDirectory } from "@/components/source-directory";
@@ -530,7 +531,7 @@ function SessionsSidebar() {
 		if (refreshInFlightRef.current) return;
 		refreshInFlightRef.current = true;
 		try {
-			const res = await fetch("/api/chats", { cache: "no-store" });
+			const res = await apiFetch("/api/chats", { cache: "no-store" });
 			const d = (await res.json()) as { chats: ChatListItem[] };
 			setChats(d.chats);
 		} catch {
@@ -675,7 +676,7 @@ function SessionsSidebar() {
 		const t = next.trim();
 		if (t === "") return;
 		try {
-			const res = await fetch(`/api/chats/${id}`, {
+			const res = await apiFetch(`/api/chats/${id}`, {
 				method: "PUT",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ title: t }),
@@ -779,7 +780,7 @@ function SessionsSidebar() {
 		setCtxFolderId(null);
 		clearFolderFailure();
 		if (scope.chatIds.length === 0) {
-			void fetch(`/api/graph/sources/folders/${encodeURIComponent(id)}?mode=preserve`, {
+			void apiFetch(`/api/graph/sources/folders/${encodeURIComponent(id)}?mode=preserve`, {
 				method: "DELETE",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify(scope),
@@ -1164,7 +1165,7 @@ function SessionsSidebar() {
 								const chatId = ctxChatId;
 								setCtxChatId(null);
 								const a = document.createElement("a");
-								a.href = `/api/chats/${chatId}/markdown`;
+								a.href = chatMarkdownUrl(apiBaseUrl(), chatId);
 								a.download = ""; // the route's filename wins
 								document.body.appendChild(a);
 								a.click();

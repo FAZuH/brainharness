@@ -7,6 +7,7 @@ import { IMPORT_ACCEPT } from "@brainharness/schema/notes-import-limits";
 import { useInteractionLayer, useInteractionLayers } from "@/components/interaction-layers";
 import { INTERACTION_LAYER_Z_BASE } from "@/components/host-dialog";
 import { createNotesImportQueue, EMPTY_IMPORT_QUEUE, notesPath } from "./notes-import-queue";
+import { apiFetch } from "@/lib/api-client";
 
 export { MAX_IMPORT_BYTES } from "@brainharness/schema/notes-import-limits";
 export { notesPath } from "./notes-import-queue";
@@ -53,7 +54,7 @@ export async function postNotesImport(files: readonly File[]): Promise<NotesImpo
 		form.append("files", file);
 		form.append("paths", notesPath(file));
 	}
-	const response = await fetch("/api/graph/import", { method: "POST", body: form });
+	const response = await apiFetch("/api/graph/import", { method: "POST", body: form });
 	let body: unknown;
 	try { body = await response.json(); }
 	catch { throw new Error("Invalid import response. Check the graph before retrying."); }

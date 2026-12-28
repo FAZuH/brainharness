@@ -18,6 +18,7 @@ import { CheckIcon, DownloadIcon, Trash2Icon, UploadIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { exportThemeFile, type Theme } from "@brainharness/schema/themes";
 import { type AppearanceSettings } from "@brainharness/schema/settings";
+import { apiFetch } from "@/lib/api-client";
 
 /** The selected card's frame: a 2px gap in the dialog surface, then a 1px
  *  ring in the theme accent (the check by the name does the rest). */
@@ -101,7 +102,7 @@ export function ThemeCards({
 		}
 		setBusy(true);
 		try {
-			const res = await fetch("/api/themes", {
+			const res = await apiFetch("/api/themes", {
 				method: "POST",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify(body),
@@ -120,7 +121,7 @@ export function ThemeCards({
 	};
 
 	const remove = async (theme: Theme) => {
-		const res = await fetch(`/api/themes/${encodeURIComponent(theme.id)}`, { method: "DELETE" }).catch(() => null);
+		const res = await apiFetch(`/api/themes/${encodeURIComponent(theme.id)}`, { method: "DELETE" }).catch(() => null);
 		if (res?.ok) onRemoved(theme);
 	};
 
