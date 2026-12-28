@@ -404,52 +404,14 @@ pub fn chain_key(premises: Vec<str>, conclusion: str) -> str {
     "${joined}>${conclusion}"
 }
 
-fn json_string(s: str) -> str {
-    let quoted = write_json_string(s)
-    let has_marker = for c in std.text.chars(quoted) {
-        if c == 0xE000u32 { break true }
-    } else { false }
-    if !has_marker { return quoted }
-    let scalars: Vec<u32> = Vec.new()
-    for c: u32 in std.text.chars(quoted) { scalars.push(c) }
-    let out: str = ""
-    let i = 0u64
-    while i < scalars.len() {
-        let c = scalars[i]
-        if c == 0xE000u32 {
-            if i + 1u64 < scalars.len() {
-                let c2 = scalars[i + 1u64]
-                if c2 == 0xE000u32 {
-                    std.text.push_scalar(mut out, 0xE000u32)
-                    i += 2u64
-                    continue
-                }
-                if c2 >= 0xE001u32 && c2 <= 0xE800u32 {
-                    let sur = 0xD800u32 + (c2 - 0xE001u32)
-                    out.push("\\u")
-                    std.text.push_hex_u64(mut out, sur.to_u64(), 4u64)
-                    i += 2u64
-                    continue
-                }
-            }
-            std.text.push_scalar(mut out, 0xE000u32)
-            i += 1u64
-        } else {
-            std.text.push_scalar(mut out, c)
-            i += 1u64
-        }
-    }
-    out
-}
-
 pub fn message_fingerprint(role: str, lines: Vec<str>) -> str {
     let out: str = "["
-    out.push(json_string(role))
+    out.push(write_json_string(role))
     out.push(",[")
     let i = 0u64
     for line in lines {
         if i > 0u64 { out.push(",") }
-        out.push(json_string(line))
+        out.push(write_json_string(line))
         i += 1u64
     }
     out.push("]]")
@@ -458,11 +420,11 @@ pub fn message_fingerprint(role: str, lines: Vec<str>) -> str {
 
 pub fn raw_coverage_fingerprint(id: str, role: str, content_json: str) -> str {
     let out: str = "["
-    out.push(json_string(id))
+    out.push(write_json_string(id))
     out.push(",")
-    out.push(json_string(role))
+    out.push(write_json_string(role))
     out.push(",")
-    out.push(write_json_string(content_json))
+    out.push(write_json_string_bytes(std.bytes.of_str(content_json)))
     out.push("]")
     sha256_hex_str(out)
 }

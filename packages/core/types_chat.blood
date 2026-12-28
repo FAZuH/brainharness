@@ -178,7 +178,7 @@ pub struct AntigravityResume {
 
 pub fn AntigravityResume.to_json(r: AntigravityResume) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    entries.push(("sessionId", json_str_internal(r.session_id)))
+    entries.push(("sessionId", json_str(r.session_id)))
     entries.push(("messageCount", json_u64(r.message_count)))
     entries.push(("fingerprint", json_str(r.fingerprint)))
     json_object(entries)
@@ -186,7 +186,7 @@ pub fn AntigravityResume.to_json(r: AntigravityResume) -> std.json.Value {
 
 pub fn parse_antigravity_resume(v: std.json.Value, message_count: f64) -> Option<AntigravityResume> {
     if !v.is_object() { return .None }
-    let session_id = match obj_get_internal_str(v, "sessionId") { .Some { value } => value, .None => return .None }
+    let session_id = match obj_get_str(v, "sessionId") { .Some { value } => value, .None => return .None }
     let slen = utf16_len(session_id)
     if slen == 0u64 || slen > 1024u64 { return .None }
     for c in std.text.chars(session_id) {

@@ -129,7 +129,8 @@ test "write_json_string escapes like JavaScript JSON.stringify" {
     std.test.assert_eq_str("del", write_json_string("\u{7F}"), "\"\u{7F}\"")
     std.test.assert_eq_str("non-ascii", write_json_string("café 日本語 😀"), "\"café 日本語 😀\"")
     std.test.assert_eq_str("line separators", write_json_string("a\u{2028}b\u{2029}c"), "\"a\u{2028}b\u{2029}c\"")
-    std.test.assert_eq_str("raw sentinel", write_json_string("\u{E000}\u{E001}"), "\"\u{E000}\u{E001}\"")
+    std.test.assert_eq_str("lone surrogate marker", write_json_string("\u{E000}\u{E001}"), "\"\\ud800\"")
+    std.test.assert_eq_str("literal sentinel", write_json_string("\u{E000}\u{E000}"), "\"\u{E000}\"")
     std.test.assert_eq_str("lone high", write_json_string_bytes([0xEDu8, 0xA0u8, 0x80u8]), "\"\\ud800\"")
     std.test.assert_eq_str("lone low", write_json_string_bytes([0xEDu8, 0xB0u8, 0x80u8]), "\"\\udc00\"")
     std.test.assert_eq_str("surrogate pair", write_json_string_bytes([0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8]), "\"😀\"")
@@ -227,34 +228,34 @@ test "lone surrogates and sentinel content round-trip byte-identically" {
     }
 }
 
-test "value_as_str decodes sentinel and lone surrogates predictably" {
+test "value_as_str returns internal markers for sentinel and lone surrogates" {
     let v = jsonx_parse("{\"a\":\"\\ud800\",\"b\":\"\\ue000\",\"c\":\"\\ue000\\ue001\",\"d\":\"\\ud83d\\ude00\"}")
-    std.test.assert_eq_str("lone", obj_get_str(v, "a") ?? "", "\u{FFFD}")
-    std.test.assert_eq_str("sentinel", obj_get_str(v, "b") ?? "", "\u{E000}")
-    std.test.assert_eq_str("sentinel pair", obj_get_str(v, "c") ?? "", "\u{E000}\u{E001}")
+    std.test.assert_eq_str("lone", obj_get_str(v, "a") ?? "", "\u{E000}\u{E001}")
+    std.test.assert_eq_str("sentinel", obj_get_str(v, "b") ?? "", "\u{E000}\u{E000}")
+    std.test.assert_eq_str("sentinel pair", obj_get_str(v, "c") ?? "", "\u{E000}\u{E000}\u{E001}")
     std.test.assert_eq_str("pair", obj_get_str(v, "d") ?? "", "😀")
     std.test.assert_eq_str("rewrite", write_json_compact(v), "{\"a\":\"\\ud800\",\"b\":\"\u{E000}\",\"c\":\"\u{E000}\u{E001}\",\"d\":\"😀\"}")
 }
 
 test "json_str and object keys do not collide with sentinel content" {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    entries.push(("k\u{E000}", json_str("v\u{E000}\u{E001}")))
-    entries.push(("plain", json_str("\u{E000}\u{E000}\u{E001}")))
+    entries.push(("k\u{E000}", json_str("v\u{E000}\u{E000}\u{E001}")))
+    entries.push(("plain", json_str("\u{E000}\u{E000}\u{E000}\u{E000}\u{E001}")))
     let v = json_object(entries)
     std.test.assert_eq_str("compact", write_json_compact(v), "{\"k\u{E000}\":\"v\u{E000}\u{E001}\",\"plain\":\"\u{E000}\u{E000}\u{E001}\"}")
-    std.test.assert_eq_str("lookup", obj_get_str(v, "k\u{E000}") ?? "", "v\u{E000}\u{E001}")
+    std.test.assert_eq_str("lookup", obj_get_str(v, "k\u{E000}") ?? "", "v\u{E000}\u{E000}\u{E001}")
     let entries2 = object_entries(v)
     assert entries2.len() == 2u64
     let first = entries2.get(0u64)?
-    std.test.assert_eq_str("key", first.0, "k\u{E000}")
+    std.test.assert_eq_str("key", first.0, "k\u{E000}\u{E000}")
 }
 
 test "sentinel encoding does not collide with legitimate keys" {
     let v = jsonx_parse("{\"\\ud800\":\"surrogate\",\"\u{E000}\u{E001}\":\"legit\"}")
-    std.test.assert_eq_str("legit lookup", obj_get_str(v, "\u{E000}\u{E001}") ?? "", "legit")
-    let without = object_without(v, "\u{E000}\u{E001}")
+    std.test.assert_eq_str("legit lookup", obj_get_str(v, "\u{E000}\u{E000}\u{E001}") ?? "", "legit")
+    let without = object_without(v, "\u{E000}\u{E000}\u{E001}")
     std.test.assert_eq_str("without", write_json_compact(without), "{\"\\ud800\":\"surrogate\"}")
-    let set = object_set(v, "\u{E000}\u{E001}", json_str("new"))
+    let set = object_set(v, "\u{E000}\u{E000}\u{E001}", json_str("new"))
     std.test.assert_eq_str("set", write_json_compact(set), "{\"\\ud800\":\"surrogate\",\"\u{E000}\u{E001}\":\"new\"}")
 }
 

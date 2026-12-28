@@ -224,7 +224,7 @@ pub fn write_prompt_override(override_dir: str, segment_path: str, text: str, gr
     if !is_valid_segment_path(segment_path, grammar) { return false }
     let file = join_segment_path(override_dir, segment_path)
     ensure_parent_dir(file)?
-    write_file_atomic(file, text)?
+    write_file_atomic(file, decode_internal_str(text))?
     true
 }
 

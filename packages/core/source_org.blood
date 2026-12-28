@@ -19,101 +19,6 @@ pub struct FolderSeed {
     pub created_at: str,
 }
 
-fn value_internal_str(v: std.json.Value) -> Option<str> {
-    match v.as_str() {
-        .Some { value } => .Some { value: value.clone() },
-        .None => .None,
-    }
-}
-
-fn obj_get_internal_key(v: std.json.Value, key: str) -> Option<std.json.Value> {
-    match v {
-        .Object { keys, values } => {
-            let n = std.num.min<u64>(keys.len(), values.len())
-            for i in 0..n {
-                if keys.get(i) == key { return .Some { value: values.get(i).clone() } }
-            }
-            .None
-        },
-        _ => .None,
-    }
-}
-
-fn so_array_index_value(k: str) -> Option<u64> {
-    let n: u64 = k.len
-    if n == 0u64 || n > 10u64 { return .None }
-    let bytes: [u8] = k
-    if n > 1u64 && bytes[0] == 0x30u8 { return .None }
-    let v: u64 = 0u64
-    for i in 0..n {
-        let b: u8 = bytes[i]
-        if b < 0x30u8 || b > 0x39u8 { return .None }
-        v = v * 10u64 + (b - 0x30u8).to_u64()
-    }
-    if v > 4294967294u64 { return .None }
-    .Some { value: v }
-}
-
-fn object_set_internal_key(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
-    match v {
-        .Object { .. } => {
-            let entries = object_entries_internal(v)
-            let o = std.json.object()
-            let found: bool = false
-            for i in 0..entries.len() {
-                let k = entries[i].0
-                if k == key {
-                    o.push(key, value)
-                    found = true
-                } else {
-                    o.push(k, entries[i].1)
-                }
-            }
-            if !found {
-                match so_array_index_value(key) {
-                    .Some { value: idx } => {
-                        let o2 = std.json.object()
-                        let inserted: bool = false
-                        for i in 0..entries.len() {
-                            let k = entries[i].0
-                            if !inserted {
-                                match so_array_index_value(k) {
-                                    .Some { value: kidx } => {
-                                        if idx < kidx {
-                                            o2.push(key, value)
-                                            inserted = true
-                                        }
-                                    },
-                                    .None => {
-                                        o2.push(key, value)
-                                        inserted = true
-                                    },
-                                }
-                            }
-                            o2.push(k, entries[i].1)
-                        }
-                        if !inserted {
-                            o2.push(key, value)
-                        }
-                        o2.finish()
-                    },
-                    .None => {
-                        o.push(key, value)
-                        o.finish()
-                    },
-                }
-            } else {
-                o.finish()
-            }
-        },
-        _ => {
-            let o = std.json.object()
-            o.push(key, value)
-            o.finish()
-        },
-    }
-}
-
 fn raw_folders(raw: std.json.Value) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = Vec.new()
     match obj_get_list(raw, "folders") {
@@ -131,11 +36,12 @@ fn raw_folders(raw: std.json.Value) -> Vec<std.json.Value> {
 }
 
 fn folder_index(raw: std.json.Value, id: str) -> Option<u64> {
+    let want = encode_internal_str(id)
     let folders = raw_folders(raw)
     for i in 0..folders.len() {
         let f = folders[i]
-        match obj_get_internal_str(f, "id") {
-            .Some { value: fid } => if fid == id { return .Some { value: i } },
+        match obj_get_str(f, "id") {
+            .Some { value: fid } => if fid == want { return .Some { value: i } },
             .None => {},
         }
     }
@@ -163,24 +69,25 @@ fn replace_folder_at(folders: Vec<std.json.Value>, idx: u64, updated: std.json.V
 }
 
 pub fn placement_of(state: SourceOrganization, id: str) -> Option<SourcePlacement> {
-    state.placement_internal(id)
+    state.placement(id)
 }
 
 pub fn folder_is_empty(state: SourceOrganization, id: str, source_ids: std.Set<str>) -> bool {
+    let want = encode_internal_str(id)
     let folders = raw_folders(state.raw)
     for i in 0..folders.len() {
         let f = folders[i]
-        match obj_get_internal_str(f, "parentId") {
-            .Some { value: pid } => if pid == id { return false },
+        match obj_get_str(f, "parentId") {
+            .Some { value: pid } => if pid == want { return false },
             .None => {},
         }
     }
     match obj_get_obj(state.raw, "placements") {
         .Some { value: placements } => {
-            for entry in object_entries_internal(placements) {
+            for entry in object_entries(placements) {
                 if source_ids.contains(entry.0) {
-                    match obj_get_internal_str(entry.1, "folderId") {
-                        .Some { value: fid } => if fid == id { return false },
+                    match obj_get_str(entry.1, "folderId") {
+                        .Some { value: fid } => if fid == want { return false },
                         .None => {},
                     }
                 }
@@ -192,12 +99,13 @@ pub fn folder_is_empty(state: SourceOrganization, id: str, source_ids: std.Set<s
 }
 
 pub fn can_move_folder(state: SourceOrganization, id: str, parent_id: Option<str>) -> bool {
+    let want = encode_internal_str(id)
     let parents: std.Map<str, Option<str>> = std.Map.new<str, Option<str>>()
     let known: std.Set<str> = std.Set.new<str>()
     let folders = raw_folders(state.raw)
     for i in 0..folders.len() {
         let f = folders[i]
-        let fid = match obj_get_internal_str(f, "id") {
+        let fid = match obj_get_str(f, "id") {
             .Some { value: s } => s,
             .None => continue,
         }
@@ -208,7 +116,7 @@ pub fn can_move_folder(state: SourceOrganization, id: str, parent_id: Option<str
                 if pv.is_null() {
                     parents.insert(fid, .None)
                 } else {
-                    match value_internal_str(pv) {
+                    match value_as_str(pv) {
                         .Some { value: s } => parents.insert(fid, .Some { value: s }),
                         .None => {},
                     }
@@ -218,8 +126,11 @@ pub fn can_move_folder(state: SourceOrganization, id: str, parent_id: Option<str
         }
     }
     let seen: std.Set<str> = std.Set.new<str>()
-    seen.insert(id.clone())
-    let next: Option<str> = parent_id.clone()
+    seen.insert(want.clone())
+    let next: Option<str> = match parent_id {
+        .Some { value: p } => .Some { value: encode_internal_str(p) },
+        .None => .None,
+    }
     loop {
         match next {
             .Some { value: nid } => {
@@ -237,14 +148,14 @@ pub fn can_move_folder(state: SourceOrganization, id: str, parent_id: Option<str
 }
 
 fn action_id(raw: std.json.Value) -> Result<str, str> {
-    match obj_get_internal_str(raw, "id") {
+    match obj_get_str(raw, "id") {
         .Some { value: s } => if s.is_empty() { .Err("A source or folder ID is required.") } else { .Ok(s) },
         .None => .Err("A source or folder ID is required."),
     }
 }
 
 fn action_name(raw: std.json.Value) -> Result<str, str> {
-    match obj_get_internal_str(raw, "name") {
+    match obj_get_str(raw, "name") {
         .Some { value: s } => {
             let t = js_trim(s).clone()
             if t.is_empty() { .Err("Name must be a non-empty string.") } else { .Ok(t) }
@@ -259,7 +170,7 @@ fn action_parent(raw: std.json.Value) -> Result<Option<str>, str> {
             if v.is_null() {
                 .Ok(.None)
             } else {
-                match value_internal_str(v) {
+                match value_as_str(v) {
                     .Some { value: s } => .Ok(.Some { value: s }),
                     .None => .Err("Invalid parent folder."),
                 }
@@ -275,7 +186,7 @@ pub fn parse_organization_action(raw: std.json.Value) -> Result<OrganizationActi
         .List { .. } => return .Err("Unknown source organization action."),
         _ => return .Err("Invalid source organization action."),
     }
-    let action = match obj_get_internal_str(raw, "action") {
+    let action = match obj_get_str(raw, "action") {
         .Some { value: s } => s,
         .None => return .Err("Unknown source organization action."),
     }
@@ -299,7 +210,7 @@ pub fn parse_organization_action(raw: std.json.Value) -> Result<OrganizationActi
         return .Ok(OrganizationAction.DeleteFolder { id })
     }
     if action == "move" {
-        let kind = match obj_get_internal_str(raw, "kind") {
+        let kind = match obj_get_str(raw, "kind") {
             .Some { value: k } => {
                 if k == "source" {
                     MoveKind.Source
@@ -328,14 +239,14 @@ pub fn apply_organization_action(state: SourceOrganization, action: Organization
             }
             let folders = raw_folders(next_raw)
             let entries: Vec<(str, std.json.Value)> = Vec.new()
-            entries.push(("id", json_str_internal(new_folder.id)))
-            entries.push(("createdAt", json_str_internal(new_folder.created_at)))
-            entries.push(("name", json_str_internal(name)))
+            entries.push(("id", json_str(new_folder.id)))
+            entries.push(("createdAt", json_str(new_folder.created_at)))
+            entries.push(("name", json_str(name)))
             match parent_id {
-                .Some { value: pid } => entries.push(("parentId", json_str_internal(pid))),
+                .Some { value: pid } => entries.push(("parentId", json_str(pid))),
                 .None => entries.push(("parentId", json_null())),
             }
-            folders.push(json_object_internal(entries))
+            folders.push(json_object(entries))
             .Ok(SourceOrganization { raw: set_folders(next_raw, folders) })
         },
         .RenameFolder { id, name } => {
@@ -345,7 +256,7 @@ pub fn apply_organization_action(state: SourceOrganization, action: Organization
             }
             let folders = raw_folders(next_raw)
             let folder = folders[idx]
-            let updated = object_set(folder, "name", json_str_internal(name))
+            let updated = object_set(folder, "name", json_str(name))
             let new_folders = replace_folder_at(folders, idx, updated)
             .Ok(SourceOrganization { raw: set_folders(next_raw, new_folders) })
         },
@@ -361,15 +272,15 @@ pub fn apply_organization_action(state: SourceOrganization, action: Organization
                         .Some { value: p } => p,
                         .None => json_object(Vec.new<(str, std.json.Value)>()),
                     }
-                    let existing = match obj_get_internal_key(placements, id) {
+                    let existing = match obj_get(placements, id) {
                         .Some { value: p } => if p.is_object() { p } else { json_object(Vec.new<(str, std.json.Value)>()) },
                         .None => json_object(Vec.new<(str, std.json.Value)>()),
                     }
                     let new_placement = match parent_id {
-                        .Some { value: pid } => object_set(existing, "folderId", json_str_internal(pid)),
+                        .Some { value: pid } => object_set(existing, "folderId", json_str(pid)),
                         .None => object_set(existing, "folderId", json_null()),
                     }
-                    let new_placements = object_set_internal_key(placements, id, new_placement)
+                    let new_placements = object_set(placements, id, new_placement)
                     .Ok(SourceOrganization { raw: object_set(next_raw, "placements", new_placements) })
                 },
                 MoveKind.Folder => {
@@ -387,7 +298,7 @@ pub fn apply_organization_action(state: SourceOrganization, action: Organization
                     let folders = raw_folders(next_raw)
                     let folder = folders[idx]
                     let updated = match parent_id {
-                        .Some { value: pid } => object_set(folder, "parentId", json_str_internal(pid)),
+                        .Some { value: pid } => object_set(folder, "parentId", json_str(pid)),
                         .None => object_set(folder, "parentId", json_null()),
                     }
                     let new_folders = replace_folder_at(folders, idx, updated)
@@ -405,7 +316,7 @@ pub fn apply_organization_action(state: SourceOrganization, action: Organization
             let folders = raw_folders(next_raw)
             let new_folders: Vec<std.json.Value> = Vec.new()
             for i in 0..folders.len() {
-                let matches = match obj_get_internal_str(folders[i], "id") {
+                let matches = match obj_get_str(folders[i], "id") {
                     .Some { value: fid } => fid == id,
                     .None => false,
                 }
@@ -415,9 +326,9 @@ pub fn apply_organization_action(state: SourceOrganization, action: Organization
             match obj_get_obj(out_raw, "placements") {
                 .Some { value: placements } => {
                     let o = std.json.object()
-                    for entry in object_entries_internal(placements) {
+                    for entry in object_entries(placements) {
                         let p = entry.1
-                        let matches = match obj_get_internal_str(p, "folderId") {
+                        let matches = match obj_get_str(p, "folderId") {
                             .Some { value: fid } => fid == id,
                             .None => false,
                         }
@@ -440,7 +351,8 @@ pub fn apply_organization_action(state: SourceOrganization, action: Organization
 pub fn place_imported_source(state: SourceOrganization, source_id: str, file_path: str, make_folder: () -> FolderSeed) -> SourceOrganization {
     if placement_of(state, source_id).is_some() { return state.clone() }
     let next_raw = state.raw.clone()
-    let parts = file_path.split("/")
+    let file_path_internal = encode_internal_str(file_path)
+    let parts = file_path_internal.split("/")
     let dir_count: u64 = if parts.len() > 0u64 { parts.len() - 1u64 } else { 0u64 }
     let dirs: Vec<str> = Vec.new()
     for i in 0..dir_count {
@@ -460,9 +372,9 @@ pub fn place_imported_source(state: SourceOrganization, source_id: str, file_pat
     let folders_in = raw_folders(next_raw)
     for i in 0..folders_in.len() {
         let f = folders_in[i]
-        match obj_get_internal_str(f, "importPath") {
+        match obj_get_str(f, "importPath") {
             .Some { value: ip } => if !by_import.contains(ip) {
-                match obj_get_internal_str(f, "id") {
+                match obj_get_str(f, "id") {
                     .Some { value: fid } => by_import.insert(ip, fid),
                     .None => {},
                 }
@@ -491,16 +403,16 @@ pub fn place_imported_source(state: SourceOrganization, source_id: str, file_pat
     for j in start..dirs.len() {
         let seed = make_folder()
         let entries: Vec<(str, std.json.Value)> = Vec.new()
-        entries.push(("id", json_str_internal(seed.id)))
-        entries.push(("createdAt", json_str_internal(seed.created_at)))
-        entries.push(("name", json_str_internal(dirs[j])))
+        entries.push(("id", json_str(seed.id)))
+        entries.push(("createdAt", json_str(seed.created_at)))
+        entries.push(("name", json_str(dirs[j])))
         match parent {
-            .Some { value: pid } => entries.push(("parentId", json_str_internal(pid))),
+            .Some { value: pid } => entries.push(("parentId", json_str(pid))),
             .None => entries.push(("parentId", json_null())),
         }
-        entries.push(("importPath", json_str_internal(prefixes[j])))
-        let folder = json_object_internal(entries)
-        let fid = match obj_get_internal_str(folder, "id") {
+        entries.push(("importPath", json_str(prefixes[j])))
+        let folder = json_object(entries)
+        let fid = match obj_get_str(folder, "id") {
             .Some { value: s } => s,
             .None => "",
         }
@@ -514,11 +426,11 @@ pub fn place_imported_source(state: SourceOrganization, source_id: str, file_pat
     }
     let placement_entries: Vec<(str, std.json.Value)> = Vec.new()
     match parent {
-        .Some { value: pid } => placement_entries.push(("folderId", json_str_internal(pid))),
+        .Some { value: pid } => placement_entries.push(("folderId", json_str(pid))),
         .None => placement_entries.push(("folderId", json_null())),
     }
-    let new_placement = json_object_internal(placement_entries)
-    let new_placements = object_set_internal_key(placements, source_id, new_placement)
+    let new_placement = json_object(placement_entries)
+    let new_placements = object_set(placements, source_id, new_placement)
     out_raw = object_set(out_raw, "placements", new_placements)
     SourceOrganization { raw: out_raw }
 }

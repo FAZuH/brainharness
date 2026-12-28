@@ -1,5 +1,9 @@
 namespace core
 
+// Internal string form: lone surrogates are stored as U+E000 + U+E001..U+E800,
+// literal U+E000 as U+E000 U+E000. Readers and accessors return this form;
+// JSON writers decode it; plain-text exits call decode_internal_str explicitly.
+
 pub fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
     let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
     .Some(std.text.from_utf8_lossy(bytes.view_of()))
@@ -108,31 +112,14 @@ pub fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
 
 pub fn value_as_str(v: std.json.Value) -> Option<str> {
     match v.as_str() {
-        .Some { value } => .Some(decode_internal_str(value)),
+        .Some { value } => .Some { value: value.clone() },
         .None => .None,
-    }
-}
-
-pub fn value_as_internal_str(v: std.json.Value) -> Option<str> {
-    match v {
-        .Str { value } => .Some { value: value.clone() },
-        _ => .None,
     }
 }
 
 pub fn obj_get_str(v: std.json.Value, key: str) -> Option<str> {
     match obj_get(v, key) {
         .Some { value } => value_as_str(value),
-        .None => .None,
-    }
-}
-
-pub fn obj_get_internal_str(v: std.json.Value, key: str) -> Option<str> {
-    match obj_get(v, key) {
-        .Some { value } => match value.as_str() {
-            .Some { value } => .Some(value.clone()),
-            .None => .None,
-        },
         .None => .None,
     }
 }
@@ -186,7 +173,7 @@ pub fn list_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
     }
 }
 
-pub fn object_entries_internal(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+pub fn object_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
     let out: Vec<(str, std.json.Value)> = Vec.new()
     match v {
         .Object { keys, values } => {
@@ -196,15 +183,6 @@ pub fn object_entries_internal(v: std.json.Value) -> Vec<(str, std.json.Value)> 
             }
         },
         _ => {},
-    }
-    out
-}
-
-pub fn object_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
-    let raw = object_entries_internal(v)
-    let out: Vec<(str, std.json.Value)> = Vec.new()
-    for entry in raw {
-        out.push((decode_internal_str(entry.0), entry.1.clone()))
     }
     out
 }
@@ -293,10 +271,6 @@ pub fn json_str(s: str) -> std.json.Value {
     std.json.Value.Str { value: encode_internal_str(s) }
 }
 
-pub fn json_str_internal(s: str) -> std.json.Value {
-    std.json.Value.Str { value: s.clone() }
-}
-
 pub fn json_bool(b: bool) -> std.json.Value {
     std.json.Value.Bool { value: b }
 }
@@ -325,28 +299,39 @@ pub fn json_object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
     normalize_value(o.finish())
 }
 
-pub fn json_object_internal(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
-    let o = std.json.object()
-    for entry in entries {
-        o.push(entry.0, entry.1)
-    }
-    normalize_value(o.finish())
-}
-
 pub fn encode_internal_str(s: str) -> str {
     let out: str = ""
+    let pending_e000 = false
     for c in std.text.chars(s) {
+        if pending_e000 {
+            pending_e000 = false
+            if c == 0xe000u32 {
+                std.text.push_scalar(mut out, 0xe000u32)
+                std.text.push_scalar(mut out, 0xe000u32)
+                continue
+            }
+            if c >= 0xe001u32 && c <= 0xe800u32 {
+                std.text.push_scalar(mut out, 0xe000u32)
+                std.text.push_scalar(mut out, c)
+                continue
+            }
+            std.text.push_scalar(mut out, 0xe000u32)
+            std.text.push_scalar(mut out, 0xe000u32)
+        }
         if c == 0xe000u32 {
-            std.text.push_scalar(mut out, 0xe000u32)
-            std.text.push_scalar(mut out, 0xe000u32)
+            pending_e000 = true
         } else {
             std.text.push_scalar(mut out, c)
         }
     }
+    if pending_e000 {
+        std.text.push_scalar(mut out, 0xe000u32)
+        std.text.push_scalar(mut out, 0xe000u32)
+    }
     out
 }
 
-fn decode_internal_str(s: str) -> str {
+pub fn decode_internal_str(s: str) -> str {
     let out: str = ""
     let bytes: [u8] = s
     let i: u64 = 0u64
@@ -499,7 +484,7 @@ fn encode_lone_surrogates(text: str) -> str {
     out
 }
 
-fn write_json_string_internal(s: str) -> str {
+pub fn write_json_string(s: str) -> str {
     let out: str = "\""
     let bytes: [u8] = s
     let i: u64 = 0u64
@@ -578,19 +563,6 @@ fn push_escaped_ascii(mut out: str, b: u8) {
     } else {
         std.text.push_scalar(mut out, b.to_u32())
     }
-}
-
-pub fn write_json_string(s: str) -> str {
-    let out: str = "\""
-    for c in std.text.chars(s) {
-        if c < 0x80u32 {
-            push_escaped_ascii(mut out, c.to_u8())
-        } else {
-            std.text.push_scalar(mut out, c)
-        }
-    }
-    out.push("\"")
-    out
 }
 
 fn utf8_seq_len(b: u8) -> u64 {
@@ -771,7 +743,7 @@ fn write_pretty_into(mut out: str, v: std.json.Value, depth: u64) {
         .Null => out.push("null"),
         .Bool { value } => out.push(if value { "true" } else { "false" }),
         .Number { value } => out.push(js_number_text(value.text)),
-        .Str { value } => out.push(write_json_string_internal(value)),
+        .Str { value } => out.push(write_json_string(value)),
         .List { items } => {
             if items.len() == 0u64 {
                 out.push("[]")
@@ -806,7 +778,7 @@ fn write_pretty_into(mut out: str, v: std.json.Value, depth: u64) {
                     for _ in 0..(depth + 1u64) {
                         out.push("\t")
                     }
-                    out.push(write_json_string_internal(keys.get(i)))
+                    out.push(write_json_string(keys.get(i)))
                     out.push(": ")
                     write_pretty_into(mut out, values.get(i), depth + 1u64)
                 }
@@ -838,7 +810,7 @@ fn write_compact_into(mut out: str, v: std.json.Value) {
         .Null => out.push("null"),
         .Bool { value } => out.push(if value { "true" } else { "false" }),
         .Number { value } => out.push(js_number_text(value.text)),
-        .Str { value } => out.push(write_json_string_internal(value)),
+        .Str { value } => out.push(write_json_string(value)),
         .List { items } => {
             out.push("[")
             for i in 0..items.len() {
@@ -856,7 +828,7 @@ fn write_compact_into(mut out: str, v: std.json.Value) {
                 if i > 0u64 {
                     out.push(",")
                 }
-                out.push(write_json_string_internal(keys.get(i)))
+                out.push(write_json_string(keys.get(i)))
                 out.push(":")
                 write_compact_into(mut out, values.get(i))
             }

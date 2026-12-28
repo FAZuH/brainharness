@@ -275,7 +275,7 @@ fn sanitize_custom_overrides(v: Option<std.json.Value>) -> std.json.Value {
         .Some { value } => value,
         .None => return json_object(entries),
     }
-    for entry in object_entries_internal(obj) {
+    for entry in object_entries(obj) {
         let id = entry.0.trim()
         if id.len == 0u64 { continue }
         if !entry.1.is_object() { continue }
@@ -317,7 +317,7 @@ fn sanitize_custom_overrides(v: Option<std.json.Value>) -> std.json.Value {
             if !replaced { entries.push((out_key, pin_v)) }
         }
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn bool_map(v: Option<std.json.Value>) -> std.Map<str, bool> {

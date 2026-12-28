@@ -360,23 +360,6 @@ pub fn PositionsFile.positions(r: PositionsFile) -> Vec<(str, Position)> {
     out
 }
 
-pub fn PositionsFile.positions_internal(r: PositionsFile) -> Vec<(str, Position)> {
-    let out: Vec<(str, Position)> = Vec.new()
-    match obj_get_obj(r.raw, "positions") {
-        .Some { value } => {
-            for entry in object_entries_internal(value) {
-                let key = entry.0.clone()
-                match parse_position(entry.1) {
-                    .Some { value: pos } => out.push((key, pos)),
-                    .None => {},
-                }
-            }
-        },
-        .None => {},
-    }
-    out
-}
-
 pub fn parse_position(v: std.json.Value) -> Option<Position> {
     if !v.is_object() { return .None }
     let x = match obj_get_f64(v, "x") { .Some { value } => value, .None => return .None }

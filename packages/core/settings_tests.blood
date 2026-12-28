@@ -530,6 +530,6 @@ test "sanitize_user_settings handles 100k unknown keys in linear time" {
         }
         let elapsed = timer.elapsed_ms()
         std.test.assert_msg(elapsed < 5000u64, "sanitize linear")
-        assert object_entries_internal(out).len() == 100001u64
+        assert object_entries(out).len() == 100001u64
     }
 }

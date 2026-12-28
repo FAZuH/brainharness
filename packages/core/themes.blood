@@ -418,7 +418,7 @@ pub fn resolve_theme(catalog: ThemeCatalog, id: Option<str>, customs: Vec<Theme>
 
 pub fn parse_theme_file(raw: std.json.Value, slug_map: std.Map<str, str>) -> Result<ThemeFile, str> {
     if !raw.is_object() { return .Err("theme must be a JSON object") }
-    let name = match obj_get_internal_str(raw, "name") {
+    let name = match obj_get_str(raw, "name") {
         .Some { value } => value,
         .None => return .Err("name must be a non-empty string"),
     }
@@ -551,7 +551,7 @@ pub fn write_theme(themes_dir: str, id: str, theme: ThemeFile, catalog: ThemeCat
     }
     std.sys.Fs.make_dir_all(themes_dir)?
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    entries.push(("name", json_str_internal(theme.name)))
+    entries.push(("name", json_str(theme.name)))
     entries.push(("mode", json_str(theme.mode)))
     entries.push(("colors", theme_colors_json(theme.colors)))
     let body = write_json_pretty_line(json_object(entries))

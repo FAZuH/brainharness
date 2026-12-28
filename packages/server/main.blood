@@ -102,7 +102,7 @@ priv fn theme_json(theme: core.Theme) -> std.json.Value {
     colors.push("warning", core.json_str(theme.colors.warning))
     let o = std.json.object()
     o.push("id", core.json_str(theme.id))
-    o.push("name", core.json_str_internal(theme.name))
+    o.push("name", core.json_str(theme.name))
     o.push("mode", core.json_str(theme.mode))
     o.push("builtin", core.json_bool(theme.builtin))
     o.push("colors", colors.finish())
@@ -387,7 +387,7 @@ priv fn normalize_api_path(raw: str) -> str {
 priv fn boot_data(paths: core.Paths) -> BootData needs { std.sys.Fs } {
     let boot = boot_response(paths)
     let mode = match core.obj_get_obj(boot, "theme") {
-        .Some { value } => core.obj_get_str(value, "mode") ?? "dark",
+        .Some { value } => core.decode_internal_str(core.obj_get_str(value, "mode") ?? "dark"),
         .None => "dark",
     }
     let vars: Vec<(str, str)> = Vec.new()
@@ -395,7 +395,7 @@ priv fn boot_data(paths: core.Paths) -> BootData needs { std.sys.Fs } {
         .Some { value } => {
             for entry in core.object_entries(value) {
                 let v = entry.1.as_str() ?? ""
-                vars.push((entry.0.clone(), v))
+                vars.push((core.decode_internal_str(entry.0), core.decode_internal_str(v)))
             }
         },
         .None => {},

@@ -472,6 +472,47 @@ test "source organization compares ids as JavaScript strings" {
     std.test.assert_msg(found.folder("\u{FFFD}").is_none(), "decoded replacement does not match surrogate id")
 }
 
+test "source organization keeps literal U+E000 ids distinct from lone surrogates" {
+    let text = "{\"version\":1,\"folders\":[{\"id\":\"\\ue000\",\"name\":\"Literal\",\"parentId\":null,\"createdAt\":\"t\"},{\"id\":\"\\ud800\",\"name\":\"Lone\",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{\"s1\":{\"folderId\":\"\\ue000\"},\"s2\":{\"folderId\":\"\\ud800\"}}}"
+    let org = match parse_source_organization(types_parse(text)) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            empty_source_organization()
+        },
+    }
+    std.test.assert_msg(org.folder("\u{E000}\u{E000}").is_some(), "literal E000 folder found")
+    std.test.assert_msg(org.folder("\u{E000}").is_some(), "plain literal E000 folder found")
+    std.test.assert_msg(org.folder("\u{E000}\u{E001}").is_some(), "lone surrogate folder found")
+    std.test.assert_msg(org.folder("\u{FFFD}").is_none(), "replacement does not match literal E000")
+    std.test.assert_eq_str("round-trip", serialize_source_organization(org), "${write_json_pretty(types_parse(text))}\n")
+}
+
+test "antigravity sessionId keeps and compares literal U+E000" {
+    let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let a = types_parse_chat("{\"messages\":[{}],\"antigravityResume\":{\"sessionId\":\"\\ue000\",\"messageCount\":1,\"fingerprint\":\"$fp\"}}")
+    let b = types_parse_chat("{\"messages\":[{}],\"antigravityResume\":{\"sessionId\":\"\\ud800\",\"messageCount\":1,\"fingerprint\":\"$fp\"}}")
+    let ra = match a.antigravity_resume() {
+        .Some { value } => value,
+        .None => {
+            assert false
+            AntigravityResume { session_id: "", message_count: 0u64, fingerprint: "" }
+        },
+    }
+    let rb = match b.antigravity_resume() {
+        .Some { value } => value,
+        .None => {
+            assert false
+            AntigravityResume { session_id: "", message_count: 0u64, fingerprint: "" }
+        },
+    }
+    std.test.assert_msg(!same_antigravity_resume(.Some { value: ra.clone() }, .Some { value: rb.clone() }), "literal E000 distinct from lone surrogate")
+    std.test.assert_msg(same_antigravity_resume(.Some { value: ra.clone() }, .Some { value: ra.clone() }), "same literal E000 same")
+    let base = types_parse_chat("{\"messages\":[{}]}")
+    let out = serialize_chat(chat_with_antigravity_resume(base, ra))
+    std.test.assert_eq_str("kept literal", out, "{\n\t\"messages\": [\n\t\t{}\n\t],\n\t\"antigravityResume\": {\n\t\t\"sessionId\": \"\u{E000}\",\n\t\t\"messageCount\": 1,\n\t\t\"fingerprint\": \"$fp\"\n\t}\n}")
+}
+
 test "job reader treats falsy JSON as absent and truthy non-objects as present" {
     let absent: Vec<str> = Vec.new()
     absent.push("null")

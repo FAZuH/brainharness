@@ -263,7 +263,7 @@ pub fn dictation_routing_valid(raw: std.json.Value, dictation: DictationData) ->
 
 fn sanitize_dictation_minimal(v: std.json.Value, dictation: DictationData) -> std.json.Value {
     let o = std.json.object()
-    for entry in object_entries_internal(v) {
+    for entry in object_entries(v) {
         if entry.0 == "engine" {
             match value_as_str(entry.1) {
                 .Some { value } => {
@@ -359,7 +359,7 @@ pub fn sanitize_settings_minimal(parsed: std.json.Value, dictation: DictationDat
         .Some { value } => if value.is_object() { o.push("compaction", value) },
         .None => {},
     }
-    for entry in object_entries_internal(parsed) {
+    for entry in object_entries(parsed) {
         if entry.0 == "chat" || is_known_top_key(entry.0) { continue }
         o.push(entry.0, entry.1)
     }
@@ -841,7 +841,7 @@ fn settings_sanitize_general(raw: std.json.Value) -> std.json.Value {
         },
         .None => {},
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_sanitize_dictation(raw: std.json.Value, dictation: DictationData) -> std.json.Value {
@@ -892,7 +892,7 @@ fn settings_sanitize_dictation(raw: std.json.Value, dictation: DictationData) ->
         },
         .None => {},
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_sanitize_role_override(raw: std.json.Value) -> Option<std.json.Value> {
@@ -908,7 +908,7 @@ fn settings_sanitize_role_override(raw: std.json.Value) -> Option<std.json.Value
                                 let model_entries: Vec<(str, std.json.Value)> = Vec.new()
                                 model_entries.push(("provider", std.json.Value.Str { value: ps }))
                                 model_entries.push(("id", std.json.Value.Str { value: id_s }))
-                                entries.push(("model", json_object_internal(model_entries)))
+                                entries.push(("model", json_object(model_entries)))
                             },
                             _ => {},
                         }
@@ -927,7 +927,7 @@ fn settings_sanitize_role_override(raw: std.json.Value) -> Option<std.json.Value
         .None => {},
     }
     if entries.len() == 0u64 { return .None }
-    .Some(json_object_internal(entries))
+    .Some(json_object(entries))
 }
 
 fn settings_sanitize_models(raw: std.json.Value) -> std.json.Value {
@@ -939,7 +939,7 @@ fn settings_sanitize_models(raw: std.json.Value) -> std.json.Value {
                 let cleaned_entries: Vec<(str, std.json.Value)> = Vec.new()
                 match settings_sanitize_role_override(value) {
                     .Some { value: cleaned } => {
-                        let cleaned_list = object_entries_internal(cleaned)
+                        let cleaned_list = object_entries(cleaned)
                         for e in cleaned_list {
                             cleaned_entries.push((e.0.clone(), e.1.clone()))
                         }
@@ -960,13 +960,13 @@ fn settings_sanitize_models(raw: std.json.Value) -> std.json.Value {
                     }
                 }
                 if cleaned_entries.len() > 0u64 {
-                    entries.push((slot.clone(), json_object_internal(cleaned_entries)))
+                    entries.push((slot.clone(), json_object(cleaned_entries)))
                 }
             },
             .None => {},
         }
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_sanitize_custom_model_override(raw: std.json.Value) -> Option<std.json.Value> {
@@ -994,13 +994,13 @@ fn settings_sanitize_custom_model_override(raw: std.json.Value) -> Option<std.js
         .None => {},
     }
     if entries.len() == 0u64 { return .None }
-    .Some(json_object_internal(entries))
+    .Some(json_object(entries))
 }
 
 fn settings_sanitize_custom_model_overrides(raw: std.json.Value) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    if !raw.is_object() { return json_object_internal(entries) }
-    let raw_entries = object_entries_internal(raw)
+    if !raw.is_object() { return json_object(entries) }
+    let raw_entries = object_entries(raw)
     for entry in raw_entries {
         let id = settings_js_trim(entry.0)
         if id.len == 0u64 { continue }
@@ -1009,7 +1009,7 @@ fn settings_sanitize_custom_model_overrides(raw: std.json.Value) -> std.json.Val
             .None => {},
         }
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_sanitize_custom_provider(raw: std.json.Value) -> std.json.Value {
@@ -1077,7 +1077,7 @@ fn settings_sanitize_custom_provider(raw: std.json.Value) -> std.json.Value {
                         },
                         .None => {},
                     }
-                    let model = json_object_internal(model_entries)
+                    let model = json_object(model_entries)
                     match model_by_id.lookup(id.clone()) {
                         .Some { .. } => {},
                         .None => model_order.push(id.clone()),
@@ -1097,7 +1097,7 @@ fn settings_sanitize_custom_provider(raw: std.json.Value) -> std.json.Value {
         .None => {},
     }
     let overrides = settings_sanitize_custom_model_overrides(match obj_get(raw, "overrides") { .Some { value } => value, .None => std.json.Value.Null })
-    if object_entries_internal(overrides).len() > 0u64 {
+    if object_entries(overrides).len() > 0u64 {
         entries.push(("overrides", overrides))
     }
     let manual = settings_parse_model_ids(match obj_get(raw, "manualModels") { .Some { value } => value, .None => std.json.Value.Null })
@@ -1108,13 +1108,13 @@ fn settings_sanitize_custom_provider(raw: std.json.Value) -> std.json.Value {
         }
         entries.push(("manualModels", json_list(items)))
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_sanitize_boolean_map(raw: std.json.Value) -> Option<std.json.Value> {
     if !raw.is_object() { return .None }
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    let raw_entries = object_entries_internal(raw)
+    let raw_entries = object_entries(raw)
     for entry in raw_entries {
         if entry.0 == "__proto__" { continue }
         match entry.1.as_bool() {
@@ -1123,7 +1123,7 @@ fn settings_sanitize_boolean_map(raw: std.json.Value) -> Option<std.json.Value> 
         }
     }
     if entries.len() == 0u64 { return .None }
-    .Some(json_object_internal(entries))
+    .Some(json_object(entries))
 }
 
 fn settings_sanitize_agent(raw: std.json.Value) -> std.json.Value {
@@ -1139,7 +1139,7 @@ fn settings_sanitize_agent(raw: std.json.Value) -> std.json.Value {
         .Some { value } => {
             if value.is_object() {
                 let model_entries: Vec<(str, std.json.Value)> = Vec.new()
-                let raw_models = object_entries_internal(value)
+                let raw_models = object_entries(value)
                 for entry in raw_models {
                     if settings_is_background_role(entry.0) {
                         match settings_sanitize_role_override(entry.1) {
@@ -1149,7 +1149,7 @@ fn settings_sanitize_agent(raw: std.json.Value) -> std.json.Value {
                     }
                 }
                 if model_entries.len() > 0u64 {
-                    entries.push(("models", json_object_internal(model_entries)))
+                    entries.push(("models", json_object(model_entries)))
                 }
             }
         },
@@ -1178,7 +1178,7 @@ fn settings_sanitize_agent(raw: std.json.Value) -> std.json.Value {
                             if settings_is_search_engine_id(s) {
                                 let search_entries: Vec<(str, std.json.Value)> = Vec.new()
                                 search_entries.push(("engine", ev))
-                                entries.push(("search", json_object_internal(search_entries)))
+                                entries.push(("search", json_object(search_entries)))
                             }
                         },
                         .None => {},
@@ -1197,12 +1197,12 @@ fn settings_sanitize_agent(raw: std.json.Value) -> std.json.Value {
                         .Some { value: b } => {
                             let gt_entries: Vec<(str, std.json.Value)> = Vec.new()
                             gt_entries.push(("enabled", json_bool(b)))
-                            entries.push(("graphTools", json_object_internal(gt_entries)))
+                            entries.push(("graphTools", json_object(gt_entries)))
                         },
                         .None => {},
                     },
                     .None => {
-                        entries.push(("graphTools", json_object_internal(Vec.new<(str, std.json.Value)>())))
+                        entries.push(("graphTools", json_object(Vec.new<(str, std.json.Value)>())))
                     },
                 }
             }
@@ -1221,12 +1221,12 @@ fn settings_sanitize_agent(raw: std.json.Value) -> std.json.Value {
         },
         .None => {},
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_sanitize_md_rendering(raw: std.json.Value) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    if !raw.is_object() { return json_object_internal(entries) }
+    if !raw.is_object() { return json_object(entries) }
     match obj_get(raw, "headingWeight") {
         .Some { value } => match value.as_f64() {
             .Some { value: f } => {
@@ -1248,7 +1248,7 @@ fn settings_sanitize_md_rendering(raw: std.json.Value) -> std.json.Value {
         .Some { value } => entries.push(("italicColor", settings_sanitize_hex_or_null(value))),
         .None => {},
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_sanitize_appearance(raw: std.json.Value) -> std.json.Value {
@@ -1275,7 +1275,7 @@ fn settings_sanitize_appearance(raw: std.json.Value) -> std.json.Value {
                         .None => {},
                     }
                 }
-                entries.push(("colors", json_object_internal(color_entries)))
+                entries.push(("colors", json_object(color_entries)))
             }
         },
         .None => {},
@@ -1369,12 +1369,12 @@ fn settings_sanitize_appearance(raw: std.json.Value) -> std.json.Value {
                         .None => {},
                     }
                 }
-                entries.push(("expandByDefault", json_object_internal(exp_entries)))
+                entries.push(("expandByDefault", json_object(exp_entries)))
             }
         },
         .None => {},
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_sanitize_graph(raw: std.json.Value) -> std.json.Value {
@@ -1406,14 +1406,14 @@ fn settings_sanitize_graph(raw: std.json.Value) -> std.json.Value {
         },
         .None => {},
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_sanitize_records(raw: std.json.Value) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    let raw_entries = object_entries_internal(raw)
+    let raw_entries = object_entries(raw)
     for entry in raw_entries {
-        let decoded = value_as_str(std.json.Value.Str { value: entry.0.clone() }) ?? ""
+        let decoded = decode_internal_str(entry.0)
         if !settings_is_plugin_kind_id(decoded) { continue }
         if !entry.1.is_object() { continue }
         let rec_entries: Vec<(str, std.json.Value)> = Vec.new()
@@ -1424,9 +1424,9 @@ fn settings_sanitize_records(raw: std.json.Value) -> std.json.Value {
             },
             .None => {},
         }
-        entries.push((entry.0.clone(), json_object_internal(rec_entries)))
+        entries.push((entry.0.clone(), json_object(rec_entries)))
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_sanitize_compaction(raw: std.json.Value) -> std.json.Value {
@@ -1451,7 +1451,7 @@ fn settings_sanitize_compaction(raw: std.json.Value) -> std.json.Value {
         },
         .None => {},
     }
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_file_access_json(s: FileAccessSettings) -> std.json.Value {
@@ -1462,7 +1462,7 @@ fn settings_file_access_json(s: FileAccessSettings) -> std.json.Value {
         items.push(std.json.Value.Str { value: folder.clone() })
     }
     entries.push(("folders", json_list(items)))
-    json_object_internal(entries)
+    json_object(entries)
 }
 
 fn settings_file_access_placeholder() -> std.json.Value {
@@ -1518,7 +1518,7 @@ fn settings_inject_file_access_placeholder(record: std.json.Value) -> std.json.V
         _ => {},
     }
     entries.push(("fileAccess", placeholder))
-    let new_agent = json_object_internal(entries)
+    let new_agent = json_object(entries)
     object_set(record, "agent", new_agent)
 }
 
@@ -1539,7 +1539,7 @@ pub fn sanitize_user_settings(parsed: std.json.Value, dictation: DictationData) 
             let d = if value.is_object() {
                 settings_sanitize_dictation(value, dictation)
             } else {
-                json_object_internal(Vec.new<(str, std.json.Value)>())
+                json_object(Vec.new<(str, std.json.Value)>())
             }
             entries.push(("dictation", d))
         },
@@ -1557,7 +1557,7 @@ pub fn sanitize_user_settings(parsed: std.json.Value, dictation: DictationData) 
                     .None => {},
                 }
             }
-            entries.push(("claudeCode", json_object_internal(ce)))
+            entries.push(("claudeCode", json_object(ce)))
         },
         .None => {},
     }
@@ -1573,7 +1573,7 @@ pub fn sanitize_user_settings(parsed: std.json.Value, dictation: DictationData) 
                     .None => {},
                 }
             }
-            entries.push(("antigravity", json_object_internal(ae)))
+            entries.push(("antigravity", json_object(ae)))
         },
         .None => {},
     }
@@ -1589,7 +1589,7 @@ pub fn sanitize_user_settings(parsed: std.json.Value, dictation: DictationData) 
         .Some { value } => {
             if value.is_object() {
                 let models = settings_sanitize_models(value)
-                if object_entries_internal(models).len() > 0u64 {
+                if object_entries(models).len() > 0u64 {
                     entries.push(("models", models))
                 }
             }
@@ -1620,7 +1620,7 @@ pub fn sanitize_user_settings(parsed: std.json.Value, dictation: DictationData) 
     for entry in entries {
         seen.insert(entry.0.clone(), true)
     }
-    let raw_entries = object_entries_internal(parsed)
+    let raw_entries = object_entries(parsed)
     for entry in raw_entries {
         if entry.0 == "chat" { continue }
         if settings_is_prototype_key(entry.0) { continue }
@@ -1628,7 +1628,7 @@ pub fn sanitize_user_settings(parsed: std.json.Value, dictation: DictationData) 
         seen.insert(entry.0.clone(), true)
         entries.push((entry.0.clone(), entry.1.clone()))
     }
-    .Some(json_object_internal(entries))
+    .Some(json_object(entries))
 }
 
 pub fn read_file_access_settings(paths: Paths) -> FileAccessResult needs { std.sys.Fs } {

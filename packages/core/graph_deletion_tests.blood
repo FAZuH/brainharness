@@ -433,7 +433,7 @@ test "graph deletion touched purge rewrites all content ledgers even without boo
 
 fn gd_positions_internal(text: str) -> Vec<(str, Position)> {
     match parse_positions_file(text) {
-        .Some { value: file } => file.positions_internal(),
+        .Some { value: file } => file.positions(),
         .None => {
             assert false
             Vec.new<(str, Position)>()
@@ -482,6 +482,22 @@ test "graph deletion arg branch prunes lone surrogate position" {
         .Some { value: out } => {
             std.test.assert_eq("positions left", out.positions.len(), 1u64)
             std.test.assert_eq_str("n1 kept", out.positions[0].0, "n1")
+        },
+        .None => assert false,
+    }
+}
+
+test "graph deletion prunes literal U+E000 node and position" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gd_node_json("\\ue000", "[]", "[${gd_pt("c1")}]"))
+    nodes.push(gd_node_json("\\ud800", "[]", "[${gd_pt("c1")}]"))
+    let positions = gd_positions_internal("{\"positions\":{\"\\ue000\":{\"x\":1,\"y\":1},\"\\ud800\":{\"x\":2,\"y\":2},\"keep\":{\"x\":3,\"y\":3}},\"updatedAt\":\"t\"}")
+    let ledgers = gd_ledgers(nodes, Vec.new<GraphChain>(), Vec.new<SessionCheckpoint>(), Vec.new<CoverageEntry>(), positions)
+    match delete_node_traces(ledgers, "\u{E000}") {
+        .Some { value: out } => {
+            std.test.assert_eq("positions left", out.positions.len(), 2u64)
+            std.test.assert_eq_str("lone kept", out.positions[0].0, "\u{E000}\u{E001}")
+            std.test.assert_eq_str("keep kept", out.positions[1].0, "keep")
         },
         .None => assert false,
     }

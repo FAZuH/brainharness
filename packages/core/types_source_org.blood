@@ -70,7 +70,7 @@ pub fn SourceOrganization.placements(r: SourceOrganization) -> Vec<(str, SourceP
 pub fn SourceOrganization.folder(r: SourceOrganization, id: str) -> Option<SourceFolder> {
     let want: str = encode_internal_str(id)
     for folder in r.folders() {
-        match obj_get_internal_str(folder.raw, "id") {
+        match obj_get_str(folder.raw, "id") {
             .Some { value } => if value == want { return .Some { value: folder.clone() } },
             .None => {},
         }
@@ -83,20 +83,6 @@ pub fn SourceOrganization.placement(r: SourceOrganization, id: str) -> Option<So
         .Some { value } => match obj_get_obj(value, id) {
             .Some { value: p } => .Some { value: SourcePlacement { raw: p } },
             .None => .None,
-        },
-        .None => .None,
-    }
-}
-
-pub fn SourceOrganization.placement_internal(r: SourceOrganization, id: str) -> Option<SourcePlacement> {
-    match obj_get_obj(r.raw, "placements") {
-        .Some { value } => {
-            for entry in object_entries_internal(value) {
-                if entry.0 == id && entry.1.is_object() {
-                    return .Some { value: SourcePlacement { raw: entry.1.clone() } }
-                }
-            }
-            .None
         },
         .None => .None,
     }
@@ -156,7 +142,7 @@ pub fn parse_source_organization(v: std.json.Value) -> Option<SourceOrganization
             for i in 0..items.len() {
                 let f = items.get(i)
                 if !f.is_object() { return .None }
-                let id = match obj_get_internal_str(f, "id") { .Some { value } => value, .None => return .None }
+                let id = match obj_get_str(f, "id") { .Some { value } => value, .None => return .None }
                 if id.is_empty() || ids.contains(id) { return .None }
                 let name = match obj_get_str(f, "name") { .Some { value } => value, .None => return .None }
                 if js_trim(name).is_empty() { return .None }
@@ -165,7 +151,7 @@ pub fn parse_source_organization(v: std.json.Value) -> Option<SourceOrganization
                         if pv.is_null() {
                             .None
                         } else {
-                            match value_as_internal_str(pv) {
+                            match value_as_str(pv) {
                                 .Some { value: s } => .Some { value: s },
                                 .None => return .None,
                             }
@@ -189,7 +175,7 @@ pub fn parse_source_organization(v: std.json.Value) -> Option<SourceOrganization
         .List { items } => {
             for i in 0..items.len() {
                 let f = items.get(i)
-                let id = obj_get_internal_str(f, "id") ?? ""
+                let id = obj_get_str(f, "id") ?? ""
                 let done: bool = match state.lookup(id) {
                     .Some { value: st } => st == 2u64,
                     .None => false,
@@ -236,7 +222,7 @@ pub fn parse_source_organization(v: std.json.Value) -> Option<SourceOrganization
             .Some { value: fv } => {
                 if fv.is_null() {
                 } else {
-                    match value_as_internal_str(fv) {
+                    match value_as_str(fv) {
                         .Some { value: fid } => if !ids.contains(fid) { return .None },
                         .None => return .None,
                     }

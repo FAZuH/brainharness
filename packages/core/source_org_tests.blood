@@ -314,6 +314,20 @@ test "source organization apply preserves lone surrogate ids and names" {
     std.test.assert_eq_str("delete lone", serialize_source_organization(deleted), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[],\"placements\":{\"\\ud801\":{\"folderId\":null}}}"))}\n")
 }
 
+test "source organization apply preserves literal U+E000 ids and names" {
+    let org = so_org("{\"version\":1,\"folders\":[{\"id\":\"\\ue000\",\"name\":\"A\",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{\"\\ue000\":{\"folderId\":\"\\ue000\"}}}")
+    std.test.assert_msg(placement_of(org, "\u{E000}\u{E000}").is_some(), "literal placement found")
+    std.test.assert_msg(placement_of(org, "\u{E000}").is_some(), "plain literal placement found")
+    std.test.assert_msg(placement_of(org, "\u{E000}\u{E001}").is_none(), "lone surrogate placement absent")
+    let ids = so_ids(["\u{E000}\u{E000}"])
+    let renamed = so_apply(org, so_action("{\"action\":\"rename-folder\",\"id\":\"\\ue000\",\"name\":\"\\ue000\"}"), ids)
+    std.test.assert_eq_str("rename literal", serialize_source_organization(renamed), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[{\"id\":\"\\ue000\",\"name\":\"\\ue000\",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{\"\\ue000\":{\"folderId\":\"\\ue000\"}}}"))}\n")
+    let moved = so_apply(org, so_action("{\"action\":\"move\",\"kind\":\"source\",\"id\":\"\\ue000\",\"parentId\":null}"), ids)
+    std.test.assert_eq_str("move literal", serialize_source_organization(moved), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[{\"id\":\"\\ue000\",\"name\":\"A\",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{\"\\ue000\":{\"folderId\":null}}}"))}\n")
+    let deleted = so_apply(org, so_action("{\"action\":\"delete-folder\",\"id\":\"\\ue000\"}"), so_ids([]))
+    std.test.assert_eq_str("delete literal", serialize_source_organization(deleted), "${write_json_pretty(so_parse("{\"version\":1,\"folders\":[],\"placements\":{\"\\ue000\":{\"folderId\":null}}}"))}\n")
+}
+
 test "source organization move source orders integer-like placement keys like JS" {
     let org = so_org("{\"version\":1,\"folders\":[],\"placements\":{\"a\":{\"folderId\":null},\"2\":{\"folderId\":null}}}")
     let moved = so_apply(org, so_action("{\"action\":\"move\",\"kind\":\"source\",\"id\":\"0\",\"parentId\":null}"), so_ids(["0"]))
