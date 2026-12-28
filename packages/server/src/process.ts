@@ -44,6 +44,8 @@ function resolveFallbackDirs(): string[] {
 	const dirs: string[] = [];
 	const distPublic = path.join(PATHS.root, "dist", "plugin-authoring", "public");
 	if (fs.existsSync(distPublic)) dirs.push(distPublic);
+	const rootPublic = path.join(PATHS.root, "public");
+	if (fs.existsSync(rootPublic)) dirs.push(rootPublic);
 	const serverWeb = path.join(PATHS.root, "web");
 	if (fs.existsSync(serverWeb)) dirs.push(serverWeb);
 	const appPublic = path.join(PATHS.root, "packages", "app", "public");
