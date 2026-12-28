@@ -5,8 +5,6 @@ export const FAKE_MODEL_ID = "fake-tutor-1";
 export const FAKE_REPLY_CHUNKS = ["Hello ", "from the ", "fake tutor!"];
 export const FAKE_REPLY_TEXT = FAKE_REPLY_CHUNKS.join("");
 
-/** A one-shot latch used to hold a fake provider response open until a test
- * releases it (or the server aborts the provider request). */
 /** Wire the fake provider through the public API: connect the custom endpoint
  * (ETag/If-Match) and point every model slot at its model. */
 export async function configureFakeProvider(base, fake, { modelId = FAKE_MODEL_ID } = {}) {
@@ -74,22 +72,49 @@ function readJsonBody(req) {
 	});
 }
 
+function splitArguments(text) {
+	if (text.length <= 1) return [text];
+	const middle = Math.ceil(text.length / 2);
+	return [text.slice(0, middle), text.slice(middle)];
+}
+
+function resolveToolCalls(spec, body) {
+	const raw = typeof spec.toolCalls === "function" ? spec.toolCalls(body) : spec.toolCalls;
+	if (!Array.isArray(raw)) return [];
+	return raw.map((toolCall, index) => {
+		const value = typeof toolCall.arguments === "function" ? toolCall.arguments(body) : toolCall.arguments;
+		const args = typeof value === "string" ? value : JSON.stringify(value ?? {});
+		return {
+			id: toolCall.id ?? `call_contract_${index + 1}`,
+			name: toolCall.name,
+			arguments: args,
+		};
+	});
+}
+
 /**
  * Local OpenAI-compatible fake provider for black-box contract tests.
  *
- * GET  /v1/models            -> one model (FAKE_MODEL_ID by default)
+ * GET  /v1/models            -> one or more models (FAKE_MODEL_ID by default)
  * POST /v1/chat/completions  -> streaming SSE chunks or non-stream JSON
  *
  * Each chat request consumes the next queued script (server.enqueue(spec)),
- * falling back to the default chunks. A script may hold the response open
+ * falling back to the default chunks. A script may carry `match(body)` to be
+ * consumed only by a request whose JSON body satisfies the predicate; scripts
+ * without `match` match any request. A script may hold the response open
  * with a gate so tests can observe live frames, reconnect, or abort without
  * fixed sleeps:
- *   { chunks, gate, gateAfter, stream, status, body }
+ *   { chunks, toolCalls, gate, gateAfter, stream, status, body, match }
+ * `toolCalls` is an array of { name, arguments } (or a function of the
+ * request body returning one); `arguments` may be an object, a JSON string,
+ * or a function of the request body. Streaming responses split each tool
+ * call's JSON arguments across two deltas and finish with `tool_calls`.
  * `gateAfter` is the number of content chunks sent before awaiting the gate
  * (default: 1 when a gate is present, otherwise all chunks).
  */
 export async function startFakeAiServer(options = {}) {
 	const modelId = options.modelId ?? FAKE_MODEL_ID;
+	const modelIds = options.modelIds ?? [modelId];
 	const defaultChunks = options.chunks ?? FAKE_REPLY_CHUNKS;
 	const state = {
 		modelRequests: 0,
@@ -111,15 +136,13 @@ export async function startFakeAiServer(options = {}) {
 				res.end(
 					JSON.stringify({
 						object: "list",
-						data: [
-							{
-								id: modelId,
-								object: "model",
-								owned_by: "brainharness-contract",
-								context_length: 32_768,
-								max_output_tokens: 4_096,
-							},
-						],
+						data: modelIds.map((id) => ({
+							id,
+							object: "model",
+							owned_by: "brainharness-contract",
+							context_length: 32_768,
+							max_output_tokens: 4_096,
+						})),
 					}),
 				);
 				return;
@@ -127,12 +150,14 @@ export async function startFakeAiServer(options = {}) {
 
 			if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
 				const body = await readJsonBody(req).catch(() => ({}));
-				const spec = scripts.shift() ?? {};
+				const scriptIndex = scripts.findIndex((candidate) => !candidate.match || candidate.match(body));
+				const spec = scriptIndex === -1 ? {} : scripts.splice(scriptIndex, 1)[0];
 				const index = state.chatRequests;
 				state.chatRequests += 1;
 				const id = `chatcmpl-contract-${++seq}`;
 				const created = Math.floor(Date.now() / 1000);
 				const model = typeof body.model === "string" ? body.model : modelId;
+				const toolCalls = resolveToolCalls(spec, body);
 
 				let closedResolve;
 				const closed = new Promise((resolve) => {
@@ -162,9 +187,12 @@ export async function startFakeAiServer(options = {}) {
 					},
 				};
 				state.requests.push(record);
-				for (const waiter of requestWaiters.splice(0)) {
-					if (waiter.index === index) waiter.resolve(record);
-					else requestWaiters.push(waiter);
+				for (let i = requestWaiters.length - 1; i >= 0; i -= 1) {
+					const waiter = requestWaiters[i];
+					if (waiter.test(record)) {
+						requestWaiters.splice(i, 1);
+						waiter.resolve(record);
+					}
 				}
 
 				if (spec.status && spec.status >= 400) {
@@ -173,7 +201,7 @@ export async function startFakeAiServer(options = {}) {
 					return;
 				}
 
-				const chunks = spec.chunks ?? defaultChunks;
+				const chunks = spec.chunks ?? (toolCalls.length > 0 ? [] : defaultChunks);
 				const wantsStream = spec.stream ?? body.stream !== false;
 
 				if (!wantsStream) {
@@ -187,8 +215,20 @@ export async function startFakeAiServer(options = {}) {
 							choices: [
 								{
 									index: 0,
-									message: { role: "assistant", content: chunks.join("") },
-									finish_reason: "stop",
+									message: {
+										role: "assistant",
+										content: chunks.length > 0 ? chunks.join("") : null,
+										...(toolCalls.length > 0
+											? {
+													tool_calls: toolCalls.map((toolCall) => ({
+														id: toolCall.id,
+														type: "function",
+														function: { name: toolCall.name, arguments: toolCall.arguments },
+													})),
+												}
+											: {}),
+									},
+									finish_reason: toolCalls.length > 0 ? "tool_calls" : "stop",
 								},
 							],
 							usage: { prompt_tokens: 16, completion_tokens: 8, total_tokens: 24 },
@@ -233,12 +273,45 @@ export async function startFakeAiServer(options = {}) {
 					if (!(await waitGate())) return;
 				}
 
+				for (const [toolIndex, toolCall] of toolCalls.entries()) {
+					const parts = splitArguments(toolCall.arguments);
+					for (const [partIndex, part] of parts.entries()) {
+						const delta =
+							partIndex === 0
+								? {
+										tool_calls: [
+											{
+												index: toolIndex,
+												id: toolCall.id,
+												type: "function",
+												function: { name: toolCall.name, arguments: part },
+											},
+										],
+									}
+								: {
+										tool_calls: [
+											{
+												index: toolIndex,
+												function: { arguments: part },
+											},
+										],
+									};
+						send({
+							id,
+							object: "chat.completion.chunk",
+							created,
+							model,
+							choices: [{ index: 0, delta, finish_reason: null }],
+						});
+					}
+				}
+
 				send({
 					id,
 					object: "chat.completion.chunk",
 					created,
 					model,
-					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+					choices: [{ index: 0, delta: {}, finish_reason: toolCalls.length > 0 ? "tool_calls" : "stop" }],
 					usage: { prompt_tokens: 16, completion_tokens: 8, total_tokens: 24 },
 				});
 				if (!res.writableEnded && !res.destroyed) {
@@ -287,7 +360,23 @@ export async function startFakeAiServer(options = {}) {
 					reject(new Error(`timed out waiting for fake AI chat request ${index}`));
 				}, timeoutMs);
 				requestWaiters.push({
-					index,
+					test: (record) => record.index === index,
+					resolve: (record) => {
+						clearTimeout(timer);
+						resolve(record);
+					},
+				});
+			});
+		},
+		waitForRequest(predicate, timeoutMs = 10_000) {
+			const existing = state.requests.find(predicate);
+			if (existing) return Promise.resolve(existing);
+			return new Promise((resolve, reject) => {
+				const timer = setTimeout(() => {
+					reject(new Error("timed out waiting for a matching fake AI chat request"));
+				}, timeoutMs);
+				requestWaiters.push({
+					test: predicate,
 					resolve: (record) => {
 						clearTimeout(timer);
 						resolve(record);

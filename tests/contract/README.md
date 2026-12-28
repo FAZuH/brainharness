@@ -155,16 +155,45 @@ and network are never used.
   seeded random contention sequence; legal statuses, every stream ends with
   `[DONE]`, no dangling `turnInFlight`, and messages match accepted turns.
   Prints its seed; set `CONTRACT_SEED` to replay.
+- `chats-export.test.mjs`: `GET /api/chats/:id/markdown` (404, golden teach
+  content/disposition/created line/no `msg_` anchors, unicode and punctuation
+  slugs) and `GET /api/chats/:id/images/:snapshotId` (bad/unknown ids, a
+  practice chat `show_image` snapshot fetch with headers/body/sha256/PNG
+  magic, cross-chat 404, `imageSnapshots` stripped from the chat record).
+- `llm-stt.test.mjs`: `POST /api/stt/transcribe/custom` success with WAV
+  multipart assertions and `multi` language omission; upstream 500/invalid
+  JSON/invalid text/unreachable → 502 messages; refusals (415 wrong type, 400
+  missing header/wrong engine/empty/odd PCM, 404 bogus/deepgram engine, 409
+  stale settings, 503 unconfigured, no upstream calls on refusals).
+- `cli-providers.test.mjs`: enabled Antigravity and Claude Code with fake
+  `agy`/`claude` binaries and synthetic credential files: discovery, cached
+  vs forced refresh, catalog rows, credential dirs unchanged, outdated/
+  unparseable/discovery-failed/missing states, candidate selection, and
+  desktop env stripping for CLI probes.
+- `llm-extraction.test.mjs`: `POST /api/graph/coverage/extract` validation and
+  unready-stage refusals, extractor → auditor merge with anchored findings,
+  concurrent-run 409 and abort leaving coverage uncovered; `POST
+  /api/graph/import` notes pipeline and source record; `GET /api/jobs`
+  validation and `POST /api/activity/abort` job/extraction/plugin-worker
+  kinds, including a live plugin worker task (plugin-worker cases skipped on
+  Blood: plugin support is dropped).
+- `stale-412.test.mjs`: `POST /api/chat` 412 when the selected model changes
+  during the compaction gate, and `POST /api/chats/:id/steer` 412 when the
+  live session binding is lost mid-turn (skipped on Blood: plugin session
+  kinds are dropped).
 
 Replay one scenario's printed seed with
 `CONTRACT_SEED=<seed> npm run test:contract -- --server-cmd "..."` (or
 `CONTRACT_SEED=<seed> node tests/contract/run.mjs --server-cmd "..."`).
 
 `lib/fake-ai.mjs` is a loopback OpenAI-compatible fake provider (models,
-streaming/non-streaming chat completions, gated responses, request log) wired
-through `GET/POST /api/custom-provider` and `PUT /api/settings/models`.
-`lib/streams.mjs` reads SSE/NDJSON frames with bounded waits and no fixed
-sleeps.
+streaming/non-streaming chat completions, scripted tool calls, gated
+responses, request log) wired through `GET/POST /api/custom-provider` and
+`PUT /api/settings/models`. `lib/fake-stt.mjs` is a loopback custom STT
+server. `lib/streams.mjs` reads SSE/NDJSON frames with bounded waits and no
+fixed sleeps. `tests/contract/fixtures/worker-plugin` is a backend-only
+community plugin fixture that registers a worker and starts it through
+`POST /api/plugins/:id/call`.
 
 ## Fresh copies for mutating cases
 
@@ -185,11 +214,17 @@ the test child and servers and removes the temp root.
 
 ## Limits
 
-- 412 and 499 are not asserted: 412 needs a live agent turn (LLM), and 499
-  is only returned to an aborted client.
+- 499 is only returned to an aborted client and is not asserted.
 - On the TS server, a custom-provider body over 64 KiB returns 499 with an
   empty body instead of 413 (suspected server bug); 413 is covered through
   `POST /api/subscriptions`.
+- On the TS server, `POST /api/stt/transcribe/custom` with PCM over
+  `DICTATION_MAX_PCM_BYTES` returns 499 with an empty body instead of 413
+  "Recording exceeds the ten-minute limit." (suspected server bug); the case
+  asserts the refusal paths below the limit and does not assert 413.
+- On the TS server, `GET /api/jobs` without `chatId` returns 400 with an
+  empty body (Effect query validation before the handler); the case asserts
+  status 400 and an empty body.
 - On the TS server, `DELETE /api/chats/:id` with a missing or bad `mode`
   returns 400 with an empty body (Effect query validation before the
   handler); the case asserts status 400 and that the chat still exists.
@@ -205,12 +240,18 @@ the test child and servers and removes the temp root.
 
 ## Not covered here
 
-Non-streaming LLM routes, 412 stale submissions, fake CLI binaries, synthetic
-subscription credentials, and browser/desktop UI flows belong to later PRs.
-
 Old `scripts/e2e-client-server.mjs` and `tests/tear/*` scenarios not ported:
 browser rendering, Vite proxy, and theme-boot checks (browser-only or already
 covered by `static-spa.test.mjs`); `/api/plugins` (dropped feature, covered by
 `dropped-routes.test.mjs`); the client-side stale-response bug in
 `chat-sse-convergence` (client code, not server HTTP); and the tear
 turn-server's simulated 15 ms handle (replaced by the fake provider).
+
+- Browser/desktop UI flows.
+- `POST /api/models` catalog refresh (contacts pi.dev; the offline 502 is not
+  asserted).
+- Real provider network calls, real sign-ins, and real CLI binaries.
+- Multi-batch extraction and notes-import chunking: cases force one batch via
+  `extractionChunkTokens: 10000`, so `GET /api/graph/status` chunk-job titles
+  (` · i/n`) are not exercised.
+- `POST /api/activity/abort` `turn` kind is covered in `streams-chat.test.mjs`.
