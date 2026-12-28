@@ -1,0 +1,50 @@
+/**
+ * @brainharness/schema — browser-safe wire types, contract constants, and
+ * validators. Zero imports from util, core, server, app, or node:*.
+ */
+export * from "./native-message-types.ts";
+export * from "./phase-types.ts";
+export * from "./view-types.ts";
+export * from "./keyboard-actions.ts";
+export * from "./contracts.ts";
+export type { ChatGPTStatus, ChatGPTControlBridge } from "./contracts/chatgpt.ts";
+export { NATIVE_SUBSCRIPTIONS } from "./contracts/subscriptions.ts";
+export type { NativeSubscriptionProviderId, NativeSubscriptionLogicalId, NativeSubscriptionStatus, NativeSubscriptionSnapshot, NativeSubscriptionScope, NativeSubscriptionControlBridge, SubscriptionInteraction, SubscriptionPrompt } from "./contracts/subscriptions.ts";
+export { CLAUDE_CODE_PROVIDER, CLAUDE_CODE_MINIMUM_VERSION, CLAUDE_CODE_MODEL_ALIASES, type ClaudeCodeStatus } from "./contracts/claude-code.ts";
+export { ANTIGRAVITY_PROVIDER, ANTIGRAVITY_MINIMUM_VERSION, isAntigravitySideContinuationUnavailable, type AntigravityStatus } from "./contracts/antigravity.ts";
+export * from "./antigravity-version.ts";
+export * from "./auth-keys.ts";
+export * from "./citations.ts";
+export { COMMUNITY_CREDIT_URL, COMMUNITY_SECURITY_URL, COMMUNITY_README_IMAGE_COUNT, communityListingReport, communityReadmeBase, communityReadmeImagePath, communitySource, type CommunityOffer, type CommunityReadme } from "./community-catalog.ts";
+export * from "./dictation.ts";
+export * from "./events.ts";
+export * from "./file-access.ts";
+export { copyImmutableData, ImmutableReadCache } from "./immutable-data.ts";
+export * from "./local-stt.ts";
+export * from "./notes-import-limits.ts";
+export * from "./plugin-agents.ts";
+export { normalizePluginIcon } from "./plugin-icon.ts";
+export * from "./plugin-practice.ts";
+export * from "./plugin-problems.ts";
+export * from "./plugin-questions.ts";
+export * from "./plugin-shortcuts.ts";
+export * from "./plugin-submissions.ts";
+export type * from "./plugin-tree.ts";
+export type * from "./plugin-ui.ts";
+export { pluginVersionLabel, type PluginUpdateSettings } from "./plugin-update-settings.ts";
+export * from "./plugin-validation.ts";
+export * from "./plugin-view-context.ts";
+export * from "./plugin-workers.ts";
+export * from "./plugins.ts";
+export * from "./ports.ts";
+export * from "./practice-problems.ts";
+export * from "./question-core.ts";
+export * from "./record-kinds.ts";
+export * from "./search.ts";
+export { hasNoBoundRecord, isNativeSessionKind, isSessionKindId, isPluginSessionKindId, isPluginSessionShape, isPluginRecordBoundPractice, parsePluginKindId, savedSessionKindBinding, sessionShapeOf, PLUGIN_KIND_LOCAL_ID_PATTERN, type ConversationPhase } from "./session-kinds.ts";
+export * from "./settings.ts";
+export * from "./settings-resolution.ts";
+export * from "./source-organization.ts";
+export * from "./themes.ts";
+export * from "./value-debris.ts";
+export * from "./effect-schemas.ts";

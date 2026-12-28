@@ -1,7 +1,7 @@
 {
 	"compilerOptions": {
 		"target": "ES2022",
-		"lib": ["ES2023", "dom"],
+		"lib": ["ES2024", "ESNext.Array", "dom"],
 		"module": "esnext",
 		"moduleResolution": "bundler",
 		"strict": true,
