@@ -11,7 +11,12 @@
 		"noEmit": true,
 		"skipLibCheck": true,
 		"esModuleInterop": true,
-		"isolatedModules": true
+		"isolatedModules": true,
+		"paths": {
+			"@brainharness/protocol/*": ["../protocol/src/*"],
+			"@brainharness/schema": ["../schema/src/index.ts"],
+			"@brainharness/schema/*": ["../schema/src/*"]
+		}
 	},
 	"include": ["src/**/*.ts", "scripts/**/*.ts"]
 }
