@@ -1,0 +1,5 @@
+Package {
+    name: "server"
+    version: "0.9.3"
+    entry: "server.main"
+}

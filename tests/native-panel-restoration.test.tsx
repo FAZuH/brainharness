@@ -7,7 +7,7 @@ import { Chat } from "../packages/app/src/components/chat.tsx";
 import { ServerEventsProvider, type NotifySource } from "../packages/app/src/components/server-events.tsx";
 import { resolveOverviewTarget } from "../packages/app/src/components/session-navigation.tsx";
 import { kbdEventForAction } from "../packages/app/src/lib/keyboard.ts";
-import { planBlocksFor } from "@brainharness/core/plan-blocks";
+import { planBlocksFor } from "./helpers/plan-blocks.ts";
 import { buildProbeHandoffSteer } from "@brainharness/util/job-steers";
 import type { PluginSelectedQuestionSnapshot } from "@brainharness/schema/plugin-questions";
 import { findCurrentSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";

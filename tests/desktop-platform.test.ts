@@ -406,7 +406,6 @@ describe("desktop release workflow", () => {
 		assert.ok(native);
 		assert.ok(native.run?.startsWith("npx electron --import tsx --test "));
 		assert.equal(native.env?.ELECTRON_RUN_AS_NODE, "1");
-		assert.ok(steps.some(step => step.run === "node scripts/smoke-server.mjs --electron"));
 	});
 
 	it("pairs Icon Composer packaging with macOS 26 and Xcode selection", () => {

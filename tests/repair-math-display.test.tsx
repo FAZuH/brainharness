@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
 import { parseHTML } from "linkedom";
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import { problemInputObject } from "@brainharness/core/agent/tools/practice";
+import { practiceProblemInputSchema as problemInputObject } from "@brainharness/schema/practice-problems";
 import { PracticeDock } from "../packages/app/src/components/practice-dock.tsx";
 import { QuestionDock } from "../packages/app/src/components/question-dock.tsx";
 import { LatexGlyph } from "../packages/app/src/components/latex-glyph.tsx";

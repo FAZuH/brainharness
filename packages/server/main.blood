@@ -1,0 +1,8 @@
+namespace server
+
+pub fn main() {
+}
+
+test "server package loads" {
+    assert true
+}

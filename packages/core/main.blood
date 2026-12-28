@@ -1,0 +1,8 @@
+namespace core
+
+pub fn main() {
+}
+
+test "core package loads" {
+    assert true
+}

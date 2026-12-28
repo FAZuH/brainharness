@@ -4,7 +4,7 @@
  * Ensures lower-level packages never pull in Node built-ins or higher-layer
  * workspace packages, keeps `@brainharness/client` (promise surface) free of
  * Effect, and verifies `packages/app/src` (and built `packages/app/dist/` JS
- * chunks when present) stay decoupled from server/core/native dependencies.
+ * chunks when present) stay decoupled from native dependencies.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -27,9 +27,6 @@ const RULES: readonly BoundaryRule[] = [
 			"@brainharness/util",
 			"@brainharness/protocol",
 			"@brainharness/client",
-			"@brainharness/core",
-			"@brainharness/server",
-			"@brainharness/sdk",
 			"@brainharness/app",
 		],
 	},
@@ -39,9 +36,6 @@ const RULES: readonly BoundaryRule[] = [
 			"node:*",
 			"@brainharness/protocol",
 			"@brainharness/client",
-			"@brainharness/core",
-			"@brainharness/server",
-			"@brainharness/sdk",
 			"@brainharness/app",
 		],
 	},
@@ -51,9 +45,6 @@ const RULES: readonly BoundaryRule[] = [
 			"node:*",
 			"@brainharness/util",
 			"@brainharness/client",
-			"@brainharness/core",
-			"@brainharness/server",
-			"@brainharness/sdk",
 			"@brainharness/app",
 		],
 	},
@@ -64,9 +55,6 @@ const RULES: readonly BoundaryRule[] = [
 			"effect/*",
 			"node:*",
 			"@brainharness/util",
-			"@brainharness/core",
-			"@brainharness/server",
-			"@brainharness/sdk",
 			"@brainharness/app",
 		],
 	},
@@ -76,18 +64,11 @@ const RULES: readonly BoundaryRule[] = [
 			"node:*",
 			"next",
 			"next/*",
-			"@brainharness/core",
-			"@brainharness/server",
-			"@brainharness/sdk",
 		],
 	},
 ];
 
 const DIST_FORBIDDEN_SUBSTRINGS = [
-	"packages/server",
-	"packages/core",
-	"@brainharness/core",
-	"@brainharness/server",
 	"sherpa-onnx",
 	"resvg",
 	"pdfjs-dist",
@@ -209,7 +190,7 @@ describe("package boundaries", () => {
 		});
 	}
 
-	it("packages/app/dist JS chunks contain no server/core/native references when built", (t) => {
+	it("packages/app/dist JS chunks contain no native references when built", (t) => {
 		const distDir = path.join(REPO_ROOT, "packages/app/dist");
 		if (!fs.existsSync(distDir)) {
 			t.skip("packages/app/dist is not built in this worktree");

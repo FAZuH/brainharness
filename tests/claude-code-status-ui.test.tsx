@@ -9,9 +9,9 @@ import { ClaudeCodeInstallationStatus, claudeCodeStatusLabel } from "../packages
 import { ConnectionRow } from "../packages/app/src/components/settings/connection-controls.tsx";
 import { useModelCatalog } from "../packages/app/src/components/model-catalog.ts";
 import type { ClaudeCodeStatus } from "@brainharness/schema/contracts/claude-code";
-import { CLAUDE_CODE_MODELS } from "@brainharness/core/agent/claude-code/provider";
+import { CLAUDE_CODE_MODEL_ALIASES } from "@brainharness/schema/contracts/claude-code";
 
-const supportedLabel = `Version 2.1.310 · ${CLAUDE_CODE_MODELS.length} model aliases`;
+const supportedLabel = `Version 2.1.310 · ${CLAUDE_CODE_MODEL_ALIASES.length} model aliases`;
 
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, { window: dom.window, document: dom.document, Element: dom.window.Element, HTMLElement: dom.window.HTMLElement,

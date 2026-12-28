@@ -5,7 +5,7 @@ import test from "node:test";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
 import { GraphCostControl } from "../packages/app/src/components/graph-view.tsx";
 import { graphCostSummary } from "@brainharness/util/cost-summary";
-import { callCost } from "../packages/server/src/runtime/pricing.ts";
+import { callCost } from "./helpers/pricing.ts";
 import type { CallUsage, ExtractionRunUsage } from "@brainharness/schema/contracts";
 
 const usage = (over: Partial<CallUsage> = {}): CallUsage => ({ inputTokens: 1000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 20_000, reasoningTokens: 0, ...over });

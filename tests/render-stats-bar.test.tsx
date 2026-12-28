@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import React from "react";
 import assert from "node:assert/strict";
 import { StatsBar, formatContextMeasurement } from "../packages/app/src/components/stats-bar.tsx";
-import { sessionCost } from "../packages/server/src/runtime/pricing.ts";
+import { sessionCost } from "./helpers/pricing.ts";
 import { catalogLimits } from "../packages/app/src/components/model-picker.tsx";
 import type { ModelCatalogEntry, ModelCatalogResponse } from "@brainharness/schema/contracts";
 import { prettyModel } from "../packages/app/src/components/usage-format.ts";

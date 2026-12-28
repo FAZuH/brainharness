@@ -6,7 +6,7 @@ import { Chat } from "../packages/app/src/components/chat.tsx";
 import { findCurrentSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";
 import type { PlanTree } from "@brainharness/schema/contracts";
 import type { LhMessage } from "@brainharness/util/native-messages";
-import { planBlocksFor } from "@brainharness/core/plan-blocks";
+import { planBlocksFor } from "./helpers/plan-blocks.ts";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 
 const TREE: PlanTree = {

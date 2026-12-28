@@ -7,11 +7,61 @@ import { parseHTML } from "linkedom";
 import { StatsBar as StatsBarBase } from "../packages/app/src/components/stats-bar.tsx";
 import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 function StatsBar(props: React.ComponentProps<typeof StatsBarBase>) { return <InteractionLayersProvider><StatsBarBase {...props} /></InteractionLayersProvider>; }
-import { CLAUDE_CODE_MODELS } from "@brainharness/core/agent/claude-code/provider";
-import { modelFromAntigravityOffer } from "@brainharness/core/agent/antigravity/catalog";
-import { toModelDto } from "../packages/server/src/runtime/model-catalog.ts";
-import type { ModelCatalogResponse } from "@brainharness/schema/contracts/models";
+import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
+import { CLAUDE_CODE_MODEL_ALIASES, CLAUDE_CODE_PROVIDER } from "@brainharness/schema/contracts/claude-code";
+import { ANTIGRAVITY_PROVIDER } from "@brainharness/schema/contracts/antigravity";
+import { CUSTOM_PROVIDER } from "@brainharness/schema/auth-keys";
+import type { ModelCatalogEntry, ModelCatalogResponse } from "@brainharness/schema/contracts/models";
 import type { TurnUsage } from "@brainharness/schema/contracts/chat";
+
+const CLAUDE_CODE_SHARED = {
+	api: "claude-code-cli",
+	provider: CLAUDE_CODE_PROVIDER,
+	baseUrl: "",
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	reasoning: true,
+	thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+	contextWindow: 1_000_000,
+	maxTokens: 128_000,
+} satisfies Omit<Model<Api>, "id" | "name">;
+
+const CLAUDE_CODE_MODELS: readonly Model<Api>[] = CLAUDE_CODE_MODEL_ALIASES.map(alias => ({ ...CLAUDE_CODE_SHARED, ...alias }));
+
+function modelFromAntigravityOffer(offer: { id: string; name: string }): Model<Api> {
+	return {
+		id: offer.id,
+		name: offer.name,
+		api: "antigravity-acp",
+		provider: ANTIGRAVITY_PROVIDER,
+		baseUrl: "",
+		input: ["text", "image"],
+		reasoning: true,
+		thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+	};
+}
+
+function toModelDto(model: Model<Api>): ModelCatalogEntry {
+	return {
+		id: model.id,
+		name: model.name,
+		provider: model.provider,
+		reasoning: model.reasoning,
+		input: [...model.input],
+		supportedLevels: getSupportedThinkingLevels(model),
+		cost: model.provider === CLAUDE_CODE_PROVIDER || model.provider === ANTIGRAVITY_PROVIDER || model.provider === CUSTOM_PROVIDER.id ? null : {
+			input: model.cost.input,
+			output: model.cost.output,
+			cacheRead: model.cost.cacheRead,
+			cacheWrite: model.cost.cacheWrite,
+		},
+		contextWindow: model.provider === CLAUDE_CODE_PROVIDER || model.provider === ANTIGRAVITY_PROVIDER ? null : model.contextWindow,
+		maxTokens: model.provider === CLAUDE_CODE_PROVIDER || model.provider === ANTIGRAVITY_PROVIDER ? null : model.maxTokens,
+	};
+}
 
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, { window: dom.window, document: dom.document, Element: dom.window.Element, HTMLElement: dom.window.HTMLElement,

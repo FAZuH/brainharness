@@ -6,7 +6,7 @@ import { DEFAULT_THEME } from "@brainharness/schema/themes";
 import { FACTORY_SETTINGS, sanitizeUserSettings, type AppearanceSettings } from "@brainharness/schema/settings";
 import { resolveSettings } from "@brainharness/schema/settings-resolution";
 import type { QuestionAnswerData } from "@brainharness/schema/question-core";
-import { parseAppearanceSettingsBody } from "../packages/server/src/runtime/settings-body.ts";
+import { parseAppearanceSettingsBody } from "./helpers/appearance-body.ts";
 import { AppearanceProvider, resolveAppearance } from "../packages/app/src/components/settings/appearance.tsx";
 import { SettingsDialogBody } from "../packages/app/src/components/settings/settings-dialog.tsx";
 import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
