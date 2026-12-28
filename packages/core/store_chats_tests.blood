@@ -1107,3 +1107,155 @@ test "save_side_antigravity_resume validates non-list replacement messages" {
         assert obj_get(t1, "antigravityResume").is_some()
     }
 }
+
+test "create and rename chat encode plain titles with literal sentinel" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bus = new(8u64)
+        defer close(move bus)
+        let created = sc_ok_chat(create_chat("/data", bus, "a\u{E000}\u{E001}b", .None, .None))
+        let id = created.id() ?? ""
+        let wire = sc_read("/data", id)
+        assert std.text.contains(wire, "\"title\": \"a\u{E000}\u{E001}b\"")
+        assert !std.text.contains(wire, "\u{FFFD}")
+        std.test.assert_eq_str("internal title", created.title() ?? "", "a\u{E000}\u{E000}\u{E001}b")
+        let renamed = match rename_chat("/data", bus, id, "x\u{E000}\u{E001}") {
+            .Ok { value } => value,
+            .Err { .. } => {
+                assert false
+                ChatRecord { raw: std.json.Value.Null }
+            },
+        }
+        let wire2 = sc_read("/data", id)
+        assert std.text.contains(wire2, "\"title\": \"x\u{E000}\u{E001}\"")
+        assert !std.text.contains(wire2, "\u{FFFD}")
+        std.test.assert_eq_str("internal renamed", renamed.title() ?? "", "x\u{E000}\u{E000}\u{E001}")
+    }
+}
+
+test "create_chat rejects binding strings with literal sentinel" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bus = new(8u64)
+        defer close(move bus)
+        let bad = ChatSessionKindBinding { shape: "teaching", record_kind_id: .Some("g\u{E000}"), lifecycle: .None }
+        assert create_chat("/data", bus, "P", .Some("plug:local"), .Some(bad)).is_err()
+    }
+}
+
+test "save_antigravity_resume encodes plain session id with literal sentinel" {
+    provide { std.sys.MemFs } {
+        let text = sc_record_text("c1", sc_json("[{\"role\":\"user\"}]"), .None, Vec.new<std.json.Value>())
+        sc_write("/data", "c1", text)?
+        let sid = "s\u{E000}\u{E001}"
+        sc_ok(save_antigravity_resume("/data", "c1", .Some(AntigravityResume { session_id: sid, message_count: 1u64, fingerprint: sc_fp() })))
+        let wire = sc_read("/data", "c1")
+        assert std.text.contains(wire, "\"sessionId\": \"s\u{E000}\u{E001}\"")
+        assert !std.text.contains(wire, "\u{FFFD}")
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        match got.antigravity_resume() {
+            .Some { value } => std.test.assert_eq_str("internal sid", value.session_id, "s\u{E000}\u{E000}\u{E001}"),
+            .None => assert false,
+        }
+    }
+}
+
+test "get_side_antigravity_resume matches plain thread id with literal sentinel" {
+    provide { std.sys.MemFs } {
+        let raw = sc_json("{\"id\":\"s\u{E000}\u{E001}\",\"anchor\":{\"messageId\":\"m1\"},\"open\":true,\"createdAt\":\"x\",\"messages\":[{\"role\":\"user\"}],\"antigravityResume\":{\"sessionId\":\"sess\",\"messageCount\":1,\"fingerprint\":\"${sc_fp()}\"}}")
+        let thread = SideChatThread { raw }
+        sc_write("/data", "c1", sc_side_chat_text("c1", thread))?
+        match get_side_antigravity_resume("/data", "c1", "s\u{E000}\u{E001}") {
+            .Some { value } => std.test.assert_eq_str("sid", value.session_id, "sess"),
+            .None => assert false,
+        }
+        assert get_side_antigravity_resume("/data", "c1", "s\u{E000}").is_none()
+    }
+}
+
+test "save_side_antigravity_resume encodes plain reference with literal sentinel" {
+    provide { std.sys.MemFs } {
+        let thread = sc_thread("s1", "{\"messageId\":\"m1\"}", "2026-01-01T00:00:00.000Z", "[{\"role\":\"user\"}]", .Some(sc_resume("s", 1u64)))
+        sc_write("/data", "c1", sc_side_chat_text("c1", thread))?
+        let same = SideChatThread { raw: object_without(thread.raw, "antigravityResume") }
+        let ref = AntigravityResume { session_id: "s\u{E000}\u{E001}", message_count: 1u64, fingerprint: sc_fp() }
+        sc_ok(save_side_antigravity_resume("/data", "c1", same, .Some(sc_resume("s", 1u64)), .Some(ref), .None))
+        let wire = sc_read("/data", "c1")
+        assert std.text.contains(wire, "\"sessionId\": \"s\u{E000}\u{E001}\"")
+        assert !std.text.contains(wire, "\u{FFFD}")
+        match get_side_antigravity_resume("/data", "c1", "s1") {
+            .Some { value } => std.test.assert_eq_str("internal sid", value.session_id, "s\u{E000}\u{E000}\u{E001}"),
+            .None => assert false,
+        }
+    }
+}
+
+test "save_image_snapshot encodes plain mime type with literal sentinel" {
+    provide { std.sys.MemFs } {
+        let sid = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        sc_write("/data", "c1", sc_chat_text("c1", "2000-01-01T00:00:00.000Z", ""))?
+        let img = ImageSnapshot { mime_type: "image/\u{E000}\u{E001}", data: "aGVsbG8=", width: 1.0f64, height: 1.0f64 }
+        sc_ok(save_image_snapshot("/data", "c1", sid, img))
+        let wire = sc_read("/data", "c1")
+        assert std.text.contains(wire, "\"mimeType\": \"image/\u{E000}\u{E001}\"")
+        assert !std.text.contains(wire, "\u{FFFD}")
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        let snaps = obj_get(got.raw, "imageSnapshots") ?? std.json.Value.Null
+        let snap = obj_get(snaps, sid) ?? std.json.Value.Null
+        std.test.assert_eq_str("internal mime", obj_get_str(snap, "mimeType") ?? "", "image/\u{E000}\u{E000}\u{E001}")
+    }
+}
+
+test "append usage encodes plain entry strings and matches sentinel ids" {
+    provide { std.sys.MemFs } {
+        let base = "{\"id\":\"c1\",\"title\":\"T\",\"createdAt\":\"a\",\"updatedAt\":\"b\",\"messages\":[]}"
+        sc_write("/data", "c1", base)?
+        let turn = TurnUsage { id: "t\u{E000}\u{E001}", message_id: "m\u{E000}", at: "a\u{E000}\u{E001}", model: "p:m\u{E000}", steps: Vec.new<CallUsage>() }
+        sc_ok(append_turn_usage("/data", "c1", turn, false))
+        let wire = sc_read("/data", "c1")
+        assert std.text.contains(wire, "\"id\": \"t\u{E000}\u{E001}\"")
+        assert std.text.contains(wire, "\"at\": \"a\u{E000}\u{E001}\"")
+        assert !std.text.contains(wire, "\u{FFFD}")
+        let got = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        let turns = got.turns()
+        assert turns.len() == 1u64
+        std.test.assert_eq_str("internal turn id", turns[0].id, "t\u{E000}\u{E000}\u{E001}")
+        sc_ok(append_turn_usage("/data", "c1", turn, false))
+        let got2 = get_chat("/data", "c1") ?? ChatRecord { raw: std.json.Value.Null }
+        assert got2.turns().len() == 1u64
+        let ex = ExtractionRunUsage {
+            started_at: 1.0f64,
+            at: "a\u{E000}\u{E001}",
+            duration_ms: 1.0f64,
+            stats: .None,
+            stages: ExtractionStages {
+                extractor: ExtractionStageUsage { model: "m\u{E000}\u{E001}", steps: Vec.new<CallUsage>() },
+                auditor: ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() },
+            },
+        }
+        sc_ok(append_extraction_usage("/data", "c1", ex))
+        let wire2 = sc_read("/data", "c1")
+        assert std.text.contains(wire2, "\"at\": \"a\u{E000}\u{E001}\"")
+        assert std.text.contains(wire2, "\"model\": \"m\u{E000}\u{E001}\"")
+        assert !std.text.contains(wire2, "\u{FFFD}")
+    }
+}
+
+test "save_messages compares internal strings with lone surrogate and literal sentinel" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let lone = sc_record_text("c1", sc_json("\"\\ud800x\""), .Some(sc_resume("s", 1u64)), Vec.new<std.json.Value>())
+        sc_write("/data", "c1", lone)?
+        match save_messages("/data", "c1", sc_json("\"\\ud800y\""), false) {
+            .Ok { .. } => assert false,
+            .Err { .. } => {},
+        }
+        assert sc_read("/data", "c1") == lone
+        let sentinel = sc_record_text("c1", sc_json("\"\u{E000}x\""), .Some(sc_resume("s", 1u64)), Vec.new<std.json.Value>())
+        sc_write("/data", "c1", sentinel)?
+        match save_messages("/data", "c1", sc_json("\"\u{E000}y\""), false) {
+            .Ok { .. } => assert false,
+            .Err { .. } => {},
+        }
+        assert sc_read("/data", "c1") == sentinel
+        sc_ok(save_messages("/data", "c1", sc_json("\"\u{E001}y\""), false))
+        assert !sc_has_record_resume("/data", "c1")
+    }
+}

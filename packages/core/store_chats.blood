@@ -5,6 +5,14 @@ namespace core
 // append_*, rename_chat, delete_chat, update_side_chats) and around
 // list_chats (it creates the chats directory). Pure reads (get_chat,
 // get_side_antigravity_resume) need no lock.
+//
+// String form: plain parameters are valid UTF-8 text (data_dir, chat ids from
+// route params, titles, kinds, bindings, image fields, Antigravity references,
+// thread ids, usage entry strings); they are encoded with encode_plain_str
+// before entering JSON. JSON values, records, side threads, messages,
+// settings, trees and stored Antigravity references are internal form;
+// accessors return internal form and JSON writers decode it. File paths and
+// error text decode internal ids with decode_internal_str.
 
 pub struct ChatSessionKindBinding {
     pub shape: str,
@@ -37,6 +45,7 @@ pub fn is_valid_chat_id(id: str) -> bool {
     true
 }
 
+// id is plain text.
 pub fn chat_file(data_dir: str, id: str) -> Result<str, str> {
     if !is_valid_chat_id(id) {
         return .Err("Invalid chat id: ${id}")
@@ -81,6 +90,7 @@ fn public_chat(record: ChatRecord) -> ChatRecord {
     }
 }
 
+// id is plain text; the returned record is internal.
 pub fn get_chat(data_dir: str, id: str) -> Option<ChatRecord> needs { std.sys.Fs } {
     match read_stored_chat(data_dir, id) {
         .Some { value } => .Some(public_chat(value)),
@@ -235,7 +245,7 @@ pub fn list_chats(data_dir: str) -> Vec<ChatRecord> needs { std.sys.Fs } {
 fn write_chat(data_dir: str, record: ChatRecord, _require_atomic: bool) -> Result<ChatRecord, str> needs { std.sys.Fs } {
     let saved = chat_stamp_version(record)
     let id = match saved.id() {
-        .Some { value } => value,
+        .Some { value } => decode_internal_str(value),
         .None => return .Err("Invalid chat id: "),
     }
     let file = match chat_file(data_dir, id) {
@@ -249,34 +259,35 @@ fn write_chat(data_dir: str, record: ChatRecord, _require_atomic: bool) -> Resul
 
 fn binding_to_json(b: ChatSessionKindBinding) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    entries.push(("shape", json_str(b.shape)))
+    entries.push(("shape", json_str(encode_plain_str(b.shape))))
     match b.record_kind_id {
-        .Some { value } => entries.push(("recordKindId", json_str(value))),
+        .Some { value } => entries.push(("recordKindId", json_str(encode_plain_str(value)))),
         .None => {},
     }
     match b.lifecycle {
-        .Some { value } => entries.push(("lifecycle", json_str(value))),
+        .Some { value } => entries.push(("lifecycle", json_str(encode_plain_str(value)))),
         .None => {},
     }
     json_object(entries)
 }
 
+// title, kind and binding fields are plain text.
 pub fn create_chat(data_dir: str, bus: EventBus, title: str, kind: Option<str>, binding: Option<ChatSessionKindBinding>) -> Result<ChatRecord, str> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let now = iso_now()
     let id = try { new_chat_id()? } catch { std.os.Errno { code } => return .Err(std.sys.io_of(code, "").kind.message()) }
     let trimmed = js_trim(title)
     let final_title = if trimmed.is_empty() { "Untitled session" } else { trimmed }
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    entries.push(("id", json_str(id)))
-    entries.push(("title", json_str(final_title)))
-    entries.push(("createdAt", json_str(now)))
-    entries.push(("updatedAt", json_str(now)))
+    entries.push(("id", json_str(encode_plain_str(id))))
+    entries.push(("title", json_str(encode_plain_str(final_title))))
+    entries.push(("createdAt", json_str(encode_plain_str(now))))
+    entries.push(("updatedAt", json_str(encode_plain_str(now))))
     entries.push(("messages", json_list(Vec.new<std.json.Value>())))
     let plugin = false
     match kind {
         .Some { value } => {
             plugin = value != "practice"
-            entries.push(("kind", json_str(value)))
+            entries.push(("kind", json_str(encode_plain_str(value))))
         },
         .None => {},
     }
@@ -446,6 +457,7 @@ fn clear_side_resumes(record: ChatRecord) -> ChatRecord {
     ChatRecord { raw: object_set(record.raw, "sideChats", json_list(out)) }
 }
 
+// messages is an internal JSON value.
 pub fn save_messages(data_dir: str, id: str, messages: std.json.Value, native_settlement: bool) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs } {
     let record = match read_stored_chat(data_dir, id) {
         .Some { value } => value,
@@ -521,11 +533,12 @@ pub fn save_messages(data_dir: str, id: str, messages: std.json.Value, native_se
         }
     }
     record = ChatRecord { raw: object_set(record.raw, "messages", messages) }
-    record = ChatRecord { raw: object_set(record.raw, "updatedAt", json_str(iso_now())) }
+    record = ChatRecord { raw: object_set(record.raw, "updatedAt", json_str(encode_plain_str(iso_now()))) }
     let _ = write_chat(data_dir, record, native_settlement)?
     .Ok(())
 }
 
+// reference is plain text; stored references are internal.
 pub fn save_antigravity_resume(data_dir: str, id: str, reference: Option<AntigravityResume>) -> Result<(), str> needs { std.sys.Fs } {
     let record = match read_stored_chat(data_dir, id) {
         .Some { value } => value,
@@ -533,6 +546,11 @@ pub fn save_antigravity_resume(data_dir: str, id: str, reference: Option<Antigra
     }
     match reference {
         .Some { value: resume } => {
+            let encoded = AntigravityResume {
+                session_id: encode_plain_str(resume.session_id),
+                message_count: resume.message_count,
+                fingerprint: encode_plain_str(resume.fingerprint),
+            }
             let msgs = match obj_get(record.raw, "messages") {
                 .Some { value } => value,
                 .None => return .Err("Cannot read properties of undefined (reading 'length')"),
@@ -541,10 +559,10 @@ pub fn save_antigravity_resume(data_dir: str, id: str, reference: Option<Antigra
                 .Null => return .Err("Cannot read properties of null (reading 'length')"),
                 _ => js_length_f64(msgs),
             }
-            if !valid_antigravity_resume(resume.to_json(), count) {
+            if !valid_antigravity_resume(encoded.to_json(), count) {
                 return .Err("Invalid Antigravity resume reference")
             }
-            record = chat_with_antigravity_resume(record, resume)
+            record = chat_with_antigravity_resume(record, encoded)
         },
         .None => {
             match obj_get(record.raw, "antigravityResume") {
@@ -621,6 +639,7 @@ fn spread_to_object(v: std.json.Value) -> std.json.Value {
     }
 }
 
+// snapshot_id and image fields are plain text.
 pub fn save_image_snapshot(data_dir: str, id: str, snapshot_id: str, image: ImageSnapshot) -> Result<(), str> needs { std.sys.Fs } {
     if !is_lower_hex64(snapshot_id) || image_snapshot_id(image.data) != snapshot_id {
         return .Err("Invalid image snapshot identity")
@@ -638,8 +657,8 @@ pub fn save_image_snapshot(data_dir: str, id: str, snapshot_id: str, image: Imag
         .None => {},
     }
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    entries.push(("mimeType", json_str(image.mime_type)))
-    entries.push(("data", json_str(image.data)))
+    entries.push(("mimeType", json_str(encode_plain_str(image.mime_type))))
+    entries.push(("data", json_str(encode_plain_str(image.data))))
     entries.push(("width", json_f64_value(image.width)))
     entries.push(("height", json_f64_value(image.height)))
     let snap = json_object(entries)
@@ -649,6 +668,48 @@ pub fn save_image_snapshot(data_dir: str, id: str, snapshot_id: str, image: Imag
     .Ok(())
 }
 
+fn turn_usage_to_json_plain(entry: TurnUsage) -> std.json.Value {
+    let step_values: Vec<std.json.Value> = Vec.new()
+    for step in entry.steps {
+        step_values.push(step.to_json())
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("id", json_str(encode_plain_str(entry.id))))
+    entries.push(("messageId", json_str(encode_plain_str(entry.message_id))))
+    entries.push(("at", json_str(encode_plain_str(entry.at))))
+    entries.push(("model", json_str(encode_plain_str(entry.model))))
+    entries.push(("steps", json_list(step_values)))
+    json_object(entries)
+}
+
+fn extraction_stage_to_json_plain(stage: ExtractionStageUsage) -> std.json.Value {
+    let step_values: Vec<std.json.Value> = Vec.new()
+    for step in stage.steps {
+        step_values.push(step.to_json())
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("model", json_str(encode_plain_str(stage.model))))
+    entries.push(("steps", json_list(step_values)))
+    json_object(entries)
+}
+
+fn extraction_usage_to_json_plain(entry: ExtractionRunUsage) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("startedAt", json_f64_value(entry.started_at)))
+    entries.push(("at", json_str(encode_plain_str(entry.at))))
+    entries.push(("durationMs", json_f64_value(entry.duration_ms)))
+    match entry.stats {
+        .Some { value } => entries.push(("stats", value.to_json())),
+        .None => {},
+    }
+    let stage_entries: Vec<(str, std.json.Value)> = Vec.new()
+    stage_entries.push(("extractor", extraction_stage_to_json_plain(entry.stages.extractor)))
+    stage_entries.push(("auditor", extraction_stage_to_json_plain(entry.stages.auditor)))
+    entries.push(("stages", json_object(stage_entries)))
+    json_object(entries)
+}
+
+// entry strings are plain text.
 pub fn append_turn_usage(data_dir: str, id: str, entry: TurnUsage, native_settlement: bool) -> Result<(), str> needs { std.sys.Fs } {
     let record = match read_stored_chat(data_dir, id) {
         .Some { value } => value,
@@ -668,7 +729,7 @@ pub fn append_turn_usage(data_dir: str, id: str, entry: TurnUsage, native_settle
                         .Null => return .Err("Cannot read properties of null (reading 'id')"),
                         .Object { .. } => {
                             match obj_get_str(item, "id") {
-                                .Some { value: tid } => if tid == entry.id { found = true; break },
+                                .Some { value: tid } => if tid == encode_plain_str(entry.id) { found = true; break },
                                 .None => {},
                             }
                         },
@@ -684,13 +745,14 @@ pub fn append_turn_usage(data_dir: str, id: str, entry: TurnUsage, native_settle
         },
     }
     if !found {
-        existing_list.push(entry.to_json())
+        existing_list.push(turn_usage_to_json_plain(entry))
         record = ChatRecord { raw: object_set(record.raw, "turns", json_list(existing_list)) }
     }
     let _ = write_chat(data_dir, record, native_settlement)?
     .Ok(())
 }
 
+// entry strings are plain text.
 pub fn append_extraction_usage(data_dir: str, id: str, entry: ExtractionRunUsage) -> Result<(), str> needs { std.sys.Fs } {
     let record = match read_stored_chat(data_dir, id) {
         .Some { value } => value,
@@ -726,13 +788,14 @@ pub fn append_extraction_usage(data_dir: str, id: str, entry: ExtractionRunUsage
         },
     }
     if !found {
-        existing_list.push(entry.to_json())
+        existing_list.push(extraction_usage_to_json_plain(entry))
         record = ChatRecord { raw: object_set(record.raw, "extractions", json_list(existing_list)) }
     }
     let _ = write_chat(data_dir, record, false)?
     .Ok(())
 }
 
+// settings is an internal JSON value.
 pub fn save_settings(data_dir: str, id: str, settings: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
     let record = match read_stored_chat(data_dir, id) {
         .Some { value } => value,
@@ -743,6 +806,7 @@ pub fn save_settings(data_dir: str, id: str, settings: std.json.Value) -> Result
     .Ok(())
 }
 
+// title is plain text.
 pub fn rename_chat(data_dir: str, bus: EventBus, id: str, title: str) -> Result<ChatRecord, str> needs { std.sys.Fs } {
     let record = match read_stored_chat(data_dir, id) {
         .Some { value } => value,
@@ -750,7 +814,7 @@ pub fn rename_chat(data_dir: str, bus: EventBus, id: str, title: str) -> Result<
     }
     let trimmed = js_trim(title)
     let final_title = if trimmed.is_empty() { "Untitled session" } else { trimmed }
-    record = ChatRecord { raw: object_set(record.raw, "title", json_str(final_title)) }
+    record = ChatRecord { raw: object_set(record.raw, "title", json_str(encode_plain_str(final_title))) }
     let _ = write_chat(data_dir, record, false)?
     let _ = emit(bus, EVENT_CHATS_CHANGED, "{}")
     .Ok(public_chat(record))
@@ -768,6 +832,7 @@ pub fn delete_chat(data_dir: str, bus: EventBus, id: str) -> bool needs { std.sy
     true
 }
 
+// tree is an internal JSON value.
 pub fn save_tree(data_dir: str, id: str, tree: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
     let record = match read_stored_chat(data_dir, id) {
         .Some { value } => value,
@@ -830,6 +895,7 @@ fn json_stringify_equal(a: Option<std.json.Value>, b: Option<std.json.Value>) ->
     }
 }
 
+// update receives and returns internal JSON threads.
 pub fn update_side_chats(data_dir: str, id: str, update: (Vec<SideChatThread>) -> Vec<SideChatThread>, native_settlement: bool) -> Result<Option<Vec<SideChatThread>>, str> needs { std.sys.Fs } {
     let record = match read_stored_chat(data_dir, id) {
         .Some { value } => value,
@@ -897,6 +963,7 @@ pub fn update_side_chats(data_dir: str, id: str, update: (Vec<SideChatThread>) -
     .Ok(.Some(next))
 }
 
+// thread_id is plain text; the returned reference is internal.
 pub fn get_side_antigravity_resume(data_dir: str, id: str, thread_id: str) -> Option<AntigravityResume> needs { std.sys.Fs } {
     let record = match read_stored_chat(data_dir, id) {
         .Some { value } => value,
@@ -906,13 +973,14 @@ pub fn get_side_antigravity_resume(data_dir: str, id: str, thread_id: str) -> Op
     for i in 0..threads.len() {
         let t = threads[i]
         match t.id() {
-            .Some { value } => if value == thread_id { return t.antigravity_resume() },
+            .Some { value } => if value == encode_plain_str(thread_id) { return t.antigravity_resume() },
             .None => {},
         }
     }
     .None
 }
 
+// thread, expected and messages are internal; reference is plain text.
 pub fn save_side_antigravity_resume(data_dir: str, id: str, thread: SideChatThread, expected: Option<AntigravityResume>, reference: Option<AntigravityResume>, messages: Option<std.json.Value>) -> Result<(), str> needs { std.sys.Fs } {
     let record = match read_stored_chat(data_dir, id) {
         .Some { value } => value,
@@ -951,11 +1019,16 @@ pub fn save_side_antigravity_resume(data_dir: str, id: str, thread: SideChatThre
     }
     match reference {
         .Some { value: resume } => {
+            let encoded = AntigravityResume {
+                session_id: encode_plain_str(resume.session_id),
+                message_count: resume.message_count,
+                fingerprint: encode_plain_str(resume.fingerprint),
+            }
             let count_f = js_length_f64(obj_get(mut_stored.raw, "messages") ?? std.json.Value.Null)
-            if !valid_antigravity_resume(resume.to_json(), count_f) {
+            if !valid_antigravity_resume(encoded.to_json(), count_f) {
                 return .Err("Invalid Antigravity resume reference")
             }
-            mut_stored = SideChatThread { raw: object_set(mut_stored.raw, "antigravityResume", resume.to_json()) }
+            mut_stored = SideChatThread { raw: object_set(mut_stored.raw, "antigravityResume", encoded.to_json()) }
         },
         .None => {
             mut_stored = SideChatThread { raw: object_without(mut_stored.raw, "antigravityResume") }
