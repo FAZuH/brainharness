@@ -194,3 +194,40 @@ test "job store update keeps lone-surrogate patch keys" {
         assert !std.text.contains(text, "\"\u{FFFD}\": \"v\"")
     }
 }
+
+test "job store list, find and delete match plain ids with literal sentinel" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_jobs_sentinel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let bus = new(8u64)
+        defer close(move bus)
+        let sub = subscribe(bus)
+        let chat = "chat\u{E000}\u{E001}"
+        let tool = "tc\u{E000}"
+        let job = job_store_create(dir, bus, jobs_test_init("research", chat, tool))?
+        std.test.assert_eq_str("stored chat", job.chat_id() ?? "", "chat\u{E000}\u{E000}\u{E001}")
+        std.test.assert_eq_str("stored tool", job.tool_call_id() ?? "", "tc\u{E000}\u{E000}")
+        let listed = job_store_list(dir, chat)
+        assert listed.len() == 1u64
+        let found = match job_store_find_by_tool_call(dir, chat, tool) {
+            .Some { value } => value,
+            .None => {
+                assert false
+                job.clone()
+            },
+        }
+        std.test.assert_eq_str("found", found.id() ?? "", job.id() ?? "")
+        assert job_store_find_by_tool_call(dir, chat, "tc\u{E000}\u{E001}").is_none()
+        let _ = poll(bus, sub)
+        let removed = job_store_delete_for_chat(dir, bus, chat)
+        assert removed == 1u64
+        assert job_store_list(dir, chat).len() == 0u64
+        let ev = poll(bus, sub)
+        assert ev.len() == 1u64
+        match ev.get_view(0u64) {
+            .Some { value } => std.test.assert_eq_str("data", value.data, "{\"chatId\":\"chat\u{E000}\u{E001}\"}"),
+            .None => assert false,
+        }
+    }
+}

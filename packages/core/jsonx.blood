@@ -331,6 +331,21 @@ pub fn encode_internal_str(s: str) -> str {
     out
 }
 
+// Plain text is valid UTF-8 (no lone surrogates), so only literal U+E000 needs
+// doubling. Use this at every boundary where plain text enters the internal form.
+pub fn encode_plain_str(s: str) -> str {
+    let out: str = ""
+    for c in std.text.chars(s) {
+        if c == 0xe000u32 {
+            std.text.push_scalar(mut out, 0xe000u32)
+            std.text.push_scalar(mut out, 0xe000u32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
 pub fn decode_internal_str(s: str) -> str {
     let out: str = ""
     let bytes: [u8] = s

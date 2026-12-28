@@ -270,3 +270,21 @@ test "resolve_settings handles slot cache retention and invalid overrides" {
         }
     }
 }
+
+test "resolve_settings decodes internal base urls before parsing" {
+    provide { std.sys.SystemFs } {
+        let defaults = resolve_must_defaults(load_settings_defaults("packages/schema/data"))
+        let dictation = resolve_must_dictation(load_dictation_data("packages/schema/data"))
+        let raw = "{\"version\":1,\"dictation\":{\"customBaseUrl\":\"https://example.com/\u{E000}\"},\"customProvider\":{\"baseUrl\":\"https://example.com/\\ud800\"}}"
+        let record = match parse_json(raw) {
+            .Some { value } => value,
+            .None => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        let eff = resolve_settings(.Some(record), defaults, dictation)
+        std.test.assert_eq_str("custom base", eff.dictation.custom_base_url, "https://example.com/%EE%80%80")
+        std.test.assert_eq_str("cp base", eff.custom_provider.base_url, "https://example.com/%EF%BF%BD")
+    }
+}

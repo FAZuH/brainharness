@@ -533,3 +533,26 @@ test "sanitize_user_settings handles 100k unknown keys in linear time" {
         assert object_entries(out).len() == 100001u64
     }
 }
+
+test "sanitize_user_settings decodes internal base urls before parsing" {
+    let dictation = test_dictation()
+    let raw = "{\"version\":2,\"dictation\":{\"customBaseUrl\":\"https://example.com/\u{E000}\"},\"customProvider\":{\"baseUrl\":\"https://example.com/\\ud800\"}}"
+    let parsed = match parse_json(raw) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+    let out = match sanitize_user_settings(parsed, dictation) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+    let dict = obj_get_obj(out, "dictation") ?? std.json.Value.Null
+    std.test.assert_eq_str("custom base", obj_get_str(dict, "customBaseUrl") ?? "", "https://example.com/%EE%80%80")
+    let cp = obj_get_obj(out, "customProvider") ?? std.json.Value.Null
+    std.test.assert_eq_str("cp base", obj_get_str(cp, "baseUrl") ?? "", "https://example.com/%EF%BF%BD")
+}

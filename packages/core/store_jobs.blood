@@ -80,10 +80,10 @@ pub fn job_store_create(data_dir: str, bus: EventBus, init: JobCreate) -> JobRec
     let now = iso_now()
     let id = new_job_id()?
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    entries.push(("id", json_str(id)))
-    entries.push(("kind", json_str(init.kind)))
-    entries.push(("chatId", json_str(init.chat_id)))
-    entries.push(("toolCallId", json_str(init.tool_call_id)))
+    entries.push(("id", json_str(encode_plain_str(id))))
+    entries.push(("kind", json_str(encode_plain_str(init.kind))))
+    entries.push(("chatId", json_str(encode_plain_str(init.chat_id))))
+    entries.push(("toolCallId", json_str(encode_plain_str(init.tool_call_id))))
     match init.input {
         .Some { value } => entries.push(("input", value.clone())),
         .None => {},
@@ -93,16 +93,16 @@ pub fn job_store_create(data_dir: str, bus: EventBus, init: JobCreate) -> JobRec
         .Some { value } => value,
         .None => "starting",
     }
-    entries.push(("activity", json_str(activity)))
-    entries.push(("createdAt", json_str(now)))
-    entries.push(("updatedAt", json_str(now)))
+    entries.push(("activity", json_str(encode_plain_str(activity))))
+    entries.push(("createdAt", json_str(encode_plain_str(now))))
+    entries.push(("updatedAt", json_str(encode_plain_str(now))))
     match init.plugin {
         .Some { value } => if jobs_truthy(value) { entries.push(("plugin", value.clone())) },
         .None => {},
     }
     let record = JobRecord { raw: json_object(entries) }
     jobs_write(data_dir, record)?
-    jobs_emit_changed(bus, .Some { value: init.chat_id.clone() })
+    jobs_emit_changed(bus, .Some { value: encode_plain_str(init.chat_id) })
     record
 }
 
@@ -153,8 +153,10 @@ pub fn job_store_update(data_dir: str, bus: EventBus, id: str, patch: std.json.V
     .Some { value: next_record }
 }
 
+// chat_id is plain text; stored ids are internal.
 pub fn job_store_list(data_dir: str, chat_id: str) -> Vec<JobRecord> needs { std.sys.Fs } {
     let out: Vec<JobRecord> = Vec.new()
+    let want_chat = encode_plain_str(chat_id)
     let dir = jobs_dir(data_dir)
     let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
     if !made { return out }
@@ -163,7 +165,7 @@ pub fn job_store_list(data_dir: str, chat_id: str) -> Vec<JobRecord> needs { std
     for entry in entries {
         if !entry.name.ends_with(".json") { continue }
         let id = entry.name[0..entry.name.len - 5u64]
-        let job = match job_store_get(data_dir, encode_internal_str(id)) {
+        let job = match job_store_get(data_dir, encode_plain_str(id)) {
             .Some { value } => value,
             .None => continue,
         }
@@ -171,7 +173,7 @@ pub fn job_store_list(data_dir: str, chat_id: str) -> Vec<JobRecord> needs { std
             .Some { value } => value,
             .None => continue,
         }
-        if cid != chat_id { continue }
+        if cid != want_chat { continue }
         let updated = match job.updated_at() {
             .Some { value } => value,
             .None => return out,
@@ -186,16 +188,19 @@ pub fn job_store_list(data_dir: str, chat_id: str) -> Vec<JobRecord> needs { std
     out
 }
 
+// chat_id and tool_call_id are plain text; stored ids are internal.
 pub fn job_store_find_by_tool_call(data_dir: str, chat_id: str, tool_call_id: str) -> Option<JobRecord> needs { std.sys.Fs } {
+    let want_tool = encode_plain_str(tool_call_id)
     for job in job_store_list(data_dir, chat_id) {
         match job.tool_call_id() {
-            .Some { value } => if value == tool_call_id { return .Some { value: job.clone() } },
+            .Some { value } => if value == want_tool { return .Some { value: job.clone() } },
             .None => {},
         }
     }
     .None
 }
 
+// chat_id is plain text; stored ids are internal.
 pub fn job_store_delete_for_chat(data_dir: str, bus: EventBus, chat_id: str) -> u64 needs { std.sys.Fs } {
     let removed: u64 = 0u64
     for job in job_store_list(data_dir, chat_id) {
@@ -214,7 +219,7 @@ pub fn job_store_delete_for_chat(data_dir: str, bus: EventBus, chat_id: str) -> 
         }
     }
     if removed > 0u64 {
-        jobs_emit_changed(bus, .Some { value: chat_id.clone() })
+        jobs_emit_changed(bus, .Some { value: encode_plain_str(chat_id) })
     }
     removed
 }

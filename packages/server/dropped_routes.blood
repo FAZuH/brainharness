@@ -162,13 +162,13 @@ fn dr_json_response_plain(status: u16, value: std.json.Value) -> http.Response {
 
 fn dr_error_body(message: str) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    entries.push(("error", core.json_str(message)))
+    entries.push(("error", core.json_str(core.encode_plain_str(message))))
     core.json_object(entries)
 }
 
 fn dr_message_body(message: str) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
-    entries.push(("message", core.json_str(message)))
+    entries.push(("message", core.json_str(core.encode_plain_str(message))))
     core.json_object(entries)
 }
 

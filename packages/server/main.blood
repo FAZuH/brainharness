@@ -273,10 +273,10 @@ priv fn segments_json(segments: Vec<core.PromptSegmentInfo>) -> std.json.Value {
     let items: Vec<std.json.Value> = Vec.new()
     for segment in segments {
         let o = std.json.object()
-        o.push("path", core.json_str(segment.path))
-        o.push("sourceText", core.json_str(segment.source_text))
+        o.push("path", core.json_str(core.encode_plain_str(segment.path)))
+        o.push("sourceText", core.json_str(core.encode_plain_str(segment.source_text)))
         match segment.override_text {
-            .Some { value } => o.push("overrideText", core.json_str(value)),
+            .Some { value } => o.push("overrideText", core.json_str(core.encode_plain_str(value))),
             .None => o.push("overrideText", core.json_null()),
         }
         o.push("enabled", core.json_bool(segment.enabled))

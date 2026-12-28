@@ -677,7 +677,8 @@ fn settings_version_value(v: std.json.Value) -> std.json.Value {
 }
 
 fn settings_normalize_base_url(raw: str) -> str {
-    let value = settings_js_trim(raw)
+    let decoded = decode_internal_str(raw)
+    let value = settings_js_trim(decoded)
     if value.len == 0u64 { return "" }
     let b: [u8] = value
     for i in 0..b.len {
@@ -695,7 +696,7 @@ fn settings_normalize_base_url(raw: str) -> str {
             break
         }
     }
-    out
+    encode_plain_str(out)
 }
 
 fn settings_is_hex32(s: str) -> bool {

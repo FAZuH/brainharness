@@ -239,8 +239,8 @@ pub fn apply_organization_action(state: SourceOrganization, action: Organization
             }
             let folders = raw_folders(next_raw)
             let entries: Vec<(str, std.json.Value)> = Vec.new()
-            entries.push(("id", json_str(new_folder.id)))
-            entries.push(("createdAt", json_str(new_folder.created_at)))
+            entries.push(("id", json_str(encode_plain_str(new_folder.id))))
+            entries.push(("createdAt", json_str(encode_plain_str(new_folder.created_at))))
             entries.push(("name", json_str(name)))
             match parent_id {
                 .Some { value: pid } => entries.push(("parentId", json_str(pid))),
@@ -351,7 +351,7 @@ pub fn apply_organization_action(state: SourceOrganization, action: Organization
 pub fn place_imported_source(state: SourceOrganization, source_id: str, file_path: str, make_folder: () -> FolderSeed) -> SourceOrganization {
     if placement_of(state, source_id).is_some() { return state.clone() }
     let next_raw = state.raw.clone()
-    let file_path_internal = encode_internal_str(file_path)
+    let file_path_internal = encode_plain_str(file_path)
     let parts = file_path_internal.split("/")
     let dir_count: u64 = if parts.len() > 0u64 { parts.len() - 1u64 } else { 0u64 }
     let dirs: Vec<str> = Vec.new()
@@ -403,8 +403,8 @@ pub fn place_imported_source(state: SourceOrganization, source_id: str, file_pat
     for j in start..dirs.len() {
         let seed = make_folder()
         let entries: Vec<(str, std.json.Value)> = Vec.new()
-        entries.push(("id", json_str(seed.id)))
-        entries.push(("createdAt", json_str(seed.created_at)))
+        entries.push(("id", json_str(encode_plain_str(seed.id))))
+        entries.push(("createdAt", json_str(encode_plain_str(seed.created_at))))
         entries.push(("name", json_str(dirs[j])))
         match parent {
             .Some { value: pid } => entries.push(("parentId", json_str(pid))),

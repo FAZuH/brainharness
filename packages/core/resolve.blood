@@ -192,7 +192,8 @@ fn valid_model(v: Option<std.json.Value>) -> Option<(str, str)> {
 }
 
 fn normalize_base_url(raw: str) -> str {
-    let value = raw.trim()
+    let decoded = decode_internal_str(raw)
+    let value = decoded.trim()
     if value.len == 0u64 { return "" }
     let b: [u8] = value
     for i in 0..b.len {
@@ -210,7 +211,7 @@ fn normalize_base_url(raw: str) -> str {
             break
         }
     }
-    out
+    encode_plain_str(out)
 }
 
 fn positive_int(v: std.json.Value) -> Option<u64> {
