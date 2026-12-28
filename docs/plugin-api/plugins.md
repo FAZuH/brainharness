@@ -2728,7 +2728,7 @@ export interface PluginRecordBatch {
 }
 ```
 
-**Related types:** [ChatKind](contracts-chat.md#chatkind), [LhMessage](native-messages.md#lhmessage), [PluginRecordPracticeProblem](plugins.md#pluginrecordpracticeproblem).
+**Related types:** [ChatKind](contracts-chat.md#chatkind), [LhMessage](native-message-types.md#lhmessage), [PluginRecordPracticeProblem](plugins.md#pluginrecordpracticeproblem).
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 

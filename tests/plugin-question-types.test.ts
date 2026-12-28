@@ -13,7 +13,7 @@ it("packaged question SDK contracts support strict consumers without exposing ho
 		const output = path.join(home, "api");
 		const build = spawnSync(process.execPath, [path.join(root, "scripts", "build-plugin-types.mjs"), output], { cwd: root, encoding: "utf8", timeout: 120_000 });
 		assert.equal(build.status, 0, String(build.stdout) + String(build.stderr));
-		assert.ok(fs.existsSync(path.join(output, "src/core/plugin-questions.d.ts")));
+		assert.ok(fs.existsSync(path.join(output, "plugin-questions.d.ts")));
 		assert.equal(fs.existsSync(path.join(output, "src/server")), false);
 		fs.symlinkSync(path.join(root, "node_modules"), path.join(home, "node_modules"), "dir");
 		const consumer = path.join(home, "consumer.mts");

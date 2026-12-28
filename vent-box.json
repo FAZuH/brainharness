@@ -1,1 +1,9 @@
-[]
+[
+  {
+    "id": "vent-1",
+    "timestamp": "2026-12-28T10:16:02.231Z",
+    "area": "scripts",
+    "file": "scripts/smoke-core-plugins.mjs:62",
+    "summary": "Log message says 'four' for 5 core plugins"
+  }
+]

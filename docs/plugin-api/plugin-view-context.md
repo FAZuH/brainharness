@@ -188,7 +188,7 @@ export interface PluginSessionViewContext {
 }
 ```
 
-**Related types:** [ChatKind](contracts-chat.md#chatkind), [Immutable](plugin-view-context.md#immutable), [LhMessage](native-messages.md#lhmessage), [LhViewMessage](view.md#lhviewmessage), [Phase3](phases.md#phase3), [PluginSessionShape](plugins.md#pluginsessionshape), [PluginSessionViewInput](plugin-view-context.md#pluginsessionviewinput).
+**Related types:** [ChatKind](contracts-chat.md#chatkind), [Immutable](plugin-view-context.md#immutable), [LhMessage](native-message-types.md#lhmessage), [LhViewMessage](view-types.md#lhviewmessage), [Phase3](phase-types.md#phase3), [PluginSessionShape](plugins.md#pluginsessionshape), [PluginSessionViewInput](plugin-view-context.md#pluginsessionviewinput).
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 

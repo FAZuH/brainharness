@@ -29,8 +29,8 @@ The SDK is **type-only**. Call the contexts supplied by LearnHarness, not runtim
 - [contracts-models](contracts-models.md)
 - [contracts-plan](contracts-plan.md)
 - [events](events.md)
-- [native-messages](native-messages.md)
-- [phases](phases.md)
+- [native-message-types](native-message-types.md)
+- [phase-types](phase-types.md)
 - [plugin-agents](plugin-agents.md)
 - [plugin-practice](plugin-practice.md)
 - [plugin-problems](plugin-problems.md)
@@ -44,7 +44,7 @@ The SDK is **type-only**. Call the contexts supplied by LearnHarness, not runtim
 - [plugins](plugins.md)
 - [question-core](question-core.md)
 - [settings](settings.md)
-- [view](view.md)
+- [view-types](view-types.md)
 
 ## Public types
 
@@ -58,7 +58,7 @@ The SDK is **type-only**. Call the contexts supplied by LearnHarness, not runtim
 | [GraphNode](contracts-graph.md#graphnode) | `contracts-graph` |
 | [GraphSnapshot](contracts-graph.md#graphsnapshot) | `contracts-graph` |
 | [JsonValue](plugin-questions.md#jsonvalue) | `plugin-questions` |
-| [LhMessage](native-messages.md#lhmessage) | `native-messages` |
+| [LhMessage](native-message-types.md#lhmessage) | `native-message-types` |
 | [ModelCatalogResponse](contracts-models.md#modelcatalogresponse) | `contracts-models` |
 | [NativePluginProblemDefinition](plugin-problems.md#nativepluginproblemdefinition) | `plugin-problems` |
 | [NotesSource](contracts-graph.md#notessource) | `contracts-graph` |
@@ -303,15 +303,16 @@ These are reachable through public data, event, inheritance or helper-type relat
 - [ModelCatalogEntry](contracts-models.md#modelcatalogentry) — `contracts-models`
 - [RolePins](contracts-models.md#rolepins) — `contracts-models`
 - [SlotPins](contracts-models.md#slotpins) — `contracts-models`
+- [ThinkingLevel](contracts-models.md#thinkinglevel) — `contracts-models`
 - [PlanEdge](contracts-plan.md#planedge) — `contracts-plan`
 - [PlanNode](contracts-plan.md#plannode) — `contracts-plan`
 - [PlanTree](contracts-plan.md#plantree) — `contracts-plan`
 - [ServerEvent](events.md#serverevent) — `events`
 - [ServerEvents](events.md#serverevents) — `events`
 - [ServerEventType](events.md#servereventtype) — `events`
-- [LhMarkerMessage](native-messages.md#lhmarkermessage) — `native-messages`
-- [PracticeTargetAnnotation](native-messages.md#practicetargetannotation) — `native-messages`
-- [Phase3](phases.md#phase3) — `phases`
+- [LhMarkerMessage](native-message-types.md#lhmarkermessage) — `native-message-types`
+- [PracticeTargetAnnotation](native-message-types.md#practicetargetannotation) — `native-message-types`
+- [Phase3](phase-types.md#phase3) — `phase-types`
 - [SelectedPracticeCloseAck](plugin-practice.md#selectedpracticecloseack) — `plugin-practice`
 - [SelectedPracticePoseAck](plugin-practice.md#selectedpracticeposeack) — `plugin-practice`
 - [Immutable](plugin-problems.md#immutable) — `plugin-problems`
@@ -349,11 +350,11 @@ These are reachable through public data, event, inheritance or helper-type relat
 - [MODEL_SLOTS](settings.md#model_slots) — `settings`
 - [ModelSlot](settings.md#modelslot) — `settings`
 - [ModelSlotName](settings.md#modelslotname) — `settings`
-- [LhViewMessage](view.md#lhviewmessage) — `view`
-- [LhViewPart](view.md#lhviewpart) — `view`
+- [LhViewMessage](view-types.md#lhviewmessage) — `view-types`
+- [LhViewPart](view-types.md#lhviewpart) — `view-types`
 
 ## External types
 
 Standard JavaScript/DOM types (`Promise`, `AbortSignal`, `File`, `HTMLElement`, and utility types) use their standard contracts. Pi model/messages/tools and TypeBox schemas use the exact peer versions declared by the bundled SDK's `package.json`. Supply those peers when typechecking; they are development types, not permission to import private LearnHarness runtime modules.
 
-Coverage: **228 public types**, **68 supporting declarations**, **1304 declared member signatures/variants**. Generation contains no build timestamps or absolute source paths.
+Coverage: **228 public types**, **69 supporting declarations**, **1304 declared member signatures/variants**. Generation contains no build timestamps or absolute source paths.

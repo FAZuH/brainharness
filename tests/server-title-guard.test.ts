@@ -114,7 +114,7 @@ describe("backend-only preload wiring and packaging", () => {
 	for (const platform of ["darwin", "win32", "linux"]) {
 		it(`${platform} uses the real server launch with the intended argument order`, async () => {
 			const launch = await serverLaunch(platform);
-			const entry = path.join("/fixture/resources with spaces", "server", "standalone", "server.js");
+			const entry = path.join("/fixture/resources with spaces", "server", "index.js");
 			assert.equal(launch.binary, "/fixture/LearnHarness");
 			assert.deepEqual(launch.args, platform === "darwin"
 				? ["--require", path.join("/fixture/resources with spaces", "server-title-guard.cjs"), entry]
@@ -143,7 +143,7 @@ describe("backend-only preload wiring and packaging", () => {
 					defaultSrc: root, customBuildOptions: config[platform], macroExpander: (value: string) => value,
 					globalOutDir: path.join(root, "dist"),
 				});
-				assert.ok(matchers.some((matcher: { to: string }) => matcher.to === path.join(destination, "server")), "shared standalone payload remains included");
+				assert.ok(matchers.some((matcher: { to: string; patterns?: string[] }) => matcher.to === destination && matcher.patterns?.includes("server/**/*")), "shared standalone payload remains included");
 				const guards = matchers.filter((matcher: { to: string }) => matcher.to === path.join(destination, "server-title-guard.cjs"));
 				assert.equal(guards.length, platform === "mac" ? 1 : 0);
 				if (platform === "mac") {

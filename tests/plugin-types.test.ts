@@ -13,7 +13,7 @@ it("generated plugin API declarations are portable and usable as type-only impor
 		const output = path.join(home, "api");
 		const build = spawnSync(process.execPath, [path.join(root, "scripts", "build-plugin-types.mjs"), output], { cwd: root, encoding: "utf8", timeout: 120_000 });
 		assert.equal(build.status, 0, String(build.stdout) + String(build.stderr));
-		assert.ok(fs.existsSync(path.join(output, "src", "core", "plugins.d.ts")));
+		assert.ok(fs.existsSync(path.join(output, "plugins.d.ts")));
 		assert.equal(fs.existsSync(path.join(output, "src", "server")), false, "No server implementation is part of the API tree");
 		// An author supplies the declared peer dependencies. This symlink is
 		// test-local, not a generated SDK reference to the source checkout.

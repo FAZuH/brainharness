@@ -336,7 +336,7 @@ export type PluginSubmissionContext = PluginSubmissionTarget & {
 };
 ```
 
-**Related types:** [Immutable](plugin-submissions.md#immutable), [LhMessage](native-messages.md#lhmessage), [PluginSubmissionTarget](plugin-submissions.md#pluginsubmissiontarget).
+**Related types:** [Immutable](plugin-submissions.md#immutable), [LhMessage](native-message-types.md#lhmessage), [PluginSubmissionTarget](plugin-submissions.md#pluginsubmissiontarget).
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 

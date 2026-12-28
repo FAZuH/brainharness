@@ -13,7 +13,7 @@ it("portable submission SDK exposes readonly learner input and opaque native sur
 		const output = path.join(home, "api");
 		const build = spawnSync(process.execPath, [path.join(root, "scripts/build-plugin-types.mjs"), output], { cwd: root, encoding: "utf8", timeout: 120_000 });
 		assert.equal(build.status, 0, String(build.stdout) + String(build.stderr));
-		assert.ok(fs.existsSync(path.join(output, "src/core/plugin-submissions.d.ts")));
+		assert.ok(fs.existsSync(path.join(output, "plugin-submissions.d.ts")));
 		assert.equal(fs.existsSync(path.join(output, "src/server")), false);
 		fs.symlinkSync(path.join(root, "node_modules"), path.join(home, "node_modules"), "dir");
 		const consumer = path.join(home, "consumer.mts");

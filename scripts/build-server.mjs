@@ -15,6 +15,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { validateCorePackages } from "./build-core-plugins.mjs";
 import { buildPluginAuthoring } from "./build-plugin-authoring.mjs";
@@ -29,6 +30,163 @@ const exists = (p) => fs.existsSync(p);
 const copyTree = (from, to, opts = {}) => {
 	fs.cpSync(from, to, { recursive: true, ...opts });
 };
+
+function readJson(file) {
+	return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+/**
+ * Verify an assembled server payload directory (dist/server) against all
+ * data/secret/repo-leak safety refusals and runtime asset requirements.
+ * Throws on violation; the CLI wrapper logs the message and exits 1.
+ */
+export function verifyServerPayload({ root = ROOT, out = path.join(root, "dist", "server"), assetsOnly = false } = {}) {
+	const outModules = path.join(out, "node_modules");
+	const refuse = (message) => {
+		throw new Error(message);
+	};
+
+	// Safety refusals: no learner data, dev secrets, build/repo directories, or electron runtime.
+	if (exists(path.join(out, "data"))) {
+		refuse("[build-server] REFUSING: dist/server contains a data/ directory.");
+	}
+	for (const entry of fs.readdirSync(out)) {
+		if (
+			entry === "auth.json" ||
+			/^(chatgpt|github-copilot|xai)-credentials\.json/.test(entry) ||
+			/^\.env($|\.)/.test(entry)
+		) {
+			refuse(`[build-server] REFUSING: dist/server contains secret file: ${entry}`);
+		}
+		if (["AGENTS.md", "app", "components", "docs", "electron", "packages", "plugins", "tests"].includes(entry)) {
+			refuse(`[build-server] REFUSING: dist/server contains unexpected repository entry: ${entry}`);
+		}
+	}
+	if (exists(path.join(outModules, "electron"))) {
+		refuse("[build-server] REFUSING: dist/server/node_modules contains dev electron runtime.");
+	}
+
+	// Runtime asset sanity verification
+	const sourceFiles = (directory, pattern) =>
+		fs.readdirSync(path.join(root, directory), { withFileTypes: true })
+			.filter((entry) => entry.isFile() && pattern.test(entry.name))
+			.map((entry) => path.join(directory, entry.name));
+
+	let requiredAssetCount = 0;
+	const requireAsset = (asset) => {
+		const full = path.join(out, asset);
+		if (!fs.statSync(full, { throwIfNoEntry: false })?.isFile()) {
+			refuse(`[build-server] runtime asset missing from payload: ${asset}`);
+		}
+		requiredAssetCount++;
+	};
+
+	const pdfjs = "node_modules/pdfjs-dist";
+	const photon = "node_modules/@silvia-odwyer/photon-node";
+	const pi = "node_modules/@earendil-works/pi-ai/dist";
+	const promptDir = "packages/core/src/agent/prompts";
+
+	const requiredAssets = [
+		"package.json",
+		"core-plugins.json",
+		"scripts/plugin-loader.cjs",
+		"workers/session-query/worker.cjs",
+		"workers/session-query/sqlite.cjs",
+		"workers/session-query/grep.cjs",
+		"workers/image-processing/LICENSE",
+		...sourceFiles("packages/core/src/agent/image-processing", /\.mjs$/).map((f) => path.join("workers/image-processing", path.basename(f))),
+		"prompts/system-prompt.md",
+		...["teacher", "prober", "practice", "shared", "side-chat"].flatMap((dir) =>
+			sourceFiles(`${promptDir}/${dir}`, /^\d+-[\w.-]+\.md$/).map((f) => path.join("prompts", dir, path.basename(f))),
+		),
+		"web/plugin-authoring/learnharness-plugins.zip",
+		`${pdfjs}/legacy/build/pdf.mjs`,
+		`${pdfjs}/legacy/build/pdf.worker.mjs`,
+		...sourceFiles(`${pdfjs}/standard_fonts`, /\.(?:ttf|pfb)$/),
+		...["jbig2.wasm", "openjpeg.wasm", "qcms_bg.wasm", "jbig2_nowasm_fallback.js", "openjpeg_nowasm_fallback.js"].map((file) => `${pdfjs}/wasm/${file}`),
+		...["package.json", "index.js", "js-binding.js", "geometry.js", "load-image.js"].map((file) => `node_modules/@napi-rs/canvas/${file}`),
+		...["package.json", "index.js", "js-binding.js"].map((file) => `node_modules/@resvg/resvg-js/${file}`),
+		`${photon}/package.json`,
+		`${photon}/photon_rs.js`,
+		`${photon}/photon_rs_bg.wasm`,
+		...sourceFiles("node_modules/@puppeteer/browsers/lib/browser-data", /\.js$/),
+		...sourceFiles(`${pi}/providers/data`, /\.json$/),
+		...["load", "github-copilot", "xai", "device-code", "trusted-url"].map((file) => `${pi}/auth/oauth/${file}.js`),
+		`${pi}/utils/sleep.js`,
+		...fs.globSync("node_modules/@earendil-works/pi-agent-core/dist/**/*.json", { cwd: root }),
+		"node_modules/gcp-metadata/package.json",
+		"node_modules/gcp-metadata/build/src/index.js",
+		"node_modules/gcp-metadata/build/src/gcp-residency.js",
+		"node_modules/json-bigint/package.json",
+		"node_modules/json-bigint/index.js",
+		"node_modules/json-bigint/lib/parse.js",
+		"node_modules/json-bigint/lib/stringify.js",
+		"node_modules/bignumber.js/package.json",
+		"node_modules/bignumber.js/bignumber.js",
+	];
+
+	if (!assetsOnly) {
+		requiredAssets.unshift("index.js");
+	}
+	for (const asset of requiredAssets.map((a) => path.normalize(a))) requireAsset(asset);
+
+	// Native platform sibling packages for canvas and resvg must be real directories.
+	for (const [scope, name] of [["@napi-rs", "canvas"], ["@resvg", "resvg-js"]]) {
+		const directory = path.join("node_modules", scope);
+		const packages = fs.readdirSync(path.join(root, directory)).filter((pkg) =>
+			pkg.startsWith(`${name}-${process.platform}-${process.arch}`) ||
+			(process.platform === "darwin" && pkg === `${name}-darwin-universal`));
+		if (packages.length === 0) {
+			refuse(`[build-server] runtime native package missing from build: ${scope}/${name}-${process.platform}-${process.arch}`);
+		}
+		for (const pkg of packages) {
+			const pkgDir = path.join(out, directory, pkg);
+			const stat = fs.lstatSync(pkgDir, { throwIfNoEntry: false });
+			if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) {
+				refuse(`[build-server] REFUSING: ${path.join(directory, pkg)} is not a real directory.`);
+			}
+			const manifest = path.join(directory, pkg, "package.json");
+			requireAsset(manifest);
+			const { main } = readJson(path.join(root, manifest));
+			requireAsset(path.join(directory, pkg, main));
+		}
+	}
+
+	// Native dictation worker + real sibling sherpa-onnx packages.
+	const sherpaPlatform = `sherpa-onnx-${process.platform === "win32" ? "win" : process.platform}-${process.arch}`;
+	const sherpaLibs = process.platform === "win32"
+		? ["onnxruntime_providers_shared.dll", "onnxruntime.dll", "sherpa-onnx-c-api.dll", "sherpa-onnx-cxx-api.dll"]
+		: ["libonnxruntime", "libsherpa-onnx-c-api", "libsherpa-onnx-cxx-api"].map((name) => `${name}.${process.platform === "darwin" ? "dylib" : "so"}`);
+	const sherpaFiles = [
+		"package.json", "addon.js", "addon-static-import.js", "sherpa-onnx.js", "audio-tagg.js", "keyword-spotter.js",
+		"non-streaming-asr.js", "non-streaming-speaker-diarization.js", "non-streaming-speech-denoiser.js", "non-streaming-tts.js",
+		"online-speech-denoiser.js", "punctuation.js", "resampler.js", "speaker-identification.js", "spoken-language-identification.js",
+		"streaming-asr.js", "types.js", "vad.js",
+	];
+	for (const asset of [
+		"workers/local-stt/worker.cjs",
+		"workers/local-stt/split.cjs",
+		...sherpaFiles.map((name) => `node_modules/sherpa-onnx-node/${name}`),
+		...["sherpa-onnx.node", "package.json", ...sherpaLibs].map((name) => `node_modules/${sherpaPlatform}/${name}`),
+	]) {
+		const target = path.join(out, asset);
+		if (!exists(target) || !fs.lstatSync(target).isFile()) {
+			refuse(`[build-server] native dictation asset missing or not a regular file: ${asset}`);
+		}
+		requiredAssetCount++;
+	}
+	for (const pkg of ["sherpa-onnx-node", sherpaPlatform]) {
+		const stat = fs.lstatSync(path.join(outModules, pkg), { throwIfNoEntry: false });
+		if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) {
+			refuse(`[build-server] REFUSING: node_modules/${pkg} is not a real directory; installer link flattening would break its sibling lookup.`);
+		}
+	}
+
+	return {
+		curatedEntries: fs.readdirSync(out).sort(),
+		requiredAssetCount,
+	};
+}
 
 function refuseIfSymlink(target) {
 	if (fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
@@ -45,9 +203,7 @@ function copyMatchingFiles(fromDir, toDir, predicate) {
 	}
 }
 
-function readJson(file) {
-	return JSON.parse(fs.readFileSync(file, "utf8"));
-}
+async function runBuildServer() {
 
 // Refuse symlinked dist/ or dist/server/ before wiping OUT.
 refuseIfSymlink(path.join(ROOT, "dist"));
@@ -320,153 +476,19 @@ while (queued.length > 0) {
 
 console.log(`[build-server] staged ${copiedTopLevelCount} top-level runtime packages (${copiedRealDirs.size} total resolved) into dist/server/node_modules`);
 
-// 9) Safety refusals: no learner data, dev secrets, build/repo directories, or electron runtime.
-if (exists(path.join(OUT, "data"))) {
-	console.error("[build-server] REFUSING: dist/server contains a data/ directory.");
+// 9–10) Safety refusals + runtime asset sanity verification
+let verified;
+try {
+	verified = verifyServerPayload({ root: ROOT, out: OUT, assetsOnly: ASSETS_ONLY });
+} catch (error) {
+	console.error(error instanceof Error ? error.message : String(error));
 	process.exit(1);
 }
-for (const entry of fs.readdirSync(OUT)) {
-	if (
-		entry === "auth.json" ||
-		/^(chatgpt|github-copilot|xai)-credentials\.json/.test(entry) ||
-		/^\.env($|\.)/.test(entry)
-	) {
-		console.error(`[build-server] REFUSING: dist/server contains secret file: ${entry}`);
-		process.exit(1);
-	}
-	if (["AGENTS.md", "app", "components", "docs", "electron", "packages", "plugins", "tests"].includes(entry)) {
-		console.error(`[build-server] REFUSING: dist/server contains unexpected repository entry: ${entry}`);
-		process.exit(1);
-	}
-}
-if (exists(path.join(OUT_MODULES, "electron"))) {
-	console.error("[build-server] REFUSING: dist/server/node_modules contains dev electron runtime.");
-	process.exit(1);
-}
-
-const curatedEntries = fs.readdirSync(OUT).sort();
-console.log(`[build-server] curated payload roots (${curatedEntries.length}): ${curatedEntries.join(", ")}`);
-
-// 10) Runtime asset sanity verification
-const sourceFiles = (directory, pattern) =>
-	fs.readdirSync(path.join(ROOT, directory), { withFileTypes: true })
-		.filter((entry) => entry.isFile() && pattern.test(entry.name))
-		.map((entry) => path.join(directory, entry.name));
-
-let requiredAssetCount = 0;
-const requireAsset = (asset) => {
-	const full = path.join(OUT, asset);
-	if (!fs.statSync(full, { throwIfNoEntry: false })?.isFile()) {
-		console.error(`[build-server] runtime asset missing from payload: ${asset}`);
-		process.exit(1);
-	}
-	requiredAssetCount++;
-};
-
-const pdfjs = "node_modules/pdfjs-dist";
-const photon = "node_modules/@silvia-odwyer/photon-node";
-const pi = "node_modules/@earendil-works/pi-ai/dist";
-const promptDir = "packages/core/src/agent/prompts";
-
-const requiredAssets = [
-	"package.json",
-	"core-plugins.json",
-	"scripts/plugin-loader.cjs",
-	"workers/session-query/worker.cjs",
-	"workers/session-query/sqlite.cjs",
-	"workers/session-query/grep.cjs",
-	"workers/image-processing/LICENSE",
-	...sourceFiles("packages/core/src/agent/image-processing", /\.mjs$/).map((f) => path.join("workers/image-processing", path.basename(f))),
-	"prompts/system-prompt.md",
-	...["teacher", "prober", "practice", "shared", "side-chat"].flatMap((dir) =>
-		sourceFiles(`${promptDir}/${dir}`, /^\d+-[\w.-]+\.md$/).map((f) => path.join("prompts", dir, path.basename(f))),
-	),
-	"web/plugin-authoring/learnharness-plugins.zip",
-	`${pdfjs}/legacy/build/pdf.mjs`,
-	`${pdfjs}/legacy/build/pdf.worker.mjs`,
-	...sourceFiles(`${pdfjs}/standard_fonts`, /\.(?:ttf|pfb)$/),
-	...["jbig2.wasm", "openjpeg.wasm", "qcms_bg.wasm", "jbig2_nowasm_fallback.js", "openjpeg_nowasm_fallback.js"].map((file) => `${pdfjs}/wasm/${file}`),
-	...["package.json", "index.js", "js-binding.js", "geometry.js", "load-image.js"].map((file) => `node_modules/@napi-rs/canvas/${file}`),
-	...["package.json", "index.js", "js-binding.js"].map((file) => `node_modules/@resvg/resvg-js/${file}`),
-	`${photon}/package.json`,
-	`${photon}/photon_rs.js`,
-	`${photon}/photon_rs_bg.wasm`,
-	...sourceFiles("node_modules/@puppeteer/browsers/lib/browser-data", /\.js$/),
-	...sourceFiles(`${pi}/providers/data`, /\.json$/),
-	...["load", "github-copilot", "xai", "device-code", "trusted-url"].map((file) => `${pi}/auth/oauth/${file}.js`),
-	`${pi}/utils/sleep.js`,
-	...fs.globSync("node_modules/@earendil-works/pi-agent-core/dist/**/*.json", { cwd: ROOT }),
-	"node_modules/gcp-metadata/package.json",
-	"node_modules/gcp-metadata/build/src/index.js",
-	"node_modules/gcp-metadata/build/src/gcp-residency.js",
-	"node_modules/json-bigint/package.json",
-	"node_modules/json-bigint/index.js",
-	"node_modules/json-bigint/lib/parse.js",
-	"node_modules/json-bigint/lib/stringify.js",
-	"node_modules/bignumber.js/package.json",
-	"node_modules/bignumber.js/bignumber.js",
-];
-
-if (!ASSETS_ONLY) {
-	requiredAssets.unshift("index.js");
-}
-for (const asset of requiredAssets.map((a) => path.normalize(a))) requireAsset(asset);
-
-// Native platform sibling packages for canvas and resvg must be real directories.
-for (const [scope, name] of [["@napi-rs", "canvas"], ["@resvg", "resvg-js"]]) {
-	const directory = path.join("node_modules", scope);
-	const packages = fs.readdirSync(path.join(ROOT, directory)).filter((pkg) =>
-		pkg.startsWith(`${name}-${process.platform}-${process.arch}`) ||
-		(process.platform === "darwin" && pkg === `${name}-darwin-universal`));
-	if (packages.length === 0) {
-		console.error(`[build-server] runtime native package missing from build: ${scope}/${name}-${process.platform}-${process.arch}`);
-		process.exit(1);
-	}
-	for (const pkg of packages) {
-		const pkgDir = path.join(OUT, directory, pkg);
-		const stat = fs.lstatSync(pkgDir);
-		if (!stat.isDirectory() || stat.isSymbolicLink()) {
-			console.error(`[build-server] REFUSING: ${path.join(directory, pkg)} is not a real directory.`);
-			process.exit(1);
-		}
-		const manifest = path.join(directory, pkg, "package.json");
-		requireAsset(manifest);
-		const { main } = readJson(path.join(ROOT, manifest));
-		requireAsset(path.join(directory, pkg, main));
-	}
-}
-
-// Native dictation worker + real sibling sherpa-onnx packages.
-const sherpaPlatform = `sherpa-onnx-${process.platform === "win32" ? "win" : process.platform}-${process.arch}`;
-const sherpaLibs = process.platform === "win32"
-	? ["onnxruntime_providers_shared.dll", "onnxruntime.dll", "sherpa-onnx-c-api.dll", "sherpa-onnx-cxx-api.dll"]
-	: ["libonnxruntime", "libsherpa-onnx-c-api", "libsherpa-onnx-cxx-api"].map((name) => `${name}.${process.platform === "darwin" ? "dylib" : "so"}`);
-const sherpaFiles = [
-	"package.json", "addon.js", "addon-static-import.js", "sherpa-onnx.js", "audio-tagg.js", "keyword-spotter.js",
-	"non-streaming-asr.js", "non-streaming-speaker-diarization.js", "non-streaming-speech-denoiser.js", "non-streaming-tts.js",
-	"online-speech-denoiser.js", "punctuation.js", "resampler.js", "speaker-identification.js", "spoken-language-identification.js",
-	"streaming-asr.js", "types.js", "vad.js",
-];
-for (const asset of [
-	"workers/local-stt/worker.cjs",
-	"workers/local-stt/split.cjs",
-	...sherpaFiles.map((name) => `node_modules/sherpa-onnx-node/${name}`),
-	...["sherpa-onnx.node", "package.json", ...sherpaLibs].map((name) => `node_modules/${sherpaPlatform}/${name}`),
-]) {
-	const target = path.join(OUT, asset);
-	if (!exists(target) || !fs.lstatSync(target).isFile()) {
-		console.error(`[build-server] native dictation asset missing or not a regular file: ${asset}`);
-		process.exit(1);
-	}
-	requiredAssetCount++;
-}
-for (const pkg of ["sherpa-onnx-node", sherpaPlatform]) {
-	const stat = fs.lstatSync(path.join(OUT_MODULES, pkg));
-	if (!stat.isDirectory() || stat.isSymbolicLink()) {
-		console.error(`[build-server] REFUSING: node_modules/${pkg} is not a real directory; installer link flattening would break its sibling lookup.`);
-		process.exit(1);
-	}
-}
-
-console.log(`[build-server] verified ${requiredAssetCount} required runtime files`);
+console.log(`[build-server] curated payload roots (${verified.curatedEntries.length}): ${verified.curatedEntries.join(", ")}`);
+console.log(`[build-server] verified ${verified.requiredAssetCount} required runtime files`);
 console.log("[build-server] server payload ready:", OUT);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+	await runBuildServer();
+}

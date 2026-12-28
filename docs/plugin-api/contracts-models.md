@@ -10,6 +10,7 @@
 - [ModelCatalogResponse](#modelcatalogresponse)
 - [RolePins](#rolepins) — supporting declaration
 - [SlotPins](#slotpins) — supporting declaration
+- [ThinkingLevel](#thinkinglevel) — supporting declaration
 
 ## CatalogDefaults
 
@@ -28,6 +29,8 @@ export interface CatalogDefaults {
     thinkingLevel?: ThinkingLevel;
 }
 ```
+
+**Related types:** [ThinkingLevel](contracts-models.md#thinkinglevel).
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 
@@ -132,6 +135,8 @@ export interface ModelCatalogEntry {
     maxTokens: number | null;
 }
 ```
+
+**Related types:** [ThinkingLevel](contracts-models.md#thinkinglevel).
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 
@@ -325,7 +330,7 @@ export type RolePins = Record<BackgroundModelRole, {
 } | null>;
 ```
 
-**Related types:** [BackgroundModelRole](settings.md#backgroundmodelrole).
+**Related types:** [BackgroundModelRole](settings.md#backgroundmodelrole), [ThinkingLevel](contracts-models.md#thinkinglevel).
 
 ## SlotPins
 
@@ -344,3 +349,11 @@ export type SlotPins = Record<ModelSlotName, (ModelSlot & {
 ```
 
 **Related types:** [ModelSlot](settings.md#modelslot), [ModelSlotName](settings.md#modelslotname).
+
+## ThinkingLevel
+
+Supporting declaration used by a public type. This is not an additional runtime API or SDK helper.
+
+```ts
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+```
