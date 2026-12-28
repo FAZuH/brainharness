@@ -1,0 +1,858 @@
+namespace server
+
+pub const IMPORT_MAX_BYTES: u64 = 26214400
+pub const IMPORT_MAX_BODY_BYTES: u64 = 27262976
+pub const IMPORT_UNSUPPORTED_TYPE_MESSAGE: str = "This file type isn't supported. Use text, Markdown, or PDF."
+pub const IMPORT_BINARY_MESSAGE: str = "This file isn't plain text."
+pub const IMPORT_MALFORMED_MESSAGE: str = "Could not read the upload. It may be incomplete; please select the files again."
+pub const IMPORT_TOO_LARGE_MESSAGE: str = "Import request is too large. Select fewer files."
+pub const IMPORT_TOO_BIG_MESSAGE: str = "Too big. Max 25 MB."
+pub const IMPORT_NO_FILES_MESSAGE: str = "no files"
+pub const IMPORT_INVALID_PATHS_MESSAGE: str = "Invalid import paths"
+pub const IMPORT_UNSAFE_PATH_MESSAGE: str = "Import contains an unsafe or mismatched relative path"
+
+pub struct MultipartPart {
+    pub name: str
+    pub filename: Option<str>
+    pub content_type: Option<str>
+    pub data: Vec<u8>
+}
+
+pub struct MultipartForm {
+    pub parts: Vec<MultipartPart>
+}
+
+pub struct ImportFile {
+    pub file_path: str
+    pub request_index: u64
+    pub filename: str
+    pub content_type: str
+    pub is_pdf: bool
+    pub data: Vec<u8>
+}
+
+pub struct ImportRefusal {
+    pub file_path: str
+    pub request_index: u64
+    pub error: str
+}
+
+pub struct ImportValidation {
+    pub status: u16
+    pub error: Option<str>
+    pub files: Vec<ImportFile>
+    pub refusals: Vec<ImportRefusal>
+}
+
+struct MpMime {
+    essence: str
+    boundary: Option<str>
+}
+
+struct MpHeaders {
+    name: str
+    filename: Option<str>
+    content_type: Option<str>
+    encoding: Option<str>
+    pos: u64
+}
+
+struct MpAttr {
+    name: str
+    value: str
+    extended: bool
+    pos: u64
+}
+
+struct MpAttrParse {
+    attr: Option<MpAttr>
+    pos: u64
+    fatal: bool
+}
+
+fn mp_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn mp_lower_ascii_slice(input: [u8], start: u64, end: u64) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in start..end {
+        out.push_byte(mp_ascii_lower(input[i]))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn mp_lower_ascii_str(s: str, start: u64, end: u64) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in start..end {
+        out.push_byte(mp_ascii_lower(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn mp_is_http_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+fn mp_is_ctl(b: u8) -> bool {
+    b <= 31u8 || b == 127u8
+}
+
+fn mp_is_tspecial(b: u8) -> bool {
+    b == 40u8 || b == 41u8 || b == 60u8 || b == 62u8 || b == 64u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 92u8 || b == 34u8 || b == 47u8 || b == 91u8 || b == 93u8 || b == 63u8 || b == 61u8
+}
+
+fn mp_is_token_byte(b: u8) -> bool {
+    b <= 127u8 && b != 32u8 && b != 9u8 && !mp_is_ctl(b) && !mp_is_tspecial(b)
+}
+
+fn mp_is_http_token_byte(b: u8) -> bool {
+    if b >= 48u8 && b <= 57u8 { return true }
+    if b >= 65u8 && b <= 90u8 { return true }
+    if b >= 97u8 && b <= 122u8 { return true }
+    b == 45u8 || b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8 || b == 42u8 || b == 43u8 || b == 46u8 || b == 94u8 || b == 95u8 || b == 96u8 || b == 124u8 || b == 126u8
+}
+
+fn mp_is_quoted_string_char(c: u32) -> bool {
+    c == 9u32 || (c >= 32u32 && c <= 126u32) || (c >= 128u32 && c <= 255u32)
+}
+
+fn mp_is_quoted_string_str(s: str) -> bool {
+    for c in std.text.chars(s) {
+        if !mp_is_quoted_string_char(c) { return false }
+    }
+    true
+}
+
+fn mp_is_http_token_str(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        if !mp_is_http_token_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn mp_hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+fn mp_find_byte_in(input: [u8], start: u64, end: u64, needle: u8) -> Option<u64> {
+    if start >= end { return .None }
+    let idx = std.bytes.find_byte(input, start, end, needle)
+    if idx >= end { return .None }
+    .Some(idx)
+}
+
+fn mp_find(input: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if from > input.len() { return .None }
+    if needle.len() == 0u64 { return .Some(from) }
+    let idx = std.bytes.find(input, from, input.len(), needle)
+    if idx >= input.len() { return .None }
+    .Some(idx)
+}
+
+fn mp_starts_with_at(input: [u8], at: u64, needle: [u8]) -> bool {
+    if at > input.len() || needle.len() > input.len() - at { return false }
+    for i in 0..needle.len() {
+        if input[at + i] != needle[i] { return false }
+    }
+    true
+}
+
+fn mp_trim_trailing_ws(input: [u8], start: u64, end: u64) -> u64 {
+    if end <= start { return start }
+    let trail = end - 1u64
+    while trail > start && (input[trail] == 32u8 || input[trail] == 9u8) {
+        trail -= 1u64
+    }
+    trail + 1u64
+}
+
+fn mp_trim_header_name(input: [u8], start: u64, end: u64) -> (u64, u64) {
+    if end <= start { return (start, start) }
+    let lead = start
+    while lead < end && (input[lead] == 32u8 || input[lead] == 9u8) {
+        lead += 1u64
+    }
+    let trail = end - 1u64
+    while trail > start && (input[trail] == 32u8 || input[trail] == 9u8) {
+        trail -= 1u64
+    }
+    if lead == start && trail == end - 1u64 { return (start, end) }
+    let out_end = trail + 1u64
+    if lead >= out_end { return (start, start) }
+    (lead, out_end)
+}
+
+fn mp_decode_header_lossy(input: [u8], start: u64, end: u64) -> str {
+    if end <= start { return "" }
+    let s = start
+    if end - start >= 3u64 && input[start] == 239u8 && input[start + 1u64] == 187u8 && input[start + 2u64] == 191u8 {
+        s = start + 3u64
+    }
+    std.text.from_utf8_lossy(input[s..end])
+}
+
+fn mp_decode_uri_component(input: [u8], start: u64, end: u64) -> Option<str> {
+    let text = mp_decode_header_lossy(input, start, end)
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= n { return .None }
+            let hi = match mp_hex_val(text.byte(i + 1u64)) {
+                .Some { value } => value,
+                .None => return .None,
+            }
+            let lo = match mp_hex_val(text.byte(i + 2u64)) {
+                .Some { value } => value,
+                .None => return .None,
+            }
+            out.push_byte(hi * 16u8 + lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    let decoded = try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => return .None }
+    .Some(decoded)
+}
+
+fn mp_replace_cd_escapes(input: [u8], start: u64, end: u64) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i = start
+    if end - start >= 3u64 && input[start] == 239u8 && input[start + 1u64] == 187u8 && input[start + 2u64] == 191u8 {
+        i = start + 3u64
+    }
+    while i < end {
+        if input[i] == 37u8 && i + 2u64 < end {
+            let b1 = input[i + 1u64]
+            let b2 = input[i + 2u64]
+            if b1 == 48u8 && (b2 == 65u8 || b2 == 97u8) {
+                out.push_byte(10u8)
+                i += 3u64
+                continue
+            }
+            if b1 == 48u8 && (b2 == 68u8 || b2 == 100u8) {
+                out.push_byte(13u8)
+                i += 3u64
+                continue
+            }
+            if b1 == 50u8 && b2 == 50u8 {
+                out.push_byte(34u8)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(input[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn mp_collect_quoted(s: str, start: u64) -> (str, u64) {
+    let pos = start + 1u64
+    let n = s.len()
+    let out: Vec<u8> = Vec.new()
+    while true {
+        while pos < n && s.byte(pos) != 34u8 && s.byte(pos) != 92u8 {
+            out.push_byte(s.byte(pos))
+            pos += 1u64
+        }
+        if pos >= n { break }
+        let qb = s.byte(pos)
+        pos += 1u64
+        if qb == 92u8 {
+            if pos >= n {
+                out.push_byte(92u8)
+                break
+            }
+            out.push_byte(s.byte(pos))
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    (std.text.from_utf8_lossy(out.view_of()), pos)
+}
+
+fn mp_parse_mime(input: str) -> Option<MpMime> {
+    let start = 0u64
+    let end = input.len()
+    while start < end && mp_is_http_ws(input.byte(start)) { start += 1u64 }
+    while end > start && mp_is_http_ws(input.byte(end - 1u64)) { end -= 1u64 }
+    let s = input[start..end]
+    let n = s.len()
+    let type_end = 0u64
+    while type_end < n && s.byte(type_end) != 47u8 { type_end += 1u64 }
+    if type_end == 0u64 || type_end >= n { return .None }
+    for i in 0..type_end {
+        if !mp_is_http_token_byte(s.byte(i)) { return .None }
+    }
+    let pos = type_end + 1u64
+    let sub_end = pos
+    while sub_end < n && s.byte(sub_end) != 59u8 { sub_end += 1u64 }
+    let sub_trim = sub_end
+    while sub_trim > pos && mp_is_http_ws(s.byte(sub_trim - 1u64)) { sub_trim -= 1u64 }
+    if sub_trim == pos { return .None }
+    for i in pos..sub_trim {
+        if !mp_is_http_token_byte(s.byte(i)) { return .None }
+    }
+    let essence_bytes: Vec<u8> = Vec.new()
+    for i in 0..type_end { essence_bytes.push_byte(mp_ascii_lower(s.byte(i))) }
+    essence_bytes.push_byte(47u8)
+    for i in pos..sub_trim { essence_bytes.push_byte(mp_ascii_lower(s.byte(i))) }
+    let essence = std.text.from_utf8_lossy(essence_bytes.view_of())
+    let boundary: Option<str> = .None
+    let p = sub_end
+    while p < n {
+        p += 1u64
+        while p < n && mp_is_http_ws(s.byte(p)) { p += 1u64 }
+        let name_start = p
+        while p < n && s.byte(p) != 59u8 && s.byte(p) != 61u8 { p += 1u64 }
+        let name_end = p
+        let pname_ok = name_end > name_start
+        if pname_ok {
+            for i in name_start..name_end {
+                if !mp_is_http_token_byte(s.byte(i)) { pname_ok = false }
+            }
+        }
+        let pname: str = ""
+        if pname_ok {
+            pname = mp_lower_ascii_str(s, name_start, name_end)
+        }
+        if p < n {
+            if s.byte(p) == 59u8 { continue }
+            p += 1u64
+        }
+        if p >= n { break }
+        let value: Option<str> = .None
+        if s.byte(p) == 34u8 {
+            let q = mp_collect_quoted(s, p)
+            value = .Some(q.0)
+            p = q.1
+            while p < n && s.byte(p) != 59u8 { p += 1u64 }
+        } else {
+            let vstart = p
+            while p < n && s.byte(p) != 59u8 { p += 1u64 }
+            let vend = p
+            while vend > vstart && mp_is_http_ws(s.byte(vend - 1u64)) { vend -= 1u64 }
+            if vend == vstart { continue }
+            value = .Some(s[vstart..vend].clone())
+        }
+        match value {
+            .Some { value: v } => {
+                if pname_ok && pname == "boundary" && boundary.is_none() && mp_is_quoted_string_str(v) {
+                    boundary = .Some(v.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    .Some(MpMime { essence, boundary })
+}
+
+fn mp_parse_cd_attr(input: [u8], start: u64) -> MpAttrParse {
+    let pos = start
+    let n = input.len()
+    if pos < n && input[pos] == 59u8 { pos += 1u64 }
+    while pos < n && (input[pos] == 32u8 || input[pos] == 9u8) { pos += 1u64 }
+    let name_start = pos
+    while pos < n && mp_is_token_byte(input[pos]) && input[pos] != 42u8 { pos += 1u64 }
+    let name_end = pos
+    if name_end == name_start { return MpAttrParse { attr: .None, pos, fatal: false } }
+    let attr_name = mp_lower_ascii_slice(input, name_start, name_end)
+    let is_extended = pos < n && input[pos] == 42u8
+    if is_extended { pos += 1u64 }
+    if pos >= n || input[pos] != 61u8 { return MpAttrParse { attr: .None, pos, fatal: false } }
+    pos += 1u64
+    while pos < n && (input[pos] == 32u8 || input[pos] == 9u8) { pos += 1u64 }
+    if is_extended {
+        let hstart = pos
+        while pos < n && input[pos] != 32u8 && input[pos] != 13u8 && input[pos] != 10u8 && input[pos] != 59u8 {
+            pos += 1u64
+        }
+        let hend = pos
+        let q1 = match mp_find_byte_in(input, hstart, hend, 39u8) {
+            .Some { value: v } => v,
+            .None => return MpAttrParse { attr: .None, pos, fatal: true },
+        }
+        let q2 = match mp_find_byte_in(input, q1 + 1u64, hend, 39u8) {
+            .Some { value: v } => v,
+            .None => return MpAttrParse { attr: .None, pos, fatal: true },
+        }
+        if q1 - hstart != 5u64 { return MpAttrParse { attr: .None, pos, fatal: true } }
+        let c0 = mp_ascii_lower(input[hstart])
+        let c1 = mp_ascii_lower(input[hstart + 1u64])
+        let c2 = mp_ascii_lower(input[hstart + 2u64])
+        if c0 != 117u8 || c1 != 116u8 || c2 != 102u8 || input[hstart + 3u64] != 45u8 || input[hstart + 4u64] != 56u8 {
+            return MpAttrParse { attr: .None, pos, fatal: true }
+        }
+        let value = match mp_decode_uri_component(input, q2 + 1u64, hend) {
+            .Some { value: v } => v,
+            .None => return MpAttrParse { attr: .None, pos, fatal: true },
+        }
+        return MpAttrParse { attr: .Some(MpAttr { name: attr_name, value, extended: true, pos }), pos, fatal: false }
+    }
+    if pos < n && input[pos] == 34u8 {
+        pos += 1u64
+        let qstart = pos
+        while pos < n && input[pos] != 10u8 && input[pos] != 13u8 && input[pos] != 34u8 {
+            pos += 1u64
+        }
+        let qend = pos
+        if pos >= n || input[pos] != 34u8 { return MpAttrParse { attr: .None, pos, fatal: true } }
+        pos += 1u64
+        let value = mp_replace_cd_escapes(input, qstart, qend)
+        return MpAttrParse { attr: .Some(MpAttr { name: attr_name, value, extended: false, pos }), pos, fatal: false }
+    }
+    let tstart = pos
+    while pos < n && mp_is_token_byte(input[pos]) && input[pos] != 59u8 { pos += 1u64 }
+    let tend = pos
+    let value = mp_decode_header_lossy(input, tstart, tend)
+    MpAttrParse { attr: .Some(MpAttr { name: attr_name, value, extended: false, pos }), pos, fatal: false }
+}
+
+fn mp_parse_headers(input: [u8], start: u64) -> Option<MpHeaders> {
+    let pos = start
+    let n = input.len()
+    let name: Option<str> = .None
+    let filename: Option<str> = .None
+    let content_type: Option<str> = .None
+    let encoding: Option<str> = .None
+    while true {
+        if pos + 1u64 < n && input[pos] == 13u8 && input[pos + 1u64] == 10u8 {
+            match name {
+                .Some { value: nm } => {
+                    return .Some(MpHeaders {
+                        name: nm.clone(),
+                        filename: filename.clone(),
+                        content_type: content_type.clone(),
+                        encoding: encoding.clone(),
+                        pos,
+                    })
+                },
+                .None => return .None,
+            }
+        }
+        let hstart = pos
+        while pos < n && input[pos] != 10u8 && input[pos] != 13u8 && input[pos] != 58u8 {
+            pos += 1u64
+        }
+        let hend = pos
+        let trimmed = mp_trim_header_name(input, hstart, hend)
+        let hs = trimmed.0
+        let he = trimmed.1
+        if he <= hs { return .None }
+        for i in hs..he {
+            if !mp_is_http_token_byte(input[i]) { return .None }
+        }
+        if pos >= n || input[pos] != 58u8 { return .None }
+        pos += 1u64
+        while pos < n && (input[pos] == 32u8 || input[pos] == 9u8) { pos += 1u64 }
+        let hname = mp_lower_ascii_slice(input, hs, he)
+        if hname == "content-disposition" {
+            name = .None
+            filename = .None
+            let filename_extended = false
+            let dstart = pos
+            while pos < n && mp_is_token_byte(input[pos]) { pos += 1u64 }
+            let dtype = mp_lower_ascii_slice(input, dstart, pos)
+            if dtype != "form-data" { return .None }
+            while pos < n && !(pos + 1u64 < n && input[pos] == 13u8 && input[pos + 1u64] == 10u8) {
+                let attr = mp_parse_cd_attr(input, pos)
+                pos = attr.pos
+                if attr.fatal { return .None }
+                match attr.attr {
+                    .Some { value: a } => {
+                        if a.name == "name" {
+                            name = .Some(a.value.clone())
+                        } else if a.name == "filename" {
+                            if a.extended {
+                                filename = .Some(a.value.clone())
+                                filename_extended = true
+                            } else if !filename_extended {
+                                filename = .Some(a.value.clone())
+                            }
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            match name {
+                .Some { .. } => {},
+                .None => return .None,
+            }
+        } else if hname == "content-type" {
+            let vstart = pos
+            while pos < n && input[pos] != 10u8 && input[pos] != 13u8 { pos += 1u64 }
+            let vend = mp_trim_trailing_ws(input, vstart, pos)
+            let all_ascii = true
+            for i in vstart..vend {
+                if input[i] >= 128u8 { all_ascii = false }
+            }
+            if all_ascii {
+                content_type = .Some(std.text.from_utf8_lossy(input[vstart..vend]))
+            } else {
+                content_type = .Some("")
+            }
+        } else if hname == "content-transfer-encoding" {
+            let vstart = pos
+            while pos < n && input[pos] != 10u8 && input[pos] != 13u8 { pos += 1u64 }
+            let vend = mp_trim_trailing_ws(input, vstart, pos)
+            let all_ascii = true
+            for i in vstart..vend {
+                if input[i] >= 128u8 { all_ascii = false }
+            }
+            if all_ascii {
+                encoding = .Some(std.text.from_utf8_lossy(input[vstart..vend]))
+            } else {
+                encoding = .Some("")
+            }
+        } else {
+            while pos < n && input[pos] != 10u8 && input[pos] != 13u8 { pos += 1u64 }
+        }
+        if !(pos + 1u64 < n && input[pos] == 13u8 && input[pos + 1u64] == 10u8) { return .None }
+        pos += 2u64
+    }
+    .None
+}
+
+fn mp_normalize_file_type(ct: str) -> str {
+    for i in 0..ct.len() {
+        let b = ct.byte(i)
+        if b < 32u8 || b > 126u8 { return "" }
+    }
+    mp_lower_ascii_str(ct, 0u64, ct.len())
+}
+
+fn mp_base64_forgiving(data: [u8]) -> Vec<u8> {
+    core.base64_decode(std.text.from_utf8_lossy(data))
+}
+
+pub fn multipart_parse(content_type: str, body: [u8]) -> Option<MultipartForm> {
+    let mime = match mp_parse_mime(content_type) {
+        .Some { value: m } => m,
+        .None => return .None,
+    }
+    if mime.essence != "multipart/form-data" { return .None }
+    let boundary_str = match mime.boundary {
+        .Some { value: b } => b,
+        .None => return .None,
+    }
+    let boundary: Vec<u8> = Vec.new()
+    boundary.push_byte(45u8)
+    boundary.push_byte(45u8)
+    boundary.push_bytes(std.bytes.of_str(boundary_str).view_of())
+    let needle: Vec<u8> = std.bytes.of_str(boundary_str)
+    let n = body.len()
+    let first = match mp_find(body, 0u64, boundary.view_of()) {
+        .Some { value: i } => i,
+        .None => return .None,
+    }
+    let pos = first
+    let parts: Vec<MultipartPart> = Vec.new()
+    while true {
+        if !mp_starts_with_at(body, pos, boundary.view_of()) { return .None }
+        pos += boundary.len()
+        if pos + 2u64 <= n && body[pos] == 45u8 && body[pos + 1u64] == 45u8 {
+            return .Some(MultipartForm { parts })
+        }
+        if !(pos + 2u64 <= n && body[pos] == 13u8 && body[pos + 1u64] == 10u8) { return .None }
+        pos += 2u64
+        let hdr = match mp_parse_headers(body, pos) {
+            .Some { value: h } => h,
+            .None => return .None,
+        }
+        pos = hdr.pos + 2u64
+        if pos > n { return .None }
+        let boundary_index = match mp_find(body, pos, needle.view_of()) {
+            .Some { value: i } => i,
+            .None => return .None,
+        }
+        let body_end = if boundary_index >= 4u64 { boundary_index - 4u64 } else { 0u64 }
+        let body_end2 = if body_end < pos { pos } else { body_end }
+        let data: Vec<u8> = Vec.new()
+        data.push_bytes(body[pos..body_end2])
+        pos = body_end2
+        if !(pos + 2u64 <= n && body[pos] == 13u8 && body[pos + 1u64] == 10u8) { return .None }
+        pos += 2u64
+        let final_data: Vec<u8> = data
+        match hdr.encoding {
+            .Some { value: enc } => {
+                if enc == "base64" {
+                    let decoded = mp_base64_forgiving(final_data.view_of())
+                    final_data = decoded
+                }
+            },
+            .None => {},
+        }
+        match hdr.filename {
+            .Some { value: fname } => {
+                let ct: str = match hdr.content_type {
+                    .Some { value: c } => mp_normalize_file_type(c),
+                    .None => "text/plain",
+                }
+                parts.push(MultipartPart {
+                    name: hdr.name.clone(),
+                    filename: .Some(fname.clone()),
+                    content_type: .Some(ct),
+                    data: final_data,
+                })
+            },
+            .None => {
+                parts.push(MultipartPart {
+                    name: hdr.name.clone(),
+                    filename: .None,
+                    content_type: .None,
+                    data: final_data,
+                })
+            },
+        }
+    }
+    .None
+}
+
+pub fn multipart_part_text(part: MultipartPart) -> str {
+    std.text.from_utf8_lossy(part.data.view_of())
+}
+
+pub fn multipart_get_all(form: MultipartForm, name: str) -> Vec<MultipartPart> {
+    let out: Vec<MultipartPart> = Vec.new()
+    for part in form.parts {
+        if part.name == name {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+fn mp_utf16_len(s: str) -> u64 {
+    let n = 0u64
+    for c in std.text.chars(s) {
+        if c > 65535u32 { n += 2u64 } else { n += 1u64 }
+    }
+    n
+}
+
+pub fn import_valid_notes_path(path: str, filename: str) -> bool {
+    let len = mp_utf16_len(path)
+    if len == 0u64 || len > 1024u64 { return false }
+    for c in std.text.chars(path) {
+        if c == 92u32 || c == 58u32 || c <= 31u32 || c == 127u32 { return false }
+    }
+    let n = path.len()
+    let start = 0u64
+    let last_start = 0u64
+    let last_end = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || path.byte(i) == 47u8 {
+            let seg = path[start..i]
+            if seg.len() == 0u64 || seg == "." || seg == ".." { return false }
+            last_start = start
+            last_end = i
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let last = path[last_start..last_end]
+    last == filename || path == filename
+}
+
+fn mp_ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if mp_ascii_lower(s.byte(off + i)) != mp_ascii_lower(suffix.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn import_supported_extension(filename: str) -> bool {
+    mp_ends_with_ci(filename, ".txt") || mp_ends_with_ci(filename, ".md") || mp_ends_with_ci(filename, ".markdown") || mp_ends_with_ci(filename, ".rst") || mp_ends_with_ci(filename, ".org") || mp_ends_with_ci(filename, ".adoc") || mp_ends_with_ci(filename, ".tex") || mp_ends_with_ci(filename, ".pdf")
+}
+
+fn mp_is_pdf(data: [u8]) -> bool {
+    data.len() >= 5u64 && data[0] == 37u8 && data[1] == 80u8 && data[2] == 68u8 && data[3] == 70u8 && data[4] == 45u8
+}
+
+fn mp_has_zero_prefix(data: [u8]) -> bool {
+    let limit = if data.len() < 8192u64 { data.len() } else { 8192u64 }
+    for i in 0..limit {
+        if data[i] == 0u8 { return true }
+    }
+    false
+}
+
+fn import_error_validation(status: u16, message: str) -> ImportValidation {
+    ImportValidation {
+        status,
+        error: .Some(message.clone()),
+        files: Vec.new(),
+        refusals: Vec.new(),
+    }
+}
+
+pub fn import_validate(content_type: str, body: [u8]) -> ImportValidation {
+    import_validate_with_length(content_type, .None, body)
+}
+
+pub fn import_validate_with_length(content_type: str, content_length: Option<u64>, body: [u8]) -> ImportValidation {
+    match content_length {
+        .Some { value: n } => {
+            if n > IMPORT_MAX_BODY_BYTES {
+                return import_error_validation(413u16, IMPORT_TOO_LARGE_MESSAGE)
+            }
+        },
+        .None => {},
+    }
+    if body.len() > IMPORT_MAX_BODY_BYTES {
+        return import_error_validation(413u16, IMPORT_TOO_LARGE_MESSAGE)
+    }
+    let form = match multipart_parse(content_type, body) {
+        .Some { value: f } => f,
+        .None => return import_error_validation(400u16, IMPORT_MALFORMED_MESSAGE),
+    }
+    let files: Vec<MultipartPart> = Vec.new()
+    let paths_parts: Vec<MultipartPart> = Vec.new()
+    for part in move form.parts {
+        if part.name == "files" {
+            if part.filename.is_some() {
+                files.push(part)
+            }
+        } else if part.name == "paths" {
+            paths_parts.push(part)
+        }
+    }
+    let total = 0u64
+    for f in files {
+        total += f.data.len()
+    }
+    if total > IMPORT_MAX_BYTES {
+        return import_error_validation(413u16, IMPORT_TOO_BIG_MESSAGE)
+    }
+    if files.len() == 0u64 {
+        return import_error_validation(400u16, IMPORT_NO_FILES_MESSAGE)
+    }
+    let paths_count = paths_parts.len()
+    let supplied: Vec<str> = Vec.new()
+    let non_string = false
+    for part in move paths_parts {
+        if part.filename.is_some() {
+            non_string = true
+        } else {
+            supplied.push(std.text.from_utf8_lossy(part.data.view_of()))
+        }
+    }
+    if paths_count > 0u64 && (paths_count != files.len() || non_string) {
+        return import_error_validation(400u16, IMPORT_INVALID_PATHS_MESSAGE)
+    }
+    let paths: Vec<str> = Vec.new()
+    if paths_count > 0u64 {
+        for p in move supplied {
+            paths.push(p)
+        }
+    } else {
+        for f in files {
+            match f.filename {
+                .Some { value: n } => paths.push(n.clone()),
+                .None => {},
+            }
+        }
+    }
+    let i = 0u64
+    while i < files.len() {
+        let path = paths[i]
+        let fname = match files[i].filename {
+            .Some { value: n } => n,
+            .None => "",
+        }
+        if !import_valid_notes_path(path, fname) {
+            return import_error_validation(400u16, IMPORT_UNSAFE_PATH_MESSAGE)
+        }
+        i += 1u64
+    }
+    let accepted: Vec<ImportFile> = Vec.new()
+    let refusals: Vec<ImportRefusal> = Vec.new()
+    let idx = 0u64
+    for file in move files {
+        let fname: str = match file.filename.clone() {
+            .Some { value: n } => n,
+            .None => "",
+        }
+        let path = paths[idx].clone()
+        if !import_supported_extension(fname) {
+            refusals.push(ImportRefusal {
+                file_path: path,
+                request_index: idx,
+                error: IMPORT_UNSUPPORTED_TYPE_MESSAGE,
+            })
+            idx += 1u64
+            continue
+        }
+        let is_pdf = mp_is_pdf(file.data.view_of())
+        if !is_pdf && mp_has_zero_prefix(file.data.view_of()) {
+            refusals.push(ImportRefusal {
+                file_path: path,
+                request_index: idx,
+                error: IMPORT_BINARY_MESSAGE,
+            })
+            idx += 1u64
+            continue
+        }
+        let ct: str = match file.content_type.clone() {
+            .Some { value: c } => c,
+            .None => "text/plain",
+        }
+        accepted.push(ImportFile {
+            file_path: path,
+            request_index: idx,
+            filename: fname,
+            content_type: ct,
+            is_pdf,
+            data: file.data,
+        })
+        idx += 1u64
+    }
+    ImportValidation {
+        status: 200u16,
+        error: .None,
+        files: accepted,
+        refusals,
+    }
+}
+
+pub fn import_error_body(error: str) -> str {
+    let results: Vec<std.json.Value> = Vec.new()
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("results", core.json_list(results)))
+    entries.push(("error", core.json_str(error)))
+    core.write_json_compact(core.json_object(entries))
+}
+
+fn import_refusal_value(refusal: ImportRefusal) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("filePath", core.json_str(refusal.file_path)))
+    entries.push(("requestIndex", core.json_u64(refusal.request_index)))
+    entries.push(("outcome", core.json_str("failed")))
+    entries.push(("ok", core.json_bool(false)))
+    entries.push(("error", core.json_str(refusal.error)))
+    core.json_object(entries)
+}
+
+pub fn import_refusals_body(refusals: Vec<ImportRefusal>) -> str {
+    let results: Vec<std.json.Value> = Vec.new()
+    for r in refusals {
+        results.push(import_refusal_value(r))
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("results", core.json_list(results)))
+    core.write_json_compact(core.json_object(entries))
+}

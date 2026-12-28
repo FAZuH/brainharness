@@ -1,0 +1,312 @@
+namespace server
+
+fn mp_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+fn mp_parse_ok(ct: str, body: str) -> MultipartForm needs { std.test.Asserts } {
+    let b = mp_bytes(body)
+    match multipart_parse(ct, b.view_of()) {
+        .Some { value: f } => f,
+        .None => {
+            assert false
+            MultipartForm { parts: Vec.new() }
+        },
+    }
+}
+
+fn mp_parse_none(ct: str, body: str) -> bool {
+    let b = mp_bytes(body)
+    match multipart_parse(ct, b.view_of()) {
+        .Some { .. } => false,
+        .None => true,
+    }
+}
+
+fn mp_part_text(part: MultipartPart) -> str {
+    std.text.from_utf8_lossy(part.data.view_of())
+}
+
+fn mp_assert_part(form: MultipartForm, idx: u64, name: str, filename: Option<str>, ct: Option<str>, text: str) needs { std.test.Asserts } {
+    std.test.assert_eq_str("part name", form.parts[idx].name, name)
+    match form.parts[idx].filename {
+        .Some { value: f } => match filename {
+            .Some { value: want } => std.test.assert_eq_str("filename", f, want),
+            .None => assert false,
+        },
+        .None => match filename {
+            .Some { .. } => assert false,
+            .None => {},
+        },
+    }
+    match form.parts[idx].content_type {
+        .Some { value: c } => match ct {
+            .Some { value: want } => std.test.assert_eq_str("content type", c, want),
+            .None => assert false,
+        },
+        .None => match ct {
+            .Some { .. } => assert false,
+            .None => {},
+        },
+    }
+    std.test.assert_eq_str("part text", mp_part_text(form.parts[idx].clone()), text)
+}
+
+test "multipart parses fields and files" {
+    let body = "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"note.txt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello\r\n--x--\r\n"
+    let form = mp_parse_ok("multipart/form-data; boundary=x", body)
+    std.test.assert_eq("parts", form.parts.len(), 2u64)
+    mp_assert_part(form, 0u64, "a", .None, .None, "hi")
+    mp_assert_part(form, 1u64, "f", .Some("note.txt"), .Some("text/plain; charset=utf-8"), "hello")
+}
+
+test "multipart defaults file type and keeps duplicate names" {
+    let body = "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhi\r\n--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"b.txt\"\r\nContent-Type: Application/PDF\r\n\r\nbye\r\n--x\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nplain\r\n--x--\r\n"
+    let form = mp_parse_ok("multipart/form-data; boundary=x", body)
+    std.test.assert_eq("parts", form.parts.len(), 3u64)
+    mp_assert_part(form, 0u64, "f", .Some("a.txt"), .Some("text/plain"), "hi")
+    mp_assert_part(form, 1u64, "f", .Some("b.txt"), .Some("application/pdf"), "bye")
+    mp_assert_part(form, 2u64, "f", .None, .None, "plain")
+    let all = multipart_get_all(form, "f")
+    std.test.assert_eq("all f", all.len(), 3u64)
+    std.test.assert_eq_str("all f first", mp_part_text(all[0u64].clone()), "hi")
+}
+
+test "multipart content-type variants and preamble epilogue" {
+    let body = "junk\r\n--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--x--\r\nepilogue"
+    let form = mp_parse_ok("Multipart/Form-Data; charset=utf-8; boundary=x;", body)
+    std.test.assert_eq("parts", form.parts.len(), 1u64)
+    mp_assert_part(form, 0u64, "a", .None, .None, "hi")
+    let quoted = mp_parse_ok("multipart/form-data; boundary=\"x y\"", "--x y\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--x y--\r\n")
+    std.test.assert_eq("quoted parts", quoted.parts.len(), 1u64)
+    let only_close = mp_parse_ok("multipart/form-data; boundary=x", "--x--\r\n")
+    std.test.assert_eq("only close", only_close.parts.len(), 0u64)
+}
+
+test "multipart decodes names and filenames" {
+    let body = "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"caf\u{e9}.txt\"\r\n\r\nhi\r\n--x\r\nContent-Disposition: form-data; name=\"f\"; filename*=UTF-8''caf%C3%A9.txt\r\n\r\nhi\r\n--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"plain.txt\"; filename*=UTF-8''star.txt\r\n\r\nhi\r\n--x\r\nContent-Disposition: form-data; name=\"a%0Ab%0Dc%22d\"\r\n\r\nhi\r\n--x\r\nContent-Disposition: form-data; name*=UTF-8''caf%C3%A9\r\n\r\nhi\r\n--x--\r\n"
+    let form = mp_parse_ok("multipart/form-data; boundary=x", body)
+    std.test.assert_eq("parts", form.parts.len(), 5u64)
+    mp_assert_part(form, 0u64, "f", .Some("caf\u{e9}.txt"), .Some("text/plain"), "hi")
+    mp_assert_part(form, 1u64, "f", .Some("caf\u{e9}.txt"), .Some("text/plain"), "hi")
+    mp_assert_part(form, 2u64, "f", .Some("star.txt"), .Some("text/plain"), "hi")
+    mp_assert_part(form, 3u64, "a\nb\rc\"d", .None, .None, "hi")
+    mp_assert_part(form, 4u64, "caf\u{e9}", .None, .None, "hi")
+}
+
+test "multipart content-disposition quirks" {
+    let body = "--x\r\ncontent-disposition: FORM-DATA; NAME=\"a\"; foo=bar\r\n\r\nhi\r\n--x\r\nContent-Disposition:form-data;name=a\r\n\r\nhi\r\n--x\r\nContent-Disposition: form-data; name=\"a\";\r\n\r\nhi\r\n--x\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nhi\r\n--x\r\nContent-Disposition: form-data; name=\"a\\\\b\"\r\n\r\nhi\r\n--x--\r\n"
+    let form = mp_parse_ok("multipart/form-data; boundary=x", body)
+    std.test.assert_eq("parts", form.parts.len(), 5u64)
+    mp_assert_part(form, 0u64, "a", .None, .None, "hi")
+    mp_assert_part(form, 1u64, "a", .None, .None, "hi")
+    mp_assert_part(form, 2u64, "a", .None, .None, "hi")
+    mp_assert_part(form, 3u64, "b", .None, .None, "hi")
+    mp_assert_part(form, 4u64, "a\\\\b", .None, .None, "hi")
+}
+
+test "multipart rejects malformed bodies" {
+    let ct = "multipart/form-data; boundary=x"
+    assert mp_parse_none(ct, "")
+    assert mp_parse_none(ct, "x")
+    assert mp_parse_none(ct, "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n")
+    assert mp_parse_none(ct, "--x\nContent-Disposition: form-data; name=\"a\"\n\nhi\n--x--\n")
+    assert mp_parse_none(ct, "--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x--\r\n")
+    assert mp_parse_none(ct, "--x\r\nContent-Disposition: form-data\r\n\r\nhi\r\n--x--\r\n")
+    assert mp_parse_none(ct, "--x\r\nContent-Disposition: attachment; name=\"a\"\r\n\r\nhi\r\n--x--\r\n")
+    assert mp_parse_none(ct, "--x\r\nBadHeader\r\n\r\nhi\r\n--x--\r\n")
+    let epilogue = mp_parse_ok(ct, "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--x--junk")
+    mp_assert_part(epilogue, 0u64, "a", .None, .None, "hi")
+    assert mp_parse_none("multipart/form-data", "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--x--\r\n")
+    assert mp_parse_none("text/plain; boundary=x", "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--x--\r\n")
+    assert mp_parse_none("multipart/form-data; boundary=", "--\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n----\r\n")
+    assert mp_parse_none("multipart/form-data; boundary = x", "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--x--\r\n")
+    assert mp_parse_none(ct, "--x\r\nContent-Disposition: form-data; name=\"f\"; filename*=ISO-8859-1''caf%E9.txt\r\n\r\nhi\r\n--x--\r\n")
+    assert mp_parse_none(ct, "--x\r\nContent-Disposition: form-data; name=\"f\"; filename*=UTF-8''%ZZ.txt\r\n\r\nhi\r\n--x--\r\n")
+    assert mp_parse_none(ct, "--x\r\nContent-Disposition: form-data; name=\"f\"; filename*=UTF-8''%E0%A4%A.txt\r\n\r\nhi\r\n--x--\r\n")
+}
+
+test "multipart rejects boundary substring in content like undici" {
+    let ct = "multipart/form-data; boundary=x"
+    assert mp_parse_none(ct, "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nab-xcd\r\n--x--\r\n")
+    assert mp_parse_none(ct, "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--x--\r\n")
+    assert mp_parse_none(ct, "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nab--xcd\r\n--x--\r\n")
+    let ok = mp_parse_ok(ct, "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nab--cd\r\n--x--\r\n")
+    mp_assert_part(ok, 0u64, "a", .None, .None, "ab--cd")
+}
+
+test "multipart decodes base64 transfer encoding" {
+    let body = "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--x--\r\n"
+    let form = mp_parse_ok("multipart/form-data; boundary=x", body)
+    mp_assert_part(form, 0u64, "f", .Some("a.txt"), .Some("text/plain"), "hi")
+}
+
+test "multipart survives truncated and hostile input" {
+    let body = "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello\r\n--x--\r\n"
+    let bytes = mp_bytes(body)
+    let i = 0u64
+    while i <= bytes.len() {
+        let _ = multipart_parse("multipart/form-data; boundary=x", bytes[0..i])
+        i += 1u64
+    }
+    assert multipart_parse("multipart/form-data; boundary=x", bytes.view_of()).is_some()
+    let junk: Vec<u8> = Vec.new()
+    for b in 0..=255u8 {
+        junk.push_byte(b)
+    }
+    assert multipart_parse("multipart/form-data; boundary=x", junk.view_of()).is_none()
+    assert multipart_parse("", junk.view_of()).is_none()
+    assert multipart_parse("multipart/form-data; boundary=\"\"", junk.view_of()).is_none()
+}
+
+test "import validation request errors and JSON bodies" {
+    let malformed = import_validate("multipart/form-data; boundary=x", mp_bytes("x").view_of())
+    std.test.assert_eq("malformed status", malformed.status, 400u16)
+    match malformed.error {
+        .Some { value: e } => std.test.assert_eq_str("malformed error", e, IMPORT_MALFORMED_MESSAGE),
+        .None => assert false,
+    }
+    std.test.assert_eq_str("malformed body", import_error_body(IMPORT_MALFORMED_MESSAGE), "{\"results\":[],\"error\":\"Could not read the upload. It may be incomplete; please select the files again.\"}")
+
+    let too_large = import_validate_with_length("multipart/form-data; boundary=x", .Some(IMPORT_MAX_BODY_BYTES + 1u64), mp_bytes("").view_of())
+    std.test.assert_eq("too large status", too_large.status, 413u16)
+    match too_large.error {
+        .Some { value: e } => std.test.assert_eq_str("too large error", e, IMPORT_TOO_LARGE_MESSAGE),
+        .None => assert false,
+    }
+
+    let empty = mp_parse_ok("multipart/form-data; boundary=x", "--x\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nhi\r\n--x--\r\n")
+    std.test.assert_eq("empty parts", empty.parts.len(), 1u64)
+    let no_files = import_validate("multipart/form-data; boundary=x", mp_bytes("--x\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nhi\r\n--x--\r\n").view_of())
+    std.test.assert_eq("no files status", no_files.status, 400u16)
+    match no_files.error {
+        .Some { value: e } => std.test.assert_eq_str("no files error", e, IMPORT_NO_FILES_MESSAGE),
+        .None => assert false,
+    }
+    std.test.assert_eq_str("no files body", import_error_body(IMPORT_NO_FILES_MESSAGE), "{\"results\":[],\"error\":\"no files\"}")
+}
+
+test "import validation refuses bad extension and binary" {
+    let bad_ext_body = "--x\r\nContent-Disposition: form-data; name=\"files\"; filename=\"note.exe\"\r\nContent-Type: application/octet-stream\r\n\r\nhello\r\n--x--\r\n"
+    let bad_ext = import_validate("multipart/form-data; boundary=x", mp_bytes(bad_ext_body).view_of())
+    std.test.assert_eq("bad ext status", bad_ext.status, 200u16)
+    std.test.assert_eq("bad ext files", bad_ext.files.len(), 0u64)
+    std.test.assert_eq("bad ext refusals", bad_ext.refusals.len(), 1u64)
+    std.test.assert_eq_str("bad ext path", bad_ext.refusals[0u64].file_path, "note.exe")
+    std.test.assert_eq_str("bad ext error", bad_ext.refusals[0u64].error, IMPORT_UNSUPPORTED_TYPE_MESSAGE)
+    std.test.assert_eq_str("bad ext body", import_refusals_body(bad_ext.refusals), "{\"results\":[{\"filePath\":\"note.exe\",\"requestIndex\":0,\"outcome\":\"failed\",\"ok\":false,\"error\":\"This file type isn't supported. Use text, Markdown, or PDF.\"}]}")
+
+    let bin: Vec<u8> = Vec.new()
+    bin.push_str("--x\r\nContent-Disposition: form-data; name=\"files\"; filename=\"note.txt\"\r\n\r\n")
+    bin.push_byte(0u8)
+    bin.push_byte(1u8)
+    bin.push_byte(2u8)
+    bin.push_str("\r\n--x--\r\n")
+    let binary = import_validate("multipart/form-data; boundary=x", bin.view_of())
+    std.test.assert_eq("binary status", binary.status, 200u16)
+    std.test.assert_eq("binary files", binary.files.len(), 0u64)
+    std.test.assert_eq("binary refusals", binary.refusals.len(), 1u64)
+    std.test.assert_eq_str("binary error", binary.refusals[0u64].error, IMPORT_BINARY_MESSAGE)
+}
+
+test "import validation accepts notes and pdf and validates paths" {
+    let body = "--xyz\r\nContent-Disposition: form-data; name=\"files\"; filename=\"note.txt\"\r\n\r\nhello\r\n--xyz\r\nContent-Disposition: form-data; name=\"files\"; filename=\"doc.pdf\"\r\n\r\n%PDF-1.4\r\n--xyz--\r\n"
+    let ok = import_validate("multipart/form-data; boundary=xyz", mp_bytes(body).view_of())
+    std.test.assert_eq("ok status", ok.status, 200u16)
+    std.test.assert_eq("ok files", ok.files.len(), 2u64)
+    std.test.assert_eq("ok refusals", ok.refusals.len(), 0u64)
+    std.test.assert_eq_str("ok path 0", ok.files[0u64].file_path, "note.txt")
+    std.test.assert_eq("ok pdf 0", ok.files[0u64].is_pdf, false)
+    std.test.assert_eq_str("ok path 1", ok.files[1u64].file_path, "doc.pdf")
+    std.test.assert_eq("ok pdf 1", ok.files[1u64].is_pdf, true)
+
+    let folder = "--xyz\r\nContent-Disposition: form-data; name=\"files\"; filename=\"note.txt\"\r\n\r\nhello\r\n--xyz\r\nContent-Disposition: form-data; name=\"paths\"\r\n\r\nfolder/note.txt\r\n--xyz--\r\n"
+    let folder_ok = import_validate("multipart/form-data; boundary=xyz", mp_bytes(folder).view_of())
+    std.test.assert_eq("folder status", folder_ok.status, 200u16)
+    std.test.assert_eq_str("folder path", folder_ok.files[0u64].file_path, "folder/note.txt")
+
+    let mismatch = "--xyz\r\nContent-Disposition: form-data; name=\"files\"; filename=\"note.txt\"\r\n\r\nhello\r\n--xyz\r\nContent-Disposition: form-data; name=\"paths\"\r\n\r\nother.txt\r\n--xyz--\r\n"
+    let mismatch_v = import_validate("multipart/form-data; boundary=xyz", mp_bytes(mismatch).view_of())
+    std.test.assert_eq("mismatch status", mismatch_v.status, 400u16)
+    match mismatch_v.error {
+        .Some { value: e } => std.test.assert_eq_str("mismatch error", e, IMPORT_UNSAFE_PATH_MESSAGE),
+        .None => assert false,
+    }
+
+    let bad_paths = "--xyz\r\nContent-Disposition: form-data; name=\"files\"; filename=\"note.txt\"\r\n\r\nhello\r\n--xyz\r\nContent-Disposition: form-data; name=\"paths\"\r\n\r\n../note.txt\r\n--xyz--\r\n"
+    let bad_paths_v = import_validate("multipart/form-data; boundary=xyz", mp_bytes(bad_paths).view_of())
+    std.test.assert_eq("bad path status", bad_paths_v.status, 400u16)
+    match bad_paths_v.error {
+        .Some { value: e } => std.test.assert_eq_str("bad path error", e, IMPORT_UNSAFE_PATH_MESSAGE),
+        .None => assert false,
+    }
+
+    let non_string = "--xyz\r\nContent-Disposition: form-data; name=\"files\"; filename=\"note.txt\"\r\n\r\nhello\r\n--xyz\r\nContent-Disposition: form-data; name=\"paths\"; filename=\"p.txt\"\r\n\r\nnote.txt\r\n--xyz--\r\n"
+    let non_string_v = import_validate("multipart/form-data; boundary=xyz", mp_bytes(non_string).view_of())
+    std.test.assert_eq("non string status", non_string_v.status, 400u16)
+    match non_string_v.error {
+        .Some { value: e } => std.test.assert_eq_str("non string error", e, IMPORT_INVALID_PATHS_MESSAGE),
+        .None => assert false,
+    }
+}
+
+test "import path and extension rules" {
+    assert import_valid_notes_path("note.txt", "note.txt")
+    assert import_valid_notes_path("folder/note.txt", "note.txt")
+    assert !import_valid_notes_path("", "note.txt")
+    assert !import_valid_notes_path("/note.txt", "note.txt")
+    assert !import_valid_notes_path("folder//note.txt", "note.txt")
+    assert !import_valid_notes_path("folder/./note.txt", "note.txt")
+    assert !import_valid_notes_path("folder/../note.txt", "note.txt")
+    assert !import_valid_notes_path("folder\\note.txt", "note.txt")
+    assert !import_valid_notes_path("c:note.txt", "note.txt")
+    assert !import_valid_notes_path("folder/other.txt", "note.txt")
+    assert !import_valid_notes_path("note.txt\n", "note.txt")
+    let long = std.text.repeat("a", 1025u64)
+    assert !import_valid_notes_path(long, long)
+
+    assert import_supported_extension("a.txt")
+    assert import_supported_extension("a.TXT")
+    assert import_supported_extension("a.markdown")
+    assert import_supported_extension("a.md")
+    assert import_supported_extension("a.pdf")
+    assert !import_supported_extension("a.exe")
+    assert !import_supported_extension("a.txt\n")
+    assert !import_supported_extension("a.txtx")
+}
+
+
+test "import validation enforces byte limits" {
+    let ct = "multipart/form-data; boundary=xyz"
+    let prefix = "--xyz\r\nContent-Disposition: form-data; name=\"files\"; filename=\"big.txt\"\r\n\r\n"
+    let suffix = "\r\n--xyz--\r\n"
+    let big: Vec<u8> = Vec.new()
+    big.push_str(prefix)
+    let i = 0u64
+    while i < IMPORT_MAX_BYTES + 1u64 {
+        big.push_byte(97u8)
+        i += 1u64
+    }
+    big.push_str(suffix)
+    let v = import_validate(ct, big.view_of())
+    std.test.assert_eq("too big status", v.status, 413u16)
+    match v.error {
+        .Some { value: e } => std.test.assert_eq_str("too big error", e, IMPORT_TOO_BIG_MESSAGE),
+        .None => assert false,
+    }
+
+    let huge: Vec<u8> = Vec.new()
+    huge.push_str(prefix)
+    let j = 0u64
+    while j < IMPORT_MAX_BODY_BYTES + 1u64 {
+        huge.push_byte(97u8)
+        j += 1u64
+    }
+    huge.push_str(suffix)
+    let v2 = import_validate(ct, huge.view_of())
+    std.test.assert_eq("too large body status", v2.status, 413u16)
+    match v2.error {
+        .Some { value: e } => std.test.assert_eq_str("too large body error", e, IMPORT_TOO_LARGE_MESSAGE),
+        .None => assert false,
+    }
+}
