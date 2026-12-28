@@ -28,6 +28,7 @@
 		"test": "NODE_ENV=test tsx --test tests/*.test.ts tests/*.test.tsx",
 		"test:tear": "tear test tests/tear/chat-sse-convergence.system.ts --schedule pct --runs 50 --twice && tear test tests/tear/turn-contention.system.ts --schedule pct --runs 50 --twice",
 		"test:e2e": "node scripts/e2e-client-server.mjs",
+		"test:contract": "node tests/contract/run.mjs",
 		"lint": "eslint .",
 		"typecheck": "npm run typecheck:schema && npm run typecheck:util && npm run typecheck:protocol && npm run typecheck:codegen && npm run typecheck:client && npm run typecheck:core && npm run typecheck:server && npm run typecheck:sdk && npm run typecheck:app",
 		"typecheck:schema": "tsc -p packages/schema/tsconfig.json --noEmit",
