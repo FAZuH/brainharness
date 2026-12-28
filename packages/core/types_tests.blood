@@ -1,0 +1,510 @@
+namespace core
+
+fn types_parse(text: str) -> std.json.Value {
+    match parse_json(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+fn types_parse_chat(text: str) -> ChatRecord {
+    match parse_chat(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            ChatRecord { raw: std.json.Value.Null }
+        },
+    }
+}
+
+test "golden chats round-trip byte-identically" {
+    provide { std.sys.SystemFs } {
+        let files: Vec<str> = Vec.new()
+        files.push("tests/fixtures/golden-data/chats/chat_mv27rrra_feff23b6.json")
+        files.push("tests/fixtures/golden-data/chats/chat_mv293wv5_10656952.json")
+        for f in files {
+            let text = std.sys.Fs.read_text(f)?
+            let record = types_parse_chat(text)
+            std.test.assert_eq_str(f, serialize_chat(record), text)
+        }
+    }
+}
+
+test "golden jobs round-trip byte-identically" {
+    provide { std.sys.SystemFs } {
+        let files: Vec<str> = Vec.new()
+        files.push("tests/fixtures/golden-data/jobs/job_murepie2_9d791321.json")
+        files.push("tests/fixtures/golden-data/jobs/job_mux5xn7v_b49f3458.json")
+        files.push("tests/fixtures/golden-data/jobs/job_mv282vv0_e7b89c9b.json")
+        files.push("tests/fixtures/golden-data/jobs/job_mv28p0fs_0a16b76e.json")
+        files.push("tests/fixtures/golden-data/jobs/job_mv28tfii_2a54290a.json")
+        for f in files {
+            let text = std.sys.Fs.read_text(f)?
+            let record = match parse_job(text) {
+                .Some { value } => value,
+                .None => {
+                    assert false
+                    JobRecord { raw: std.json.Value.Null }
+                },
+            }
+            std.test.assert_eq_str(f, serialize_job(record), text)
+        }
+    }
+}
+
+test "golden graph records round-trip byte-identically" {
+    provide { std.sys.SystemFs } {
+        let nodes = std.sys.Fs.read_text("tests/fixtures/golden-data/graph/nodes.jsonl")?
+        for line in nodes.split("\n") {
+            let t = line.trim()
+            if t.len() > 0u64 {
+                let node = match parse_graph_node(types_parse(t)) {
+                    .Some { value } => value,
+                    .None => {
+                        assert false
+                        GraphNode { raw: std.json.Value.Null }
+                    },
+                }
+                std.test.assert_eq_str("node", serialize_graph_node(node), t)
+            }
+        }
+        let chains = std.sys.Fs.read_text("tests/fixtures/golden-data/graph/chains.jsonl")?
+        for line in chains.split("\n") {
+            let t = line.trim()
+            if t.len() > 0u64 {
+                let chain = match parse_graph_chain(types_parse(t)) {
+                    .Some { value } => value,
+                    .None => {
+                        assert false
+                        GraphChain { raw: std.json.Value.Null }
+                    },
+                }
+                std.test.assert_eq_str("chain", serialize_graph_chain(chain), t)
+            }
+        }
+        let sessions = std.sys.Fs.read_text("tests/fixtures/golden-data/graph/sessions.jsonl")?
+        for line in sessions.split("\n") {
+            let t = line.trim()
+            if t.len() > 0u64 {
+                let cp = match parse_session_checkpoint(types_parse(t)) {
+                    .Some { value } => value,
+                    .None => {
+                        assert false
+                        SessionCheckpoint { raw: std.json.Value.Null }
+                    },
+                }
+                std.test.assert_eq_str("session", serialize_session_checkpoint(cp), t)
+            }
+        }
+        let coverage = std.sys.Fs.read_text("tests/fixtures/golden-data/graph/coverage.jsonl")?
+        for line in coverage.split("\n") {
+            let t = line.trim()
+            if t.len() > 0u64 {
+                let entry = match parse_coverage_entry(types_parse(t)) {
+                    .Some { value } => value,
+                    .None => {
+                        assert false
+                        CoverageEntry { raw: std.json.Value.Null }
+                    },
+                }
+                std.test.assert_eq_str("coverage", serialize_coverage_entry(entry), t)
+            }
+        }
+    }
+}
+
+test "golden sources, positions and render settings round-trip byte-identically" {
+    provide { std.sys.SystemFs } {
+        let sources_text = std.sys.Fs.read_text("tests/fixtures/golden-data/graph/sources.json")?
+        let sources = parse_sources_map(types_parse(sources_text))
+        std.test.assert_eq_str("sources", serialize_sources_map(sources), sources_text)
+
+        let positions_text = std.sys.Fs.read_text("tests/fixtures/golden-data/graph/positions.json")?
+        let positions = match parse_positions_file(positions_text) {
+            .Some { value } => value,
+            .None => {
+                assert false
+                PositionsFile { raw: std.json.Value.Null }
+            },
+        }
+        std.test.assert_eq_str("positions", serialize_positions_file(positions), positions_text)
+
+        let render_text = std.sys.Fs.read_text("tests/fixtures/golden-data/graph/render-settings.json")?
+        let render = match parse_render_settings(render_text) {
+            .Some { value } => value,
+            .None => {
+                assert false
+                default_render_settings()
+            },
+        }
+        std.test.assert_eq_str("render", serialize_render_settings(render), render_text)
+    }
+}
+
+test "chat reader refuses bad shapes and versions" {
+    std.test.assert_msg(parse_chat("[]").is_none(), "non-object refused")
+    std.test.assert_msg(parse_chat("{\"version\":4}").is_none(), "version 4 refused")
+    std.test.assert_msg(parse_chat("{\"version\":3}").is_some(), "version 3 accepted")
+    std.test.assert_msg(parse_chat("{\"sideChats\":{}}").is_none(), "sideChats object refused")
+    std.test.assert_msg(parse_chat("{\"sideChats\":[1]}").is_none(), "sideChats non-object refused")
+    std.test.assert_msg(parse_chat("{\"sideChats\":[{\"messages\":{}}]}").is_none(), "side messages object refused")
+    std.test.assert_msg(parse_chat("{\"sideChats\":[{\"messages\":[1]}]}").is_none(), "side message non-object refused")
+    std.test.assert_msg(parse_chat("{\"sideChats\":[{\"messages\":[]}]}").is_some(), "valid side chat accepted")
+}
+
+test "chat reader deletes invalid antigravityResume on record and side threads" {
+    let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let valid = "{\"messages\":[{},{}],\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":2,\"fingerprint\":\"$fp\"}}"
+    let record = types_parse_chat(valid)
+    std.test.assert_msg(record.antigravity_resume().is_some(), "valid resume kept")
+    std.test.assert_eq_str("valid kept", serialize_chat(record), write_json_pretty(types_parse(valid)))
+
+    let too_many = "{\"messages\":[{}],\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":2,\"fingerprint\":\"$fp\"}}"
+    let cleaned = types_parse_chat(too_many)
+    std.test.assert_msg(cleaned.antigravity_resume().is_none(), "invalid resume dropped")
+    std.test.assert_eq_str("dropped", serialize_chat(cleaned), "{\n\t\"messages\": [\n\t\t{}\n\t]\n}")
+
+    let bad_fp = "{\"messages\":[{}],\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":1,\"fingerprint\":\"nope\"}}"
+    std.test.assert_msg(types_parse_chat(bad_fp).antigravity_resume().is_none(), "bad fingerprint dropped")
+
+    let side_bad = "{\"messages\":[],\"sideChats\":[{\"messages\":[{}],\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":5,\"fingerprint\":\"$fp\"}}]}"
+    let side_cleaned = types_parse_chat(side_bad)
+    let threads = side_cleaned.side_chats()
+    std.test.assert_eq("side count", threads.len(), 1u64)
+    std.test.assert_msg(threads.get(0u64)?.antigravity_resume().is_none(), "side resume dropped")
+    std.test.assert_eq_str("side dropped", serialize_chat(side_cleaned), "{\n\t\"messages\": [],\n\t\"sideChats\": [\n\t\t{\n\t\t\t\"messages\": [\n\t\t\t\t{}\n\t\t\t]\n\t\t}\n\t]\n}")
+}
+
+test "chat stamp version follows native and plugin kinds" {
+    let native = types_parse_chat("{\"id\":\"c1\"}")
+    std.test.assert_eq_str("native stamped", serialize_chat(chat_stamp_version(native)), "{\n\t\"id\": \"c1\",\n\t\"version\": 2\n}")
+    let teach = types_parse_chat("{\"id\":\"c1\",\"kind\":\"teach\"}")
+    std.test.assert_eq_str("teach stamped", serialize_chat(chat_stamp_version(teach)), "{\n\t\"id\": \"c1\",\n\t\"kind\": \"teach\",\n\t\"version\": 2\n}")
+    let plugin = types_parse_chat("{\"id\":\"c1\",\"kind\":\"my-plugin\",\"version\":3}")
+    std.test.assert_eq_str("plugin kept", serialize_chat(chat_stamp_version(plugin)), "{\n\t\"id\": \"c1\",\n\t\"kind\": \"my-plugin\",\n\t\"version\": 3\n}")
+}
+
+test "graph record guards reject malformed records" {
+    std.test.assert_msg(parse_graph_node(types_parse("{\"id\":\"n\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[],\"provenance\":[]}")).is_some(), "valid node")
+    std.test.assert_msg(parse_graph_node(types_parse("{\"id\":\"n\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[1],\"provenance\":[]}")).is_none(), "bad aliases")
+    std.test.assert_msg(parse_graph_node(types_parse("{\"id\":\"n\",\"name\":\"N\",\"statement\":\"S\",\"createdAt\":\"t\",\"aliases\":[],\"provenance\":[{\"chatId\":\"c\"}]}")).is_none(), "bad provenance")
+    std.test.assert_msg(parse_graph_chain(types_parse("{\"id\":\"a\",\"conclusion\":\"n\",\"createdAt\":\"t\",\"premises\":[],\"provenance\":[]}")).is_none(), "empty premises")
+    std.test.assert_msg(parse_graph_chain(types_parse("{\"id\":\"a\",\"conclusion\":\"n\",\"createdAt\":\"t\",\"premises\":[\"n\"],\"provenance\":[]}")).is_some(), "valid chain")
+    std.test.assert_msg(parse_coverage_entry(types_parse("{\"chatId\":\"c\",\"fp\":\"f\",\"tokens\":\"x\",\"foldedAt\":\"t\"}")).is_none(), "non-number tokens")
+    std.test.assert_msg(parse_coverage_entry(types_parse("{\"chatId\":\"c\",\"fp\":\"f\",\"tokens\":3,\"foldedAt\":\"t\"}")).is_some(), "number tokens")
+    std.test.assert_msg(parse_session_checkpoint(types_parse("{\"chatId\":\"c\"}")).is_none(), "missing foldedAt")
+}
+
+test "positions reader keeps only finite numeric entries" {
+    let file = match parse_positions_file("{\"positions\":{\"a\":{\"x\":1,\"y\":2},\"b\":{\"x\":\"1\",\"y\":2},\"c\":{\"x\":1}},\"updatedAt\":\"t\"}") {
+        .Some { value } => value,
+        .None => {
+            assert false
+            PositionsFile { raw: std.json.Value.Null }
+        },
+    }
+    let entries = file.positions()
+    std.test.assert_eq("kept", entries.len(), 1u64)
+    std.test.assert_eq_str("key", entries.get(0u64)?.0, "a")
+    std.test.assert_msg(parse_positions_file("[]").is_none(), "non-object refused")
+    std.test.assert_msg(parse_positions_file("{\"updatedAt\":\"t\"}").is_none(), "missing positions refused")
+}
+
+test "source organization validates and preserves unknown fields" {
+    let empty = empty_source_organization()
+    std.test.assert_eq_str("empty", serialize_source_organization(empty), "{\n\t\"version\": 1,\n\t\"folders\": [],\n\t\"placements\": {}\n}\n")
+
+    let valid = "{\"version\":1,\"folders\":[{\"id\":\"f1\",\"name\":\"Folder\",\"parentId\":null,\"createdAt\":\"t\",\"extra\":1},{\"id\":\"f2\",\"name\":\"Child\",\"parentId\":\"f1\",\"createdAt\":\"t\"}],\"placements\":{\"s1\":{\"folderId\":\"f2\",\"name\":\"Source\",\"other\":true}}}"
+    let org = match parse_source_organization(types_parse(valid)) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            empty_source_organization()
+        },
+    }
+    std.test.assert_eq_str("preserved", serialize_source_organization(org), "${write_json_pretty(types_parse(valid))}\n")
+
+    std.test.assert_msg(parse_source_organization(types_parse("{\"version\":2,\"folders\":[],\"placements\":{}}")).is_none(), "version refused")
+    std.test.assert_msg(parse_source_organization(types_parse("{\"version\":1,\"folders\":[{\"id\":\"f1\",\"name\":\"A\",\"parentId\":null,\"createdAt\":\"t\"},{\"id\":\"f1\",\"name\":\"B\",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{}}")).is_none(), "duplicate id refused")
+    std.test.assert_msg(parse_source_organization(types_parse("{\"version\":1,\"folders\":[{\"id\":\"f1\",\"name\":\"A\",\"parentId\":\"f2\",\"createdAt\":\"t\"},{\"id\":\"f2\",\"name\":\"B\",\"parentId\":\"f1\",\"createdAt\":\"t\"}],\"placements\":{}}")).is_none(), "cycle refused")
+    std.test.assert_msg(parse_source_organization(types_parse("{\"version\":1,\"folders\":[{\"id\":\"f1\",\"name\":\"  \",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{}}")).is_none(), "blank name refused")
+    std.test.assert_msg(parse_source_organization(types_parse("{\"version\":1,\"folders\":[],\"placements\":{\"s1\":{\"folderId\":\"missing\"}}}")).is_none(), "missing folder refused")
+    std.test.assert_msg(parse_source_organization(types_parse("{\"version\":1,\"folders\":[],\"placements\":{\"s1\":{\"folderId\":null,\"name\":\"  \"}}}")).is_none(), "blank placement name refused")
+}
+
+test "render settings sanitizer snaps, clamps and migrates legacy sizes" {
+    let legacy = sanitize_render_settings(types_parse("{\"nodeSize\":10}"))
+    std.test.assert_eq("legacy nodeSize", legacy.node_size, 2.0f64)
+    std.test.assert_eq("legacy dilation", legacy.regions.dilation, 20.0f64)
+
+    let world = sanitize_render_settings(types_parse("{\"sizeUnits\":\"world\",\"nodeSize\":10}"))
+    std.test.assert_eq("world nodeSize", world.node_size, 8.0f64)
+
+    let tie = sanitize_render_settings(types_parse("{\"sizeUnits\":\"world\",\"nodeSize\":2.5}"))
+    std.test.assert_eq("tie low", tie.node_size, 2.0f64)
+
+    let physics = sanitize_render_settings(types_parse("{\"sizeUnits\":\"world\",\"physics\":{\"chargeStrength\":-9999,\"linkStrength\":99,\"linkDistance\":1,\"gravity\":9,\"clusterPull\":-1,\"velocityDecay\":0,\"depthMode\":\"bogus\",\"depthStrength\":0,\"depthSpacing\":9999,\"depthBaseRadius\":1}}"))
+    std.test.assert_eq("charge clamp", physics.physics.charge_strength, -480.0f64)
+    std.test.assert_eq("link strength clamp", physics.physics.link_strength, 4.0f64)
+    std.test.assert_eq("link distance clamp", physics.physics.link_distance, 10.0f64)
+    std.test.assert_eq("gravity clamp", physics.physics.gravity, 0.48f64)
+    std.test.assert_eq("cluster pull clamp", physics.physics.cluster_pull, 0.0f64)
+    std.test.assert_eq("velocity decay clamp", physics.physics.velocity_decay, 0.18f64)
+    std.test.assert_msg(physics.physics.depth_mode == DepthAnchorMode.Off, "bogus depth mode off")
+    std.test.assert_eq("depth strength clamp", physics.physics.depth_strength, 0.2f64)
+    std.test.assert_eq("depth spacing clamp", physics.physics.depth_spacing, 240.0f64)
+    std.test.assert_eq("depth base radius clamp", physics.physics.depth_base_radius, 55.0f64)
+
+    let defaults = sanitize_render_settings(types_parse("{}"))
+    std.test.assert_eq_str("defaults", serialize_render_settings(defaults), "{\n\t\"sizeUnits\": \"world\",\n\t\"nodeSize\": 2,\n\t\"edgeWidth\": 1,\n\t\"arrowLength\": 2,\n\t\"labelZoom\": 0.5,\n\t\"labelSize\": 3,\n\t\"clusterLabels\": true,\n\t\"clusterLabelSize\": 14,\n\t\"regions\": {\n\t\t\"dilation\": 20,\n\t\t\"blur\": 40,\n\t\t\"bitmap\": 256,\n\t\t\"edgeAlpha\": 0.2,\n\t\t\"enabled\": true\n\t},\n\t\"physics\": {\n\t\t\"chargeStrength\": -240,\n\t\t\"linkStrength\": 1,\n\t\t\"linkDistance\": 40,\n\t\t\"gravity\": 0.12,\n\t\t\"clusterPull\": 0.15,\n\t\t\"velocityDecay\": 0.4,\n\t\t\"depthMode\": \"off\",\n\t\t\"depthStrength\": 0.8,\n\t\t\"depthSpacing\": 60,\n\t\t\"depthBaseRadius\": 220\n\t}\n}")
+}
+
+test "graph format sidecar parses and serializes" {
+    std.test.assert_eq_str("format", serialize_graph_format(1u64), "{\n\t\"version\": 1\n}\n")
+    std.test.assert_eq("version", parse_graph_format_version("{\"version\": 2}") ?? 0.0f64, 2.0f64)
+    std.test.assert_msg(parse_graph_format_version("{\"version\": 1.5}").is_none(), "fraction refused")
+    std.test.assert_msg(parse_graph_format_version("not json").is_none(), "corrupt refused")
+    std.test.assert_msg(parse_graph_format_version("[]").is_none(), "non-object refused")
+}
+
+test "job reader accepts any parsed JSON like the old reader" {
+    let record = match parse_job("[]") {
+        .Some { value } => value,
+        .None => {
+            assert false
+            JobRecord { raw: std.json.Value.Null }
+        },
+    }
+    std.test.assert_msg(record.id().is_none(), "non-object has no id")
+    std.test.assert_eq_str("round-trip", serialize_job(record), "[]")
+    std.test.assert_msg(parse_job("not json").is_none(), "invalid JSON refused")
+}
+
+test "source organization refuses JS-whitespace-only names" {
+    let ws: Vec<str> = Vec.new()
+    ws.push("\u{00A0}")
+    ws.push("\u{2003}")
+    ws.push("\u{FEFF}")
+    ws.push("\u{2028}")
+    ws.push("\u{2029}")
+    ws.push("\u{3000}")
+    ws.push("\u{1680}")
+    ws.push("\u{205F}")
+    ws.push(" \u{00A0}\u{2003} ")
+    for w in ws {
+        let folder_entries: Vec<(str, std.json.Value)> = Vec.new()
+        folder_entries.push(("id", json_str("f1")))
+        folder_entries.push(("name", json_str(w)))
+        folder_entries.push(("parentId", std.json.Value.Null))
+        folder_entries.push(("createdAt", json_str("t")))
+        let folders: Vec<std.json.Value> = Vec.new()
+        folders.push(json_object(folder_entries))
+        let top: Vec<(str, std.json.Value)> = Vec.new()
+        top.push(("version", json_u64(1u64)))
+        top.push(("folders", json_list(folders)))
+        top.push(("placements", json_object(Vec.new<(str, std.json.Value)>())))
+        std.test.assert_msg(parse_source_organization(json_object(top)).is_none(), "whitespace folder name refused")
+
+        let placement_entries: Vec<(str, std.json.Value)> = Vec.new()
+        placement_entries.push(("folderId", std.json.Value.Null))
+        placement_entries.push(("name", json_str(w)))
+        let placements: Vec<(str, std.json.Value)> = Vec.new()
+        placements.push(("s1", json_object(placement_entries)))
+        let top2: Vec<(str, std.json.Value)> = Vec.new()
+        top2.push(("version", json_u64(1u64)))
+        top2.push(("folders", json_list(Vec.new<std.json.Value>())))
+        top2.push(("placements", json_object(placements)))
+        std.test.assert_msg(parse_source_organization(json_object(top2)).is_none(), "whitespace placement name refused")
+    }
+    let zw: Vec<(str, std.json.Value)> = Vec.new()
+    zw.push(("id", json_str("f1")))
+    zw.push(("name", json_str("\u{200B}")))
+    zw.push(("parentId", std.json.Value.Null))
+    zw.push(("createdAt", json_str("t")))
+    let zfolders: Vec<std.json.Value> = Vec.new()
+    zfolders.push(json_object(zw))
+    let ztop: Vec<(str, std.json.Value)> = Vec.new()
+    ztop.push(("version", json_u64(1u64)))
+    ztop.push(("folders", json_list(zfolders)))
+    ztop.push(("placements", json_object(Vec.new<(str, std.json.Value)>())))
+    std.test.assert_msg(parse_source_organization(json_object(ztop)).is_some(), "zero-width space is not JS whitespace")
+}
+
+test "source organization cycle check is linear on deep chains" {
+    provide { std.sys.Clock.Live } {
+        let n: u64 = 10000u64
+        let folders: Vec<std.json.Value> = Vec.new()
+        for i in 0..n {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("id", json_str("f${i}")))
+            entries.push(("name", json_str("F")))
+            if i == 0u64 {
+                entries.push(("parentId", std.json.Value.Null))
+            } else {
+                entries.push(("parentId", json_str("f${i - 1u64}")))
+            }
+            entries.push(("createdAt", json_str("t")))
+            folders.push(json_object(entries))
+        }
+        let top: Vec<(str, std.json.Value)> = Vec.new()
+        top.push(("version", json_u64(1u64)))
+        top.push(("folders", json_list(folders)))
+        top.push(("placements", json_object(Vec.new<(str, std.json.Value)>())))
+        let timer = std.time.Timer.start()
+        let parsed = parse_source_organization(json_object(top))
+        let elapsed = timer.elapsed_ms()
+        std.test.assert_msg(parsed.is_some(), "deep chain accepted")
+        std.test.assert_msg(elapsed < 1000u64, "deep chain parses in linear time")
+
+        let cyc: Vec<std.json.Value> = Vec.new()
+        for i in 0..n {
+            let entries: Vec<(str, std.json.Value)> = Vec.new()
+            entries.push(("id", json_str("f${i}")))
+            entries.push(("name", json_str("F")))
+            if i == 0u64 {
+                entries.push(("parentId", json_str("f${n - 1u64}")))
+            } else {
+                entries.push(("parentId", json_str("f${i - 1u64}")))
+            }
+            entries.push(("createdAt", json_str("t")))
+            cyc.push(json_object(entries))
+        }
+        let ctop: Vec<(str, std.json.Value)> = Vec.new()
+        ctop.push(("version", json_u64(1u64)))
+        ctop.push(("folders", json_list(cyc)))
+        ctop.push(("placements", json_object(Vec.new<(str, std.json.Value)>())))
+        let timer2 = std.time.Timer.start()
+        let refused = parse_source_organization(json_object(ctop))
+        let elapsed2 = timer2.elapsed_ms()
+        std.test.assert_msg(refused.is_none(), "deep cycle refused")
+        std.test.assert_msg(elapsed2 < 1000u64, "deep cycle rejected in linear time")
+    }
+}
+
+test "antigravity sessionId length counts internal UTF-16 units" {
+    let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let sid: str = ""
+    for _ in 0..1024u64 { sid.push("\u{E000}") }
+    let ok = "{\"messages\":[{}],\"antigravityResume\":{\"sessionId\":\"${sid}\",\"messageCount\":1,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(ok).antigravity_resume().is_some(), "1024 literal E000 accepted")
+    sid.push("\u{E000}")
+    let too_long = "{\"messages\":[{}],\"antigravityResume\":{\"sessionId\":\"${sid}\",\"messageCount\":1,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(too_long).antigravity_resume().is_none(), "1025 literal E000 refused")
+
+    let sur: str = ""
+    for _ in 0..1024u64 { sur.push("\\ud800") }
+    let sur_ok = "{\"messages\":[{}],\"antigravityResume\":{\"sessionId\":\"${sur}\",\"messageCount\":1,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(sur_ok).antigravity_resume().is_some(), "1024 lone surrogates accepted")
+    sur.push("\\ud800")
+    let sur_long = "{\"messages\":[{}],\"antigravityResume\":{\"sessionId\":\"${sur}\",\"messageCount\":1,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(sur_long).antigravity_resume().is_none(), "1025 lone surrogates refused")
+}
+
+test "antigravity sessionId keeps and compares internal lone surrogates" {
+    let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let a = types_parse_chat("{\"messages\":[{}],\"antigravityResume\":{\"sessionId\":\"\\ud800\",\"messageCount\":1,\"fingerprint\":\"$fp\"}}")
+    let b = types_parse_chat("{\"messages\":[{}],\"antigravityResume\":{\"sessionId\":\"\\ud801\",\"messageCount\":1,\"fingerprint\":\"$fp\"}}")
+    let ra = match a.antigravity_resume() {
+        .Some { value } => value,
+        .None => {
+            assert false
+            AntigravityResume { session_id: "", message_count: 0u64, fingerprint: "" }
+        },
+    }
+    let rb = match b.antigravity_resume() {
+        .Some { value } => value,
+        .None => {
+            assert false
+            AntigravityResume { session_id: "", message_count: 0u64, fingerprint: "" }
+        },
+    }
+    std.test.assert_msg(!same_antigravity_resume(.Some { value: ra.clone() }, .Some { value: rb.clone() }), "distinct surrogates not same")
+    std.test.assert_msg(same_antigravity_resume(.Some { value: ra.clone() }, .Some { value: ra.clone() }), "same surrogate same")
+    let base = types_parse_chat("{\"messages\":[{}]}")
+    let out = serialize_chat(chat_with_antigravity_resume(base, ra))
+    std.test.assert_eq_str("kept internal", out, "{\n\t\"messages\": [\n\t\t{}\n\t],\n\t\"antigravityResume\": {\n\t\t\"sessionId\": \"\\ud800\",\n\t\t\"messageCount\": 1,\n\t\t\"fingerprint\": \"$fp\"\n\t}\n}")
+}
+
+test "antigravity message count follows JavaScript length semantics" {
+    let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let str_ok = "{\"messages\":\"abc\",\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":3,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(str_ok).antigravity_resume().is_some(), "string length counted")
+    let str_bad = "{\"messages\":\"abc\",\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":4,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(str_bad).antigravity_resume().is_none(), "string length bound")
+    let obj_ok = "{\"messages\":{\"length\":3},\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":3,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(obj_ok).antigravity_resume().is_some(), "object length field counted")
+    let obj_str = "{\"messages\":{\"length\":\"3\"},\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":3,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(obj_str).antigravity_resume().is_some(), "object string length coerced")
+    let obj_bad = "{\"messages\":{\"length\":2},\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":3,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(obj_bad).antigravity_resume().is_none(), "object length bound")
+    let obj_arr = "{\"messages\":{\"length\":[3]},\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":3,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(obj_arr).antigravity_resume().is_some(), "object array length coerced")
+    let astral_ok = "{\"messages\":\"😀\",\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":2,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(astral_ok).antigravity_resume().is_some(), "astral string length 2")
+    let astral_bad = "{\"messages\":\"😀\",\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":3,\"fingerprint\":\"$fp\"}}"
+    std.test.assert_msg(types_parse_chat(astral_bad).antigravity_resume().is_none(), "astral string length bound")
+    std.test.assert_eq("record string count", types_parse_chat("{\"messages\":\"abc\"}").message_count(), 3u64)
+    std.test.assert_eq("record object count", types_parse_chat("{\"messages\":{\"length\":3}}").message_count(), 3u64)
+}
+
+test "source organization compares ids as JavaScript strings" {
+    let distinct = "{\"version\":1,\"folders\":[{\"id\":\"\\ud800\",\"name\":\"A\",\"parentId\":null,\"createdAt\":\"t\"},{\"id\":\"\\ud801\",\"name\":\"B\",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{}}"
+    let org = parse_source_organization(types_parse(distinct))
+    std.test.assert_msg(org.is_some(), "distinct surrogate ids accepted")
+    let parent_ok = "{\"version\":1,\"folders\":[{\"id\":\"\\ud800\",\"name\":\"A\",\"parentId\":null,\"createdAt\":\"t\"},{\"id\":\"child\",\"name\":\"C\",\"parentId\":\"\\ud800\",\"createdAt\":\"t\"}],\"placements\":{}}"
+    std.test.assert_msg(parse_source_organization(types_parse(parent_ok)).is_some(), "surrogate parent resolves")
+    let parent_bad = "{\"version\":1,\"folders\":[{\"id\":\"\\ud800\",\"name\":\"A\",\"parentId\":null,\"createdAt\":\"t\"},{\"id\":\"child\",\"name\":\"C\",\"parentId\":\"\\ud801\",\"createdAt\":\"t\"}],\"placements\":{}}"
+    std.test.assert_msg(parse_source_organization(types_parse(parent_bad)).is_none(), "distinct surrogate parent refused")
+    let placement_ok = "{\"version\":1,\"folders\":[{\"id\":\"\\ud800\",\"name\":\"A\",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{\"s1\":{\"folderId\":\"\\ud800\"}}}"
+    std.test.assert_msg(parse_source_organization(types_parse(placement_ok)).is_some(), "surrogate placement resolves")
+    let placement_bad = "{\"version\":1,\"folders\":[{\"id\":\"\\ud800\",\"name\":\"A\",\"parentId\":null,\"createdAt\":\"t\"}],\"placements\":{\"s1\":{\"folderId\":\"\\ud801\"}}}"
+    std.test.assert_msg(parse_source_organization(types_parse(placement_bad)).is_none(), "distinct surrogate placement refused")
+    let found = match org {
+        .Some { value } => value,
+        .None => {
+            assert false
+            empty_source_organization()
+        },
+    }
+    std.test.assert_msg(found.folder("\u{FFFD}").is_none(), "decoded replacement does not match surrogate id")
+}
+
+test "job reader treats falsy JSON as absent and truthy non-objects as present" {
+    let absent: Vec<str> = Vec.new()
+    absent.push("null")
+    absent.push("false")
+    absent.push("0")
+    absent.push("-0")
+    absent.push("0.0")
+    absent.push("0e0")
+    absent.push("1e-400")
+    absent.push("\"\"")
+    for t in absent {
+        std.test.assert_msg(parse_job(t).is_none(), "falsy absent: ${t}")
+    }
+    let present: Vec<str> = Vec.new()
+    present.push("true")
+    present.push("1")
+    present.push("-1")
+    present.push("1e400")
+    present.push("\"0\"")
+    present.push("\"abc\"")
+    present.push("\" \"")
+    present.push("[]")
+    present.push("[1]")
+    present.push("{}")
+    present.push("{\"id\":\"j\"}")
+    for t in present {
+        std.test.assert_msg(parse_job(t).is_some(), "truthy present: ${t}")
+    }
+    std.test.assert_msg(parse_job_value(std.json.Value.Null).is_none(), "null value absent")
+    std.test.assert_msg(parse_job_value(json_bool(false)).is_none(), "false value absent")
+    std.test.assert_msg(parse_job_value(json_u64(0u64)).is_none(), "zero value absent")
+    std.test.assert_msg(parse_job_value(json_str("")).is_none(), "empty string value absent")
+    std.test.assert_msg(parse_job_value(json_bool(true)).is_some(), "true value present")
+    std.test.assert_msg(parse_job_value(json_str("x")).is_some(), "string value present")
+    std.test.assert_msg(parse_job_value(json_list(Vec.new<std.json.Value>())).is_some(), "array value present")
+}

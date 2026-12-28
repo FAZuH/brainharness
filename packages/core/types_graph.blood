@@ -1,0 +1,423 @@
+namespace core
+
+pub const CURRENT_GRAPH_FORMAT_VERSION: u64 = 1u64
+
+// ─── Graph records ───────────────────────────────────────────────────────────
+
+pub struct GraphProvenancePoint {
+    pub chat_id: str,
+    pub message_id: str,
+}
+
+pub fn GraphProvenancePoint.to_json(r: GraphProvenancePoint) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("chatId", json_str(r.chat_id)))
+    entries.push(("messageId", json_str(r.message_id)))
+    json_object(entries)
+}
+
+pub fn parse_provenance_point(v: std.json.Value) -> Option<GraphProvenancePoint> {
+    if !v.is_object() { return .None }
+    let chat_id = match obj_get_str(v, "chatId") { .Some { value } => value, .None => return .None }
+    let message_id = match obj_get_str(v, "messageId") { .Some { value } => value, .None => return .None }
+    .Some(GraphProvenancePoint { chat_id, message_id })
+}
+
+fn parse_provenance_list(v: std.json.Value) -> Option<Vec<GraphProvenancePoint>> {
+    match v {
+        .List { items } => {
+            let out: Vec<GraphProvenancePoint> = Vec.new()
+            for i in 0..items.len() {
+                match parse_provenance_point(items.get(i)) {
+                    .Some { value: point } => out.push(point),
+                    .None => return .None,
+                }
+            }
+            .Some { value: out }
+        },
+        _ => .None,
+    }
+}
+
+pub struct GraphNode {
+    pub raw: std.json.Value,
+}
+
+pub fn GraphNode.to_json(r: GraphNode) -> std.json.Value {
+    r.raw.clone()
+}
+
+pub fn GraphNode.id(r: GraphNode) -> Option<str> {
+    obj_get_str(r.raw, "id")
+}
+
+pub fn GraphNode.name(r: GraphNode) -> Option<str> {
+    obj_get_str(r.raw, "name")
+}
+
+pub fn GraphNode.statement(r: GraphNode) -> Option<str> {
+    obj_get_str(r.raw, "statement")
+}
+
+pub fn GraphNode.created_at(r: GraphNode) -> Option<str> {
+    obj_get_str(r.raw, "createdAt")
+}
+
+pub fn GraphNode.aliases(r: GraphNode) -> Vec<str> {
+    parse_string_list(obj_get(r.raw, "aliases"))
+}
+
+pub fn GraphNode.provenance(r: GraphNode) -> Vec<GraphProvenancePoint> {
+    let out: Vec<GraphProvenancePoint> = Vec.new()
+    match obj_get(r.raw, "provenance") {
+        .Some { value } => match parse_provenance_list(value) {
+            .Some { value: points } => {
+                for point in points {
+                    out.push(point.clone())
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn parse_graph_node(v: std.json.Value) -> Option<GraphNode> {
+    if !v.is_object() { return .None }
+    if obj_get_str(v, "id").is_none() { return .None }
+    if obj_get_str(v, "name").is_none() { return .None }
+    if obj_get_str(v, "statement").is_none() { return .None }
+    if obj_get_str(v, "createdAt").is_none() { return .None }
+    match obj_get(v, "aliases") {
+        .Some { value } => match value {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if value_as_str(items.get(i)).is_none() { return .None }
+                }
+            },
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    match obj_get(v, "provenance") {
+        .Some { value } => match parse_provenance_list(value) {
+            .Some { .. } => {},
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    .Some(GraphNode { raw: v.clone() })
+}
+
+pub fn serialize_graph_node(node: GraphNode) -> str {
+    write_json_compact(node.raw)
+}
+
+pub struct GraphChain {
+    pub raw: std.json.Value,
+}
+
+pub fn GraphChain.to_json(r: GraphChain) -> std.json.Value {
+    r.raw.clone()
+}
+
+pub fn GraphChain.id(r: GraphChain) -> Option<str> {
+    obj_get_str(r.raw, "id")
+}
+
+pub fn GraphChain.conclusion(r: GraphChain) -> Option<str> {
+    obj_get_str(r.raw, "conclusion")
+}
+
+pub fn GraphChain.created_at(r: GraphChain) -> Option<str> {
+    obj_get_str(r.raw, "createdAt")
+}
+
+pub fn GraphChain.premises(r: GraphChain) -> Vec<str> {
+    parse_string_list(obj_get(r.raw, "premises"))
+}
+
+pub fn GraphChain.provenance(r: GraphChain) -> Vec<GraphProvenancePoint> {
+    let out: Vec<GraphProvenancePoint> = Vec.new()
+    match obj_get(r.raw, "provenance") {
+        .Some { value } => match parse_provenance_list(value) {
+            .Some { value: points } => {
+                for point in points {
+                    out.push(point.clone())
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn parse_graph_chain(v: std.json.Value) -> Option<GraphChain> {
+    if !v.is_object() { return .None }
+    if obj_get_str(v, "id").is_none() { return .None }
+    if obj_get_str(v, "conclusion").is_none() { return .None }
+    if obj_get_str(v, "createdAt").is_none() { return .None }
+    match obj_get(v, "premises") {
+        .Some { value } => match value {
+            .List { items } => {
+                if items.len() == 0u64 { return .None }
+                for i in 0..items.len() {
+                    if value_as_str(items.get(i)).is_none() { return .None }
+                }
+            },
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    match obj_get(v, "provenance") {
+        .Some { value } => match parse_provenance_list(value) {
+            .Some { .. } => {},
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    .Some(GraphChain { raw: v.clone() })
+}
+
+pub fn serialize_graph_chain(chain: GraphChain) -> str {
+    write_json_compact(chain.raw)
+}
+
+pub struct SessionCheckpoint {
+    pub raw: std.json.Value,
+}
+
+pub fn SessionCheckpoint.to_json(r: SessionCheckpoint) -> std.json.Value {
+    r.raw.clone()
+}
+
+pub fn SessionCheckpoint.chat_id(r: SessionCheckpoint) -> Option<str> {
+    obj_get_str(r.raw, "chatId")
+}
+
+pub fn SessionCheckpoint.folded_at(r: SessionCheckpoint) -> Option<str> {
+    obj_get_str(r.raw, "foldedAt")
+}
+
+pub fn parse_session_checkpoint(v: std.json.Value) -> Option<SessionCheckpoint> {
+    if !v.is_object() { return .None }
+    if obj_get_str(v, "chatId").is_none() { return .None }
+    if obj_get_str(v, "foldedAt").is_none() { return .None }
+    .Some(SessionCheckpoint { raw: v.clone() })
+}
+
+pub fn serialize_session_checkpoint(checkpoint: SessionCheckpoint) -> str {
+    write_json_compact(checkpoint.raw)
+}
+
+pub struct CoverageEntry {
+    pub raw: std.json.Value,
+}
+
+pub fn CoverageEntry.to_json(r: CoverageEntry) -> std.json.Value {
+    r.raw.clone()
+}
+
+pub fn CoverageEntry.chat_id(r: CoverageEntry) -> Option<str> {
+    obj_get_str(r.raw, "chatId")
+}
+
+pub fn CoverageEntry.fp(r: CoverageEntry) -> Option<str> {
+    obj_get_str(r.raw, "fp")
+}
+
+pub fn CoverageEntry.tokens(r: CoverageEntry) -> Option<f64> {
+    match obj_get(r.raw, "tokens") {
+        .Some { value } => value_number_f64(value),
+        .None => .None,
+    }
+}
+
+pub fn CoverageEntry.folded_at(r: CoverageEntry) -> Option<str> {
+    obj_get_str(r.raw, "foldedAt")
+}
+
+pub fn parse_coverage_entry(v: std.json.Value) -> Option<CoverageEntry> {
+    if !v.is_object() { return .None }
+    if obj_get_str(v, "chatId").is_none() { return .None }
+    if obj_get_str(v, "fp").is_none() { return .None }
+    if obj_get_str(v, "foldedAt").is_none() { return .None }
+    match obj_get(v, "tokens") {
+        .Some { value } => if !value.is_number() { return .None },
+        .None => return .None,
+    }
+    .Some(CoverageEntry { raw: v.clone() })
+}
+
+pub fn serialize_coverage_entry(entry: CoverageEntry) -> str {
+    write_json_compact(entry.raw)
+}
+
+pub struct NotesSource {
+    pub raw: std.json.Value,
+}
+
+pub fn NotesSource.to_json(r: NotesSource) -> std.json.Value {
+    r.raw.clone()
+}
+
+pub fn NotesSource.id(r: NotesSource) -> Option<str> {
+    obj_get_str(r.raw, "id")
+}
+
+pub fn NotesSource.file_path(r: NotesSource) -> Option<str> {
+    obj_get_str(r.raw, "filePath")
+}
+
+pub fn NotesSource.imported_at(r: NotesSource) -> Option<str> {
+    obj_get_str(r.raw, "importedAt")
+}
+
+pub fn NotesSource.content_fp(r: NotesSource) -> Option<str> {
+    obj_get_str(r.raw, "contentFp")
+}
+
+pub fn NotesSource.extractions(r: NotesSource) -> Vec<ExtractionRunUsage> {
+    let out: Vec<ExtractionRunUsage> = Vec.new()
+    match obj_get(r.raw, "extractions") {
+        .Some { value } => match value {
+            .List { items } => {
+                for i in 0..items.len() {
+                    match parse_extraction_run_usage(items.get(i)) {
+                        .Some { value: run } => out.push(run),
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn parse_notes_source(v: std.json.Value) -> Option<NotesSource> {
+    if !v.is_object() { return .None }
+    if obj_get_str(v, "id").is_none() { return .None }
+    if obj_get_str(v, "filePath").is_none() { return .None }
+    if obj_get_str(v, "importedAt").is_none() { return .None }
+    .Some(NotesSource { raw: v.clone() })
+}
+
+pub fn serialize_notes_source(source: NotesSource) -> str {
+    write_json_pretty(source.raw)
+}
+
+pub fn parse_sources_map(v: std.json.Value) -> Vec<(str, NotesSource)> {
+    let out: Vec<(str, NotesSource)> = Vec.new()
+    if !v.is_object() { return out }
+    for entry in object_entries(v) {
+        let key = entry.0.clone()
+        match parse_notes_source(entry.1) {
+            .Some { value: source } => out.push((key, source)),
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn serialize_sources_map(entries: Vec<(str, NotesSource)>) -> str {
+    let obj_entries: Vec<(str, std.json.Value)> = Vec.new()
+    for entry in entries {
+        obj_entries.push((entry.0.clone(), entry.1.raw.clone()))
+    }
+    write_json_pretty(json_object(obj_entries))
+}
+
+pub struct PositionsFile {
+    pub raw: std.json.Value,
+}
+
+pub fn PositionsFile.to_json(r: PositionsFile) -> std.json.Value {
+    r.raw.clone()
+}
+
+pub fn PositionsFile.updated_at(r: PositionsFile) -> Option<str> {
+    obj_get_str(r.raw, "updatedAt")
+}
+
+pub fn PositionsFile.positions(r: PositionsFile) -> Vec<(str, Position)> {
+    let out: Vec<(str, Position)> = Vec.new()
+    match obj_get_obj(r.raw, "positions") {
+        .Some { value } => {
+            for entry in object_entries(value) {
+                let key = entry.0.clone()
+                match parse_position(entry.1) {
+                    .Some { value: pos } => out.push((key, pos)),
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn parse_position(v: std.json.Value) -> Option<Position> {
+    if !v.is_object() { return .None }
+    let x = match obj_get_f64(v, "x") { .Some { value } => value, .None => return .None }
+    let y = match obj_get_f64(v, "y") { .Some { value } => value, .None => return .None }
+    .Some(Position { x, y })
+}
+
+pub fn parse_positions_file(text: str) -> Option<PositionsFile> {
+    let v = match parse_json(text) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !v.is_object() { return .None }
+    if obj_get_obj(v, "positions").is_none() { return .None }
+    .Some(PositionsFile { raw: v })
+}
+
+pub fn serialize_positions_file(file: PositionsFile) -> str {
+    write_json_pretty(file.raw)
+}
+
+pub fn positions_file_json(entries: Vec<(str, Position)>, updated_at: str) -> std.json.Value {
+    let pos_entries: Vec<(str, std.json.Value)> = Vec.new()
+    for entry in entries {
+        let key = entry.0.clone()
+        let xy: Vec<(str, std.json.Value)> = Vec.new()
+        xy.push(("x", json_f64(entry.1.x)))
+        xy.push(("y", json_f64(entry.1.y)))
+        pos_entries.push((key, json_object(xy)))
+    }
+    let top: Vec<(str, std.json.Value)> = Vec.new()
+    top.push(("positions", json_object(pos_entries)))
+    top.push(("updatedAt", json_str(updated_at)))
+    json_object(top)
+}
+
+pub fn parse_graph_format_version(text: str) -> Option<f64> {
+    let v = match parse_json(text) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !v.is_object() { return .None }
+    match obj_get(v, "version") {
+        .Some { value: nv } => match value_number_f64(nv) {
+            .Some { value: x } => {
+                if !std.f64.is_finite(x) || x != std.f64.floor(x) { return .None }
+                .Some { value: x }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn serialize_graph_format(version: u64) -> str {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("version", json_u64(version)))
+    let out: str = write_json_pretty(json_object(entries))
+    out.push("\n")
+    out
+}

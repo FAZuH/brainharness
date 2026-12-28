@@ -304,3 +304,66 @@ test "read_json_file distinguishes missing, invalid and ok" {
         }
     }
 }
+
+test "json objects follow JavaScript key order and duplicate rules" {
+    let v = jsonx_parse("{\"a\":1,\"b\":2,\"a\":3}")
+    std.test.assert_eq_str("dup", write_json_compact(v), "{\"a\":3,\"b\":2}")
+    std.test.assert_eq("read last", obj_get_f64(v, "a") ?? 0.0, 3.0)
+    let v2 = jsonx_parse("{\"b\":1,\"2\":2,\"a\":3,\"1\":4}")
+    std.test.assert_eq_str("order", write_json_compact(v2), "{\"1\":4,\"2\":2,\"b\":1,\"a\":3}")
+    let v3 = jsonx_parse("{\"4294967295\":1,\"4294967294\":2,\"01\":3,\"-1\":4,\"0\":5,\"10\":6,\"2\":7}")
+    std.test.assert_eq_str("index bounds", write_json_compact(v3), "{\"0\":5,\"2\":7,\"10\":6,\"4294967294\":2,\"4294967295\":1,\"01\":3,\"-1\":4}")
+    let set0 = object_set(v2, "0", json_u64(9u64))
+    std.test.assert_eq_str("set int", write_json_compact(set0), "{\"0\":9,\"1\":4,\"2\":2,\"b\":1,\"a\":3}")
+    let setc = object_set(set0, "c", json_u64(8u64))
+    std.test.assert_eq_str("set str", write_json_compact(setc), "{\"0\":9,\"1\":4,\"2\":2,\"b\":1,\"a\":3,\"c\":8}")
+    let set1 = object_set(setc, "1", json_u64(7u64))
+    std.test.assert_eq_str("replace", write_json_compact(set1), "{\"0\":9,\"1\":7,\"2\":2,\"b\":1,\"a\":3,\"c\":8}")
+    let without = object_without(v, "a")
+    std.test.assert_eq_str("without", write_json_compact(without), "{\"b\":2}")
+    let dup_set = object_set(jsonx_parse("{\"a\":1,\"b\":2,\"a\":3}"), "a", json_u64(4u64))
+    std.test.assert_eq_str("dup set", write_json_compact(dup_set), "{\"a\":4,\"b\":2}")
+    let entries_v = object_entries(v)
+    std.test.assert_eq("entries len", entries_v.len(), 2u64)
+    std.test.assert_eq_str("entries key", entries_v.get(0u64)?.0, "a")
+    std.test.assert_eq("entries value", obj_get_f64(v, "a") ?? 0.0, 3.0)
+    let entries_v2 = object_entries(v2)
+    std.test.assert_eq_str("entries order", entries_v2.get(0u64)?.0, "1")
+    std.test.assert_eq_str("entries order 2", entries_v2.get(1u64)?.0, "2")
+    std.test.assert_eq_str("entries order 3", entries_v2.get(2u64)?.0, "b")
+    std.test.assert_eq_str("entries order 4", entries_v2.get(3u64)?.0, "a")
+    let without_b = object_without(v2, "b")
+    std.test.assert_eq_str("without int order", write_json_compact(without_b), "{\"1\":4,\"2\":2,\"a\":3}")
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("b", json_u64(1u64)))
+    entries.push(("2", json_u64(2u64)))
+    entries.push(("a", json_u64(3u64)))
+    entries.push(("1", json_u64(4u64)))
+    entries.push(("b", json_u64(5u64)))
+    let obj = json_object(entries)
+    std.test.assert_eq_str("json_object", write_json_compact(obj), "{\"1\":4,\"2\":2,\"b\":5,\"a\":3}")
+}
+
+test "json objects with 100k keys stay linear" {
+    provide { std.sys.Clock.Live } {
+        let text: str = "{"
+        for i in 0..100000u64 {
+            if i > 0u64 { text.push(",") }
+            text.push("\"${i}\":${i}")
+        }
+        text.push("}")
+        let timer = std.time.Timer.start()
+        let v = jsonx_parse(text)
+        let parsed_ms = timer.elapsed_ms()
+        let out = write_json_compact(v)
+        let written_ms = timer.elapsed_ms()
+        let set = object_set(v, "zz", json_u64(1u64))
+        let set_ms = timer.elapsed_ms()
+        std.test.assert_msg(parsed_ms < 5000u64, "parse linear")
+        std.test.assert_msg(written_ms < 10000u64, "write linear")
+        std.test.assert_msg(set_ms < 15000u64, "set linear")
+        std.test.assert_msg(out.starts_with("{\"0\":0,\"1\":1,"), "integer keys ascending")
+        std.test.assert_msg(out.ends_with(",\"99999\":99999}"), "last key")
+        std.test.assert_msg(set.is_object(), "set object")
+    }
+}

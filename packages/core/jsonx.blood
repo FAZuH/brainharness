@@ -25,9 +25,80 @@ pub fn read_json_file(path: str) -> JsonRead needs { std.sys.Fs } {
     }
 }
 
+fn array_index_value(k: str) -> Option<u64> {
+    let n: u64 = k.len
+    if n == 0u64 || n > 10u64 { return .None }
+    let bytes: [u8] = k
+    if n > 1u64 && bytes[0] == 0x30u8 { return .None }
+    let v: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = bytes[i]
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+        v = v * 10u64 + (b - 0x30u8).to_u64()
+    }
+    if v > 4294967294u64 { return .None }
+    .Some { value: v }
+}
+
+fn js_object_plan(keys: buf<str>, values: buf<std.json.Value>) -> Vec<(u64, u64)> {
+    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+    let order: Vec<(u64, str)> = Vec.new()
+    let last: std.Map<str, u64> = std.Map.new<str, u64>()
+    for i in 0..n {
+        let k: str = keys.get(i)
+        if !last.contains(k) {
+            order.push((i, k.clone()))
+        }
+        last.insert(k.clone(), i)
+    }
+    let int_keys: Vec<(u64, u64, str)> = Vec.new()
+    let str_keys: Vec<(u64, str)> = Vec.new()
+    for e in order {
+        match array_index_value(e.1) {
+            .Some { value: idx } => int_keys.push((idx, e.0, e.1.clone())),
+            .None => str_keys.push((e.0, e.1.clone())),
+        }
+    }
+    int_keys.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let plan: Vec<(u64, u64)> = Vec.new()
+    for e in int_keys {
+        let vi: u64 = last.lookup(e.2) ?? 0u64
+        plan.push((e.1, vi))
+    }
+    for e in str_keys {
+        let vi: u64 = last.lookup(e.1) ?? 0u64
+        plan.push((e.0, vi))
+    }
+    plan
+}
+
+fn normalize_object_parts(keys: buf<str>, values: buf<std.json.Value>) -> std.json.Value {
+    let plan: Vec<(u64, u64)> = js_object_plan(keys, values)
+    let o = std.json.object()
+    for p in plan {
+        o.push(keys.get(p.0).clone(), values.get(p.1).clone())
+    }
+    o.finish()
+}
+
+fn normalize_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => normalize_object_parts(keys, values),
+        .List { items } => {
+            let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                b.push(normalize_value(items.get(i)))
+            }
+            .List { items: b }
+        },
+        _ => v,
+    }
+}
+
 pub fn parse_json(text: str) -> Option<std.json.Value> {
     let prepared: str = encode_lone_surrogates(text)
-    try { .Some(std.json.Value.parse(prepared)?) } catch { std.json.Bad { .. } => .None }
+    let parsed = try { std.json.Value.parse(prepared)? } catch { std.json.Bad { .. } => return .None }
+    .Some(normalize_value(parsed))
 }
 
 pub fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -39,6 +110,13 @@ pub fn value_as_str(v: std.json.Value) -> Option<str> {
     match v.as_str() {
         .Some { value } => .Some(decode_internal_str(value)),
         .None => .None,
+    }
+}
+
+pub fn value_as_internal_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some { value: value.clone() },
+        _ => .None,
     }
 }
 
@@ -112,9 +190,9 @@ pub fn object_entries_internal(v: std.json.Value) -> Vec<(str, std.json.Value)> 
     let out: Vec<(str, std.json.Value)> = Vec.new()
     match v {
         .Object { keys, values } => {
-            let n = std.num.min<u64>(keys.len(), values.len())
-            for i in 0..n {
-                out.push((keys.get(i).clone(), values.get(i).clone()))
+            let plan: Vec<(u64, u64)> = js_object_plan(keys, values)
+            for p in plan {
+                out.push((keys.get(p.0).clone(), values.get(p.1).clone()))
             }
         },
         _ => {},
@@ -135,12 +213,12 @@ pub fn object_without(v: std.json.Value, drop_key: str) -> std.json.Value {
     let ek: str = encode_internal_str(drop_key)
     match v {
         .Object { keys, values } => {
+            let plan: Vec<(u64, u64)> = js_object_plan(keys, values)
             let o = std.json.object()
-            let n = std.num.min<u64>(keys.len(), values.len())
-            for i in 0..n {
-                let k = keys.get(i)
+            for p in plan {
+                let k: str = keys.get(p.0)
                 if k != ek {
-                    o.push(k, values.get(i).clone())
+                    o.push(k.clone(), values.get(p.1).clone())
                 }
             }
             o.finish()
@@ -153,28 +231,55 @@ pub fn object_set(v: std.json.Value, key: str, value: std.json.Value) -> std.jso
     let ek: str = encode_internal_str(key)
     match v {
         .Object { keys, values } => {
+            let plan: Vec<(u64, u64)> = js_object_plan(keys, values)
             let o = std.json.object()
-            let pending: Option<std.json.Value> = .Some(value.clone())
-            let n = std.num.min<u64>(keys.len(), values.len())
-            for i in 0..n {
-                let k = keys.get(i)
+            let found: bool = false
+            for p in plan {
+                let k: str = keys.get(p.0)
                 if k == ek {
-                    match pending {
-                        .Some { value: val } => {
-                            o.push(ek, val)
-                            pending = .None
-                        },
-                        .None => {},
-                    }
+                    o.push(ek, value)
+                    found = true
                 } else {
-                    o.push(k, values.get(i).clone())
+                    o.push(k.clone(), values.get(p.1).clone())
                 }
             }
-            match pending {
-                .Some { value: val } => o.push(ek, val),
-                .None => {},
+            if !found {
+                let new_idx: Option<u64> = array_index_value(ek)
+                match new_idx {
+                    .Some { value: idx } => {
+                        let o2 = std.json.object()
+                        let inserted: bool = false
+                        for p in plan {
+                            let k: str = keys.get(p.0)
+                            if !inserted {
+                                match array_index_value(k) {
+                                    .Some { value: kidx } => {
+                                        if idx < kidx {
+                                            o2.push(ek, value)
+                                            inserted = true
+                                        }
+                                    },
+                                    .None => {
+                                        o2.push(ek, value)
+                                        inserted = true
+                                    },
+                                }
+                            }
+                            o2.push(k, values.get(p.1))
+                        }
+                        if !inserted {
+                            o2.push(ek, value)
+                        }
+                        o2.finish()
+                    },
+                    .None => {
+                        o.push(ek, value)
+                        o.finish()
+                    },
+                }
+            } else {
+                o.finish()
             }
-            o.finish()
         },
         _ => {
             let o = std.json.object()
@@ -217,7 +322,7 @@ pub fn json_object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
     for entry in entries {
         o.push(encode_internal_str(entry.0), entry.1)
     }
-    o.finish()
+    normalize_value(o.finish())
 }
 
 pub fn json_object_internal(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
@@ -225,10 +330,10 @@ pub fn json_object_internal(entries: Vec<(str, std.json.Value)>) -> std.json.Val
     for entry in entries {
         o.push(entry.0, entry.1)
     }
-    o.finish()
+    normalize_value(o.finish())
 }
 
-fn encode_internal_str(s: str) -> str {
+pub fn encode_internal_str(s: str) -> str {
     let out: str = ""
     for c in std.text.chars(s) {
         if c == 0xe000u32 {
@@ -716,8 +821,9 @@ fn write_pretty_into(mut out: str, v: std.json.Value, depth: u64) {
 }
 
 pub fn write_json_pretty(v: std.json.Value) -> str {
+    let nv: std.json.Value = normalize_value(v)
     let out: str = ""
-    write_pretty_into(mut out, v, 0u64)
+    write_pretty_into(mut out, nv, 0u64)
     out
 }
 
@@ -760,7 +866,8 @@ fn write_compact_into(mut out: str, v: std.json.Value) {
 }
 
 pub fn write_json_compact(v: std.json.Value) -> str {
+    let nv: std.json.Value = normalize_value(v)
     let out: str = ""
-    write_compact_into(mut out, v)
+    write_compact_into(mut out, nv)
     out
 }

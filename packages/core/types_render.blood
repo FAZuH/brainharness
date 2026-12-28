@@ -1,0 +1,271 @@
+namespace core
+
+pub const NODE_SIZE_LADDER: [f64; 11] = [0.25f64, 0.5f64, 0.75f64, 1.0f64, 1.5f64, 2.0f64, 3.0f64, 4.0f64, 6.0f64, 8.0f64, 12.0f64]
+pub const EDGE_WIDTH_LADDER: [f64; 11] = [0.1f64, 0.2f64, 0.4f64, 0.6f64, 0.8f64, 1.0f64, 1.5f64, 2.0f64, 3.0f64, 4.0f64, 6.0f64]
+pub const ARROW_LENGTH_LADDER: [f64; 11] = [0.25f64, 0.5f64, 0.75f64, 1.0f64, 1.5f64, 2.0f64, 3.0f64, 4.0f64, 6.0f64, 8.0f64, 12.0f64]
+pub const LABEL_SIZE_LADDER: [f64; 11] = [0.5f64, 0.75f64, 1.0f64, 1.5f64, 2.0f64, 3.0f64, 4.0f64, 6.0f64, 8.0f64, 12.0f64, 16.0f64]
+pub const CLUSTER_LABEL_SIZE_LADDER: [f64; 11] = [7.0f64, 8.0f64, 9.0f64, 10.0f64, 12.0f64, 14.0f64, 16.0f64, 18.0f64, 20.0f64, 24.0f64, 28.0f64]
+pub const LABEL_ZOOM_LADDER: [f64; 11] = [0.125f64, 0.175f64, 0.25f64, 0.35f64, 0.45f64, 0.5f64, 0.75f64, 1.0f64, 1.5f64, 2.0f64, 3.0f64]
+pub const REGION_DILATION_LADDER: [f64; 11] = [4.0f64, 5.0f64, 7.5f64, 10.0f64, 15.0f64, 20.0f64, 30.0f64, 40.0f64, 60.0f64, 80.0f64, 120.0f64]
+pub const REGION_BLUR_LADDER: [f64; 11] = [10.0f64, 15.0f64, 20.0f64, 25.0f64, 30.0f64, 40.0f64, 50.0f64, 60.0f64, 80.0f64, 100.0f64, 120.0f64]
+pub const REGION_EDGE_ALPHA_LADDER: [f64; 11] = [0.025f64, 0.05f64, 0.075f64, 0.1f64, 0.15f64, 0.2f64, 0.3f64, 0.4f64, 0.6f64, 0.8f64, 1.0f64]
+pub const REGION_BITMAP_OPTIONS: [f64; 5] = [128.0f64, 192.0f64, 256.0f64, 384.0f64, 512.0f64]
+
+pub const CHARGE_RANGE_MIN: f64 = -480.0f64
+pub const CHARGE_RANGE_MAX: f64 = -120.0f64
+pub const LINK_STRENGTH_RANGE_MIN: f64 = 0.25f64
+pub const LINK_STRENGTH_RANGE_MAX: f64 = 4.0f64
+pub const LINK_DISTANCE_RANGE_MIN: f64 = 10.0f64
+pub const LINK_DISTANCE_RANGE_MAX: f64 = 160.0f64
+pub const GRAVITY_RANGE_MIN: f64 = 0.03f64
+pub const GRAVITY_RANGE_MAX: f64 = 0.48f64
+pub const CLUSTER_PULL_RANGE_MIN: f64 = 0.0f64
+pub const CLUSTER_PULL_RANGE_MAX: f64 = 1.0f64
+pub const VELOCITY_DECAY_RANGE_MIN: f64 = 0.18f64
+pub const VELOCITY_DECAY_RANGE_MAX: f64 = 0.9f64
+pub const DEPTH_STRENGTH_RANGE_MIN: f64 = 0.2f64
+pub const DEPTH_STRENGTH_RANGE_MAX: f64 = 3.2f64
+pub const DEPTH_SPACING_RANGE_MIN: f64 = 15.0f64
+pub const DEPTH_SPACING_RANGE_MAX: f64 = 240.0f64
+pub const DEPTH_BASE_RADIUS_RANGE_MIN: f64 = 55.0f64
+pub const DEPTH_BASE_RADIUS_RANGE_MAX: f64 = 880.0f64
+
+@derive(Copy)
+pub struct RegionTuning {
+    pub dilation: f64,
+    pub blur: f64,
+    pub bitmap: f64,
+    pub edge_alpha: f64,
+    pub enabled: bool,
+}
+
+pub struct PhysicsTuning {
+    pub charge_strength: f64,
+    pub link_strength: f64,
+    pub link_distance: f64,
+    pub gravity: f64,
+    pub cluster_pull: f64,
+    pub velocity_decay: f64,
+    pub depth_mode: DepthAnchorMode,
+    pub depth_strength: f64,
+    pub depth_spacing: f64,
+    pub depth_base_radius: f64,
+}
+
+pub struct RenderSettings {
+    pub size_units: str,
+    pub node_size: f64,
+    pub edge_width: f64,
+    pub arrow_length: f64,
+    pub label_zoom: f64,
+    pub label_size: f64,
+    pub cluster_labels: bool,
+    pub cluster_label_size: f64,
+    pub regions: RegionTuning,
+    pub physics: PhysicsTuning,
+}
+
+pub fn default_region_tuning() -> RegionTuning {
+    RegionTuning { dilation: 20.0f64, blur: 40.0f64, bitmap: 256.0f64, edge_alpha: 0.2f64, enabled: true }
+}
+
+pub fn default_physics_tuning() -> PhysicsTuning {
+    PhysicsTuning {
+        charge_strength: CHARGE_STRENGTH,
+        link_strength: 1.0f64,
+        link_distance: LINK_DISTANCE,
+        gravity: INCREMENTAL_GRAVITY,
+        cluster_pull: CLUSTER_PULL_STRENGTH,
+        velocity_decay: 0.4f64,
+        depth_mode: DepthAnchorMode.Off,
+        depth_strength: 0.8f64,
+        depth_spacing: 60.0f64,
+        depth_base_radius: 220.0f64,
+    }
+}
+
+pub fn default_render_settings() -> RenderSettings {
+    RenderSettings {
+        size_units: "world",
+        node_size: 2.0f64,
+        edge_width: 1.0f64,
+        arrow_length: 2.0f64,
+        label_zoom: 0.5f64,
+        label_size: 3.0f64,
+        cluster_labels: true,
+        cluster_label_size: 14.0f64,
+        regions: default_region_tuning(),
+        physics: default_physics_tuning(),
+    }
+}
+
+fn snap_to_ladder(value: f64, ladder: [f64]) -> f64 {
+    let best: f64 = ladder[0]
+    for i in 1..ladder.len() {
+        let v: f64 = ladder[i]
+        if std.f64.abs(v - value) < std.f64.abs(best - value) {
+            best = v
+        }
+    }
+    best
+}
+
+fn opt_obj_get(obj: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Some { value } => obj_get(value, key),
+        .None => .None,
+    }
+}
+
+fn num_or(v: Option<std.json.Value>, fallback: f64) -> f64 {
+    match v {
+        .Some { value } => match value_number_f64(value) {
+            .Some { value: x } => if std.f64.is_finite(x) { x } else { fallback },
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+fn ladder_value(v: Option<std.json.Value>, ladder: [f64], dflt: f64) -> f64 {
+    match v {
+        .Some { value } => match value_number_f64(value) {
+            .Some { value: x } => if std.f64.is_finite(x) { snap_to_ladder(x, ladder) } else { dflt },
+            .None => dflt,
+        },
+        .None => dflt,
+    }
+}
+
+fn render_bool_or(v: Option<std.json.Value>, fallback: bool) -> bool {
+    match v {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => b,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+pub fn sanitize_region_tuning(input: std.json.Value) -> RegionTuning {
+    let d = default_region_tuning()
+    let obj: Option<std.json.Value> = if input.is_object() { .Some { value: input.clone() } } else { .None }
+    let bitmap_raw = num_or(opt_obj_get(obj, "bitmap"), d.bitmap)
+    RegionTuning {
+        dilation: ladder_value(opt_obj_get(obj, "dilation"), REGION_DILATION_LADDER, d.dilation),
+        blur: ladder_value(opt_obj_get(obj, "blur"), REGION_BLUR_LADDER, d.blur),
+        bitmap: snap_to_ladder(bitmap_raw, REGION_BITMAP_OPTIONS),
+        edge_alpha: ladder_value(opt_obj_get(obj, "edgeAlpha"), REGION_EDGE_ALPHA_LADDER, d.edge_alpha),
+        enabled: render_bool_or(opt_obj_get(obj, "enabled"), true),
+    }
+}
+
+pub fn sanitize_physics_tuning(input: std.json.Value) -> PhysicsTuning {
+    let d = default_physics_tuning()
+    let obj: Option<std.json.Value> = if input.is_object() { .Some { value: input.clone() } } else { .None }
+    let depth_mode = match opt_obj_get(obj, "depthMode") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: s } => if s == "vertical" { DepthAnchorMode.Vertical } else if s == "radial" { DepthAnchorMode.Radial } else { DepthAnchorMode.Off },
+            .None => DepthAnchorMode.Off,
+        },
+        .None => DepthAnchorMode.Off,
+    }
+    PhysicsTuning {
+        charge_strength: std.f64.clamp(num_or(opt_obj_get(obj, "chargeStrength"), d.charge_strength), CHARGE_RANGE_MIN, CHARGE_RANGE_MAX),
+        link_strength: std.f64.clamp(num_or(opt_obj_get(obj, "linkStrength"), d.link_strength), LINK_STRENGTH_RANGE_MIN, LINK_STRENGTH_RANGE_MAX),
+        link_distance: std.f64.clamp(num_or(opt_obj_get(obj, "linkDistance"), d.link_distance), LINK_DISTANCE_RANGE_MIN, LINK_DISTANCE_RANGE_MAX),
+        gravity: std.f64.clamp(num_or(opt_obj_get(obj, "gravity"), d.gravity), GRAVITY_RANGE_MIN, GRAVITY_RANGE_MAX),
+        cluster_pull: std.f64.clamp(num_or(opt_obj_get(obj, "clusterPull"), d.cluster_pull), CLUSTER_PULL_RANGE_MIN, CLUSTER_PULL_RANGE_MAX),
+        velocity_decay: std.f64.clamp(num_or(opt_obj_get(obj, "velocityDecay"), d.velocity_decay), VELOCITY_DECAY_RANGE_MIN, VELOCITY_DECAY_RANGE_MAX),
+        depth_mode,
+        depth_strength: std.f64.clamp(num_or(opt_obj_get(obj, "depthStrength"), d.depth_strength), DEPTH_STRENGTH_RANGE_MIN, DEPTH_STRENGTH_RANGE_MAX),
+        depth_spacing: std.f64.clamp(num_or(opt_obj_get(obj, "depthSpacing"), d.depth_spacing), DEPTH_SPACING_RANGE_MIN, DEPTH_SPACING_RANGE_MAX),
+        depth_base_radius: std.f64.clamp(num_or(opt_obj_get(obj, "depthBaseRadius"), d.depth_base_radius), DEPTH_BASE_RADIUS_RANGE_MIN, DEPTH_BASE_RADIUS_RANGE_MAX),
+    }
+}
+
+pub fn sanitize_render_settings(raw: std.json.Value) -> RenderSettings {
+    let d = default_render_settings()
+    let obj: Option<std.json.Value> = if raw.is_object() { .Some { value: raw.clone() } } else { .None }
+    let legacy_sizes = match opt_obj_get(obj, "sizeUnits") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: s } => s != "world",
+            .None => true,
+        },
+        .None => true,
+    }
+    let node_size = if legacy_sizes { d.node_size } else { ladder_value(opt_obj_get(obj, "nodeSize"), NODE_SIZE_LADDER, d.node_size) }
+    let arrow_length = if legacy_sizes { d.arrow_length } else { ladder_value(opt_obj_get(obj, "arrowLength"), ARROW_LENGTH_LADDER, d.arrow_length) }
+    let label_size = if legacy_sizes { d.label_size } else { ladder_value(opt_obj_get(obj, "labelSize"), LABEL_SIZE_LADDER, d.label_size) }
+    let regions_input = match opt_obj_get(obj, "regions") {
+        .Some { value } => value,
+        .None => std.json.Value.Null,
+    }
+    let regions = sanitize_region_tuning(regions_input)
+    if legacy_sizes {
+        regions.dilation = d.regions.dilation
+    }
+    let physics_input = match opt_obj_get(obj, "physics") {
+        .Some { value } => value,
+        .None => std.json.Value.Null,
+    }
+    RenderSettings {
+        size_units: "world",
+        node_size,
+        edge_width: ladder_value(opt_obj_get(obj, "edgeWidth"), EDGE_WIDTH_LADDER, d.edge_width),
+        arrow_length,
+        label_zoom: ladder_value(opt_obj_get(obj, "labelZoom"), LABEL_ZOOM_LADDER, d.label_zoom),
+        label_size,
+        cluster_labels: render_bool_or(opt_obj_get(obj, "clusterLabels"), d.cluster_labels),
+        cluster_label_size: ladder_value(opt_obj_get(obj, "clusterLabelSize"), CLUSTER_LABEL_SIZE_LADDER, d.cluster_label_size),
+        regions,
+        physics: sanitize_physics_tuning(physics_input),
+    }
+}
+
+fn depth_mode_str(mode: DepthAnchorMode) -> str {
+    if mode == DepthAnchorMode.Vertical { "vertical" } else if mode == DepthAnchorMode.Radial { "radial" } else { "off" }
+}
+
+pub fn render_settings_to_json(settings: RenderSettings) -> std.json.Value {
+    let region_entries: Vec<(str, std.json.Value)> = Vec.new()
+    region_entries.push(("dilation", json_f64(settings.regions.dilation)))
+    region_entries.push(("blur", json_f64(settings.regions.blur)))
+    region_entries.push(("bitmap", json_f64(settings.regions.bitmap)))
+    region_entries.push(("edgeAlpha", json_f64(settings.regions.edge_alpha)))
+    region_entries.push(("enabled", json_bool(settings.regions.enabled)))
+    let physics_entries: Vec<(str, std.json.Value)> = Vec.new()
+    physics_entries.push(("chargeStrength", json_f64(settings.physics.charge_strength)))
+    physics_entries.push(("linkStrength", json_f64(settings.physics.link_strength)))
+    physics_entries.push(("linkDistance", json_f64(settings.physics.link_distance)))
+    physics_entries.push(("gravity", json_f64(settings.physics.gravity)))
+    physics_entries.push(("clusterPull", json_f64(settings.physics.cluster_pull)))
+    physics_entries.push(("velocityDecay", json_f64(settings.physics.velocity_decay)))
+    physics_entries.push(("depthMode", json_str(depth_mode_str(settings.physics.depth_mode))))
+    physics_entries.push(("depthStrength", json_f64(settings.physics.depth_strength)))
+    physics_entries.push(("depthSpacing", json_f64(settings.physics.depth_spacing)))
+    physics_entries.push(("depthBaseRadius", json_f64(settings.physics.depth_base_radius)))
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("sizeUnits", json_str(settings.size_units)))
+    entries.push(("nodeSize", json_f64(settings.node_size)))
+    entries.push(("edgeWidth", json_f64(settings.edge_width)))
+    entries.push(("arrowLength", json_f64(settings.arrow_length)))
+    entries.push(("labelZoom", json_f64(settings.label_zoom)))
+    entries.push(("labelSize", json_f64(settings.label_size)))
+    entries.push(("clusterLabels", json_bool(settings.cluster_labels)))
+    entries.push(("clusterLabelSize", json_f64(settings.cluster_label_size)))
+    entries.push(("regions", json_object(region_entries)))
+    entries.push(("physics", json_object(physics_entries)))
+    json_object(entries)
+}
+
+pub fn serialize_render_settings(settings: RenderSettings) -> str {
+    write_json_pretty(render_settings_to_json(settings))
+}
+
+pub fn parse_render_settings(text: str) -> Option<RenderSettings> {
+    match parse_json(text) {
+        .Some { value } => .Some { value: sanitize_render_settings(value) },
+        .None => .None,
+    }
+}

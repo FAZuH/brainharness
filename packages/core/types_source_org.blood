@@ -1,0 +1,248 @@
+namespace core
+
+// ─── Source organization ─────────────────────────────────────────────────────
+
+pub struct SourceOrganization {
+    pub raw: std.json.Value,
+}
+
+pub struct SourceFolder {
+    pub raw: std.json.Value,
+}
+
+pub struct SourcePlacement {
+    pub raw: std.json.Value,
+}
+
+pub fn empty_source_organization() -> SourceOrganization {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("version", json_u64(1u64)))
+    entries.push(("folders", json_list(Vec.new<std.json.Value>())))
+    entries.push(("placements", json_object(Vec.new<(str, std.json.Value)>())))
+    SourceOrganization { raw: json_object(entries) }
+}
+
+pub fn SourceOrganization.to_json(r: SourceOrganization) -> std.json.Value {
+    r.raw.clone()
+}
+
+pub fn SourceOrganization.version(r: SourceOrganization) -> Option<f64> {
+    match obj_get(r.raw, "version") {
+        .Some { value } => value_number_f64(value),
+        .None => .None,
+    }
+}
+
+pub fn SourceOrganization.folders(r: SourceOrganization) -> Vec<SourceFolder> {
+    let out: Vec<SourceFolder> = Vec.new()
+    match obj_get(r.raw, "folders") {
+        .Some { value } => match value {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    if item.is_object() {
+                        out.push(SourceFolder { raw: item.clone() })
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn SourceOrganization.placements(r: SourceOrganization) -> Vec<(str, SourcePlacement)> {
+    let out: Vec<(str, SourcePlacement)> = Vec.new()
+    match obj_get_obj(r.raw, "placements") {
+        .Some { value } => {
+            for entry in object_entries(value) {
+                if entry.1.is_object() {
+                    out.push((entry.0.clone(), SourcePlacement { raw: entry.1.clone() }))
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn SourceOrganization.folder(r: SourceOrganization, id: str) -> Option<SourceFolder> {
+    let want: str = encode_internal_str(id)
+    for folder in r.folders() {
+        match obj_get_internal_str(folder.raw, "id") {
+            .Some { value } => if value == want { return .Some { value: folder.clone() } },
+            .None => {},
+        }
+    }
+    .None
+}
+
+pub fn SourceOrganization.placement(r: SourceOrganization, id: str) -> Option<SourcePlacement> {
+    match obj_get_obj(r.raw, "placements") {
+        .Some { value } => match obj_get_obj(value, id) {
+            .Some { value: p } => .Some { value: SourcePlacement { raw: p } },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn SourceFolder.to_json(r: SourceFolder) -> std.json.Value {
+    r.raw.clone()
+}
+
+pub fn SourceFolder.id(r: SourceFolder) -> Option<str> {
+    obj_get_str(r.raw, "id")
+}
+
+pub fn SourceFolder.name(r: SourceFolder) -> Option<str> {
+    obj_get_str(r.raw, "name")
+}
+
+pub fn SourceFolder.parent_id(r: SourceFolder) -> Option<str> {
+    obj_get_str(r.raw, "parentId")
+}
+
+pub fn SourceFolder.created_at(r: SourceFolder) -> Option<str> {
+    obj_get_str(r.raw, "createdAt")
+}
+
+pub fn SourceFolder.import_path(r: SourceFolder) -> Option<str> {
+    obj_get_str(r.raw, "importPath")
+}
+
+pub fn SourcePlacement.to_json(r: SourcePlacement) -> std.json.Value {
+    r.raw.clone()
+}
+
+pub fn SourcePlacement.folder_id(r: SourcePlacement) -> Option<str> {
+    obj_get_str(r.raw, "folderId")
+}
+
+pub fn SourcePlacement.name(r: SourcePlacement) -> Option<str> {
+    obj_get_str(r.raw, "name")
+}
+
+pub fn parse_source_organization(v: std.json.Value) -> Option<SourceOrganization> {
+    if !v.is_object() { return .None }
+    match obj_get(v, "version") {
+        .Some { value } => match value_number_f64(value) {
+            .Some { value: ver } => if ver != 1.0f64 { return .None },
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let folders_v = match obj_get_list(v, "folders") { .Some { value } => value, .None => return .None }
+    let placements_v = match obj_get_obj(v, "placements") { .Some { value } => value, .None => return .None }
+    let ids: std.Set<str> = std.Set.new<str>()
+    let parents: std.Map<str, Option<str>> = std.Map.new<str, Option<str>>()
+    match folders_v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let f = items.get(i)
+                if !f.is_object() { return .None }
+                let id = match obj_get_internal_str(f, "id") { .Some { value } => value, .None => return .None }
+                if id.is_empty() || ids.contains(id) { return .None }
+                let name = match obj_get_str(f, "name") { .Some { value } => value, .None => return .None }
+                if js_trim(name).is_empty() { return .None }
+                let parent: Option<str> = match obj_get(f, "parentId") {
+                    .Some { value: pv } => {
+                        if pv.is_null() {
+                            .None
+                        } else {
+                            match value_as_internal_str(pv) {
+                                .Some { value: s } => .Some { value: s },
+                                .None => return .None,
+                            }
+                        }
+                    },
+                    .None => return .None,
+                }
+                if obj_get_str(f, "createdAt").is_none() { return .None }
+                match obj_get(f, "importPath") {
+                    .Some { value: iv } => if value_as_str(iv).is_none() { return .None },
+                    .None => {},
+                }
+                ids.insert(id.clone())
+                parents.insert(id.clone(), parent)
+            }
+        },
+        _ => return .None,
+    }
+    let state: std.Map<str, u64> = std.Map.new<str, u64>()
+    match folders_v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let f = items.get(i)
+                let id = obj_get_internal_str(f, "id") ?? ""
+                let done: bool = match state.lookup(id) {
+                    .Some { value: st } => st == 2u64,
+                    .None => false,
+                }
+                if done { continue }
+                let path: Vec<str> = Vec.new()
+                let next: Option<str> = .Some { value: id.clone() }
+                loop {
+                    match next {
+                        .Some { value: nid } => {
+                            let known: Option<u64> = match state.lookup(nid) {
+                                .Some { value: st } => .Some { value: st },
+                                .None => .None,
+                            }
+                            match known {
+                                .Some { value: st } => {
+                                    if st == 1u64 { return .None }
+                                    break
+                                },
+                                .None => {
+                                    state.insert(nid.clone(), 1u64)
+                                    path.push(nid.clone())
+                                    next = match parents.lookup(nid) {
+                                        .Some { value: p } => p.clone(),
+                                        .None => return .None,
+                                    }
+                                },
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+                for p in path {
+                    state.insert(p.clone(), 2u64)
+                }
+            }
+        },
+        _ => return .None,
+    }
+    for entry in object_entries(placements_v) {
+        let p = entry.1
+        if !p.is_object() { return .None }
+        match obj_get(p, "folderId") {
+            .Some { value: fv } => {
+                if fv.is_null() {
+                } else {
+                    match value_as_internal_str(fv) {
+                        .Some { value: fid } => if !ids.contains(fid) { return .None },
+                        .None => return .None,
+                    }
+                }
+            },
+            .None => return .None,
+        }
+        match obj_get(p, "name") {
+            .Some { value: nv } => match value_as_str(nv) {
+                .Some { value: name } => if js_trim(name).is_empty() { return .None },
+                .None => return .None,
+            },
+            .None => {},
+        }
+    }
+    .Some(SourceOrganization { raw: v.clone() })
+}
+
+pub fn serialize_source_organization(org: SourceOrganization) -> str {
+    let out: str = write_json_pretty(org.raw)
+    out.push("\n")
+    out
+}
