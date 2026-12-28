@@ -44,69 +44,8 @@ import type { SubagentArtifactData, SubagentResultMeta } from "@brainharness/sch
 import type { PlanBlockData } from "@brainharness/schema/contracts/chat";
 import { withTranscriptViewSource as sourced } from "./transcript-view-source.ts";
 
-/** One projected transcript part consumed by host renderers and phase/input
- * scanners. type selects the part vocabulary; common fields are optional
- * because text, tools and data parts carry different payloads. Additional
- * fields remain unknown through the index signature and require narrowing. */
-export interface LhViewPart extends Record<string, unknown> {
-	type: string;
-	id?: string;
-	text?: string;
-	state?: string;
-	toolCallId?: string;
-	/** Native location, retained across display grouping (client-only). */
-	sourceMessageId?: string;
-	sourceContentIndex?: number;
-	/** Must be selected before any generic tool renderer; never a raw trace. */
-	pluginQuestion?: Exclude<PluginQuestionAnnotationRead, { status: "absent" }>;
-	pluginProblem?: PluginProblemSnapshot;
-	selectedProblem?: true;
-	pluginConclusion?: { readonly statement: string; readonly resultMessageIndex: number };
-	/** Conclude display only: the accepted pose target, separate from raw input.
-	 * Null means no trusted target and no legacy display fallback. */
-	practiceTarget?: Pick<PracticeTargetAnnotation, "recordKindId" | "target"> | null;
-	input?: unknown;
-	output?: unknown;
-	rawInput?: unknown;
-	errorText?: string;
-	/** Native result retained for public plugin renderers and readable fallbacks. */
-	result?: Pick<ToolResultMessage, "content" | "details" | "isError">;
-	data?: unknown;
-}
-
-/** A view message: user (bubble) or assistant (one continuous run). */
-export interface LhViewMessage {
-	id: string;
-	role: "user" | "assistant";
-	parts: LhViewPart[];
-	/** The subagentResult meta the steer cards read (marker details). */
-	metadata?: unknown;
-}
-
-/** A tool call's live execution outcome (from tool_execution_end). */
-export interface LiveExecution {
-	isError: boolean;
-	/** The clean result's details payload (the card's output). */
-	output?: unknown;
-	/** The failure text (output-error parts). */
-	errorText?: string;
-	result?: Pick<ToolResultMessage, "content" | "details" | "isError">;
-}
-
-/** The live turn's execution layer, maintained by the session hook. */
-export interface LiveTurnState {
-	/** toolCallId → its execution outcome seen so far. */
-	executions: ReadonlyMap<string, LiveExecution>;
-	/** True while the turn runs — calls with no execution yet render
-	 *  input-streaming (the shimmer); settled dangling calls render
-	 *  input-available (the dock mounts from the record). */
-	inFlight: boolean;
-	/** Ids of the messages THIS consume is streaming (optimistic round 3,
-	 *  2026-10-02): an arrived-but-empty streaming message projects one
-	 *  empty reasoning part — the thinking row — so the placeholder's
-	 *  handoff is seamless; settled empty messages stay hidden. */
-	streamingIds: ReadonlySet<string>;
-}
+import type { LhViewMessage, LhViewPart, LiveExecution, LiveTurnState } from "@brainharness/schema/view-types";
+export type { LhViewMessage, LhViewPart, LiveExecution, LiveTurnState } from "@brainharness/schema/view-types";
 
 function textPart(text: string): LhViewPart {
 	return { type: "text", text, state: "done" };
@@ -579,4 +518,4 @@ function projectMarker(marker: LhMarkerMessage, messageIndex: number, out: LhVie
 		}
 	}
 }
-export type { LhViewPart, LhViewMessage, LiveExecution, LiveTurnState } from "@brainharness/schema/view-types";
+

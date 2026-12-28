@@ -5,13 +5,14 @@
 import * as React from "react";
 import { Link as RouterLink, useLocation, useNavigate, type LinkProps as RouterLinkProps } from "react-router";
 
-export interface LinkProps extends Omit<RouterLinkProps, "to"> {
+export type LinkProps = Omit<RouterLinkProps, "to"> & {
 	href: RouterLinkProps["to"];
 	prefetch?: boolean;
-}
+	scroll?: boolean;
+};
 
 export const Link = React.forwardRef<HTMLAnchorElement, LinkProps>(function Link(
-	{ href, prefetch: _prefetch, ...rest },
+	{ href, prefetch: _prefetch, scroll: _scroll, ...rest },
 	ref,
 ) {
 	return <RouterLink ref={ref} to={href} {...rest} />;
