@@ -1,0 +1,17 @@
+{
+	"name": "@brainharness/protocol",
+	"version": "0.9.3",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/api.ts",
+		"./api": "./src/api.ts",
+		"./client": "./src/client.ts",
+		"./errors": "./src/errors.ts",
+		"./*": "./src/*.ts"
+	},
+	"dependencies": {
+		"@brainharness/schema": "*",
+		"effect": "^4.2.2"
+	}
+}

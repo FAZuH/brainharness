@@ -1,0 +1,7 @@
+{
+	"name": "@brainharness/desktop",
+	"version": "0.9.3",
+	"private": true,
+	"type": "commonjs",
+	"main": "./main.cjs"
+}

@@ -1,0 +1,14 @@
+{
+	"name": "@brainharness/app",
+	"version": "0.9.3",
+	"private": true,
+	"type": "module",
+	"dependencies": {
+		"@brainharness/schema": "*",
+		"@brainharness/util": "*",
+		"@brainharness/client": "*",
+		"react-router": "^7",
+		"@fontsource-variable/jetbrains-mono": "^5",
+		"@fontsource-variable/source-sans-3": "^5"
+	}
+}

@@ -1,0 +1,24 @@
+{
+	"name": "@brainharness/client",
+	"version": "0.9.3",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/promise/index.ts",
+		"./promise": "./src/promise/index.ts",
+		"./effect": "./src/effect/index.ts",
+		"./*": "./src/*.ts"
+	},
+	"dependencies": {
+		"@brainharness/schema": "*",
+		"@brainharness/protocol": "*"
+	},
+	"peerDependencies": {
+		"effect": "^4.2.2"
+	},
+	"peerDependenciesMeta": {
+		"effect": {
+			"optional": true
+		}
+	}
+}

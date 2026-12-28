@@ -1,0 +1,23 @@
+{
+	"name": "@brainharness/server",
+	"version": "0.9.3",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts",
+		"./api": "./src/api.ts",
+		"./fetch": "./src/fetch.ts",
+		"./process": "./src/process.ts",
+		"./routes": "./src/routes.ts",
+		"./*": "./src/*.ts"
+	},
+	"dependencies": {
+		"@brainharness/schema": "*",
+		"@brainharness/util": "*",
+		"@brainharness/protocol": "*",
+		"@brainharness/core": "*",
+		"effect": "^4.2.2",
+		"@effect/platform-node": "^4.2.2",
+		"@effect/platform-node-shared": "^4.2.2"
+	}
+}

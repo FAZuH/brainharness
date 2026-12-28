@@ -1,0 +1,13 @@
+{
+	"name": "@brainharness/util",
+	"version": "0.9.3",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts",
+		"./*": "./src/*.ts"
+	},
+	"dependencies": {
+		"@brainharness/schema": "*"
+	}
+}
