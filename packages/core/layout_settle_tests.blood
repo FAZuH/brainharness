@@ -1,0 +1,87 @@
+namespace core
+
+fn settle_approx(a: f64, b: f64, tol: f64) -> bool {
+    let d = a - b
+    let ad = if d < 0.0f64 { -d } else { d }
+    ad <= tol
+}
+
+fn settle_check_pos(pos: std.Map<str, Position>, id: str, ex: f64, ey: f64, tol: f64) {
+    let p = pos.get(id) ?? Position { x: 1.0e300f64, y: 1.0e300f64 }
+    assert settle_approx(p.x, ex, tol)
+    assert settle_approx(p.y, ey, tol)
+}
+
+fn settle_prov(chat: str) -> Vec<ProvenancePoint> {
+    let v: Vec<ProvenancePoint> = Vec.new()
+    v.push(ProvenancePoint { chat_id: chat.clone() })
+    v
+}
+
+test "settle_graph_layout is a no-op on an empty graph" {
+    let input = SettleInput {
+        propositions: Vec.new(),
+        chains: Vec.new(),
+        view_nodes: Vec.new(),
+        view_edges: Vec.new(),
+        logical_edges: Vec.new(),
+        imp_links: Vec.new(),
+        previous: std.Map.new(),
+    }
+    assert settle_graph_layout(input).is_none()
+}
+
+test "settle_graph_layout matches old settle reference" {
+    let propositions: Vec<ClusterNode> = Vec.new()
+    propositions.push(ClusterNode { id: "n_a", provenance: settle_prov("c1") })
+    propositions.push(ClusterNode { id: "n_b", provenance: settle_prov("c1") })
+    propositions.push(ClusterNode { id: "n_c", provenance: settle_prov("c2") })
+    propositions.push(ClusterNode { id: "n_d", provenance: settle_prov("c2") })
+    let chains: Vec<ClusterChain> = Vec.new()
+    let p1: Vec<str> = Vec.new()
+    p1.push("n_a")
+    p1.push("n_b")
+    chains.push(ClusterChain { id: "arg_1", premises: p1, conclusion: "n_c", provenance: settle_prov("c1") })
+    let p2: Vec<str> = Vec.new()
+    p2.push("n_c")
+    chains.push(ClusterChain { id: "arg_2", premises: p2, conclusion: "n_d", provenance: settle_prov("c2") })
+    let view_nodes: Vec<NodeId> = Vec.new()
+    view_nodes.push(NodeId { id: "n_a" })
+    view_nodes.push(NodeId { id: "n_b" })
+    view_nodes.push(NodeId { id: "n_c" })
+    view_nodes.push(NodeId { id: "n_d" })
+    view_nodes.push(NodeId { id: "arg_1" })
+    let view_edges: Vec<LayoutEdge> = Vec.new()
+    view_edges.push(LayoutEdge { from: "n_a", to: "arg_1" })
+    view_edges.push(LayoutEdge { from: "n_b", to: "arg_1" })
+    view_edges.push(LayoutEdge { from: "arg_1", to: "n_c" })
+    view_edges.push(LayoutEdge { from: "n_c", to: "n_d" })
+    let logical_edges: Vec<LayoutEdge> = Vec.new()
+    logical_edges.push(LayoutEdge { from: "n_a", to: "n_c" })
+    logical_edges.push(LayoutEdge { from: "n_b", to: "n_c" })
+    logical_edges.push(LayoutEdge { from: "n_c", to: "n_d" })
+    let imp_links: Vec<ImpLink> = Vec.new()
+    let premises: Vec<str> = Vec.new()
+    premises.push("n_a")
+    premises.push("n_b")
+    imp_links.push(ImpLink { id: "arg_1", premises, conclusion: "n_c" })
+    let previous: std.Map<str, Position> = std.Map.new()
+    previous.insert("n_a", Position { x: 10.0f64, y: 20.0f64 })
+    previous.insert("n_b", Position { x: 30.0f64, y: 25.0f64 })
+    previous.insert("n_c", Position { x: 50.0f64, y: 15.0f64 })
+    let input = SettleInput {
+        propositions,
+        chains,
+        view_nodes,
+        view_edges,
+        logical_edges,
+        imp_links,
+        previous,
+    }
+    let pos = settle_graph_layout(input) ?? std.Map.new()
+    settle_check_pos(pos, "n_a", 9.845277853232867f64, 19.929216481425996f64, 1e-9f64)
+    settle_check_pos(pos, "n_b", 29.93512830170431f64, 24.956365891788387f64, 1e-9f64)
+    settle_check_pos(pos, "n_c", 50.123493203284056f64, 14.945158799667844f64, 1e-9f64)
+    settle_check_pos(pos, "n_d", 90.19100251443025f64, 38.0479095339208f64, 1e-9f64)
+    settle_check_pos(pos, "arg_1", 17.434447016503956f64, -12.781235853287908f64, 1e-9f64)
+}

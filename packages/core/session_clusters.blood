@@ -1,0 +1,140 @@
+namespace core
+
+pub struct ProvenancePoint {
+    pub chat_id: str,
+}
+
+pub struct ClusterNode {
+    pub id: str,
+    pub provenance: Vec<ProvenancePoint>,
+}
+
+pub struct ClusterChain {
+    pub id: str,
+    pub premises: Vec<str>,
+    pub conclusion: str,
+    pub provenance: Vec<ProvenancePoint>,
+}
+
+pub struct BirthSessionCluster {
+    pub id: str,
+    pub members: Vec<str>,
+}
+
+pub fn birth_session_of(node: ClusterNode) -> Option<str> {
+    match node.provenance.get_view(0u64) {
+        .Some { value } => Option.Some(value.chat_id.clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn birth_session_partition(nodes: Vec<ClusterNode>) -> Vec<BirthSessionCluster> {
+    let members: std.Map<str, Vec<str>> = std.Map.new()
+    let seen: std.Map<str, bool> = std.Map.new()
+    for node in nodes {
+        if seen.contains(node.id) { continue }
+        seen.insert(node.id.clone(), true)
+        let birth = match birth_session_of(node) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let list = members.lookup(birth) ?? Vec.new()
+        list.push(node.id.clone())
+        members.insert(birth, list)
+    }
+    let out: Vec<BirthSessionCluster> = Vec.new()
+    let keys = members.keys_view()
+    for id in keys {
+        let list = members.lookup(id) ?? Vec.new()
+        list.sort()
+        out.push(BirthSessionCluster { id: id.clone(), members: list })
+    }
+    out.sort_by { a, b =>
+        if a.members.len() > b.members.len() {
+            Ordering.Less
+        } else if a.members.len() < b.members.len() {
+            Ordering.Greater
+        } else {
+            std.text.cmp(a.id, b.id)
+        }
+    }
+    out
+}
+
+pub fn imp_cluster_key(chain: ClusterChain, births: std.Map<str, str>) -> Option<str> {
+    let counts: std.Map<str, u64> = std.Map.new()
+    for premise in chain.premises {
+        match births.lookup(premise) {
+            .Some { value } => {
+                let n = counts.lookup(value) ?? 0u64
+                counts.insert(value.clone(), n + 1u64)
+            },
+            .None => {},
+        }
+    }
+    let own: Option<str> = match chain.provenance.get_view(0u64) {
+        .Some { value } => Option.Some(value.chat_id.clone()),
+        .None => Option.None,
+    }
+    if counts.len() == 0u64 { return own }
+    let max: u64 = 0u64
+    let keys = counts.keys_view()
+    for k in keys {
+        let n = counts.lookup(k) ?? 0u64
+        if n > max { max = n }
+    }
+    let winners: Vec<str> = Vec.new()
+    let keys2 = counts.keys_view()
+    for k in keys2 {
+        let n = counts.lookup(k) ?? 0u64
+        if n == max { winners.push(k.clone()) }
+    }
+    if winners.len() == 1u64 { return Option.Some(winners[0].clone()) }
+    match own {
+        .Some { value } => Option.Some(value),
+        .None => {
+            winners.sort()
+            Option.Some(winners[0].clone())
+        },
+    }
+}
+
+pub fn attach_imp_to_communities(
+    mut communities: Vec<BirthSessionCluster>,
+    propositions: Vec<ClusterNode>,
+    chains: Vec<ClusterChain>,
+) {
+    let births: std.Map<str, str> = std.Map.new()
+    let live: std.Map<str, bool> = std.Map.new()
+    for node in propositions {
+        live.insert(node.id.clone(), true)
+        match birth_session_of(node) {
+            .Some { value } => births.insert(node.id.clone(), value),
+            .None => {},
+        }
+    }
+    for chain in chains {
+        if chain.premises.len() < 2u64 { continue }
+        if !live.contains(chain.conclusion) { continue }
+        let all_live: bool = for p in chain.premises {
+            if !live.contains(p) { break false }
+        } else { true }
+        if !all_live { continue }
+        let key = match imp_cluster_key(chain, births) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let found: i64 = -1i64
+        for ci in 0..communities.len() {
+            if communities[ci].id == key {
+                found = ci.to_i64()
+                break
+            }
+        }
+        if found < 0i64 { continue }
+        communities[found.to_u64()].members.push(chain.id.clone())
+    }
+    for ci in 0..communities.len() {
+        communities[ci].members.sort()
+    }
+}

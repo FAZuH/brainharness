@@ -1,0 +1,425 @@
+namespace core
+
+fn approx(a: f64, b: f64, tol: f64) -> bool {
+    let d = a - b
+    let ad = if d < 0.0f64 { -d } else { d }
+    ad <= tol
+}
+
+fn check_pos(pos: std.Map<str, Position>, id: str, ex: f64, ey: f64, tol: f64) {
+    let p = pos.get(id) ?? Position { x: 1.0e300f64, y: 1.0e300f64 }
+    assert approx(p.x, ex, tol)
+    assert approx(p.y, ey, tol)
+}
+
+test "layout reference bootstrap_plain" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    nodes.push(NodeId { id: "c" })
+    nodes.push(NodeId { id: "d" })
+    nodes.push(NodeId { id: "e" })
+    nodes.push(NodeId { id: "f" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "c" })
+    edges.push(LayoutEdge { from: "c", to: "d" })
+    edges.push(LayoutEdge { from: "a", to: "e" })
+    edges.push(LayoutEdge { from: "e", to: "f" })
+    edges.push(LayoutEdge { from: "f", to: "d" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {})
+    check_pos(pos, "a", 17.785524934985837f64, 25.46383751783769f64, 1e-12f64)
+    check_pos(pos, "b", -14.545064923717117f64, 60.99362468893387f64, 1e-12f64)
+    check_pos(pos, "c", -28.183749780496026f64, 14.587049461921744f64, 1e-12f64)
+    check_pos(pos, "d", 30.855246825539464f64, -13.828356517694996f64, 1e-12f64)
+    check_pos(pos, "e", -21.02516370338775f64, -27.086246049146407f64, 1e-12f64)
+    check_pos(pos, "f", 15.042237836883949f64, -59.39776465367263f64, 1e-12f64)
+}
+
+test "layout reference bootstrap_clusters" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    nodes.push(NodeId { id: "c" })
+    nodes.push(NodeId { id: "d" })
+    nodes.push(NodeId { id: "e" })
+    nodes.push(NodeId { id: "f" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "c" })
+    edges.push(LayoutEdge { from: "c", to: "d" })
+    edges.push(LayoutEdge { from: "a", to: "e" })
+    edges.push(LayoutEdge { from: "e", to: "f" })
+    edges.push(LayoutEdge { from: "f", to: "d" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    let clusters: Vec<Cluster> = Vec.new()
+    let c1: Vec<str> = Vec.new()
+    c1.push("a")
+    c1.push("b")
+    c1.push("c")
+    clusters.push(Cluster { members: c1 })
+    let c2: Vec<str> = Vec.new()
+    c2.push("d")
+    c2.push("e")
+    c2.push("f")
+    clusters.push(Cluster { members: c2 })
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {
+        clusters: Option.Some(clusters),
+    })
+    check_pos(pos, "a", 14.640105614608274f64, 27.376084252973104f64, 1e-12f64)
+    check_pos(pos, "b", -15.705059916216277f64, 58.12083889020708f64, 1e-12f64)
+    check_pos(pos, "c", -26.63098914897108f64, 16.261402963750697f64, 1e-12f64)
+    check_pos(pos, "d", 26.53021523228453f64, -16.172964748268264f64, 1e-12f64)
+    check_pos(pos, "e", -14.734240334274714f64, -27.53054988540392f64, 1e-12f64)
+    check_pos(pos, "f", 15.91417645256029f64, -58.03955460265784f64, 1e-12f64)
+}
+
+test "layout reference bootstrap_vertical" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    nodes.push(NodeId { id: "c" })
+    nodes.push(NodeId { id: "d" })
+    nodes.push(NodeId { id: "e" })
+    nodes.push(NodeId { id: "f" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "c" })
+    edges.push(LayoutEdge { from: "c", to: "d" })
+    edges.push(LayoutEdge { from: "a", to: "e" })
+    edges.push(LayoutEdge { from: "e", to: "f" })
+    edges.push(LayoutEdge { from: "f", to: "d" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {
+        depth_anchor: Option.Some(DepthAnchor { mode: DepthAnchorMode.Vertical, strength: 0.3f64, spacing: 80.0f64, center: Option.None, base_radius: Option.None }),
+    })
+    check_pos(pos, "a", 0.022127537961674333f64, -12.785128678684497f64, 1e-12f64)
+    check_pos(pos, "b", -25.431215224151764f64, -78.88285337072314f64, 1e-12f64)
+    check_pos(pos, "c", -25.413968004713354f64, -161.1532238455716f64, 1e-12f64)
+    check_pos(pos, "d", 0.025863947459038635f64, -227.16164757424932f64, 1e-12f64)
+    check_pos(pos, "e", 25.43704706349702f64, -78.91219261656428f64, 1e-12f64)
+    check_pos(pos, "f", 25.422003096736663f64, -161.11932765779082f64, 1e-12f64)
+}
+
+test "layout reference bootstrap_radial" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    nodes.push(NodeId { id: "c" })
+    nodes.push(NodeId { id: "d" })
+    nodes.push(NodeId { id: "e" })
+    nodes.push(NodeId { id: "f" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "c" })
+    edges.push(LayoutEdge { from: "c", to: "d" })
+    edges.push(LayoutEdge { from: "a", to: "e" })
+    edges.push(LayoutEdge { from: "e", to: "f" })
+    edges.push(LayoutEdge { from: "f", to: "d" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    let clusters: Vec<Cluster> = Vec.new()
+    let c1: Vec<str> = Vec.new()
+    c1.push("a")
+    c1.push("b")
+    c1.push("c")
+    clusters.push(Cluster { members: c1 })
+    let c2: Vec<str> = Vec.new()
+    c2.push("d")
+    c2.push("e")
+    c2.push("f")
+    clusters.push(Cluster { members: c2 })
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {
+        depth_anchor: Option.Some(DepthAnchor { mode: DepthAnchorMode.Radial, strength: 0.3f64, spacing: 80.0f64, center: Option.None, base_radius: Option.Some(20.0f64) }),
+        clusters: Option.Some(clusters),
+    })
+    check_pos(pos, "a", -12.997768469673503f64, -31.634246429305296f64, 1e-12f64)
+    check_pos(pos, "b", -58.201090100632946f64, -88.71746980073794f64, 1e-12f64)
+    check_pos(pos, "c", -68.62115973316831f64, -170.79854037889646f64, 1e-12f64)
+    check_pos(pos, "d", -21.20438954456657f64, -239.7527006750584f64, 1e-12f64)
+    check_pos(pos, "e", 15.261605799790486f64, -99.76117789731548f64, 1e-12f64)
+    check_pos(pos, "f", 16.724090255146013f64, -179.8737221187535f64, 1e-12f64)
+}
+
+test "layout reference bootstrap_imp" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    nodes.push(NodeId { id: "c" })
+    nodes.push(NodeId { id: "d" })
+    nodes.push(NodeId { id: "e" })
+    nodes.push(NodeId { id: "f" })
+    nodes.push(NodeId { id: "arg_1" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "arg_1" })
+    edges.push(LayoutEdge { from: "b", to: "arg_1" })
+    edges.push(LayoutEdge { from: "arg_1", to: "c" })
+    edges.push(LayoutEdge { from: "c", to: "d" })
+    edges.push(LayoutEdge { from: "d", to: "e" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    let logical_edges: Vec<LayoutEdge> = Vec.new()
+    logical_edges.push(LayoutEdge { from: "a", to: "c" })
+    logical_edges.push(LayoutEdge { from: "b", to: "c" })
+    logical_edges.push(LayoutEdge { from: "c", to: "d" })
+    logical_edges.push(LayoutEdge { from: "d", to: "e" })
+    let imp_links: Vec<ImpLink> = Vec.new()
+    let premises: Vec<str> = Vec.new()
+    premises.push("a")
+    premises.push("b")
+    imp_links.push(ImpLink { id: "arg_1", premises, conclusion: "c" })
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {
+        depth_anchor: Option.Some(DepthAnchor { mode: DepthAnchorMode.Vertical, strength: 0.4f64, spacing: 60.0f64, center: Option.None, base_radius: Option.None }),
+        logical_edges: Option.Some(logical_edges),
+        imp_links: Option.Some(imp_links),
+    })
+    check_pos(pos, "a", 19.825093991465515f64, 3.874587627151244f64, 1e-12f64)
+    check_pos(pos, "b", -20.2911298732647f64, 4.218691608814098f64, 1e-12f64)
+    check_pos(pos, "c", -0.15858465311349185f64, -68.72077072069442f64, 1e-12f64)
+    check_pos(pos, "d", -0.10743403743476941f64, -128.91291474881703f64, 1e-12f64)
+    check_pos(pos, "e", -0.1117292414885773f64, -181.9944744851641f64, 1e-12f64)
+    check_pos(pos, "f", 0.22091918458635212f64, -411.36867810615416f64, 1e-12f64)
+    check_pos(pos, "arg_1", -0.5280490987418411f64, -26.359057168275175f64, 1e-12f64)
+}
+
+test "layout reference incremental_prev" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    nodes.push(NodeId { id: "c" })
+    nodes.push(NodeId { id: "d" })
+    nodes.push(NodeId { id: "e" })
+    nodes.push(NodeId { id: "f" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "c" })
+    edges.push(LayoutEdge { from: "c", to: "d" })
+    edges.push(LayoutEdge { from: "a", to: "e" })
+    edges.push(LayoutEdge { from: "e", to: "f" })
+    edges.push(LayoutEdge { from: "f", to: "d" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    prev.insert("a", Position { x: 10f64, y: 20f64 })
+    prev.insert("b", Position { x: 30f64, y: 25f64 })
+    prev.insert("c", Position { x: 50f64, y: 15f64 })
+    prev.insert("d", Position { x: 45f64, y: 60f64 })
+    prev.insert("e", Position { x: 20f64, y: 70f64 })
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {})
+    check_pos(pos, "a", 9.76625839176825f64, 19.915799627722965f64, 1e-12f64)
+    check_pos(pos, "b", 30.005609972894185f64, 24.987941197867254f64, 1e-12f64)
+    check_pos(pos, "c", 50.19181610893829f64, 14.856683619130848f64, 1e-12f64)
+    check_pos(pos, "d", 45.11891951891475f64, 60.05563088537579f64, 1e-12f64)
+    check_pos(pos, "e", 19.899323747535252f64, 70.08988093160504f64, 1e-12f64)
+    check_pos(pos, "f", 50.63336034802714f64, 113.04640798764214f64, 1e-12f64)
+}
+
+test "layout reference incremental_prev_clusters" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    nodes.push(NodeId { id: "c" })
+    nodes.push(NodeId { id: "d" })
+    nodes.push(NodeId { id: "e" })
+    nodes.push(NodeId { id: "f" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "c" })
+    edges.push(LayoutEdge { from: "c", to: "d" })
+    edges.push(LayoutEdge { from: "a", to: "e" })
+    edges.push(LayoutEdge { from: "e", to: "f" })
+    edges.push(LayoutEdge { from: "f", to: "d" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    prev.insert("a", Position { x: 10f64, y: 20f64 })
+    prev.insert("b", Position { x: 30f64, y: 25f64 })
+    prev.insert("c", Position { x: 50f64, y: 15f64 })
+    prev.insert("d", Position { x: 45f64, y: 60f64 })
+    prev.insert("e", Position { x: 20f64, y: 70f64 })
+    let clusters: Vec<Cluster> = Vec.new()
+    let c1: Vec<str> = Vec.new()
+    c1.push("a")
+    c1.push("b")
+    c1.push("c")
+    clusters.push(Cluster { members: c1 })
+    let c2: Vec<str> = Vec.new()
+    c2.push("d")
+    c2.push("e")
+    c2.push("f")
+    clusters.push(Cluster { members: c2 })
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {
+        clusters: Option.Some(clusters),
+    })
+    check_pos(pos, "a", 9.796241612120278f64, 19.91413479112299f64, 1e-12f64)
+    check_pos(pos, "b", 30.006299945304168f64, 24.97871415513719f64, 1e-12f64)
+    check_pos(pos, "c", 50.162960781791135f64, 14.863017774257813f64, 1e-12f64)
+    check_pos(pos, "d", 45.10748058718092f64, 60.06856374377743f64, 1e-12f64)
+    check_pos(pos, "e", 19.91316985315682f64, 70.08634163936787f64, 1e-12f64)
+    check_pos(pos, "f", 46.27596211552169f64, 108.57625751274138f64, 1e-12f64)
+}
+
+test "layout reference incremental_prev_vertical" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    nodes.push(NodeId { id: "c" })
+    nodes.push(NodeId { id: "d" })
+    nodes.push(NodeId { id: "e" })
+    nodes.push(NodeId { id: "f" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "c" })
+    edges.push(LayoutEdge { from: "c", to: "d" })
+    edges.push(LayoutEdge { from: "a", to: "e" })
+    edges.push(LayoutEdge { from: "e", to: "f" })
+    edges.push(LayoutEdge { from: "f", to: "d" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    prev.insert("a", Position { x: 10f64, y: 20f64 })
+    prev.insert("b", Position { x: 30f64, y: 25f64 })
+    prev.insert("c", Position { x: 50f64, y: 15f64 })
+    prev.insert("d", Position { x: 45f64, y: 60f64 })
+    prev.insert("e", Position { x: 20f64, y: 70f64 })
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {
+        depth_anchor: Option.Some(DepthAnchor { mode: DepthAnchorMode.Vertical, strength: 0.3f64, spacing: 80.0f64, center: Option.None, base_radius: Option.None }),
+    })
+    check_pos(pos, "a", 10.034870923041185f64, 26.166539518070824f64, 1e-12f64)
+    check_pos(pos, "b", 30.021737832791942f64, -53.969638773392845f64, 1e-12f64)
+    check_pos(pos, "c", 49.96141886246154f64, -135.2461107206899f64, 1e-12f64)
+    check_pos(pos, "d", 44.99516611093205f64, -190.8421809461482f64, 1e-12f64)
+    check_pos(pos, "e", 20.002672842759882f64, -29.777226714714057f64, 1e-12f64)
+    check_pos(pos, "f", 51.729348001231926f64, -108.82771131368301f64, 1e-12f64)
+}
+
+test "layout reference incremental_prev_radial" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    nodes.push(NodeId { id: "c" })
+    nodes.push(NodeId { id: "d" })
+    nodes.push(NodeId { id: "e" })
+    nodes.push(NodeId { id: "f" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "c" })
+    edges.push(LayoutEdge { from: "c", to: "d" })
+    edges.push(LayoutEdge { from: "a", to: "e" })
+    edges.push(LayoutEdge { from: "e", to: "f" })
+    edges.push(LayoutEdge { from: "f", to: "d" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    prev.insert("a", Position { x: 10f64, y: 20f64 })
+    prev.insert("b", Position { x: 30f64, y: 25f64 })
+    prev.insert("c", Position { x: 50f64, y: 15f64 })
+    prev.insert("d", Position { x: 45f64, y: 60f64 })
+    prev.insert("e", Position { x: 20f64, y: 70f64 })
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {
+        depth_anchor: Option.Some(DepthAnchor { mode: DepthAnchorMode.Radial, strength: 0.3f64, spacing: 80.0f64, center: Option.None, base_radius: Option.Some(20.0f64) }),
+    })
+    check_pos(pos, "a", 15.236102578423417f64, 24.58458429981339f64, 1e-12f64)
+    check_pos(pos, "b", 24.314288863855175f64, -49.28215788300629f64, 1e-12f64)
+    check_pos(pos, "c", 93.98290124607003f64, -37.844921472675026f64, 1e-12f64)
+    check_pos(pos, "d", 115.29961823772167f64, 170.1462978973054f64, 1e-12f64)
+    check_pos(pos, "e", 2.3495364485030557f64, 121.46439196193259f64, 1e-12f64)
+    check_pos(pos, "f", 56.99925885963045f64, 194.39268595231061f64, 1e-12f64)
+}
+
+test "layout reference single" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "solo" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    let prev: std.Map<str, Position> = std.Map.new()
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {})
+    check_pos(pos, "solo", -3.709991247305324e-06f64, -3.151115740326865e-06f64, 1e-12f64)
+}
+
+test "layout reference empty" {
+    let nodes: Vec<NodeId> = Vec.new()
+    let edges: Vec<LayoutEdge> = Vec.new()
+    let prev: std.Map<str, Position> = std.Map.new()
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {})
+    assert pos.len() == 0u64
+}
+
+test "layout reference duplicate" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {})
+    check_pos(pos, "a", -28.597370725556527f64, -5.228251684044547f64, 1e-12f64)
+    check_pos(pos, "b", 10.431488124844167f64, -27.135690628293936f64, 1e-12f64)
+}
+
+test "layout reference selfloop" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "a" })
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {})
+    check_pos(pos, "a", 24.57681045843474f64, -2.716246993258813f64, 1e-12f64)
+    check_pos(pos, "b", -17.865595557619024f64, 1.9745148498944671f64, 1e-12f64)
+}
+
+test "incremental_layout tolerates dangling edges" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "ghost" })
+    edges.push(LayoutEdge { from: "ghost2", to: "a" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions {})
+    assert pos.len() == 2u64
+    let a = pos.get("a") ?? Position { x: 1.0e300f64, y: 1.0e300f64 }
+    assert std.f64.is_finite(a.x)
+    assert std.f64.is_finite(a.y)
+}
+
+test "incremental_layout preserves existing positions exactly at zero ticks" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    prev.insert("a", Position { x: 12.5f64, y: -7.25f64 })
+    prev.insert("b", Position { x: 33.0f64, y: 44.0f64 })
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions { ticks: 0u64 })
+    check_pos(pos, "a", 12.5f64, -7.25f64, 0.0f64)
+    check_pos(pos, "b", 33.0f64, 44.0f64, 0.0f64)
+}
+
+test "incremental_layout tolerates NaN and huge previous coordinates" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    nodes.push(NodeId { id: "c" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "c" })
+    let prev: std.Map<str, Position> = std.Map.new()
+    prev.insert("a", Position { x: std.f64.NAN, y: 0.0f64 })
+    prev.insert("b", Position { x: 1.0e308f64, y: -1.0e308f64 })
+    prev.insert("c", Position { x: 0.0f64, y: 0.0f64 })
+    let pos = incremental_layout(nodes, edges, prev, IncrementalLayoutOptions { ticks: 20u64 })
+    assert pos.len() == 3u64
+}
+
+test "create_graph_simulation tolerates NaN and huge coordinates" {
+    let nodes: Vec<LayoutNode> = Vec.new()
+    nodes.push(LayoutNode.new("a", std.f64.NAN, 0.0f64))
+    nodes.push(LayoutNode.new("b", 1.0e308f64, 1.0e308f64))
+    nodes.push(LayoutNode.new("c", -1.0e308f64, 1.0e308f64))
+    nodes.push(LayoutNode.new("d", 1.0e308f64, 1.0e308f64))
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "c" })
+    edges.push(LayoutEdge { from: "c", to: "d" })
+    let sim = create_graph_simulation(nodes, edges, SimOptions {})
+    for _ in 0..10u64 {
+        sim.tick()
+    }
+    assert sim.nodes.len() == 4u64
+}

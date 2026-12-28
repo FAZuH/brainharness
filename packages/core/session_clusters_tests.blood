@@ -1,0 +1,102 @@
+namespace core
+
+fn sc_prov(chat: str) -> Vec<ProvenancePoint> {
+    let v: Vec<ProvenancePoint> = Vec.new()
+    v.push(ProvenancePoint { chat_id: chat.clone() })
+    v
+}
+
+fn sc_node(id: str, chat: str) -> ClusterNode {
+    ClusterNode { id: id.clone(), provenance: sc_prov(chat) }
+}
+
+test "birth_session_of reads the first provenance point" {
+    let n = sc_node("n_a", "c1")
+    assert birth_session_of(n) == Option.Some("c1")
+    let empty = ClusterNode { id: "n_x", provenance: Vec.new() }
+    assert birth_session_of(empty).is_none()
+}
+
+test "birth_session_partition dedupes, sorts members, orders by size then id" {
+    let nodes: Vec<ClusterNode> = Vec.new()
+    nodes.push(sc_node("n_b", "c1"))
+    nodes.push(sc_node("n_a", "c1"))
+    nodes.push(sc_node("n_b", "c2"))
+    nodes.push(sc_node("n_c", "c2"))
+    nodes.push(sc_node("n_f", "c2"))
+    nodes.push(sc_node("n_d", "c3"))
+    nodes.push(ClusterNode { id: "n_e", provenance: Vec.new() })
+    let out = birth_session_partition(nodes)
+    assert out.len() == 3u64
+    assert out[0].id == "c1"
+    assert out[0].members.len() == 2u64
+    assert out[0].members[0] == "n_a"
+    assert out[0].members[1] == "n_b"
+    assert out[1].id == "c2"
+    assert out[1].members[0] == "n_c"
+    assert out[1].members[1] == "n_f"
+    assert out[2].id == "c3"
+    assert out[2].members[0] == "n_d"
+}
+
+test "imp_cluster_key takes majority, ties to own birth, else first winner" {
+    let births: std.Map<str, str> = std.Map.new()
+    births.insert("n_a", "c1")
+    births.insert("n_b", "c1")
+    births.insert("n_c", "c2")
+    let p1: Vec<str> = Vec.new()
+    p1.push("n_a")
+    p1.push("n_b")
+    p1.push("n_c")
+    let majority = ClusterChain { id: "arg_1", premises: p1, conclusion: "n_d", provenance: sc_prov("c9") }
+    assert imp_cluster_key(majority, births) == Option.Some("c1")
+
+    let p2: Vec<str> = Vec.new()
+    p2.push("n_a")
+    p2.push("n_c")
+    let tie = ClusterChain { id: "arg_2", premises: p2.clone(), conclusion: "n_d", provenance: sc_prov("c9") }
+    assert imp_cluster_key(tie, births) == Option.Some("c9")
+
+    let tie_no_own = ClusterChain { id: "arg_3", premises: p2.clone(), conclusion: "n_d", provenance: Vec.new() }
+    assert imp_cluster_key(tie_no_own, births) == Option.Some("c1")
+
+    let p3: Vec<str> = Vec.new()
+    p3.push("n_missing")
+    let no_premises = ClusterChain { id: "arg_4", premises: p3, conclusion: "n_d", provenance: sc_prov("c7") }
+    assert imp_cluster_key(no_premises, births) == Option.Some("c7")
+}
+
+test "attach_imp_to_communities attaches multi-premise live chains and re-sorts" {
+    let props: Vec<ClusterNode> = Vec.new()
+    props.push(sc_node("n_a", "c1"))
+    props.push(sc_node("n_b", "c1"))
+    props.push(sc_node("n_c", "c2"))
+    let communities: Vec<BirthSessionCluster> = Vec.new()
+    let m1: Vec<str> = Vec.new()
+    m1.push("n_b")
+    m1.push("n_a")
+    communities.push(BirthSessionCluster { id: "c1", members: m1 })
+    let m2: Vec<str> = Vec.new()
+    m2.push("n_c")
+    communities.push(BirthSessionCluster { id: "c2", members: m2 })
+
+    let chains: Vec<ClusterChain> = Vec.new()
+    let p1: Vec<str> = Vec.new()
+    p1.push("n_a")
+    p1.push("n_b")
+    chains.push(ClusterChain { id: "arg_1", premises: p1, conclusion: "n_c", provenance: sc_prov("c1") })
+    let p2: Vec<str> = Vec.new()
+    p2.push("n_a")
+    chains.push(ClusterChain { id: "arg_2", premises: p2, conclusion: "n_c", provenance: sc_prov("c1") })
+    let p3: Vec<str> = Vec.new()
+    p3.push("n_a")
+    p3.push("n_missing")
+    chains.push(ClusterChain { id: "arg_3", premises: p3, conclusion: "n_c", provenance: sc_prov("c1") })
+
+    attach_imp_to_communities(mut communities, props, chains)
+    assert communities[0].members.len() == 3u64
+    assert communities[0].members[0] == "arg_1"
+    assert communities[0].members[1] == "n_a"
+    assert communities[0].members[2] == "n_b"
+    assert communities[1].members.len() == 1u64
+}

@@ -1,0 +1,28 @@
+namespace core
+
+pub struct SettleInput {
+    pub propositions: Vec<ClusterNode>,
+    pub chains: Vec<ClusterChain>,
+    pub view_nodes: Vec<NodeId>,
+    pub view_edges: Vec<LayoutEdge>,
+    pub logical_edges: Vec<LayoutEdge>,
+    pub imp_links: Vec<ImpLink>,
+    pub previous: std.Map<str, Position>,
+}
+
+pub fn settle_graph_layout(input: SettleInput) -> Option<std.Map<str, Position>> {
+    if input.propositions.len() == 0u64 { return Option.None }
+    let communities = birth_session_partition(input.propositions)
+    attach_imp_to_communities(mut communities, input.propositions, input.chains)
+    let clusters: Vec<Cluster> = Vec.new()
+    for c in communities {
+        clusters.push(Cluster { members: c.members.clone() })
+    }
+    let options = IncrementalLayoutOptions {
+        clusters: Option.Some(clusters),
+        logical_edges: Option.Some(input.logical_edges.clone()),
+        imp_links: Option.Some(input.imp_links.clone()),
+    }
+    let next = incremental_layout(input.view_nodes, input.view_edges, input.previous, options)
+    Option.Some(next)
+}

@@ -1,0 +1,1399 @@
+// Portions ported from d3-force and d3-quadtree.
+//
+// Copyright 2010-2021 Mike Bostock
+//
+// Permission to use, copy, modify, and/or distribute this software for any purpose
+// with or without fee is hereby granted, provided that the above copyright notice
+// and this permission notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+// REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+// FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+// INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+// OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+// TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+// THIS SOFTWARE.
+
+namespace core
+
+pub const LINK_DISTANCE: f64 = 40.0f64
+pub const CHARGE_STRENGTH: f64 = -240.0f64
+pub const INCREMENTAL_GRAVITY: f64 = 0.12f64
+pub const CLUSTER_PULL_STRENGTH: f64 = 0.15f64
+const ANCHOR_RETENTION: f64 = 0.85f64
+const BOOTSTRAP_GRAVITY: f64 = 0.2f64
+const IMP_ID_PREFIX: str = "arg_"
+
+@derive(Copy)
+pub struct Position {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub struct LayoutNode {
+    pub id: str,
+    pub x: f64,
+    pub y: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub fx: Option<f64>,
+    pub fy: Option<f64>,
+    pub index: u64,
+}
+
+pub fn LayoutNode.new(id: str, x: f64, y: f64) -> LayoutNode {
+    LayoutNode { id: id.clone(), x, y, vx: 0.0f64, vy: 0.0f64, fx: .None, fy: .None, index: 0u64 }
+}
+
+pub struct LayoutEdge {
+    pub from: str,
+    pub to: str,
+}
+
+pub struct ImpLink {
+    pub id: str,
+    pub premises: Vec<str>,
+    pub conclusion: str,
+}
+
+pub struct Cluster {
+    pub members: Vec<str>,
+}
+
+pub struct NodeId {
+    pub id: str,
+}
+
+@derive(Copy, Eq)
+pub enum DepthAnchorMode {
+    Off,
+    Vertical,
+    Radial,
+}
+
+@derive(Copy)
+pub struct DepthAnchor {
+    pub mode: DepthAnchorMode,
+    pub strength: f64,
+    pub spacing: f64,
+    pub center: Option<Position>,
+    pub base_radius: Option<f64>,
+}
+
+@derive(Copy)
+pub struct Gravity {
+    pub x: f64,
+    pub y: f64,
+    pub strength: f64,
+}
+
+pub struct ClusterPull {
+    pub clusters: Vec<Cluster>,
+    pub strength: f64,
+}
+
+pub struct SimOptions {
+    pub link_distance: f64 = 40.0f64,
+    pub link_strength: f64 = 1.0f64,
+    pub charge_strength: f64 = -240.0f64,
+    pub gravity: Option<Gravity> = .None,
+    pub alpha_decay: f64 = 0.0228f64,
+    pub velocity_decay: f64 = 0.4f64,
+    pub depth_anchor: Option<DepthAnchor> = .None,
+    pub logical_edges: Option<Vec<LayoutEdge>> = .None,
+    pub imp_links: Option<Vec<ImpLink>> = .None,
+    pub cluster_pull: Option<ClusterPull> = .None,
+}
+
+pub struct IncrementalLayoutOptions {
+    pub ticks: u64 = 300u64,
+    pub anchor_retention: f64 = 0.85f64,
+    pub gravity_strength: Option<f64> = .None,
+    pub clusters: Option<Vec<Cluster>> = .None,
+    pub cluster_pull_strength: f64 = 0.15f64,
+    pub depth_anchor: Option<DepthAnchor> = .None,
+    pub logical_edges: Option<Vec<LayoutEdge>> = .None,
+    pub imp_links: Option<Vec<ImpLink>> = .None,
+}
+
+@derive(Copy)
+pub struct SeededRandom {
+    pub state: u32,
+}
+
+fn layout_utf16_units(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for c: u32 in s.chars() {
+        if c <= 0xFFFFu32 {
+            out.push(c)
+        } else {
+            let v = c - 0x10000u32
+            out.push(0xD800u32 + (v >> 10u32))
+            out.push(0xDC00u32 + (v & 0x3FFu32))
+        }
+    }
+    out
+}
+
+pub fn seeded_random(seed: str) -> SeededRandom {
+    let h: u32 = 2166136261u32
+    for c in layout_utf16_units(seed) {
+        h = h ^ c
+        h = std.u32.wrapping_mul(h, 16777619u32)
+    }
+    SeededRandom { state: h }
+}
+
+pub fn SeededRandom.next(mut r: SeededRandom) -> f64 {
+    r.state = std.u32.wrapping_add(r.state, 0x6d2b79f5u32)
+    let a = r.state
+    let t0: u32 = std.u32.wrapping_mul(a ^ (a >> 15u32), a | 1u32)
+    let t1: u32 = std.u32.wrapping_add(t0, std.u32.wrapping_mul(t0 ^ (t0 >> 7u32), t0 | 61u32)) ^ t0
+    (t1 ^ (t1 >> 14u32)).to_f64() / 4294967296.0f64
+}
+
+fn inference_depths_from_ids(ids_in: Vec<str>, edges: Vec<LayoutEdge>) -> std.Map<str, u64> {
+    let id_to_idx: std.Map<str, u64> = std.Map.new()
+    let ids: Vec<str> = Vec.new()
+    for id in ids_in {
+        if id_to_idx.contains(id) { continue }
+        let idx = ids.len()
+        id_to_idx.insert(id.clone(), idx)
+        ids.push(id.clone())
+    }
+    let n = ids.len()
+    let adj: Vec<Vec<u64>> = Vec.new()
+    for _ in 0..n { adj.push(Vec.new()) }
+    for e in edges {
+        if e.from == e.to { continue }
+        let a = match id_to_idx.lookup(e.from) { .Some { value } => value, .None => continue }
+        let b = match id_to_idx.lookup(e.to) { .Some { value } => value, .None => continue }
+        adj[a].push(b)
+    }
+    let num: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let low: Vec<u64> = Vec.filled(n, 0u64)
+    let on_stack: Vec<bool> = Vec.filled(n, false)
+    let comp: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let stack: Vec<u64> = Vec.new()
+    let counter: u64 = 0
+    let comp_count: u64 = 0
+    for start in 0..n {
+        if num[start] != std.u64.MAX { continue }
+        num[start] = counter
+        low[start] = counter
+        counter += 1
+        stack.push(start)
+        on_stack[start] = true
+        let work: Vec<(u64, u64)> = Vec.new()
+        work.push((start, 0u64))
+        while work.len() > 0 {
+            let top = work.len() - 1
+            let v = work[top].0
+            let edge_i = work[top].1
+            let outs_len = adj[v].len()
+            if edge_i < outs_len {
+                work[top].1 = edge_i + 1
+                let w = adj[v][edge_i]
+                if num[w] == std.u64.MAX {
+                    num[w] = counter
+                    low[w] = counter
+                    counter += 1
+                    stack.push(w)
+                    on_stack[w] = true
+                    work.push((w, 0u64))
+                } else if on_stack[w] {
+                    if num[w] < low[v] { low[v] = num[w] }
+                }
+            } else {
+                let _ = work.pop() ?? (0u64, 0u64)
+                if low[v] == num[v] {
+                    loop {
+                        let w = stack.pop() ?? 0u64
+                        on_stack[w] = false
+                        comp[w] = comp_count
+                        if w == v { break }
+                    }
+                    comp_count += 1
+                }
+                if work.len() > 0 {
+                    let parent = work[work.len() - 1].0
+                    if low[v] < low[parent] { low[parent] = low[v] }
+                }
+            }
+        }
+    }
+    let preds: Vec<Vec<u64>> = Vec.new()
+    for _ in 0..comp_count { preds.push(Vec.new()) }
+    for e in edges {
+        let a = match id_to_idx.lookup(e.from) { .Some { value } => comp[value], .None => continue }
+        let b = match id_to_idx.lookup(e.to) { .Some { value } => comp[value], .None => continue }
+        if a == b { continue }
+        preds[b].push(a)
+    }
+    let depth: Vec<u64> = Vec.filled(comp_count, 0u64)
+    let c = comp_count
+    while c > 0 {
+        c -= 1
+        let d: u64 = 0
+        for p in preds[c] {
+            let cand = depth[p] + 1
+            if cand > d { d = cand }
+        }
+        depth[c] = d
+    }
+    let out: std.Map<str, u64> = std.Map.new()
+    for i in 0..n {
+        let ci = comp[i]
+        let d = if ci == std.u64.MAX { 0u64 } else { depth[ci] }
+        out.insert(ids[i].clone(), d)
+    }
+    out
+}
+
+pub fn inference_depths(nodes: Vec<NodeId>, edges: Vec<LayoutEdge>) -> std.Map<str, u64> {
+    let ids: Vec<str> = Vec.new()
+    for node in nodes { ids.push(node.id.clone()) }
+    inference_depths_from_ids(ids, edges)
+}
+
+test "seeded_random matches mulberry32" {
+    let r = seeded_random("n_abc")
+    assert r.next() == 0.5386677561327815f64
+    assert r.next() == 0.7066503087989986f64
+    assert r.next() == 0.13375884341076016f64
+    let r2 = seeded_random("arg_x")
+    assert r2.next() == 0.8002007179893553f64
+    assert r2.next() == 0.3783039250411093f64
+    assert r2.next() == 0.40017448202706873f64
+}
+
+test "inference_depths ranks chains and collapses cycles" {
+    let nodes: Vec<NodeId> = Vec.new()
+    nodes.push(NodeId { id: "a" })
+    nodes.push(NodeId { id: "b" })
+    nodes.push(NodeId { id: "c" })
+    nodes.push(NodeId { id: "d" })
+    let edges: Vec<LayoutEdge> = Vec.new()
+    edges.push(LayoutEdge { from: "a", to: "b" })
+    edges.push(LayoutEdge { from: "b", to: "c" })
+    edges.push(LayoutEdge { from: "c", to: "b" })
+    edges.push(LayoutEdge { from: "c", to: "d" })
+    edges.push(LayoutEdge { from: "a", to: "a" })
+    edges.push(LayoutEdge { from: "a", to: "missing" })
+    let d = inference_depths(nodes, edges)
+    assert d.get("a")? == 0u64
+    assert d.get("b")? == 1u64
+    assert d.get("c")? == 1u64
+    assert d.get("d")? == 2u64
+}
+
+@derive(Copy)
+struct Lcg {
+    state: u32,
+}
+
+fn Lcg.new() -> Lcg {
+    Lcg { state: 1u32 }
+}
+
+fn Lcg.next(mut l: Lcg) -> f64 {
+    l.state = std.u32.wrapping_add(std.u32.wrapping_mul(1664525u32, l.state), 1013904223u32)
+    l.state.to_f64() / 4294967296.0f64
+}
+
+fn jiggle(mut l: Lcg) -> f64 {
+    (l.next() - 0.5f64) * 1e-6f64
+}
+
+@derive(Copy)
+struct SimLink {
+    source: u64,
+    target: u64,
+    distance: f64,
+    strength: f64,
+    bias: f64,
+}
+
+struct QuadNode {
+    is_leaf: bool,
+    data: u64,
+    next: u64,
+    children: [u64; 4],
+    value: f64,
+    x: f64,
+    y: f64,
+}
+
+@derive(Copy)
+struct QuadFrame {
+    node: u64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+struct QuadTree {
+    nodes: Vec<QuadNode>,
+    root: u64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+fn quad_leaf(data: u64, x: f64, y: f64) -> QuadNode {
+    QuadNode {
+        is_leaf: true,
+        data,
+        next: std.u64.MAX,
+        children: [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX],
+        value: 0.0f64,
+        x,
+        y,
+    }
+}
+
+fn quad_internal() -> QuadNode {
+    QuadNode {
+        is_leaf: false,
+        data: std.u64.MAX,
+        next: std.u64.MAX,
+        children: [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX],
+        value: 0.0f64,
+        x: 0.0f64,
+        y: 0.0f64,
+    }
+}
+
+fn QuadTree.new() -> QuadTree {
+    QuadTree {
+        nodes: Vec.new(),
+        root: std.u64.MAX,
+        x0: std.f64.NAN,
+        y0: std.f64.NAN,
+        x1: std.f64.NAN,
+        y1: std.f64.NAN,
+    }
+}
+
+fn QuadTree.reset(mut t: QuadTree) {
+    t.nodes.clear()
+    t.root = std.u64.MAX
+    t.x0 = std.f64.NAN
+    t.y0 = std.f64.NAN
+    t.x1 = std.f64.NAN
+    t.y1 = std.f64.NAN
+}
+
+fn QuadTree.alloc(mut t: QuadTree, node: QuadNode) -> u64 {
+    let idx = t.nodes.len()
+    t.nodes.push(node.clone())
+    idx
+}
+
+fn QuadTree.cover(mut t: QuadTree, x: f64, y: f64) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let x0 = t.x0
+    let y0 = t.y0
+    let x1 = t.x1
+    let y1 = t.y1
+    if std.f64.is_nan(x0) {
+        let nx0 = std.f64.floor(x)
+        let ny0 = std.f64.floor(y)
+        t.x0 = nx0
+        t.y0 = ny0
+        t.x1 = nx0 + 1.0f64
+        t.y1 = ny0 + 1.0f64
+        return
+    }
+    let mx0 = x0
+    let my0 = y0
+    let mx1 = x1
+    let my1 = y1
+    let z = if x1 - x0 != 0.0f64 { x1 - x0 } else { 1.0f64 }
+    let keep_chain = t.root != std.u64.MAX && !t.nodes[t.root].is_leaf
+    let node = t.root
+    let guard: u64 = 0
+    while mx0 > x || x >= mx1 || my0 > y || y >= my1 {
+        let i = (if y < my0 { 1u64 } else { 0u64 }) << 1u64 | (if x < mx0 { 1u64 } else { 0u64 })
+        if keep_chain {
+            let parent = quad_internal()
+            parent.children[i] = node
+            node = t.alloc(parent)
+        }
+        z *= 2.0f64
+        match i {
+            0u64 => { mx1 = mx0 + z; my1 = my0 + z },
+            1u64 => { mx0 = mx1 - z; my1 = my0 + z },
+            2u64 => { mx1 = mx0 + z; my0 = my1 - z },
+            _ => { mx0 = mx1 - z; my0 = my1 - z },
+        }
+        guard += 1u64
+        if guard >= 2048u64 || !std.f64.is_finite(z) { break }
+    }
+    if keep_chain { t.root = node }
+    t.x0 = mx0
+    t.y0 = my0
+    t.x1 = mx1
+    t.y1 = my1
+}
+
+fn QuadTree.add(mut t: QuadTree, x: f64, y: f64, data: u64) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    t.cover(x, y)
+    let leaf_idx = t.alloc(quad_leaf(data, x, y))
+    let node = t.root
+    let x0 = t.x0
+    let y0 = t.y0
+    let x1 = t.x1
+    let y1 = t.y1
+    if node == std.u64.MAX {
+        t.root = leaf_idx
+        return
+    }
+    let parent = std.u64.MAX
+    let parent_slot: u64 = 0u64
+    while !t.nodes[node].is_leaf {
+        let xm = (x0 + x1) / 2.0f64
+        let right = x >= xm
+        if right { x0 = xm } else { x1 = xm }
+        let ym = (y0 + y1) / 2.0f64
+        let bottom = y >= ym
+        if bottom { y0 = ym } else { y1 = ym }
+        let i = (if bottom { 1u64 } else { 0u64 }) << 1u64 | (if right { 1u64 } else { 0u64 })
+        parent = node
+        parent_slot = i
+        let child = t.nodes[node].children[i]
+        if child == std.u64.MAX {
+            t.nodes[node].children[i] = leaf_idx
+            return
+        }
+        node = child
+    }
+    let xp = t.nodes[node].x
+    let yp = t.nodes[node].y
+    if x == xp && y == yp {
+        t.nodes[leaf_idx].next = node
+        if parent == std.u64.MAX {
+            t.root = leaf_idx
+        } else {
+            t.nodes[parent].children[parent_slot] = leaf_idx
+        }
+        return
+    }
+    let split_depth: u64 = 0
+    loop {
+        let new_idx = t.alloc(quad_internal())
+        if parent == std.u64.MAX {
+            t.root = new_idx
+        } else {
+            t.nodes[parent].children[parent_slot] = new_idx
+        }
+        parent = new_idx
+        let xm = (x0 + x1) / 2.0f64
+        let right = x >= xm
+        if right { x0 = xm } else { x1 = xm }
+        let ym = (y0 + y1) / 2.0f64
+        let bottom = y >= ym
+        if bottom { y0 = ym } else { y1 = ym }
+        let i = (if bottom { 1u64 } else { 0u64 }) << 1u64 | (if right { 1u64 } else { 0u64 })
+        let j = (if yp >= ym { 1u64 } else { 0u64 }) << 1u64 | (if xp >= xm { 1u64 } else { 0u64 })
+        parent_slot = i
+        split_depth += 1u64
+        if i != j {
+            t.nodes[parent].children[j] = node
+            t.nodes[parent].children[i] = leaf_idx
+            return
+        }
+        if split_depth >= 64u64 {
+            t.nodes[leaf_idx].next = node
+            t.nodes[parent].children[i] = leaf_idx
+            return
+        }
+    }
+}
+
+fn QuadTree.add_all(mut t: QuadTree, nodes: Vec<LayoutNode>) {
+    let n = nodes.len()
+    let xz: Vec<f64> = Vec.filled(n, std.f64.NAN)
+    let yz: Vec<f64> = Vec.filled(n, std.f64.NAN)
+    let x0 = std.f64.INFINITY
+    let y0 = std.f64.INFINITY
+    let x1 = -std.f64.INFINITY
+    let y1 = -std.f64.INFINITY
+    for i in 0..n {
+        let x = nodes[i].x
+        let y = nodes[i].y
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) { continue }
+        xz[i] = x
+        yz[i] = y
+        if x < x0 { x0 = x }
+        if x > x1 { x1 = x }
+        if y < y0 { y0 = y }
+        if y > y1 { y1 = y }
+    }
+    if x0 > x1 || y0 > y1 { return }
+    t.cover(x0, y0)
+    t.cover(x1, y1)
+    for i in 0..n {
+        if std.f64.is_nan(xz[i]) { continue }
+        t.add(xz[i], yz[i], i)
+    }
+}
+
+fn QuadTree.accumulate(mut t: QuadTree, charge_strength: f64) {
+    let order: Vec<u64> = Vec.new()
+    let stack: Vec<u64> = Vec.new()
+    if t.root != std.u64.MAX { stack.push(t.root) }
+    while stack.len() > 0 {
+        let node = stack.pop() ?? 0u64
+        if !t.nodes[node].is_leaf {
+            for i in 0..4u64 {
+                let child = t.nodes[node].children[i]
+                if child != std.u64.MAX { stack.push(child) }
+            }
+        }
+        order.push(node)
+    }
+    let k = order.len()
+    while k > 0 {
+        k -= 1u64
+        let q = order[k]
+        if !t.nodes[q].is_leaf {
+            let strength = 0.0f64
+            let weight = 0.0f64
+            let sx = 0.0f64
+            let sy = 0.0f64
+            for i in 0..4u64 {
+                let child = t.nodes[q].children[i]
+                if child == std.u64.MAX { continue }
+                let c = std.f64.abs(t.nodes[child].value)
+                if c != 0.0f64 && !std.f64.is_nan(c) {
+                    strength += t.nodes[child].value
+                    weight += c
+                    sx += c * t.nodes[child].x
+                    sy += c * t.nodes[child].y
+                }
+            }
+            t.nodes[q].x = sx / weight
+            t.nodes[q].y = sy / weight
+            t.nodes[q].value = strength
+        } else {
+            let strength = 0.0f64
+            let cur = q
+            loop {
+                strength += charge_strength
+                let nxt = t.nodes[cur].next
+                if nxt == std.u64.MAX { break }
+                cur = nxt
+            }
+            t.nodes[q].value = strength
+        }
+    }
+}
+
+fn QuadTree.apply_visit(t: QuadTree, nodes: Vec<LayoutNode>, node_idx: u64, alpha: f64, charge_strength: f64, mut rng: Lcg) -> (f64, f64) {
+    let node_x = nodes[node_idx].x
+    let node_y = nodes[node_idx].y
+    let vx = nodes[node_idx].vx
+    let vy = nodes[node_idx].vy
+    let stack: Vec<QuadFrame> = Vec.new()
+    if t.root != std.u64.MAX {
+        stack.push(QuadFrame { node: t.root, x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1 })
+    }
+    while stack.len() > 0 {
+        let frame = stack.pop() ?? QuadFrame { node: std.u64.MAX, x0: 0.0f64, y0: 0.0f64, x1: 0.0f64, y1: 0.0f64 }
+        let q = frame.node
+        let qv = t.nodes[q].value
+        if qv == 0.0f64 || std.f64.is_nan(qv) { continue }
+        let x = t.nodes[q].x - node_x
+        let y = t.nodes[q].y - node_y
+        let w = frame.x1 - frame.x0
+        let l = x * x + y * y
+        if w * w / 0.81f64 < l {
+            if l < std.f64.INFINITY {
+                if x == 0.0f64 { x = jiggle(mut rng); l += x * x }
+                if y == 0.0f64 { y = jiggle(mut rng); l += y * y }
+                if l < 1.0f64 { l = std.f64.sqrt(1.0f64 * l) }
+                vx += x * qv * alpha / l
+                vy += y * qv * alpha / l
+            }
+            continue
+        }
+        if !t.nodes[q].is_leaf {
+            let xm = (frame.x0 + frame.x1) / 2.0f64
+            let ym = (frame.y0 + frame.y1) / 2.0f64
+            let c3 = t.nodes[q].children[3]
+            if c3 != std.u64.MAX { stack.push(QuadFrame { node: c3, x0: xm, y0: ym, x1: frame.x1, y1: frame.y1 }) }
+            let c2 = t.nodes[q].children[2]
+            if c2 != std.u64.MAX { stack.push(QuadFrame { node: c2, x0: frame.x0, y0: ym, x1: xm, y1: frame.y1 }) }
+            let c1 = t.nodes[q].children[1]
+            if c1 != std.u64.MAX { stack.push(QuadFrame { node: c1, x0: xm, y0: frame.y0, x1: frame.x1, y1: ym }) }
+            let c0 = t.nodes[q].children[0]
+            if c0 != std.u64.MAX { stack.push(QuadFrame { node: c0, x0: frame.x0, y0: frame.y0, x1: xm, y1: ym }) }
+            continue
+        }
+        if l >= std.f64.INFINITY { continue }
+        if t.nodes[q].data != node_idx || t.nodes[q].next != std.u64.MAX {
+            if x == 0.0f64 { x = jiggle(mut rng); l += x * x }
+            if y == 0.0f64 { y = jiggle(mut rng); l += y * y }
+            if l < 1.0f64 { l = std.f64.sqrt(1.0f64 * l) }
+        }
+        let cur = q
+        loop {
+            if t.nodes[cur].data != node_idx {
+                let ww = charge_strength * alpha / l
+                vx += x * ww
+                vy += y * ww
+            }
+            let nxt = t.nodes[cur].next
+            if nxt == std.u64.MAX { break }
+            cur = nxt
+        }
+    }
+    (vx, vy)
+}
+
+pub struct Simulation {
+    pub nodes: Vec<LayoutNode>,
+    pub alpha: f64,
+    alpha_decay: f64,
+    velocity_retention: f64,
+    links: Vec<SimLink>,
+    charge_strength: f64,
+    gravity: Option<Gravity>,
+    anchor_mode: DepthAnchorMode,
+    orphan: Vec<bool>,
+    cluster_idx: Vec<i64>,
+    cluster_count: u64,
+    cluster_strength: f64,
+    ring_cx: f64,
+    ring_cy: f64,
+    depth_active: bool,
+    depth_strength: f64,
+    depth_spacing: f64,
+    depth_cx: f64,
+    depth_cy: f64,
+    depth_base_radius: f64,
+    node_depths: Vec<f64>,
+    rng: Lcg,
+    quad: QuadTree,
+}
+
+fn link_force(mut sim: Simulation, alpha: f64) {
+    let m = sim.links.len()
+    for i in 0..m {
+        let source = sim.links[i].source
+        let target = sim.links[i].target
+        let x = sim.nodes[target].x + sim.nodes[target].vx - sim.nodes[source].x - sim.nodes[source].vx
+        let y = sim.nodes[target].y + sim.nodes[target].vy - sim.nodes[source].y - sim.nodes[source].vy
+        if x == 0.0f64 || std.f64.is_nan(x) { x = jiggle(mut sim.rng) }
+        if y == 0.0f64 || std.f64.is_nan(y) { y = jiggle(mut sim.rng) }
+        let l = std.f64.sqrt(x * x + y * y)
+        l = (l - sim.links[i].distance) / l * alpha * sim.links[i].strength
+        x *= l
+        y *= l
+        let b = sim.links[i].bias
+        sim.nodes[target].vx -= x * b
+        sim.nodes[target].vy -= y * b
+        let b2 = 1.0f64 - b
+        sim.nodes[source].vx += x * b2
+        sim.nodes[source].vy += y * b2
+    }
+}
+
+fn charge_force(mut sim: Simulation, alpha: f64) {
+    sim.quad.reset()
+    sim.quad.add_all(sim.nodes)
+    sim.quad.accumulate(sim.charge_strength)
+    let n = sim.nodes.len()
+    for i in 0..n {
+        let (nvx, nvy) = sim.quad.apply_visit(sim.nodes, i, alpha, sim.charge_strength, mut sim.rng)
+        sim.nodes[i].vx = nvx
+        sim.nodes[i].vy = nvy
+    }
+}
+
+fn gravity_force(mut sim: Simulation, alpha: f64) {
+    let g = match sim.gravity {
+        .Some { value } => value,
+        .None => return,
+    }
+    let n = sim.nodes.len()
+    if sim.anchor_mode == DepthAnchorMode.Off {
+        for i in 0..n {
+            sim.nodes[i].vx += (g.x - sim.nodes[i].x) * g.strength * alpha
+        }
+        for i in 0..n {
+            sim.nodes[i].vy += (g.y - sim.nodes[i].y) * g.strength * alpha
+        }
+    } else {
+        for i in 0..n {
+            if sim.anchor_mode == DepthAnchorMode.Vertical {
+                sim.nodes[i].vx += (g.x - sim.nodes[i].x) * g.strength * alpha
+            } else if sim.orphan[i] {
+                sim.nodes[i].vx += (g.x - sim.nodes[i].x) * g.strength * alpha
+                sim.nodes[i].vy += (g.y - sim.nodes[i].y) * g.strength * alpha
+            }
+        }
+    }
+}
+
+fn cluster_pull_force(mut sim: Simulation, alpha: f64) {
+    if sim.cluster_count == 0u64 || sim.cluster_strength <= 0.0f64 { return }
+    let k = sim.cluster_count
+    let sum_x: Vec<f64> = Vec.filled(k, 0.0f64)
+    let sum_y: Vec<f64> = Vec.filled(k, 0.0f64)
+    let cnt: Vec<f64> = Vec.filled(k, 0.0f64)
+    let n = sim.nodes.len()
+    for i in 0..n {
+        let ci = sim.cluster_idx[i]
+        if ci < 0i64 { continue }
+        let c = ci.to_u64()
+        sum_x[c] += sim.nodes[i].x
+        sum_y[c] += sim.nodes[i].y
+        cnt[c] += 1.0f64
+    }
+    for i in 0..n {
+        let ci = sim.cluster_idx[i]
+        if ci < 0i64 { continue }
+        let c = ci.to_u64()
+        if cnt[c] < 2.0f64 { continue }
+        let px = sim.nodes[i].x
+        let py = sim.nodes[i].y
+        let ux = sum_x[c] / cnt[c] - px
+        let uy = sum_y[c] / cnt[c] - py
+        if sim.orphan[i] {
+            sim.nodes[i].vx += ux * sim.cluster_strength * alpha
+            sim.nodes[i].vy += uy * sim.cluster_strength * alpha
+        } else if sim.anchor_mode == DepthAnchorMode.Vertical {
+            sim.nodes[i].vx += ux * sim.cluster_strength * alpha
+        } else if sim.anchor_mode == DepthAnchorMode.Radial {
+            let rx = px - sim.ring_cx
+            let ry = py - sim.ring_cy
+            let r = std.f64.hypot(rx, ry)
+            if r > 1e-9f64 {
+                let dot = (ux * rx + uy * ry) / (r * r)
+                sim.nodes[i].vx += (ux - dot * rx) * sim.cluster_strength * alpha
+                sim.nodes[i].vy += (uy - dot * ry) * sim.cluster_strength * alpha
+            }
+        } else {
+            sim.nodes[i].vx += ux * sim.cluster_strength * alpha
+            sim.nodes[i].vy += uy * sim.cluster_strength * alpha
+        }
+    }
+}
+
+fn depth_force(mut sim: Simulation, alpha: f64) {
+    if !sim.depth_active { return }
+    let n = sim.nodes.len()
+    if sim.anchor_mode == DepthAnchorMode.Vertical {
+        let base_y = sim.depth_cy
+        for i in 0..n {
+            if sim.orphan[i] { continue }
+            let target_y = base_y - sim.node_depths[i] * sim.depth_spacing
+            sim.nodes[i].vy += (target_y - sim.nodes[i].y) * sim.depth_strength * alpha
+        }
+    } else {
+        let base_r = sim.depth_base_radius
+        let cx0 = sim.depth_cx
+        let cy0 = sim.depth_cy
+        for i in 0..n {
+            if sim.orphan[i] { continue }
+            let dx = sim.nodes[i].x - cx0
+            let dy = sim.nodes[i].y - cy0
+            let r = std.f64.hypot(dx, dy)
+            let ux = if r > 1e-9f64 { dx / r } else { 1.0f64 }
+            let uy = if r > 1e-9f64 { dy / r } else { 0.0f64 }
+            let target = base_r + sim.node_depths[i] * sim.depth_spacing
+            let mag = (target - r) * sim.depth_strength * alpha
+            sim.nodes[i].vx += ux * mag
+            sim.nodes[i].vy += uy * mag
+        }
+    }
+}
+
+pub fn Simulation.tick(mut sim: Simulation) {
+    sim.alpha += (0.0f64 - sim.alpha) * sim.alpha_decay
+    let alpha = sim.alpha
+    link_force(mut sim, alpha)
+    charge_force(mut sim, alpha)
+    gravity_force(mut sim, alpha)
+    cluster_pull_force(mut sim, alpha)
+    depth_force(mut sim, alpha)
+    let n = sim.nodes.len()
+    for i in 0..n {
+        let fx = sim.nodes[i].fx
+        let fy = sim.nodes[i].fy
+        match fx {
+            .Some { value } => {
+                sim.nodes[i].x = value
+                sim.nodes[i].vx = 0.0f64
+            },
+            .None => {
+                sim.nodes[i].vx *= sim.velocity_retention
+                sim.nodes[i].x += sim.nodes[i].vx
+            },
+        }
+        match fy {
+            .Some { value } => {
+                sim.nodes[i].y = value
+                sim.nodes[i].vy = 0.0f64
+            },
+            .None => {
+                sim.nodes[i].vy *= sim.velocity_retention
+                sim.nodes[i].y += sim.nodes[i].vy
+            },
+        }
+    }
+}
+
+pub fn create_graph_simulation(move nodes: Vec<LayoutNode>, edges: Vec<LayoutEdge>, options: SimOptions) -> Simulation {
+    let n = nodes.len()
+    let initial_radius = 10.0f64
+    let initial_angle = std.f64.PI * (3.0f64 - std.f64.sqrt(5.0f64))
+    for i in 0..n {
+        nodes[i].index = i
+        match nodes[i].fx {
+            .Some { value } => nodes[i].x = value,
+            .None => {},
+        }
+        match nodes[i].fy {
+            .Some { value } => nodes[i].y = value,
+            .None => {},
+        }
+        if !std.f64.is_finite(nodes[i].x) || !std.f64.is_finite(nodes[i].y) {
+            let radius = initial_radius * std.f64.sqrt(0.5f64 + i.to_f64())
+            let angle = i.to_f64() * initial_angle
+            nodes[i].x = radius * std.f64.cos(angle)
+            nodes[i].y = radius * std.f64.sin(angle)
+        }
+        if !std.f64.is_finite(nodes[i].vx) || !std.f64.is_finite(nodes[i].vy) {
+            nodes[i].vx = 0.0f64
+            nodes[i].vy = 0.0f64
+        }
+    }
+
+    let degree: std.Map<str, u64> = std.Map.new()
+    for e in edges {
+        let d1 = degree.lookup(e.from) ?? 0u64
+        degree.insert(e.from.clone(), d1 + 1u64)
+        let d2 = degree.lookup(e.to) ?? 0u64
+        degree.insert(e.to.clone(), d2 + 1u64)
+    }
+
+    let id_to_idx: std.Map<str, u64> = std.Map.new()
+    for i in 0..n {
+        id_to_idx.insert(nodes[i].id.clone(), i)
+    }
+
+    let link_strength = options.link_strength
+    let link_distance = options.link_distance
+    let srcs: Vec<u64> = Vec.new()
+    let tgts: Vec<u64> = Vec.new()
+    let count: Vec<u64> = Vec.filled(n, 0u64)
+    for e in edges {
+        let s = match id_to_idx.lookup(e.from) { .Some { value } => value, .None => continue }
+        let t = match id_to_idx.lookup(e.to) { .Some { value } => value, .None => continue }
+        srcs.push(s)
+        tgts.push(t)
+        count[s] += 1u64
+        count[t] += 1u64
+    }
+    let links: Vec<SimLink> = Vec.new()
+    for i in 0..srcs.len() {
+        let s = srcs[i]
+        let t = tgts[i]
+        let cs = count[s]
+        let ct = count[t]
+        let bias = cs.to_f64() / (cs + ct).to_f64()
+        let min_deg = if cs < ct { cs } else { ct }
+        let strength = link_strength / min_deg.to_f64()
+        let sid = nodes[s].id
+        let tid = nodes[t].id
+        let distance = if sid.starts_with(IMP_ID_PREFIX) || tid.starts_with(IMP_ID_PREFIX) { link_distance / 2.0f64 } else { link_distance }
+        links.push(SimLink { source: s, target: t, distance, strength, bias })
+    }
+
+    let mode = match options.depth_anchor {
+        .Some { value } => value.mode,
+        .None => DepthAnchorMode.Off,
+    }
+    let depth_edges: Vec<LayoutEdge> = match options.logical_edges {
+        .Some { value } => value.clone(),
+        .None => edges.clone(),
+    }
+    let orphan: Vec<bool> = Vec.filled(n, false)
+    let depths: std.Map<str, f64> = std.Map.new()
+    let node_depths: Vec<f64> = Vec.filled(n, 0.0f64)
+    if mode != DepthAnchorMode.Off {
+        let connected: std.Map<str, bool> = std.Map.new()
+        let valid: std.Map<str, bool> = std.Map.new()
+        for i in 0..n {
+            valid.insert(nodes[i].id.clone(), true)
+        }
+        for e in depth_edges {
+            if e.from == e.to { continue }
+            if !valid.contains(e.from) || !valid.contains(e.to) { continue }
+            connected.insert(e.from.clone(), true)
+            connected.insert(e.to.clone(), true)
+        }
+        let prop_ids: Vec<str> = Vec.new()
+        for i in 0..n {
+            if !nodes[i].id.starts_with(IMP_ID_PREFIX) { prop_ids.push(nodes[i].id.clone()) }
+        }
+        let int_depths = inference_depths_from_ids(prop_ids, depth_edges)
+        let dkeys = int_depths.keys_view()
+        for k in dkeys {
+            let v = int_depths.lookup(k) ?? 0u64
+            depths.insert(k.clone(), v.to_f64())
+        }
+        let anchored: std.Map<str, bool> = std.Map.new()
+        match options.imp_links {
+            .Some { value } => {
+                for link in value {
+                    let conclusion_depth = match depths.lookup(link.conclusion) {
+                        .Some { value } => value,
+                        .None => continue,
+                    }
+                    if link.premises.len() == 0u64 { continue }
+                    let highest = -std.f64.INFINITY
+                    let complete: bool = for premise in link.premises {
+                        let d = match depths.lookup(premise) {
+                            .Some { value } => value,
+                            .None => break false,
+                        }
+                        if d > highest { highest = d }
+                    } else { true }
+                    if !complete { continue }
+                    depths.insert(link.id.clone(), (highest + conclusion_depth) / 2.0f64)
+                    anchored.insert(link.id.clone(), true)
+                }
+            },
+            .None => {},
+        }
+        for i in 0..n {
+            let id = nodes[i].id
+            let is_connected = connected.contains(id)
+            let is_anchored_imp = id.starts_with(IMP_ID_PREFIX) && anchored.contains(id)
+            if !is_connected && !is_anchored_imp { orphan[i] = true }
+        }
+        for i in 0..n {
+            node_depths[i] = match depths.lookup(nodes[i].id) {
+                .Some { value } => value,
+                .None => 0.0f64,
+            }
+        }
+    }
+
+    let cluster_idx: Vec<i64> = Vec.filled(n, -1i64)
+    let cluster_count: u64 = 0u64
+    let cluster_strength = 0.0f64
+    let ring_cx = 0.0f64
+    let ring_cy = 0.0f64
+    match options.cluster_pull {
+        .Some { value } => {
+            if value.strength > 0.0f64 && value.clusters.len() > 0u64 {
+                cluster_count = value.clusters.len()
+                cluster_strength = value.strength
+                let id_cluster: std.Map<str, i64> = std.Map.new()
+                for ci in 0..value.clusters.len() {
+                    for member in value.clusters[ci].members {
+                        id_cluster.insert(member.clone(), ci.to_i64())
+                    }
+                }
+                for i in 0..n {
+                    cluster_idx[i] = match id_cluster.lookup(nodes[i].id) {
+                        .Some { value } => value,
+                        .None => -1i64,
+                    }
+                }
+                match options.depth_anchor {
+                    .Some { value } => match value.center {
+                        .Some { value } => {
+                            ring_cx = value.x
+                            ring_cy = value.y
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let depth_active = false
+    let depth_strength = 0.0f64
+    let depth_spacing = 0.0f64
+    let depth_cx = 0.0f64
+    let depth_cy = 0.0f64
+    let depth_base_radius = 0.0f64
+    match options.depth_anchor {
+        .Some { value } => {
+            if value.mode != DepthAnchorMode.Off && value.strength > 0.0f64 {
+                depth_active = true
+                depth_strength = value.strength
+                depth_spacing = value.spacing
+                match value.center {
+                    .Some { value } => {
+                        depth_cx = value.x
+                        depth_cy = value.y
+                    },
+                    .None => {},
+                }
+                depth_base_radius = value.base_radius ?? 0.0f64
+            }
+        },
+        .None => {},
+    }
+
+    Simulation {
+        nodes,
+        alpha: 1.0f64,
+        alpha_decay: options.alpha_decay,
+        velocity_retention: 1.0f64 - options.velocity_decay,
+        links,
+        charge_strength: options.charge_strength,
+        gravity: options.gravity,
+        anchor_mode: mode,
+        orphan,
+        cluster_idx,
+        cluster_count,
+        cluster_strength,
+        ring_cx,
+        ring_cy,
+        depth_active,
+        depth_strength,
+        depth_spacing,
+        depth_cx,
+        depth_cy,
+        depth_base_radius,
+        node_depths,
+        rng: Lcg.new(),
+        quad: QuadTree.new(),
+    }
+}
+
+fn rim_seed(id: str, cx: f64, cy: f64, rim_radius: f64) -> Position {
+    let rand = seeded_random(id)
+    let angle = rand.next() * std.f64.PI * 2.0f64
+    let radius = rim_radius + rand.next() * 8.0f64
+    Position { x: cx + std.f64.cos(angle) * radius, y: cy + std.f64.sin(angle) * radius }
+}
+
+pub fn incremental_layout(
+    nodes: Vec<NodeId>,
+    edges: Vec<LayoutEdge>,
+    previous: std.Map<str, Position>,
+    options: IncrementalLayoutOptions,
+) -> std.Map<str, Position> {
+    let ticks = options.ticks
+    let retention = options.anchor_retention
+
+    let anchors: std.Map<str, Position> = std.Map.new()
+    for node in nodes {
+        match previous.lookup(node.id) {
+            .Some { value } => anchors.insert(node.id.clone(), value),
+            .None => {},
+        }
+    }
+
+    let min_x = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    let cx = 0.0f64
+    let cy = 0.0f64
+    let akeys = anchors.keys_view()
+    for id in akeys {
+        let a = match anchors.lookup(id) { .Some { value } => value, .None => continue }
+        if a.x < min_x { min_x = a.x }
+        if a.x > max_x { max_x = a.x }
+        if a.y < min_y { min_y = a.y }
+        if a.y > max_y { max_y = a.y }
+        cx += a.x
+        cy += a.y
+    }
+    let has_core = anchors.len() > 0u64
+    if has_core {
+        cx /= anchors.len().to_f64()
+        cy /= anchors.len().to_f64()
+    }
+    let core_radius = if has_core {
+        let w = max_x - min_x
+        let h = max_y - min_y
+        (if w > h { w } else { h }) / 2.0f64
+    } else {
+        1.0f64
+    }
+
+    let id_to_idx: std.Map<str, u64> = std.Map.new()
+    let ids: Vec<str> = Vec.new()
+    for node in nodes {
+        if id_to_idx.contains(node.id) { continue }
+        let idx = ids.len()
+        id_to_idx.insert(node.id.clone(), idx)
+        ids.push(node.id.clone())
+    }
+    for e in edges {
+        if !id_to_idx.contains(e.from) {
+            let idx = ids.len()
+            id_to_idx.insert(e.from.clone(), idx)
+            ids.push(e.from.clone())
+        }
+        if !id_to_idx.contains(e.to) {
+            let idx = ids.len()
+            id_to_idx.insert(e.to.clone(), idx)
+            ids.push(e.to.clone())
+        }
+    }
+    let adjacency: Vec<Vec<u64>> = Vec.new()
+    for _ in 0..ids.len() { adjacency.push(Vec.new()) }
+    for e in edges {
+        if e.from == e.to { continue }
+        let a = id_to_idx.lookup(e.from) ?? 0u64
+        let b = id_to_idx.lookup(e.to) ?? 0u64
+        adjacency[a].push(b)
+        adjacency[b].push(a)
+    }
+
+    let rim_radius = 0.0f64
+    let connected_anchored: u64 = 0u64
+    let akeys2 = anchors.keys_view()
+    for id in akeys2 {
+        let a = match anchors.lookup(id) { .Some { value } => value, .None => continue }
+        let idx = id_to_idx.lookup(id) ?? 0u64
+        if adjacency[idx].len() == 0u64 { continue }
+        connected_anchored += 1u64
+        rim_radius += std.f64.hypot(a.x - cx, a.y - cy)
+    }
+    if connected_anchored > 0u64 {
+        rim_radius = (rim_radius / connected_anchored.to_f64()) * 1.7f64
+    } else if has_core {
+        rim_radius = core_radius * 1.15f64
+    }
+    rim_radius += 4.0f64
+
+    let seeds: std.Map<str, Position> = std.Map.new()
+    let akeys3 = anchors.keys_view()
+    for id in akeys3 {
+        let a = match anchors.lookup(id) { .Some { value } => value, .None => continue }
+        seeds.insert(id.clone(), a)
+    }
+
+    if has_core {
+        let pending: std.Map<str, bool> = std.Map.new()
+        for node in nodes {
+            let idx = id_to_idx.lookup(node.id) ?? 0u64
+            if !anchors.contains(node.id) && adjacency[idx].len() > 0u64 {
+                pending.insert(node.id.clone(), true)
+            }
+        }
+        let frontier: Vec<str> = Vec.new()
+        let akeys4 = anchors.keys_view()
+        for id in akeys4 { frontier.push(id.clone()) }
+        while pending.len() > 0u64 {
+            let wave: Vec<str> = Vec.new()
+            for id in frontier {
+                let idx = id_to_idx.lookup(id) ?? 0u64
+                for neighbor_idx in adjacency[idx] {
+                    let neighbor = ids[neighbor_idx]
+                    if pending.remove(neighbor).is_some() {
+                        wave.push(neighbor.clone())
+                    }
+                }
+            }
+            if wave.len() == 0u64 { break }
+            let positions: Vec<Position> = Vec.new()
+            for id in wave {
+                let idx = id_to_idx.lookup(id) ?? 0u64
+                let sx = 0.0f64
+                let sy = 0.0f64
+                let found: u64 = 0u64
+                for neighbor_idx in adjacency[idx] {
+                    let neighbor = ids[neighbor_idx]
+                    match seeds.lookup(neighbor) {
+                        .Some { value } => {
+                            sx += value.x
+                            sy += value.y
+                            found += 1u64
+                        },
+                        .None => {},
+                    }
+                }
+                let rand = seeded_random(id)
+                let rx = rand.next()
+                let ry = rand.next()
+                let fx = sx / found.to_f64() + (rx - 0.5f64) * 8.0f64
+                let fy = sy / found.to_f64() + (ry - 0.5f64) * 8.0f64
+                positions.push(Position { x: fx, y: fy })
+            }
+            for wi in 0..wave.len() {
+                seeds.insert(wave[wi].clone(), positions[wi])
+            }
+            frontier = wave
+        }
+        let roots = pending.keys()
+        roots.sort()
+        for root in roots {
+            if pending.remove(root).is_none() { continue }
+            let s = rim_seed(root, cx, cy, rim_radius)
+            seeds.insert(root.clone(), s)
+            let start: Vec<str> = Vec.new()
+            start.push(root.clone())
+            let frontier2 = start
+            while pending.len() > 0u64 {
+                let wave: Vec<str> = Vec.new()
+                for id in frontier2 {
+                    let idx = id_to_idx.lookup(id) ?? 0u64
+                    for neighbor_idx in adjacency[idx] {
+                        let neighbor = ids[neighbor_idx]
+                        if pending.remove(neighbor).is_some() {
+                            wave.push(neighbor.clone())
+                        }
+                    }
+                }
+                if wave.len() == 0u64 { break }
+                let positions: Vec<Position> = Vec.new()
+                for id in wave {
+                    let idx = id_to_idx.lookup(id) ?? 0u64
+                    let sx = 0.0f64
+                    let sy = 0.0f64
+                    let found: u64 = 0u64
+                    for neighbor_idx in adjacency[idx] {
+                        let neighbor = ids[neighbor_idx]
+                        match seeds.lookup(neighbor) {
+                            .Some { value } => {
+                                sx += value.x
+                                sy += value.y
+                                found += 1u64
+                            },
+                            .None => {},
+                        }
+                    }
+                    let rand = seeded_random(id)
+                    let rx = rand.next()
+                    let ry = rand.next()
+                    let fx = sx / found.to_f64() + (rx - 0.5f64) * 8.0f64
+                    let fy = sy / found.to_f64() + (ry - 0.5f64) * 8.0f64
+                    positions.push(Position { x: fx, y: fy })
+                }
+                for wi in 0..wave.len() {
+                    seeds.insert(wave[wi].clone(), positions[wi])
+                }
+                frontier2 = wave
+            }
+        }
+    }
+
+    let sim_nodes: Vec<LayoutNode> = Vec.new()
+    for node in nodes {
+        let seed_opt = seeds.lookup(node.id)
+        let seed = Position { x: 0.0f64, y: 0.0f64 }
+        match seed_opt {
+            .Some { value } => seed = value,
+            .None => {
+                if has_core {
+                    let s = rim_seed(node.id, cx, cy, rim_radius)
+                    anchors.insert(node.id.clone(), s)
+                    seed = s
+                } else {
+                    let rand = seeded_random(node.id)
+                    let rx = rand.next()
+                    let ry = rand.next()
+                    seed = Position { x: (rx - 0.5f64) * 100.0f64, y: (ry - 0.5f64) * 100.0f64 }
+                }
+            },
+        }
+        let x = seed.x
+        let y = seed.y
+        if x == 0.0f64 && y == 0.0f64 { x = 0.5f64 }
+        sim_nodes.push(LayoutNode { id: node.id.clone(), x, y, vx: 0.0f64, vy: 0.0f64, fx: .None, fy: .None, index: 0u64 })
+    }
+
+    let gravity_strength = options.gravity_strength ?? (if has_core { INCREMENTAL_GRAVITY } else { BOOTSTRAP_GRAVITY })
+    let cluster_pull: Option<ClusterPull> = match options.clusters {
+        .Some { value } => Option.Some(ClusterPull { clusters: value.clone(), strength: options.cluster_pull_strength }),
+        .None => Option.None,
+    }
+    let depth_anchor: Option<DepthAnchor> = match options.depth_anchor {
+        .Some { value } => {
+            if value.mode != DepthAnchorMode.Off {
+                let center: Option<Position> = match value.center {
+                    .Some { value } => Option.Some(value),
+                    .None => Option.Some(Position { x: cx, y: cy }),
+                }
+                Option.Some(DepthAnchor { mode: value.mode, strength: value.strength, spacing: value.spacing, center, base_radius: value.base_radius })
+            } else {
+                Option.Some(value)
+            }
+        },
+        .None => Option.None,
+    }
+    let sim_options = SimOptions {
+        gravity: .Some(Gravity { x: cx, y: cy, strength: gravity_strength }),
+        cluster_pull,
+        depth_anchor,
+        logical_edges: options.logical_edges.clone(),
+        imp_links: options.imp_links.clone(),
+    }
+    let sim = create_graph_simulation(move sim_nodes, edges, sim_options)
+
+    let d_mode = match options.depth_anchor {
+        .Some { value } => value.mode,
+        .None => DepthAnchorMode.Off,
+    }
+    let d_center = match options.depth_anchor {
+        .Some { value } => match value.center {
+            .Some { value } => value,
+            .None => Position { x: cx, y: cy },
+        },
+        .None => Position { x: cx, y: cy },
+    }
+    let by_id: std.Map<str, u64> = std.Map.new()
+    for i in 0..sim.nodes.len() {
+        by_id.insert(sim.nodes[i].id.clone(), i)
+    }
+    for _ in 0..ticks {
+        sim.tick()
+        if has_core && retention < 1.0f64 {
+            let akeys5 = anchors.keys_view()
+            for id in akeys5 {
+                let idx = match by_id.lookup(id) { .Some { value } => value, .None => continue }
+                let a = match anchors.lookup(id) { .Some { value } => value, .None => continue }
+                if sim.nodes[idx].fx.is_some() || sim.nodes[idx].fy.is_some() { continue }
+                let x = sim.nodes[idx].x
+                let y = sim.nodes[idx].y
+                if d_mode == DepthAnchorMode.Vertical {
+                    sim.nodes[idx].x = a.x + (x - a.x) * retention
+                } else if d_mode == DepthAnchorMode.Radial {
+                    let rx = x - d_center.x
+                    let ry = y - d_center.y
+                    let r = std.f64.hypot(rx, ry)
+                    let ax = a.x - d_center.x
+                    let ay = a.y - d_center.y
+                    let ar = std.f64.hypot(ax, ay)
+                    if r > 1e-9f64 && ar > 1e-9f64 {
+                        let theta = std.f64.atan2(ry, rx)
+                        let theta_a = std.f64.atan2(ay, ax)
+                        let blended = theta_a + std.f64.atan2(std.f64.sin(theta - theta_a), std.f64.cos(theta - theta_a)) * retention
+                        sim.nodes[idx].x = d_center.x + r * std.f64.cos(blended)
+                        sim.nodes[idx].y = d_center.y + r * std.f64.sin(blended)
+                    }
+                } else {
+                    sim.nodes[idx].x = a.x + (x - a.x) * retention
+                    sim.nodes[idx].y = a.y + (y - a.y) * retention
+                }
+            }
+        }
+    }
+
+    let out: std.Map<str, Position> = std.Map.new()
+    for n in sim.nodes {
+        out.insert(n.id.clone(), Position { x: n.x, y: n.y })
+    }
+    out
+}
+
