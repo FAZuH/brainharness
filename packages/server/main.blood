@@ -102,7 +102,7 @@ priv fn theme_json(theme: core.Theme) -> std.json.Value {
     colors.push("warning", core.json_str(theme.colors.warning))
     let o = std.json.object()
     o.push("id", core.json_str(theme.id))
-    o.push("name", core.json_str(theme.name))
+    o.push("name", core.json_str_internal(theme.name))
     o.push("mode", core.json_str(theme.mode))
     o.push("builtin", core.json_bool(theme.builtin))
     o.push("colors", colors.finish())
@@ -699,6 +699,28 @@ test "settings route preserves lone surrogate and literal U+E000" {
             let res = http.call_exchange(http.TestReq.get("/api/settings"))
             let body = res.body_text()?
             std.test.assert_eq_str("body", body, "{\"settings\":{\"version\":1,\"general\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}},\"dictationEngine\":null}")
+        }
+    }
+}
+
+test "themes and boot routes preserve lone surrogate in theme names" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs, ServerExchange } {
+            std.sys.Fs.make_dir_all("/data/themes")?
+            std.sys.Fs.write("/data/themes/a-b.json", std.bytes.of_str("{\"name\":\"A\\ud800B\",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}"))?
+            std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"appearance\":{\"theme\":\"a-b\"}}"))?
+            let themes = http.call_exchange(http.TestReq.get("/api/themes"))
+            let themes_body = themes.body_text()?
+            assert themes_body.contains("\"name\":\"A\\ud800B\"")
+            assert !themes_body.contains("\u{E000}")
+            let boot = http.call_exchange(http.TestReq.get("/api/boot"))
+            let boot_body = boot.body_text()?
+            assert boot_body.contains("\"name\":\"A\\ud800B\"")
+            assert !boot_body.contains("\u{E000}")
         }
     }
 }

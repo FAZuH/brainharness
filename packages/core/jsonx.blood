@@ -49,6 +49,16 @@ pub fn obj_get_str(v: std.json.Value, key: str) -> Option<str> {
     }
 }
 
+pub fn obj_get_internal_str(v: std.json.Value, key: str) -> Option<str> {
+    match obj_get(v, key) {
+        .Some { value } => match value.as_str() {
+            .Some { value } => .Some(value.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
 pub fn obj_get_bool(v: std.json.Value, key: str) -> Option<bool> {
     match obj_get(v, key) {
         .Some { value } => value.as_bool(),
@@ -176,6 +186,10 @@ pub fn object_set(v: std.json.Value, key: str, value: std.json.Value) -> std.jso
 
 pub fn json_str(s: str) -> std.json.Value {
     std.json.Value.Str { value: encode_internal_str(s) }
+}
+
+pub fn json_str_internal(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
 }
 
 pub fn json_bool(b: bool) -> std.json.Value {

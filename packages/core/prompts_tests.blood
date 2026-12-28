@@ -280,3 +280,101 @@ test "read_prompt_override decodes invalid utf8 lossily" {
         }
     }
 }
+
+fn write_grammar() -> PromptGrammar {
+    let g = PromptGrammar {
+        base_segment_path: "system-prompt.md",
+        practice_shared_fragments: Vec.new<str>(),
+        saved_session_evidence_file: "18-saved-session-evidence.md",
+        agents: Vec.new<str>(),
+    }
+    g.agents.push("prober")
+    g.agents.push("teacher")
+    g.agents.push("practice")
+    g
+}
+
+test "write_prompt_override writes exact text, creates parents and rejects invalid paths" {
+    provide { std.sys.MemFs } {
+        let g = write_grammar()
+        assert write_prompt_override("/overrides", "teacher/20-teaching.md", "custom teaching", g)?
+        std.test.assert_eq_str("bytes", std.sys.Fs.read_text("/overrides/teacher/20-teaching.md")?, "custom teaching")
+        assert write_prompt_override("/overrides", "system-prompt.md", "base", g)?
+        std.test.assert_eq_str("base", std.sys.Fs.read_text("/overrides/system-prompt.md")?, "base")
+        assert !write_prompt_override("/overrides", "../evil.md", "nope", g)?
+        assert !std.sys.Fs.exists("/overrides/../evil.md")?
+        assert !write_prompt_override("/overrides", "teacher/voice.md", "nope", g)?
+        assert !write_prompt_override("/overrides", "teacher/sub/10-x.md", "nope", g)?
+    }
+}
+
+test "write_prompt_override writes lone surrogates as replacement characters" {
+    provide { std.sys.MemFs } {
+        let g = write_grammar()
+        let parsed = match parse_json("{\"text\":\"\\ud800\"}") {
+            .Some { value } => value,
+            .None => { assert false; std.json.Value.Null },
+        }
+        let text = match obj_get_str(parsed, "text") { .Some { value } => value, .None => "" }
+        assert write_prompt_override("/overrides", "system-prompt.md", text, g)?
+        let bytes = std.sys.Fs.read("/overrides/system-prompt.md")?
+        assert bytes.len() == 3u64
+        assert bytes[0u64] == 0xefu8
+        assert bytes[1u64] == 0xbfu8
+        assert bytes[2u64] == 0xbdu8
+    }
+}
+
+test "delete_prompt_override removes idempotently and cleans leftover temps" {
+    provide { std.sys.MemFs } {
+        let g = write_grammar()
+        std.sys.Fs.make_dir_all("/overrides/teacher")?
+        std.sys.Fs.write("/overrides/teacher/20-teaching.md", std.bytes.of_str("x"))?
+        std.sys.Fs.write("/overrides/teacher/20-teaching.md.tmp-old", std.bytes.of_str("old"))?
+        std.sys.Fs.write("/overrides/teacher/.20-teaching.md.blood-tmp-1", std.bytes.of_str("new"))?
+        assert delete_prompt_override("/overrides", "teacher/20-teaching.md", g)
+        assert !std.sys.Fs.exists("/overrides/teacher/20-teaching.md")?
+        assert !std.sys.Fs.exists("/overrides/teacher/20-teaching.md.tmp-old")?
+        assert !std.sys.Fs.exists("/overrides/teacher/.20-teaching.md.blood-tmp-1")?
+        assert delete_prompt_override("/overrides", "teacher/20-teaching.md", g)
+        assert !delete_prompt_override("/overrides", "../evil.md", g)
+    }
+}
+
+test "put_prompt_override checks path, body and source membership in order" {
+    provide { std.sys.MemFs } {
+        let g = write_grammar()
+        std.sys.Fs.make_dir_all("/prompts/teacher")?
+        std.sys.Fs.write("/prompts/system-prompt.md", std.bytes.of_str("B"))?
+        std.sys.Fs.write("/prompts/teacher/20-teaching.md", std.bytes.of_str("T"))?
+        let r0: Result<(), str> = try { put_prompt_override("/overrides", "/prompts", "../evil.md", .None, g)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r0 {
+            .Err { error } => std.test.assert_eq_str("path first", error, "invalid segment path"),
+            .Ok { .. } => assert false,
+        }
+        let r1: Result<(), str> = try { put_prompt_override("/overrides", "/prompts", "teacher/20-teaching.md", .None, g)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r1 {
+            .Err { error } => std.test.assert_eq_str("body", error, "body must be {text: string}"),
+            .Ok { .. } => assert false,
+        }
+        let r2: Result<(), str> = try { put_prompt_override("/overrides", "/prompts", "teacher/99-missing.md", .Some { value: "x" }, g)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r2 {
+            .Err { error } => std.test.assert_eq_str("membership", error, "\"teacher/99-missing.md\" is not a current source segment"),
+            .Ok { .. } => assert false,
+        }
+        let r3: Result<(), str> = try { put_prompt_override("/overrides", "/prompts", "teacher/20-teaching.md", .Some { value: "MY WAY" }, g)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r3 {
+            .Ok { .. } => {},
+            .Err { .. } => assert false,
+        }
+        std.test.assert_eq_str("written", std.sys.Fs.read_text("/overrides/teacher/20-teaching.md")?, "MY WAY")
+        match validate_prompt_segment_path("teacher/20-teaching.md", g) {
+            .Ok { .. } => {},
+            .Err { .. } => assert false,
+        }
+        match validate_prompt_segment_path("../evil.md", g) {
+            .Err { error } => std.test.assert_eq_str("validate", error, "invalid segment path"),
+            .Ok { .. } => assert false,
+        }
+    }
+}

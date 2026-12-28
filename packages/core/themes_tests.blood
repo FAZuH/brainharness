@@ -288,3 +288,233 @@ test "list_custom_themes skips invalid and builtin ids and sorts" {
         assert read_custom_theme("/themes", "../zeta", catalog, slug_map) == .None
     }
 }
+
+priv layer ExpectThemeModeFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if mode != 438u32 {
+            fail std.sys.io(std.sys.IoKind.Invalid, path.display_safe())
+        }
+        return std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+fn theme_file(name: str) -> ThemeFile {
+    ThemeFile { name: name.clone(), mode: "dark", colors: test_colors() }
+}
+
+test "write_theme writes exact tab-indented bytes and creates the directory" {
+    provide { std.sys.MemFs } {
+        let catalog = test_catalog()
+        let theme = theme_file("My Theme")
+        let r: Result<(), str> = try { write_theme("/themes", "my-theme", theme, catalog)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r {
+            .Ok { .. } => {},
+            .Err { .. } => assert false,
+        }
+        let expected = "{\n\t\"name\": \"My Theme\",\n\t\"mode\": \"dark\",\n\t\"colors\": {\n\t\t\"background\": \"#141414\",\n\t\t\"accent\": \"#8d8d8d\",\n\t\t\"surface\": \"#1c1c1c\",\n\t\t\"bold\": \"#e6e6e6\",\n\t\t\"border\": \"#434343\",\n\t\t\"italic\": \"#e6e6e6\",\n\t\t\"text\": \"#e6e6e6\",\n\t\t\"code\": \"#e6e6e6\",\n\t\t\"textMuted\": \"#8d8d8d\",\n\t\t\"error\": \"#ef4444\",\n\t\t\"success\": \"#22c55e\",\n\t\t\"warning\": \"#f59e0b\"\n\t}\n}\n"
+        std.test.assert_eq_str("bytes", std.sys.Fs.read_text("/themes/my-theme.json")?, expected)
+    }
+}
+
+test "write_theme rejects invalid and builtin ids with the old error" {
+    provide { std.sys.MemFs } {
+        let catalog = test_catalog()
+        let theme = theme_file("X")
+        for id in ["default", "../escape", "a-", "A", ""] {
+            let r: Result<(), str> = try { write_theme("/themes", id, theme, catalog)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+            match r {
+                .Err { error } => std.test.assert_eq_str("error", error, "Invalid custom theme id \"${id}\""),
+                .Ok { .. } => assert false,
+            }
+        }
+        assert !std.sys.Fs.exists("/themes")?
+    }
+}
+
+test "write_theme uses the default 0666 create mode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("themes_mode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let catalog = test_catalog()
+        provide { ExpectThemeModeFs } {
+            let r: Result<(), str> = try { write_theme(dir, "my-theme", theme_file("My Theme"), catalog)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+            match r {
+                .Ok { .. } => {},
+                .Err { .. } => assert false,
+            }
+        }
+    }
+}
+
+test "delete_theme removes the file and leftover temps; invalid ids no-op" {
+    provide { std.sys.MemFs } {
+        let catalog = test_catalog()
+        std.sys.Fs.make_dir_all("/themes")?
+        std.sys.Fs.write("/themes/my-theme.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("/themes/my-theme.json.tmp-old", std.bytes.of_str("old"))?
+        std.sys.Fs.write("/themes/.my-theme.json.blood-tmp-1", std.bytes.of_str("new"))?
+        let ok: bool = try { delete_theme("/themes", "my-theme", catalog)? } catch { std.sys.IoError { .. } => { assert false; false } }
+        assert ok
+        assert !std.sys.Fs.exists("/themes/my-theme.json")?
+        assert !std.sys.Fs.exists("/themes/my-theme.json.tmp-old")?
+        assert !std.sys.Fs.exists("/themes/.my-theme.json.blood-tmp-1")?
+        let builtin: bool = try { delete_theme("/themes", "default", catalog)? } catch { std.sys.IoError { .. } => { assert false; true } }
+        assert !builtin
+        let escape: bool = try { delete_theme("/themes", "../escape", catalog)? } catch { std.sys.IoError { .. } => { assert false; true } }
+        assert !escape
+        let absent: bool = try { delete_theme("/themes", "absent", catalog)? } catch { std.sys.IoError { .. } => { assert false; false } }
+        assert absent
+    }
+}
+
+test "create_theme validates, suffixes collisions and writes the file" {
+    provide { std.sys.MemFs } {
+        let catalog = test_catalog()
+        let slug_map: std.Map<str, str> = std.Map.new<str, str>()
+        let r0: Result<Theme, str> = try { create_theme("/themes", .None, catalog, slug_map)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r0 {
+            .Err { error } => std.test.assert_eq_str("body", error, "body must be JSON"),
+            .Ok { .. } => assert false,
+        }
+        let bad = std.json.Value.parse("{\"name\":\"X\",\"mode\":\"dark\"}")?
+        let r1: Result<Theme, str> = try { create_theme("/themes", .Some { value: bad }, catalog, slug_map)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r1 {
+            .Err { error } => std.test.assert_eq_str("parse", error, "colors must be an object"),
+            .Ok { .. } => assert false,
+        }
+        let raw = std.json.Value.parse("{\"name\":\"Default\",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}")?
+        let r2: Result<Theme, str> = try { create_theme("/themes", .Some { value: raw.clone() }, catalog, slug_map)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r2 {
+            .Ok { value } => {
+                std.test.assert_eq_str("first id", value.id, "default-2")
+                assert !value.builtin
+            },
+            .Err { .. } => assert false,
+        }
+        let r3: Result<Theme, str> = try { create_theme("/themes", .Some { value: raw.clone() }, catalog, slug_map)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r3 {
+            .Ok { value } => std.test.assert_eq_str("second id", value.id, "default-3"),
+            .Err { .. } => assert false,
+        }
+        assert std.sys.Fs.exists("/themes/default-2.json")?
+        assert std.sys.Fs.exists("/themes/default-3.json")?
+    }
+}
+
+test "create_theme truncates long collision ids at a separator" {
+    provide { std.sys.MemFs } {
+        let catalog = test_catalog()
+        let slug_map: std.Map<str, str> = std.Map.new<str, str>()
+        let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb c"
+        let raw = std.json.Value.parse("{\"name\":\"${name}\",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}")?
+        let r0: Result<Theme, str> = try { create_theme("/themes", .Some { value: raw.clone() }, catalog, slug_map)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r0 {
+            .Ok { value } => {
+                assert value.id.len <= 64u64
+                assert is_theme_id(value.id)
+            },
+            .Err { .. } => assert false,
+        }
+        let r1: Result<Theme, str> = try { create_theme("/themes", .Some { value: raw.clone() }, catalog, slug_map)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r1 {
+            .Ok { value } => {
+                assert value.id.len <= 64u64
+                assert is_theme_id(value.id)
+                assert value.id.ends_with("-2")
+            },
+            .Err { .. } => assert false,
+        }
+    }
+}
+
+test "remove_theme rejects builtins and unknown ids, deletes customs" {
+    provide { std.sys.MemFs } {
+        let catalog = test_catalog()
+        let slug_map: std.Map<str, str> = std.Map.new<str, str>()
+        let r0: Result<Theme, str> = try { remove_theme("/themes", "default", catalog, slug_map)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r0 {
+            .Err { error } => std.test.assert_eq_str("builtin", error, "\"default\" is a built-in theme"),
+            .Ok { .. } => assert false,
+        }
+        let r1: Result<Theme, str> = try { remove_theme("/themes", "nope", catalog, slug_map)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r1 {
+            .Err { error } => std.test.assert_eq_str("unknown", error, "unknown theme \"nope\""),
+            .Ok { .. } => assert false,
+        }
+        let w: Result<(), str> = try { write_theme("/themes", "my-theme", theme_file("My Theme"), catalog)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match w {
+            .Ok { .. } => {},
+            .Err { .. } => assert false,
+        }
+        let r2: Result<Theme, str> = try { remove_theme("/themes", "my-theme", catalog, slug_map)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r2 {
+            .Ok { value } => std.test.assert_eq_str("removed id", value.id, "my-theme"),
+            .Err { .. } => assert false,
+        }
+        assert !std.sys.Fs.exists("/themes/my-theme.json")?
+    }
+}
+
+test "theme names keep lone surrogate markers through create, write, read and list" {
+    provide { std.sys.MemFs } {
+        let catalog = test_catalog()
+        let slug_map: std.Map<str, str> = std.Map.new<str, str>()
+        let raw = match parse_json("{\"name\":\"A\\ud800B\",\"mode\":\"dark\",\"colors\":{\"background\":\"#141414\",\"accent\":\"#8d8d8d\",\"surface\":\"#1c1c1c\",\"bold\":\"#e6e6e6\",\"border\":\"#434343\",\"italic\":\"#e6e6e6\",\"text\":\"#e6e6e6\",\"code\":\"#e6e6e6\",\"textMuted\":\"#8d8d8d\",\"error\":\"#ef4444\",\"success\":\"#22c55e\",\"warning\":\"#f59e0b\"}}") {
+            .Some { value } => value,
+            .None => { assert false; std.json.Value.Null },
+        }
+        let r: Result<Theme, str> = try { create_theme("/themes", .Some { value: raw }, catalog, slug_map)? } catch { std.sys.IoError { .. } => { assert false; .Err("io") } }
+        match r {
+            .Ok { value } => {
+                std.test.assert_eq_str("id", value.id, "a-b")
+                std.test.assert_eq_str("name", value.name, "A\u{E000}\u{E001}B")
+            },
+            .Err { .. } => assert false,
+        }
+        let expected = "{\n\t\"name\": \"A\\ud800B\",\n\t\"mode\": \"dark\",\n\t\"colors\": {\n\t\t\"background\": \"#141414\",\n\t\t\"accent\": \"#8d8d8d\",\n\t\t\"surface\": \"#1c1c1c\",\n\t\t\"bold\": \"#e6e6e6\",\n\t\t\"border\": \"#434343\",\n\t\t\"italic\": \"#e6e6e6\",\n\t\t\"text\": \"#e6e6e6\",\n\t\t\"code\": \"#e6e6e6\",\n\t\t\"textMuted\": \"#8d8d8d\",\n\t\t\"error\": \"#ef4444\",\n\t\t\"success\": \"#22c55e\",\n\t\t\"warning\": \"#f59e0b\"\n\t}\n}\n"
+        std.test.assert_eq_str("bytes", std.sys.Fs.read_text("/themes/a-b.json")?, expected)
+        match read_custom_theme("/themes", "a-b", catalog, slug_map) {
+            .Some { value } => std.test.assert_eq_str("read name", value.name, "A\u{E000}\u{E001}B"),
+            .None => assert false,
+        }
+        let listed = list_custom_themes("/themes", catalog, slug_map)
+        assert listed.len() == 1u64
+        std.test.assert_eq_str("list name", listed.get(0u64)?.name, "A\u{E000}\u{E001}B")
+    }
+}
+
+test "theme name trimming, slug and length count a marked surrogate as old did" {
+    provide { std.sys.MemFs } {
+        let slug_map: std.Map<str, str> = std.Map.new<str, str>()
+        let only = match parse_json("{\"name\":\"\\ud800\",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}") {
+            .Some { value } => value,
+            .None => { assert false; std.json.Value.Null },
+        }
+        match parse_theme_file(only, slug_map) {
+            .Err { error } => std.test.assert_eq_str("only surrogate", error, "name must contain a letter or digit"),
+            .Ok { .. } => assert false,
+        }
+        let padded = match parse_json("{\"name\":\"  A\\ud800B  \",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}") {
+            .Some { value } => value,
+            .None => { assert false; std.json.Value.Null },
+        }
+        match parse_theme_file(padded, slug_map) {
+            .Ok { value } => {
+                std.test.assert_eq_str("trimmed", value.name, "A\u{E000}\u{E001}B")
+                std.test.assert_eq_str("slug", theme_id_from_name(value.name, slug_map), "a-b")
+            },
+            .Err { .. } => assert false,
+        }
+        let a63 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let long = match parse_json("{\"name\":\"${a63}\\ud800b\",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}") {
+            .Some { value } => value,
+            .None => { assert false; std.json.Value.Null },
+        }
+        match parse_theme_file(long, slug_map) {
+            .Ok { value } => std.test.assert_eq_str("long slug", theme_id_from_name(value.name, slug_map), a63),
+            .Err { .. } => assert false,
+        }
+    }
+}

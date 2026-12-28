@@ -418,7 +418,7 @@ pub fn resolve_theme(catalog: ThemeCatalog, id: Option<str>, customs: Vec<Theme>
 
 pub fn parse_theme_file(raw: std.json.Value, slug_map: std.Map<str, str>) -> Result<ThemeFile, str> {
     if !raw.is_object() { return .Err("theme must be a JSON object") }
-    let name = match obj_get_str(raw, "name") {
+    let name = match obj_get_internal_str(raw, "name") {
         .Some { value } => value,
         .None => return .Err("name must be a non-empty string"),
     }
@@ -526,4 +526,94 @@ pub fn list_custom_themes(themes_dir: str, catalog: ThemeCatalog, slug_map: std.
         }
     }
     out
+}
+
+fn theme_colors_json(c: ThemeColors) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("background", json_str(c.background)))
+    entries.push(("accent", json_str(c.accent)))
+    entries.push(("surface", json_str(c.surface)))
+    entries.push(("bold", json_str(c.bold)))
+    entries.push(("border", json_str(c.border)))
+    entries.push(("italic", json_str(c.italic)))
+    entries.push(("text", json_str(c.text)))
+    entries.push(("code", json_str(c.code)))
+    entries.push(("textMuted", json_str(c.text_muted)))
+    entries.push(("error", json_str(c.error)))
+    entries.push(("success", json_str(c.success)))
+    entries.push(("warning", json_str(c.warning)))
+    json_object(entries)
+}
+
+pub fn write_theme(themes_dir: str, id: str, theme: ThemeFile, catalog: ThemeCatalog) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_theme_id(id) || is_builtin_theme_id(catalog, id) {
+        return .Err("Invalid custom theme id \"${id}\"")
+    }
+    std.sys.Fs.make_dir_all(themes_dir)?
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("name", json_str_internal(theme.name)))
+    entries.push(("mode", json_str(theme.mode)))
+    entries.push(("colors", theme_colors_json(theme.colors)))
+    let body = write_json_pretty_line(json_object(entries))
+    write_file_atomic(std.path.join(themes_dir, "${id}.json"), body)?
+    .Ok(())
+}
+
+pub fn delete_theme(themes_dir: str, id: str, catalog: ThemeCatalog) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_theme_id(id) || is_builtin_theme_id(catalog, id) { return false }
+    let path = std.path.join(themes_dir, "${id}.json")
+    let res: Option<std.sys.IoError> = try {
+        std.sys.Fs.remove(path)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match res {
+        .Some { value: e } => {
+            if !(e.kind is std.sys.IoKind.NotFound) { fail e }
+        },
+        .None => {},
+    }
+    let _ = remove_leftover_temps(path)
+    true
+}
+
+pub fn create_theme(themes_dir: str, raw: Option<std.json.Value>, catalog: ThemeCatalog, slug_map: std.Map<str, str>) -> Result<Theme, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body = match raw {
+        .Some { value } => value,
+        .None => return .Err("body must be JSON"),
+    }
+    let parsed = match parse_theme_file(body, slug_map) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let base = theme_id_from_name(parsed.name, slug_map)
+    let id = base.clone()
+    let n: u64 = 2u64
+    while is_builtin_theme_id(catalog, id) || read_custom_theme(themes_dir, id, catalog, slug_map).is_some() {
+        let suffix = "-${n}"
+        let keep: u64 = if suffix.len >= 64u64 { 0u64 } else { 64u64 - suffix.len }
+        let cut: str = ""
+        if base.len > keep { cut.push(base[0u64..keep]) } else { cut.push(base) }
+        let b: [u8] = cut
+        let end: u64 = b.len
+        while end > 0u64 && b[end - 1u64] == 45u8 { end = end - 1u64 }
+        let trimmed: str = ""
+        trimmed.push(cut[0u64..end])
+        id = "${trimmed}${suffix}"
+        n += 1u64
+    }
+    if !is_theme_id(id) { return .Err("name must produce a valid theme id") }
+    write_theme(themes_dir, id, parsed, catalog)?
+    .Ok(Theme { id, name: parsed.name, mode: parsed.mode, colors: parsed.colors, builtin: false })
+}
+
+pub fn remove_theme(themes_dir: str, id: str, catalog: ThemeCatalog, slug_map: std.Map<str, str>) -> Result<Theme, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_builtin_theme_id(catalog, id) { return .Err("\"${id}\" is a built-in theme") }
+    let theme = match read_custom_theme(themes_dir, id, catalog, slug_map) {
+        .Some { value } => value,
+        .None => return .Err("unknown theme \"${id}\""),
+    }
+    let _ = delete_theme(themes_dir, id, catalog)?
+    .Ok(theme)
 }
