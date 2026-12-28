@@ -400,7 +400,7 @@ priv fn boot_data(paths: core.Paths) -> BootData needs { std.sys.Fs } {
         },
         .None => {},
     }
-    let json = std.text.show(boot)
+    let json = core.write_json_compact(boot)
     BootData { mode, vars, json }
 }
 
@@ -721,6 +721,28 @@ test "themes and boot routes preserve lone surrogate in theme names" {
             let boot_body = boot.body_text()?
             assert boot_body.contains("\"name\":\"A\\ud800B\"")
             assert !boot_body.contains("\u{E000}")
+        }
+    }
+}
+
+test "static boot injection preserves lone surrogate and escapes script content" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_STATIC_DIR", "/static")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs, ServerExchange } {
+            std.sys.Fs.make_dir_all("/data/themes")?
+            std.sys.Fs.make_dir_all("/static")?
+            std.sys.Fs.write("/static/index.html", std.bytes.of_str("<html><head></head><body></body></html>"))?
+            std.sys.Fs.write("/data/themes/a-b.json", std.bytes.of_str("{\"name\":\"A</script>\\u2028\\ud800B\",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}"))?
+            std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"appearance\":{\"theme\":\"a-b\"}}"))?
+            let res = http.call_exchange(http.TestReq.get("/"))
+            let body = res.body_text()?
+            assert body.contains("\"name\":\"A\\u003c/script\\u003e\\u2028\\ud800B\"")
+            assert !body.contains("\u{E000}")
+            assert !body.contains("\u{2028}")
         }
     }
 }
