@@ -359,7 +359,9 @@ test "dot segments and empty segments match URL normalization" {
         std.test.assert_eq_str("dot pct", body_text(must_response(handle(get("/.%2e/x.txt"), config, test_boot()))), "x")
         std.test.assert_eq_str("pct pct", body_text(must_response(handle(get("/%2e%2e/x.txt"), config, test_boot()))), "x")
         std.test.assert_eq_str("a pct dot", body_text(must_response(handle(get("/a/%2e./b.txt"), config, test_boot()))), "b")
+        std.test.assert_eq_str("backslash dotdot", body_text(must_response(handle(get("/a\\..\\b.txt"), config, test_boot()))), "b")
         assert not_handled(handle(get("/api//../x"), config, test_boot()))
+        assert not_handled(handle(get("/api\\plugins\\x\\..\\..\\settings"), config, test_boot()))
     }
 }
 

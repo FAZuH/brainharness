@@ -1,0 +1,326 @@
+namespace server
+
+pub struct DroppedRequest {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+fn dr_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn dr_hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+fn dr_is_reserved_escape(hi: u8, lo: u8) -> bool {
+    let h = dr_ascii_lower_byte(hi)
+    let l = dr_ascii_lower_byte(lo)
+    if h == 50u8 {
+        return l == 51u8 || l == 52u8 || l == 53u8 || l == 54u8 || l == 98u8 || l == 99u8 || l == 102u8
+    }
+    if h == 51u8 {
+        return l == 97u8 || l == 98u8 || l == 100u8 || l == 102u8
+    }
+    h == 52u8 && l == 48u8
+}
+
+fn dr_decode_path(raw: str) -> Option<str> {
+    let bytes: Vec<u8> = Vec.new()
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= n { return .None }
+            let hi = raw.byte(i + 1u64)
+            let lo = raw.byte(i + 2u64)
+            let hv = match dr_hex_val(hi) {
+                .Some { value } => value,
+                .None => return .None,
+            }
+            let lv = match dr_hex_val(lo) {
+                .Some { value } => value,
+                .None => return .None,
+            }
+            if dr_is_reserved_escape(hi, lo) {
+                bytes.push(37u8)
+                bytes.push(hi)
+                bytes.push(lo)
+            } else {
+                bytes.push(hv * 16u8 + lv)
+            }
+            i += 3u64
+        } else {
+            bytes.push(b)
+            i += 1u64
+        }
+    }
+    let decoded: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    decoded
+}
+
+fn dr_normalize_path(raw: str, strip_semicolon: bool) -> Option<str> {
+    let end = raw.len()
+    let i = 1u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 63u8 || b == 35u8 || (b == 59u8 && strip_semicolon) {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let path = raw[0u64..end]
+    if path.len() == 0u64 || path.byte(0u64) != 47u8 { return .None }
+    let decoded = match dr_decode_path(path) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let out: Vec<u8> = Vec.new()
+    let prev_slash = false
+    for j in 0..decoded.len() {
+        let b = decoded.byte(j)
+        if b == 47u8 {
+            if prev_slash { continue }
+            prev_slash = true
+            out.push(47u8)
+        } else {
+            prev_slash = false
+            out.push(b)
+        }
+    }
+    if out.len() > 1u64 && out[out.len() - 1u64] == 47u8 {
+        let _ = out.pop() ?? 0u8
+    }
+    let normalized: Option<str> = try { .Some(std.text.from_utf8_slice(out)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    normalized
+}
+
+fn dr_segments(path: str) -> Vec<str> {
+    let parts = std.text.split(path, "/")
+    let out: Vec<str> = Vec.new()
+    let first = true
+    for part in parts {
+        if first {
+            first = false
+            continue
+        }
+        out.push(part.clone())
+    }
+    out
+}
+
+fn dr_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if dr_ascii_lower_byte(a.byte(i)) != dr_ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn dr_find_byte(s: str, target: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn dr_doc_markdown_path(path: str) -> bool {
+    let prefix = "/api/plugins/"
+    if path.len() <= prefix.len() || !path.starts_with(prefix) { return false }
+    let rest = path[prefix.len()..path.len()]
+    let slash = match dr_find_byte(rest, 47u8, 0u64) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if slash == 0u64 { return false }
+    let tail = rest[slash..rest.len()]
+    tail == "/documents/markdown"
+}
+
+fn dr_json_response(status: u16, value: std.json.Value) -> http.Response {
+    http.Response.text(status, core.write_json_compact(value))
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+}
+
+fn dr_json_response_plain(status: u16, value: std.json.Value) -> http.Response {
+    http.Response.text(status, core.write_json_compact(value))
+        .with_content_type("application/json")
+}
+
+fn dr_error_body(message: str) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("error", core.json_str(message)))
+    core.json_object(entries)
+}
+
+fn dr_message_body(message: str) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("message", core.json_str(message)))
+    core.json_object(entries)
+}
+
+fn dr_plugin_unavailable(status: u16) -> http.Response {
+    dr_json_response(status, dr_error_body("Plugin support is not available"))
+}
+
+fn dr_plugins_empty() -> std.json.Value {
+    let empty: Vec<std.json.Value> = Vec.new()
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("plugins", core.json_list(empty)))
+    entries.push(("directory", core.json_str("")))
+    let conflicts: Vec<std.json.Value> = Vec.new()
+    entries.push(("conflicts", core.json_list(conflicts)))
+    core.json_object(entries)
+}
+
+fn dr_catalog_empty() -> std.json.Value {
+    let empty: Vec<std.json.Value> = Vec.new()
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("offers", core.json_list(empty)))
+    core.json_object(entries)
+}
+
+fn dr_catalog_update() -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("version", core.json_null()))
+    entries.push(("source", core.json_str("core")))
+    core.json_object(entries)
+}
+
+fn dr_local_stt_status() -> std.json.Value {
+    let model_entries: Vec<(str, std.json.Value)> = Vec.new()
+    model_entries.push(("state", core.json_str("missing")))
+    model_entries.push(("id", core.json_str("parakeet-tdt-0.6b-v3-int8")))
+    model_entries.push(("label", core.json_str("Parakeet v3")))
+    model_entries.push(("totalBytes", core.json_u64(0u64)))
+    model_entries.push(("error", core.json_str("Local speech-to-text is not available")))
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("model", core.json_object(model_entries)))
+    core.json_object(entries)
+}
+
+fn dr_dictation_body_rejects_parakeet(body: str) -> bool {
+    match core.parse_json(body) {
+        .Some { value } => match core.obj_get_str(value, "engine") {
+            .Some { value: engine } => engine == "parakeet",
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn dropped_response(req: DroppedRequest) -> Option<http.Response> {
+    let method = req.method
+    let normalized = match dr_normalize_path(req.path, true) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let doc_path = match dr_normalize_path(req.path, false) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if dr_doc_markdown_path(doc_path) || dr_doc_markdown_path(normalized) {
+        if method == "OPTIONS" {
+            return .Some(http.Response.empty(204u16).with_header("Allow", "OPTIONS, POST"))
+        }
+        if method == "POST" {
+            return .Some(dr_plugin_unavailable(404u16))
+        }
+        if method == "GET" || method == "HEAD" || method == "PUT" || method == "PATCH" || method == "DELETE" {
+            return .Some(http.Response.empty(405u16))
+        }
+        return .Some(http.Response.empty(404u16))
+    }
+    let segs = dr_segments(normalized)
+    let n = segs.len()
+    if n < 2u64 || !dr_eq_ci(segs[0], "api") { return .None }
+    let effective = if method == "HEAD" { "GET" } else { method }
+    let s1 = segs[1]
+    if dr_eq_ci(s1, "plugins") {
+        if n == 2u64 {
+            if effective == "GET" { return .Some(dr_json_response(200u16, dr_plugins_empty())) }
+            if effective == "POST" { return .Some(dr_plugin_unavailable(404u16)) }
+            if effective == "PUT" { return .Some(dr_plugin_unavailable(503u16)) }
+            return .Some(http.Response.empty(404u16))
+        }
+        if n == 3u64 {
+            if effective == "PUT" { return .Some(dr_plugin_unavailable(404u16)) }
+            return .Some(http.Response.empty(404u16))
+        }
+        if n >= 5u64 && dr_eq_ci(segs[3], "assets") {
+            if effective == "GET" { return .Some(dr_plugin_unavailable(404u16)) }
+            return .Some(http.Response.empty(404u16))
+        }
+        if n == 4u64 && dr_eq_ci(segs[3], "call") {
+            if effective == "POST" { return .Some(dr_plugin_unavailable(404u16)) }
+            return .Some(http.Response.empty(404u16))
+        }
+        if n == 5u64 && dr_eq_ci(segs[3], "documents") && dr_eq_ci(segs[4], "markdown") {
+            if effective == "POST" { return .Some(dr_plugin_unavailable(404u16)) }
+            return .Some(http.Response.empty(404u16))
+        }
+        return .None
+    }
+    if dr_eq_ci(s1, "plugin-catalog") {
+        if n == 2u64 {
+            if effective == "GET" { return .Some(dr_json_response(200u16, dr_catalog_empty())) }
+            return .Some(http.Response.empty(404u16))
+        }
+        if n == 3u64 {
+            if effective == "GET" || effective == "POST" || effective == "DELETE" {
+                return .Some(dr_plugin_unavailable(404u16))
+            }
+            return .Some(http.Response.empty(404u16))
+        }
+        if n == 4u64 && dr_eq_ci(segs[3], "image") {
+            if effective == "GET" { return .Some(dr_plugin_unavailable(404u16)) }
+            return .Some(http.Response.empty(404u16))
+        }
+        if n == 4u64 && dr_eq_ci(segs[3], "update") {
+            if effective == "GET" { return .Some(dr_json_response(200u16, dr_catalog_update())) }
+            if effective == "PUT" || effective == "POST" { return .Some(dr_plugin_unavailable(404u16)) }
+            return .Some(http.Response.empty(404u16))
+        }
+        return .None
+    }
+    if dr_eq_ci(s1, "stt") {
+        if n == 3u64 && dr_eq_ci(segs[2], "local") {
+            if effective == "GET" { return .Some(dr_json_response(200u16, dr_local_stt_status())) }
+            return .Some(http.Response.empty(404u16))
+        }
+        if n == 4u64 && dr_eq_ci(segs[2], "local") && dr_eq_ci(segs[3], "model") {
+            if effective == "POST" || effective == "DELETE" {
+                return .Some(dr_json_response(503u16, dr_error_body("Local speech-to-text is not available")))
+            }
+            return .Some(http.Response.empty(404u16))
+        }
+        if n == 4u64 && dr_eq_ci(segs[2], "transcribe") {
+            if segs[3] != "parakeet" { return .None }
+            if effective == "POST" {
+                return .Some(dr_json_response(404u16, dr_message_body("Unknown batch dictation engine.")))
+            }
+            return .Some(http.Response.empty(404u16))
+        }
+        return .None
+    }
+    if dr_eq_ci(s1, "settings") && n == 3u64 && segs[2] == "dictation" {
+        if method == "PUT" && dr_dictation_body_rejects_parakeet(req.body) {
+            return .Some(dr_json_response_plain(400u16, dr_error_body("Unsupported dictation engine")))
+        }
+        return .None
+    }
+    .None
+}

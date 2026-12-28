@@ -1,0 +1,324 @@
+namespace server
+
+fn must_dropped(v: Option<http.Response>) -> http.Response {
+    match v {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            http.Response.empty(500u16)
+        },
+    }
+}
+
+fn not_dropped(v: Option<http.Response>) -> bool {
+    match v {
+        .None => true,
+        .Some { .. } => false,
+    }
+}
+
+fn dropped_body_text(res: http.Response) -> str {
+    match res.body {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_lossy(v),
+        .SizedEmpty(_) => "",
+    }
+}
+
+fn dropped_header(res: http.Response, name: str) -> Option<str> {
+    http.Response.header(res, name)
+}
+
+fn dropped_header_absent(res: http.Response, name: str) -> bool {
+    match http.Response.header(res, name) {
+        .None => true,
+        .Some { .. } => false,
+    }
+}
+
+fn dropped_request(method: str, path: str) -> DroppedRequest {
+    DroppedRequest { method: method.clone(), path: path.clone(), body: "" }
+}
+
+fn dropped_request_body(method: str, path: str, body: str) -> DroppedRequest {
+    DroppedRequest { method: method.clone(), path: path.clone(), body: body.clone() }
+}
+
+fn assert_dropped_json(res: http.Response, status: u16, body: str) needs { std.test.Asserts } {
+    std.test.assert_eq("status", res.status, status)
+    std.test.assert_eq_str("content-type", dropped_header(res, "Content-Type") ?? "", "application/json")
+    std.test.assert_eq_str("body", dropped_body_text(res), body)
+}
+
+fn assert_dropped_empty(res: http.Response, status: u16) needs { std.test.Asserts } {
+    std.test.assert_eq("status", res.status, status)
+    std.test.assert_eq("body len", dropped_body_text(res).len(), 0u64)
+    assert dropped_header_absent(res, "Content-Type")
+}
+
+const PLUGIN_UNAVAILABLE: str = "{\"error\":\"Plugin support is not available\"}"
+const LOCAL_STT_UNAVAILABLE: str = "{\"error\":\"Local speech-to-text is not available\"}"
+const PLUGINS_EMPTY: str = "{\"plugins\":[],\"directory\":\"\",\"conflicts\":[]}"
+const CATALOG_EMPTY: str = "{\"offers\":[]}"
+const CATALOG_UPDATE: str = "{\"version\":null,\"source\":\"core\"}"
+const LOCAL_STT_STATUS: str = "{\"model\":{\"state\":\"missing\",\"id\":\"parakeet-tdt-0.6b-v3-int8\",\"label\":\"Parakeet v3\",\"totalBytes\":0,\"error\":\"Local speech-to-text is not available\"}}"
+const UNKNOWN_ENGINE: str = "{\"message\":\"Unknown batch dictation engine.\"}"
+const UNSUPPORTED_DICTATION: str = "{\"error\":\"Unsupported dictation engine\"}"
+
+test "dropped plugin and local-STT reads return empty or missing shapes" {
+    let plugins = must_dropped(dropped_response(dropped_request("GET", "/api/plugins")))
+    assert_dropped_json(plugins, 200u16, PLUGINS_EMPTY)
+    std.test.assert_eq_str("plugins cache", dropped_header(plugins, "Cache-Control") ?? "", "no-store")
+
+    let catalog = must_dropped(dropped_response(dropped_request("GET", "/api/plugin-catalog")))
+    assert_dropped_json(catalog, 200u16, CATALOG_EMPTY)
+    std.test.assert_eq_str("catalog cache", dropped_header(catalog, "Cache-Control") ?? "", "no-store")
+
+    let update = must_dropped(dropped_response(dropped_request("GET", "/api/plugin-catalog/nope/update")))
+    assert_dropped_json(update, 200u16, CATALOG_UPDATE)
+    std.test.assert_eq_str("update cache", dropped_header(update, "Cache-Control") ?? "", "no-store")
+
+    let local = must_dropped(dropped_response(dropped_request("GET", "/api/stt/local")))
+    assert_dropped_json(local, 200u16, LOCAL_STT_STATUS)
+    std.test.assert_eq_str("local cache", dropped_header(local, "Cache-Control") ?? "", "no-store")
+}
+
+test "dropped plugin actions return not-available errors" {
+    let cases: Vec<(str, str, u16)> = Vec.new()
+    cases.push(("POST", "/api/plugins", 404u16))
+    cases.push(("PUT", "/api/plugins", 503u16))
+    cases.push(("PUT", "/api/plugins/nope", 404u16))
+    cases.push(("GET", "/api/plugins/nope/assets/x.js", 404u16))
+    cases.push(("POST", "/api/plugins/nope/call", 404u16))
+    cases.push(("POST", "/api/plugins/nope/documents/markdown", 404u16))
+    cases.push(("GET", "/api/plugin-catalog/nope", 404u16))
+    cases.push(("POST", "/api/plugin-catalog/nope", 404u16))
+    cases.push(("DELETE", "/api/plugin-catalog/nope", 404u16))
+    cases.push(("GET", "/api/plugin-catalog/nope/image", 404u16))
+    cases.push(("PUT", "/api/plugin-catalog/nope/update", 404u16))
+    cases.push(("POST", "/api/plugin-catalog/nope/update", 404u16))
+    for c in cases {
+        let res = must_dropped(dropped_response(dropped_request(c.0, c.1)))
+        assert_dropped_json(res, c.2, PLUGIN_UNAVAILABLE)
+        std.test.assert_eq_str("cache", dropped_header(res, "Cache-Control") ?? "", "no-store")
+    }
+}
+
+test "dropped local STT and parakeet routes return not-available errors" {
+    for method in ["POST", "DELETE"] {
+        let res = must_dropped(dropped_response(dropped_request(method, "/api/stt/local/model")))
+        assert_dropped_json(res, 503u16, LOCAL_STT_UNAVAILABLE)
+        std.test.assert_eq_str("cache", dropped_header(res, "Cache-Control") ?? "", "no-store")
+    }
+
+    let parakeet = must_dropped(dropped_response(dropped_request("POST", "/api/stt/transcribe/parakeet")))
+    assert_dropped_json(parakeet, 404u16, UNKNOWN_ENGINE)
+    std.test.assert_eq_str("cache", dropped_header(parakeet, "Cache-Control") ?? "", "no-store")
+
+    let dictation = must_dropped(dropped_response(dropped_request_body("PUT", "/api/settings/dictation", "{\"engine\":\"parakeet\"}")))
+    assert_dropped_json(dictation, 400u16, UNSUPPORTED_DICTATION)
+    assert dropped_header_absent(dictation, "Cache-Control")
+}
+
+test "plugin document route answers OPTIONS and rejects unsupported methods" {
+    let options = must_dropped(dropped_response(dropped_request("OPTIONS", "/api/plugins/nope/documents/markdown")))
+    assert_dropped_empty(options, 204u16)
+    std.test.assert_eq_str("allow", dropped_header(options, "Allow") ?? "", "OPTIONS, POST")
+
+    for method in ["GET", "HEAD", "PUT", "PATCH", "DELETE"] {
+        let res = must_dropped(dropped_response(dropped_request(method, "/api/plugins/nope/documents/markdown")))
+        assert_dropped_empty(res, 405u16)
+    }
+
+    let post = must_dropped(dropped_response(dropped_request("POST", "/api/plugins/nope/documents/markdown")))
+    assert_dropped_json(post, 404u16, PLUGIN_UNAVAILABLE)
+
+    let trailing_options = must_dropped(dropped_response(dropped_request("OPTIONS", "/api/plugins/nope/documents/markdown/")))
+    assert_dropped_empty(trailing_options, 204u16)
+    std.test.assert_eq_str("trailing allow", dropped_header(trailing_options, "Allow") ?? "", "OPTIONS, POST")
+
+    let trailing_get = must_dropped(dropped_response(dropped_request("GET", "/api/plugins/nope/documents/markdown/")))
+    assert_dropped_empty(trailing_get, 405u16)
+
+    let trailing_post = must_dropped(dropped_response(dropped_request("POST", "/api/plugins/nope/documents/markdown/")))
+    assert_dropped_json(trailing_post, 404u16, PLUGIN_UNAVAILABLE)
+
+    let encoded_options = must_dropped(dropped_response(dropped_request("OPTIONS", "/api/plugins/%64ocument-one/documents/markdown/")))
+    assert_dropped_empty(encoded_options, 204u16)
+    std.test.assert_eq_str("encoded allow", dropped_header(encoded_options, "Allow") ?? "", "OPTIONS, POST")
+
+    let encoded_get = must_dropped(dropped_response(dropped_request("GET", "/api/plugins/document%2Done/documents/markdown")))
+    assert_dropped_empty(encoded_get, 405u16)
+
+    let encoded_post = must_dropped(dropped_response(dropped_request("POST", "/api/plugins/%64ocument-one/documents/markdown")))
+    assert_dropped_json(encoded_post, 404u16, PLUGIN_UNAVAILABLE)
+
+    let case_get = must_dropped(dropped_response(dropped_request("GET", "/API/plugins/nope/documents/markdown")))
+    assert_dropped_empty(case_get, 404u16)
+
+    let case_post = must_dropped(dropped_response(dropped_request("POST", "/API/plugins/nope/documents/markdown")))
+    assert_dropped_json(case_post, 404u16, PLUGIN_UNAVAILABLE)
+
+    let encoded_static_options = must_dropped(dropped_response(dropped_request("OPTIONS", "/api/%70lugins/nope/documents/markdown")))
+    assert_dropped_empty(encoded_static_options, 204u16)
+    std.test.assert_eq_str("encoded static allow", dropped_header(encoded_static_options, "Allow") ?? "", "OPTIONS, POST")
+
+    let encoded_static_get = must_dropped(dropped_response(dropped_request("GET", "/api/%70lugins/nope/documents/markdown")))
+    assert_dropped_empty(encoded_static_get, 405u16)
+
+    let encoded_static_post = must_dropped(dropped_response(dropped_request("POST", "/api/%70lugins/nope/documents/markdown")))
+    assert_dropped_json(encoded_static_post, 404u16, PLUGIN_UNAVAILABLE)
+
+    let double_options = must_dropped(dropped_response(dropped_request("OPTIONS", "/api//plugins/nope/documents/markdown")))
+    assert_dropped_empty(double_options, 204u16)
+    std.test.assert_eq_str("double allow", dropped_header(double_options, "Allow") ?? "", "OPTIONS, POST")
+
+    let double_get = must_dropped(dropped_response(dropped_request("GET", "/api//plugins/nope/documents/markdown")))
+    assert_dropped_empty(double_get, 405u16)
+
+    let double_post = must_dropped(dropped_response(dropped_request("POST", "/api//plugins/nope/documents/markdown")))
+    assert_dropped_json(double_post, 404u16, PLUGIN_UNAVAILABLE)
+
+    let semicolon_options = must_dropped(dropped_response(dropped_request("OPTIONS", "/api/plugins/nope/documents/markdown;foo")))
+    assert_dropped_empty(semicolon_options, 204u16)
+    std.test.assert_eq_str("semicolon allow", dropped_header(semicolon_options, "Allow") ?? "", "OPTIONS, POST")
+
+    let semicolon_get = must_dropped(dropped_response(dropped_request("GET", "/api/plugins/nope/documents/markdown;foo")))
+    assert_dropped_empty(semicolon_get, 405u16)
+
+    let semicolon_post = must_dropped(dropped_response(dropped_request("POST", "/api/plugins/nope/documents/markdown;foo")))
+    assert_dropped_json(semicolon_post, 404u16, PLUGIN_UNAVAILABLE)
+
+    let semicolon_id_get = must_dropped(dropped_response(dropped_request("GET", "/api/plugins/nope;x/documents/markdown")))
+    assert_dropped_empty(semicolon_id_get, 405u16)
+}
+
+test "wrong methods return 404 with an empty body" {
+    let cases: Vec<(str, str)> = Vec.new()
+    cases.push(("DELETE", "/api/plugins"))
+    cases.push(("GET", "/api/plugins/nope"))
+    cases.push(("GET", "/api/plugins/nope/call"))
+    cases.push(("POST", "/api/plugin-catalog"))
+    cases.push(("DELETE", "/api/plugin-catalog/nope/update"))
+    cases.push(("POST", "/api/stt/local"))
+    cases.push(("GET", "/api/stt/local/model"))
+    cases.push(("GET", "/api/stt/transcribe/parakeet"))
+    for c in cases {
+        let res = must_dropped(dropped_response(dropped_request(c.0, c.1)))
+        assert_dropped_empty(res, 404u16)
+    }
+}
+
+test "path normalization matches old router" {
+    let plugins = must_dropped(dropped_response(dropped_request("GET", "/api/plugins/")))
+    assert_dropped_json(plugins, 200u16, PLUGINS_EMPTY)
+
+    let double = must_dropped(dropped_response(dropped_request("GET", "/api//plugins")))
+    assert_dropped_json(double, 200u16, PLUGINS_EMPTY)
+
+    let upper = must_dropped(dropped_response(dropped_request("GET", "/API/PLUGINS")))
+    assert_dropped_json(upper, 200u16, PLUGINS_EMPTY)
+
+    let query = must_dropped(dropped_response(dropped_request("GET", "/api/plugins?x=1")))
+    assert_dropped_json(query, 200u16, PLUGINS_EMPTY)
+
+    let semicolon = must_dropped(dropped_response(dropped_request("GET", "/api/plugins;foo")))
+    assert_dropped_json(semicolon, 200u16, PLUGINS_EMPTY)
+
+    let encoded_static = must_dropped(dropped_response(dropped_request("GET", "/api/%70lugins")))
+    assert_dropped_json(encoded_static, 200u16, PLUGINS_EMPTY)
+
+    let update = must_dropped(dropped_response(dropped_request("GET", "/api/plugin-catalog/nope/update/")))
+    assert_dropped_json(update, 200u16, CATALOG_UPDATE)
+
+    let local = must_dropped(dropped_response(dropped_request("GET", "/api/stt/local/")))
+    assert_dropped_json(local, 200u16, LOCAL_STT_STATUS)
+
+    let model = must_dropped(dropped_response(dropped_request("POST", "/api/stt/local/model/")))
+    assert_dropped_json(model, 503u16, LOCAL_STT_UNAVAILABLE)
+
+    let parakeet = must_dropped(dropped_response(dropped_request("POST", "/api/stt/transcribe/parakeet/")))
+    assert_dropped_json(parakeet, 404u16, UNKNOWN_ENGINE)
+
+    let encoded_engine = must_dropped(dropped_response(dropped_request("POST", "/api/stt/transcribe/%70arakeet")))
+    assert_dropped_json(encoded_engine, 404u16, UNKNOWN_ENGINE)
+
+    let nested_asset = must_dropped(dropped_response(dropped_request("GET", "/api/plugins/nope/assets/a/b/c")))
+    assert_dropped_json(nested_asset, 404u16, PLUGIN_UNAVAILABLE)
+
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/plugins/nope/assets/")))
+
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/plugins%2Ffoo")))
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/plugins%2ffoo")))
+    assert not_dropped(dropped_response(dropped_request_body("PUT", "/api/settings/DICTATION", "{\"engine\":\"parakeet\"}")))
+    assert not_dropped(dropped_response(dropped_request("POST", "/api/stt/transcribe/PARAKEET")))
+    let lower_method = must_dropped(dropped_response(dropped_request("get", "/api/plugins")))
+    assert_dropped_empty(lower_method, 404u16)
+}
+
+test "caller-normalized dot segments are not claimed as assets" {
+    let resolved = must_dropped(dropped_response(dropped_request("GET", "/api/plugins/settings")))
+    assert_dropped_empty(resolved, 404u16)
+
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/settings")))
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/plugins/x/settings")))
+}
+
+test "non-dropped routes return nothing" {
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/settings")))
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/boot")))
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/stt/custom-key")))
+    assert not_dropped(dropped_response(dropped_request("POST", "/api/stt/transcribe/deepgram")))
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/stt/transcribe/deepgram")))
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/stt/transcribe/other")))
+    assert not_dropped(dropped_response(dropped_request("HEAD", "/api/stt/transcribe/deepgram")))
+    assert not_dropped(dropped_response(dropped_request("PUT", "/api/stt/transcribe/deepgram")))
+    assert not_dropped(dropped_response(dropped_request_body("PUT", "/api/settings/dictation", "{\"engine\":\"deepgram\"}")))
+    assert not_dropped(dropped_response(dropped_request_body("PUT", "/api/settings/dictation", "{bad")))
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/plugins/nope/unknown")))
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/plugin-catalog/nope/unknown")))
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/stt/local/unknown")))
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/plugins/%zz")))
+    assert not_dropped(dropped_response(dropped_request("GET", "/api/plugins/nope/documents/markdown/extra")))
+}
+
+test "HEAD falls back to GET for dropped routes" {
+    let plugins = must_dropped(dropped_response(dropped_request("HEAD", "/api/plugins")))
+    assert_dropped_json(plugins, 200u16, PLUGINS_EMPTY)
+
+    let catalog = must_dropped(dropped_response(dropped_request("HEAD", "/api/plugin-catalog")))
+    assert_dropped_json(catalog, 200u16, CATALOG_EMPTY)
+
+    let update = must_dropped(dropped_response(dropped_request("HEAD", "/api/plugin-catalog/nope/update")))
+    assert_dropped_json(update, 200u16, CATALOG_UPDATE)
+
+    let local = must_dropped(dropped_response(dropped_request("HEAD", "/api/stt/local")))
+    assert_dropped_json(local, 200u16, LOCAL_STT_STATUS)
+
+    let asset = must_dropped(dropped_response(dropped_request("HEAD", "/api/plugins/nope/assets/x.js")))
+    assert_dropped_json(asset, 404u16, PLUGIN_UNAVAILABLE)
+
+    let call = must_dropped(dropped_response(dropped_request("HEAD", "/api/plugins/nope/call")))
+    assert_dropped_empty(call, 404u16)
+
+    let doc = must_dropped(dropped_response(dropped_request("HEAD", "/api/plugins/nope/documents/markdown")))
+    assert_dropped_empty(doc, 405u16)
+}
+
+test "settings dictation parakeet body check" {
+    let parakeet = must_dropped(dropped_response(dropped_request_body("PUT", "/api/settings/dictation", "{\"engine\":\"parakeet\"}")))
+    assert_dropped_json(parakeet, 400u16, UNSUPPORTED_DICTATION)
+
+    let with_language = must_dropped(dropped_response(dropped_request_body("PUT", "/api/settings/dictation", "{\"engine\":\"parakeet\",\"language\":\"en\"}")))
+    assert_dropped_json(with_language, 400u16, UNSUPPORTED_DICTATION)
+
+    let trailing = must_dropped(dropped_response(dropped_request_body("PUT", "/api/settings/dictation/", "{\"engine\":\"parakeet\"}")))
+    assert_dropped_json(trailing, 400u16, UNSUPPORTED_DICTATION)
+
+    let query = must_dropped(dropped_response(dropped_request_body("PUT", "/api/settings/dictation?x=1", "{\"engine\":\"parakeet\"}")))
+    assert_dropped_json(query, 400u16, UNSUPPORTED_DICTATION)
+
+    assert not_dropped(dropped_response(dropped_request_body("PUT", "/api/settings/dictation", "{\"language\":\"en\"}")))
+    assert not_dropped(dropped_response(dropped_request_body("GET", "/api/settings/dictation", "{\"engine\":\"parakeet\"}")))
+}

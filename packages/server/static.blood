@@ -126,13 +126,13 @@ fn normalize_request_path(raw: str) -> str {
     }
     let path = raw[0..end]
     if path.len() == 0u64 { return "/" }
-    let rest = if path.byte(0u64) == 47u8 { path[1..path.len()] } else { path }
+    let rest = if path.byte(0u64) == 47u8 || path.byte(0u64) == 92u8 { path[1..path.len()] } else { path }
     let segs: Vec<str> = Vec.new()
     let last_dot = false
     let start = 0u64
     let i = 0u64
     while i <= rest.len() {
-        if i == rest.len() || rest.byte(i) == 47u8 {
+        if i == rest.len() || rest.byte(i) == 47u8 || rest.byte(i) == 92u8 {
             let seg = rest[start..i]
             if is_single_dot(seg) {
                 last_dot = true

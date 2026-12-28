@@ -349,13 +349,13 @@ priv fn normalize_api_path(raw: str) -> str {
     }
     let path = raw[0..end]
     if path.len() == 0u64 { return "/" }
-    let rest = if path.byte(0u64) == 47u8 { path[1..path.len()] } else { path }
+    let rest = if path.byte(0u64) == 47u8 || path.byte(0u64) == 92u8 { path[1..path.len()] } else { path }
     let segs: Vec<str> = Vec.new()
     let last_dot = false
     let start = 0u64
     let i = 0u64
     while i <= rest.len() {
-        if i == rest.len() || rest.byte(i) == 47u8 {
+        if i == rest.len() || rest.byte(i) == 47u8 || rest.byte(i) == 92u8 {
             let seg = rest[start..i]
             if is_single_dot_seg(seg) {
                 last_dot = true
@@ -475,13 +475,19 @@ priv fn request_headers(wire: http.WireRequest, rx: [u8]) -> Vec<Header> {
     headers_from_head(wire.head, rx)
 }
 
+priv fn wire_body_text(wire: http.WireRequest, rx: [u8]) -> str {
+    let off = wire.body.off.to_u64()
+    let end = off + wire.body.len.to_u64()
+    if end <= rx.len { std.text.from_utf8_lossy(rx[off..end]) } else { "" }
+}
+
 priv fn refusal_response(refusal: AccessRefusal) -> http.Response {
     http.Response.text(refusal.status.to_u16(), refusal.body.clone())
         .with_content_type(refusal.content_type)
         .with_header("Cache-Control", refusal.cache_control)
 }
 
-priv fn respond(paths: core.Paths, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+priv fn respond(paths: core.Paths, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body: str, if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let path = normalize_api_path(raw_path)
     let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
     if !is_api {
@@ -501,6 +507,10 @@ priv fn respond(paths: core.Paths, static_config: StaticConfig, url_host: str, s
     config.scheme = scheme.clone()
     match check(method_name(method), path, headers, config) {
         .Some { value } => return refusal_response(value),
+        .None => {},
+    }
+    match dropped_response(DroppedRequest { method: method_name(method), path: path.clone(), body: body.clone() }) {
+        .Some { value } => return value,
         .None => {},
     }
     if !(method is http.Method.Get) && !(method is http.Method.Head) {
@@ -551,7 +561,8 @@ priv layer ServerHandler(move url_host: str, move static_config: StaticConfig): 
         let raw_path = std.bytes.to_str(http.path_bytes(rx, req.head)) ?? ""
         let headers = request_headers(req, rx)
         let scheme = request_scheme(req.head, rx)
-        let response = respond(paths, static_config, url_host, scheme, raw_path, req.head.method, headers, http.request_header(req, rx, "if-none-match"))
+        let body = wire_body_text(req, rx)
+        let response = respond(paths, static_config, url_host, scheme, raw_path, req.head.method, headers, body, http.request_header(req, rx, "if-none-match"))
         let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
         http.write_response(mut tx, response, date, close, mode)
     }
@@ -570,11 +581,12 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         let _ = meta
         let _ = body
         let wire = http.Request.wire(req)
+        let body_text = std.text.from_utf8_lossy(http.Request.body_bytes(req))
         let rx = req.rx.view_of()
         let raw_path = std.bytes.to_str(http.path_bytes(rx, wire.head)) ?? ""
         let headers = request_headers(wire, rx)
         let scheme = request_scheme(wire.head, rx)
-        let response = respond(paths, static_config, "", scheme, raw_path, wire.head.method, headers, http.Request.header(req, "if-none-match"))
+        let response = respond(paths, static_config, "", scheme, raw_path, wire.head.method, headers, body_text, http.Request.header(req, "if-none-match"))
         http.Outcome.Reply(response)
     }
 }
@@ -791,6 +803,8 @@ test "normalize_api_path matches URL dot-segment normalization" {
     std.test.assert_eq_str("encoded dotdot", normalize_api_path("/api/%2e%2e/api/boot"), "/api/boot")
     std.test.assert_eq_str("encoded dot", normalize_api_path("/api/%2e/boot"), "/api/boot")
     std.test.assert_eq_str("encoded trailing dot", normalize_api_path("/api/boot/%2e"), "/api/boot/")
+    std.test.assert_eq_str("backslash dotdot", normalize_api_path("/api/plugins/x\\..\\..\\settings"), "/api/settings")
+    std.test.assert_eq_str("leading backslash", normalize_api_path("\\api\\boot"), "/api/boot")
     std.test.assert_eq_str("root", normalize_api_path("/"), "/")
 }
 
