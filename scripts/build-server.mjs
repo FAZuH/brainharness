@@ -57,15 +57,29 @@ fs.mkdirSync(OUT, { recursive: true });
 
 // 1) Bundle packages/server/src/index.ts → dist/server/index.js
 const serverEntry = path.join(ROOT, "packages", "server", "src", "index.ts");
+const externalNpmOnly = {
+	name: "external-npm-only",
+	setup(build) {
+		build.onResolve({ filter: /.*/ }, (args) => {
+			if (args.kind === "entry-point") return null;
+			if (args.path.startsWith(".") || args.path.startsWith("/") || args.path.startsWith("@brainharness/")) {
+				return null; // bundle workspace packages and local files
+			}
+			if (/^[a-zA-Z]:[\\/]/.test(args.path)) return null;
+			return { path: args.path, external: true };
+		});
+	},
+};
+
 if (exists(serverEntry)) {
 	await esbuild.build({
 		entryPoints: [serverEntry],
 		bundle: true,
 		platform: "node",
 		format: "esm",
-		packages: "external",
 		target: "node22",
 		outfile: path.join(OUT, "index.js"),
+		plugins: [externalNpmOnly],
 		banner: {
 			js: 'import { createRequire as __lhCreateRequire } from "node:module"; const require = __lhCreateRequire(import.meta.url);',
 		},
