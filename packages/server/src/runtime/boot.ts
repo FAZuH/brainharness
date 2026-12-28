@@ -4,7 +4,8 @@
  * `window.__LH_BOOT__` so the first frame never flashes the wrong theme).
  */
 import type { BootSeed } from "@brainharness/schema/effect-schemas";
-import { resolveSettings, slotsConfigured } from "@brainharness/schema/settings-resolution";
+import { resolveSettings } from "@brainharness/schema/settings-resolution";
+import { slotsConfigured } from "@brainharness/schema/settings";
 import { readSettings } from "@brainharness/core/store/settings";
 import { readThemeBoot } from "./theme-boot.ts";
 import { firstComposerModel } from "./model-catalog.ts";
