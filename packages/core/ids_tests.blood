@@ -1,5 +1,15 @@
 namespace core
 
+fn json_roundtrip(text: str) -> str {
+    match parse_json(text) {
+        .Some { value } => write_json_compact(value),
+        .None => {
+            assert false
+            ""
+        },
+    }
+}
+
 test "base36 vectors match JS Number.toString(36)" {
     std.test.assert_eq_str("0", base36_u64(0u64), "0")
     std.test.assert_eq_str("1", base36_u64(1u64), "1")
@@ -85,6 +95,16 @@ test "source id vectors" {
     std.test.assert_eq_str("src2", source_id("notes/ü.md"), "src_00ddf28a02b6")
 }
 
+test "chain key sorts marked lone surrogates and literal sentinel by code units" {
+    let p: Vec<str> = Vec.new()
+    p.push("\u{E000}\u{E001}")
+    p.push("\u{E000}\u{E000}")
+    p.push("\u{E000}\u{E401}")
+    p.push("\u{FFFF}")
+    p.push("\u{1F600}")
+    std.test.assert_eq_str("order", chain_key(p, "c"), "\u{E000}\u{E001}+\u{1F600}+\u{E000}\u{E401}+\u{E000}\u{E000}+\u{FFFF}>c")
+}
+
 test "chain key sorts by UTF-16 code units" {
     let p1: Vec<str> = Vec.new()
     p1.push("\u{1F600}")
@@ -104,10 +124,22 @@ test "chain key sorts by UTF-16 code units" {
     std.test.assert_eq_str("emoji_before_e000", chain_key(p4, "c"), "\u{1F600}+\u{E000}>c")
 }
 
-test "json quote matches JSON.stringify" {
-    std.test.assert_eq_str("plain", json_quote("hi"), "\"hi\"")
-    std.test.assert_eq_str("esc", json_quote("quote \" and \\ and \t tab"), "\"quote \\\" and \\\\ and \\t tab\"")
-    std.test.assert_eq_str("ctrl", json_quote("\u{0001}"), "\"\\u0001\"")
+test "fingerprints match JS JSON.stringify for lone surrogates and sentinel" {
+    let l1: Vec<str> = Vec.new()
+    l1.push("\u{E000}\u{E001}")
+    std.test.assert_eq_str("fp_lone_high", message_fingerprint("assistant", l1), "b178bfc401cc827d87fd4f5cbb4755b4d3c82b984a265b3b23e32e3c37edfccd")
+    let l2: Vec<str> = Vec.new()
+    l2.push("\u{E000}\u{E000}")
+    std.test.assert_eq_str("fp_literal_e000", message_fingerprint("assistant", l2), "c3bf28d02a2060acfe60e96d7fc39dba44ddb3c6c7177d0dc96eae931fe2c223")
+    let l3: Vec<str> = Vec.new()
+    l3.push("\u{E000}\u{E001}\u{E000}\u{E000}\u{E000}\u{E401}")
+    std.test.assert_eq_str("fp_mixed", message_fingerprint("assistant", l3), "ab9dcc191ed5aaefa7b4e555b97c8db40f47fb1a60bcec860d9cf482af5d2974")
+    let l4: Vec<str> = Vec.new()
+    l4.push("x")
+    std.test.assert_eq_str("fp_role_lone", message_fingerprint("\u{E000}\u{E001}", l4), "3ad6ce76f98dbe4f2e8ca25103919a4e4f1ec6c65e3787051a1b2ba582137734")
+    std.test.assert_eq_str("raw_lone_high", raw_coverage_fingerprint("msg_1", "user", "\"\\ud800\""), "d866a181ea281042746ad15ade414c84893d8e7847405eebab93d2b7e9b4096a")
+    std.test.assert_eq_str("raw_literal_e000", raw_coverage_fingerprint("msg_1", "user", "\"\u{E000}\""), "b15a2b58d80a5f8a22bf574108e9d06921c8808aee92de0f838b9c1307d4b3cf")
+    std.test.assert_eq_str("raw_mixed", raw_coverage_fingerprint("msg_1", "user", "\"\\ud800\u{E000}\\udc00\""), "a119b0ecc6e367276d44407ca300db582977facc9a801319096df158d16ee421")
 }
 
 test "coverage fingerprints match old vectors" {
@@ -145,6 +177,24 @@ test "view and raw tokens count UTF-16 code units" {
     assert raw_tokens("\"\u{1F600}\u{1F600}\"") == 2u64
     assert raw_tokens("\"\u{1F600}\"") == 1u64
     assert raw_tokens("") == 1u64
+}
+
+test "view and raw tokens count marked lone surrogates and literal sentinel as one" {
+    let l1: Vec<str> = Vec.new()
+    l1.push("\u{E000}\u{E001}")
+    assert view_tokens(l1) == 1u64
+    let l2: Vec<str> = Vec.new()
+    l2.push("\u{E000}\u{E000}")
+    assert view_tokens(l2) == 1u64
+    let l3: Vec<str> = Vec.new()
+    l3.push("\u{E000}\u{E001}\u{E000}\u{E000}\u{E000}\u{E401}")
+    assert view_tokens(l3) == 1u64
+    let l4: Vec<str> = Vec.new()
+    l4.push("\u{E000}\u{E001}\u{E000}\u{E001}\u{E000}\u{E001}\u{E000}\u{E001}\u{E000}\u{E001}")
+    assert view_tokens(l4) == 2u64
+    assert raw_tokens("\"\\ud800\"") == 2u64
+    assert raw_tokens("\"\u{E000}\"") == 1u64
+    assert raw_tokens("\"\\ud800\u{E000}\\udc00\"") == 4u64
 }
 
 test "iso millisecond timestamps match JS toISOString across full Date range" {
@@ -199,4 +249,23 @@ test "parse stored timestamps matches Date.parse forms" {
     std.test.assert_eq("trailing_rejected", trailing, -999i64)
     let empty_frac = parse_iso_ms("2023-11-14T22:13:20.Z") ?? -999i64
     std.test.assert_eq("empty_frac_rejected", empty_frac, -999i64)
+}
+
+test "raw coverage treats serialised content as plain text" {
+    let content = json_roundtrip("\"\\ue000\\ue001\"")
+    std.test.assert_eq_str("content", content, "\"\u{E000}\u{E001}\"")
+    std.test.assert_eq_str("fp", raw_coverage_fingerprint("msg_1", "user", content), "a2523a4cc41516f1933afa44643ff3575bb8a22acd0f93e53b3e5d7a30426b9e")
+    assert raw_tokens(content) == 1u64
+    let two = json_roundtrip("\"\\ue000\\ue001\\ue000\\ue001\"")
+    std.test.assert_eq_str("two_content", two, "\"\u{E000}\u{E001}\u{E000}\u{E001}\"")
+    std.test.assert_eq_str("two_fp", raw_coverage_fingerprint("msg_1", "user", two), "aa011d58545a43f0fc51b79fc1f73b17342b3eb6e551cea4784f569bc610ab59")
+    assert raw_tokens(two) == 2u64
+    let lone = json_roundtrip("\"\\ud800\"")
+    std.test.assert_eq_str("lone_content", lone, "\"\\ud800\"")
+    std.test.assert_eq_str("lone_fp", raw_coverage_fingerprint("msg_1", "user", lone), "d866a181ea281042746ad15ade414c84893d8e7847405eebab93d2b7e9b4096a")
+    assert raw_tokens(lone) == 2u64
+    let mixed = json_roundtrip("\"\\ud800\\ue000\\udc00\"")
+    std.test.assert_eq_str("mixed_content", mixed, "\"\\ud800\u{E000}\\udc00\"")
+    std.test.assert_eq_str("mixed_fp", raw_coverage_fingerprint("msg_1", "user", mixed), "a119b0ecc6e367276d44407ca300db582977facc9a801319096df158d16ee421")
+    assert raw_tokens(mixed) == 4u64
 }

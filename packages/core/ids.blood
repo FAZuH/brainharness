@@ -322,8 +322,23 @@ pub fn image_snapshot_id(base64_data: str) -> str {
 
 fn ids_utf16_units(s: str) -> Vec<u16> {
     let out: Vec<u16> = Vec.new()
+    let pending_e000 = false
     for c in std.text.chars(s) {
-        if c <= 0xFFFFu32 {
+        if pending_e000 {
+            pending_e000 = false
+            if c == 0xE000u32 {
+                out.push(0xE000u16)
+                continue
+            }
+            if c >= 0xE001u32 && c <= 0xE800u32 {
+                out.push((0xD800u32 + (c - 0xE001u32)).to_u16())
+                continue
+            }
+            out.push(0xE000u16)
+        }
+        if c == 0xE000u32 {
+            pending_e000 = true
+        } else if c <= 0xFFFFu32 {
             out.push(c.to_u16())
         } else {
             let v = c - 0x10000u32
@@ -331,10 +346,35 @@ fn ids_utf16_units(s: str) -> Vec<u16> {
             out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
         }
     }
+    if pending_e000 { out.push(0xE000u16) }
     out
 }
 
 fn utf16_len(s: str) -> u64 {
+    let n = 0u64
+    let pending_e000 = false
+    for c in std.text.chars(s) {
+        if pending_e000 {
+            pending_e000 = false
+            if c == 0xE000u32 || (c >= 0xE001u32 && c <= 0xE800u32) {
+                n += 1u64
+                continue
+            }
+            n += 1u64
+        }
+        if c == 0xE000u32 {
+            pending_e000 = true
+        } else if c > 0xFFFFu32 {
+            n += 2u64
+        } else {
+            n += 1u64
+        }
+    }
+    if pending_e000 { n += 1u64 }
+    n
+}
+
+fn utf16_len_plain(s: str) -> u64 {
     let n = 0u64
     for c in std.text.chars(s) {
         if c > 0xFFFFu32 { n += 2u64 } else { n += 1u64 }
@@ -364,39 +404,52 @@ pub fn chain_key(premises: Vec<str>, conclusion: str) -> str {
     "${joined}>${conclusion}"
 }
 
-pub fn json_quote(s: str) -> str {
-    let out: str = "\""
-    for c in std.text.chars(s) {
-        if c == 34u32 { out.push("\\\"") }
-        else if c == 92u32 { out.push("\\\\") }
-        else if c == 8u32 { out.push("\\b") }
-        else if c == 12u32 { out.push("\\f") }
-        else if c == 10u32 { out.push("\\n") }
-        else if c == 13u32 { out.push("\\r") }
-        else if c == 9u32 { out.push("\\t") }
-        else if c < 32u32 {
-            let digits: str = "0123456789abcdef"
-            let hi = ((c >> 4u32) & 15u32).to_u64()
-            let lo = (c & 15u32).to_u64()
-            out.push("\\u00")
-            out.push(digits[hi..hi + 1u64])
-            out.push(digits[lo..lo + 1u64])
+fn json_string(s: str) -> str {
+    let quoted = write_json_string(s)
+    let has_marker = for c in std.text.chars(quoted) {
+        if c == 0xE000u32 { break true }
+    } else { false }
+    if !has_marker { return quoted }
+    let scalars: Vec<u32> = Vec.new()
+    for c: u32 in std.text.chars(quoted) { scalars.push(c) }
+    let out: str = ""
+    let i = 0u64
+    while i < scalars.len() {
+        let c = scalars[i]
+        if c == 0xE000u32 {
+            if i + 1u64 < scalars.len() {
+                let c2 = scalars[i + 1u64]
+                if c2 == 0xE000u32 {
+                    std.text.push_scalar(mut out, 0xE000u32)
+                    i += 2u64
+                    continue
+                }
+                if c2 >= 0xE001u32 && c2 <= 0xE800u32 {
+                    let sur = 0xD800u32 + (c2 - 0xE001u32)
+                    out.push("\\u")
+                    std.text.push_hex_u64(mut out, sur.to_u64(), 4u64)
+                    i += 2u64
+                    continue
+                }
+            }
+            std.text.push_scalar(mut out, 0xE000u32)
+            i += 1u64
         } else {
             std.text.push_scalar(mut out, c)
+            i += 1u64
         }
     }
-    out.push("\"")
     out
 }
 
 pub fn message_fingerprint(role: str, lines: Vec<str>) -> str {
     let out: str = "["
-    out.push(json_quote(role))
+    out.push(json_string(role))
     out.push(",[")
     let i = 0u64
     for line in lines {
         if i > 0u64 { out.push(",") }
-        out.push(json_quote(line))
+        out.push(json_string(line))
         i += 1u64
     }
     out.push("]]")
@@ -405,11 +458,11 @@ pub fn message_fingerprint(role: str, lines: Vec<str>) -> str {
 
 pub fn raw_coverage_fingerprint(id: str, role: str, content_json: str) -> str {
     let out: str = "["
-    out.push(json_quote(id))
+    out.push(json_string(id))
     out.push(",")
-    out.push(json_quote(role))
+    out.push(json_string(role))
     out.push(",")
-    out.push(json_quote(content_json))
+    out.push(write_json_string(content_json))
     out.push("]")
     sha256_hex_str(out)
 }
@@ -426,6 +479,6 @@ pub fn view_tokens(lines: Vec<str>) -> u64 {
 }
 
 pub fn raw_tokens(content_json: str) -> u64 {
-    let n = (utf16_len(content_json) + 3u64) / 4u64
+    let n = (utf16_len_plain(content_json) + 3u64) / 4u64
     if n < 1u64 { 1u64 } else { n }
 }
