@@ -197,5 +197,5 @@ publish:
   - provider: github
     owner: amosblomqvist
     repo: learnharness
-    # All three CI jobs contribute assets; only the owner publishes it.
+    # All three release packaging jobs contribute assets; only the owner publishes it.
     releaseType: draft
