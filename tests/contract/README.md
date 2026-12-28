@@ -145,6 +145,20 @@ and network are never used.
   (`thread`, `text`, `done`), persisted thread, watch replay, open/close
   PATCH, stop of a running answer (partial saved with `stopped: true`),
   refusals, and no provider call on refusals.
+- `scenario-chat-sse-convergence.test.mjs`: seeded random create/rename/delete
+  with overlapping `GET /api/chats` refreshes while listening to
+  `/api/events`; every mutation emits one `chats-changed`, snapshots are never
+  torn, and the final list matches the model. Prints its seed; set
+  `CONTRACT_SEED` to replay.
+- `scenario-turn-contention.test.mjs`: concurrent double `POST /api/chat`
+  (one 200, one 409, one provider call), concurrent start/stream/abort, and a
+  seeded random contention sequence; legal statuses, every stream ends with
+  `[DONE]`, no dangling `turnInFlight`, and messages match accepted turns.
+  Prints its seed; set `CONTRACT_SEED` to replay.
+
+Replay one scenario's printed seed with
+`CONTRACT_SEED=<seed> npm run test:contract -- --server-cmd "..."` (or
+`CONTRACT_SEED=<seed> node tests/contract/run.mjs --server-cmd "..."`).
 
 `lib/fake-ai.mjs` is a loopback OpenAI-compatible fake provider (models,
 streaming/non-streaming chat completions, gated responses, request log) wired
@@ -193,3 +207,10 @@ the test child and servers and removes the temp root.
 
 Non-streaming LLM routes, 412 stale submissions, fake CLI binaries, synthetic
 subscription credentials, and browser/desktop UI flows belong to later PRs.
+
+Old `scripts/e2e-client-server.mjs` and `tests/tear/*` scenarios not ported:
+browser rendering, Vite proxy, and theme-boot checks (browser-only or already
+covered by `static-spa.test.mjs`); `/api/plugins` (dropped feature, covered by
+`dropped-routes.test.mjs`); the client-side stale-response bug in
+`chat-sse-convergence` (client code, not server HTTP); and the tear
+turn-server's simulated 15 ms handle (replaced by the fake provider).

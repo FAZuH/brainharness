@@ -277,6 +277,9 @@ export async function startFakeAiServer(options = {}) {
 		enqueue(spec) {
 			scripts.push(spec);
 		},
+		reset() {
+			scripts.length = 0;
+		},
 		waitForChatRequest(index = 0, timeoutMs = 10_000) {
 			if (state.requests[index]) return Promise.resolve(state.requests[index]);
 			return new Promise((resolve, reject) => {
