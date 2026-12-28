@@ -1,7 +1,7 @@
 {
 	"compilerOptions": {
 		"target": "ES2022",
-		"lib": ["ES2023", "dom", "dom.iterable"],
+		"lib": ["ES2024", "ESNext.Array", "dom", "dom.iterable"],
 		"module": "esnext",
 		"moduleResolution": "bundler",
 		"strict": true,
@@ -11,6 +11,7 @@
 		"noEmit": true,
 		"skipLibCheck": true,
 		"esModuleInterop": true,
+		"allowJs": true,
 		"isolatedModules": true,
 		"types": ["node"]
 	},

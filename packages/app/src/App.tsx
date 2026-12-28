@@ -190,10 +190,10 @@ function ChatRoute() {
 			chatId={chat.id}
 			title={chat.title}
 			kind={chat.kind ?? "teach"}
-			{...(kindStatus?.status === "unavailable" && kindStatus.reason ? { initialKindUnavailable: kindStatus.reason } : {})}
+			{...(kindStatus && !kindStatus.available && kindStatus.reason ? { initialKindUnavailable: kindStatus.reason } : {})}
 			initialShape={kindStatus?.shape}
 			initialKindAppearance={
-				kindStatus?.status === "plugin" && kindStatus.label
+				kindStatus && kindStatus.available && kindStatus.label
 					? { label: kindStatus.label, icon: kindStatus.icon }
 					: undefined
 			}

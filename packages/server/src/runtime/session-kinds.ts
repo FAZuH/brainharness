@@ -136,6 +136,7 @@ export interface SessionKindStatus {
 	/** Saved shape, even if a bound chat is now unavailable. */
 	shape?: PluginSessionShape;
 	label?: string;
+	icon?: string;
 	pluginId?: string;
 	pluginName?: string;
 	reason?: string;
@@ -143,6 +144,6 @@ export interface SessionKindStatus {
 
 export function sessionKindStatus(kind: ChatSessionKind): SessionKindStatus {
 	if (kind.status === "native") return { id: kind.id, available: true, shape: sessionShape(kind) };
-	if (kind.status === "plugin") return { id: kind.id, available: true, shape: kind.binding.shape, label: kind.definition.label, pluginId: kind.pluginId, pluginName: kind.pluginName };
+	if (kind.status === "plugin") return { id: kind.id, available: true, shape: kind.binding.shape, label: kind.definition.label, ...(kind.definition.icon ? { icon: kind.definition.icon } : {}), pluginId: kind.pluginId, pluginName: kind.pluginName };
 	return { id: kind.id, available: false, ...(kind.binding ? { shape: kind.binding.shape } : {}), pluginId: kind.pluginId, pluginName: kind.pluginName, reason: sessionKindUnavailableReason(kind) };
 }

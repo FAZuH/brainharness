@@ -118,10 +118,13 @@ export const BootSeedSchema = Schema.declare<BootSeed>(
 
 /** Session-kind status summary returned on `GET /api/chats/:id` (includes `icon` for SPA parity). */
 export interface ChatSessionKindStatus {
-	status: "plugin" | "unavailable";
+	id: string;
+	available: boolean;
+	shape?: "teaching" | "practice" | "free";
 	label?: string;
 	icon?: string;
-	shape?: "teaching" | "practice" | "free";
+	pluginId?: string;
+	pluginName?: string;
 	reason?: string;
 }
 
