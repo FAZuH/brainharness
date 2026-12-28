@@ -4,12 +4,12 @@ import assert from "node:assert/strict";
 import { after, afterEach, it } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { ChainTableOverlay } from "../components/chain-table.tsx";
-import { MermaidOverlay } from "../components/session-overlay.tsx";
-import { PlanPopup } from "../components/plan-block.tsx";
-import { HostDialog } from "../components/host-dialog.tsx";
-import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
-import { ServerEventsProvider } from "../components/server-events.tsx";
+import { ChainTableOverlay } from "../packages/app/src/components/chain-table.tsx";
+import { MermaidOverlay } from "../packages/app/src/components/session-overlay.tsx";
+import { PlanPopup } from "../packages/app/src/components/plan-block.tsx";
+import { HostDialog } from "../packages/app/src/components/host-dialog.tsx";
+import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
+import { ServerEventsProvider } from "../packages/app/src/components/server-events.tsx";
 import { installModalDom } from "./modal-dom.ts";
 
 const dom = parseHTML("<html><body></body></html>");

@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
 import { createRoot } from "react-dom/client";
-import { createPluginUiStore, PluginUiHost } from "../components/plugin-ui-host.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { createPluginUiStore, PluginUiHost } from "../packages/app/src/components/plugin-ui-host.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 import { installModalDom } from "./modal-dom.ts";
 (globalThis as Record<string, unknown>).React = React;
 

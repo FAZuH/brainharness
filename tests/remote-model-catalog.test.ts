@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { normalizeContext } from "@earendil-works/pi-ai";
-import { AUTH_PROVIDER_ENV_VARS } from "../src/core/auth-keys.ts";
+import { AUTH_PROVIDER_ENV_VARS } from "@brainharness/schema/auth-keys";
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-manual-catalog-"));
 const snapshot = path.join(scratch, "model-catalog.json");
@@ -15,10 +15,10 @@ fs.writeFileSync(process.env.LH_AUTH_FILE, "{}\n");
 for (const key of AUTH_PROVIDER_ENV_VARS) delete process.env[key];
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
-const { modelCatalog, validateModelsSettings } = await import("../src/server/model-catalog.ts");
-const { initializeModelCatalog, refreshModelCatalog } = await import("../src/server/remote-model-catalog.ts");
-const { piEngineForSpec, piModels } = await import("../src/agent/models.ts");
-const { writeSettings, readSettings } = await import("../src/store/settings.ts");
+const { modelCatalog, validateModelsSettings } = await import("../packages/server/src/runtime/model-catalog.ts");
+const { initializeModelCatalog, refreshModelCatalog } = await import("../packages/server/src/runtime/remote-model-catalog.ts");
+const { piEngineForSpec, piModels } = await import("@brainharness/core/agent/models");
+const { writeSettings, readSettings } = await import("@brainharness/core/store/settings");
 const row = {
 	id: "test-new-vision", name: "Test vision", api: "openai-responses", provider: "openai", baseUrl: "https://api.openai.com/v1",
 	input: ["text", "image"], reasoning: true, thinkingLevelMap: { minimal: null, high: "high" },
@@ -42,8 +42,8 @@ function startupModels(snapshotPath: string, models: readonly { provider: string
 	const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
 		let fetches = 0;
 		globalThis.fetch = () => { fetches++; throw new Error("startup must not fetch"); };
-		const { initializeModelCatalog } = await import("./src/server/remote-model-catalog.ts");
-		const { piModels } = await import("./src/agent/models.ts");
+		const { initializeModelCatalog } = await import("./packages/server/src/runtime/remote-model-catalog.ts");
+		const { piModels } = await import("./packages/core/src/agent/models.ts");
 		initializeModelCatalog();
 		const coordinates = ${JSON.stringify(models.map(({ provider, id }) => [provider, id]))};
 		const models = coordinates.map(([provider, id]) => piModels().getModel(provider, id));

@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
 import { createRoot } from "react-dom/client";
-import { PluginQuestionPresentation } from "../components/plugin-question-slots.tsx";
-import type { QuestionRendererRegistration } from "../components/plugin-manager.ts";
-import type { PluginQuestionSnapshot, PluginQuestionAnswer } from "../src/core/index.ts";
+import { PluginQuestionPresentation } from "../packages/app/src/components/plugin-question-slots.tsx";
+import type { QuestionRendererRegistration } from "../packages/app/src/components/plugin-manager.ts";
+import type { PluginQuestionSnapshot, PluginQuestionAnswer } from "@brainharness/schema/plugin-questions";
 
 const saved: PluginQuestionSnapshot = { protocolVersion: 1, pluginId: "fixture", typeId: "code", label: "Code", variant: "probe", questionId: "q1", contractVersion: 1, occurrence: { messageId: "a", contentIndex: 0, toolCallId: "call", toolName: "code" }, input: { question: "Public question", payload: {} }, questionSchema: { type: "object" }, answerSchema: { type: "string" }, showThinking: false, requiresAnswerRefinement: false };
 const accepted: PluginQuestionAnswer = { kind: "plugin-question", questionId: "q1", pluginId: "fixture", typeId: "code", contractVersion: 1, answer: "Accepted learner answer", answeredAt: "2026-01-01T00:00:00Z" };

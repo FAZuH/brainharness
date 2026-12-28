@@ -4,7 +4,7 @@ import http from "node:http";
 import https from "node:https";
 import type { AddressInfo, LookupFunction } from "node:net";
 import { it } from "node:test";
-import { createAddressCheckedAgent, isPublicAddress, safeFetch } from "../src/agent/tools/safe-fetch.ts";
+import { createAddressCheckedAgent, isPublicAddress, safeFetch } from "@brainharness/core/agent/tools/safe-fetch";
 
 // Public hostname strings are never resolved externally. Only the owned
 // loopback listeners below are contacted, via this deterministic lookup.

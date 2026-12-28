@@ -3,8 +3,8 @@ import { describe, it } from "node:test";
 import { parseHTML } from "linkedom";
 import {
 	captureSelection, chunkPoint, rawRangeFor, readSourceText, resolveCitationRange, selectorFromBoundaries, sourceElements,
-} from "../components/selection-text.ts";
-import { createTextSelector } from "../src/core/citations.ts";
+} from "../packages/app/src/components/selection-text.ts";
+import { createTextSelector } from "@brainharness/schema/citations";
 
 function viewport(html: string) {
 	const { document } = parseHTML(`<html><body><div id="v">${html}</div></body></html>`);

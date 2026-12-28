@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ContextWindowProbe } from "../src/agent/claude-code/context-window.ts";
-import { CLAUDE_CODE_MODELS } from "../src/agent/claude-code/provider.ts";
-import { asAgentMessages, cliContextWindowOf, toLlmMessages, type LhMessage } from "../src/core/native-messages.ts";
-import { catalogLimits } from "../components/model-picker.tsx";
-import { contextLimitForModel, formatContextMeasurement } from "../components/stats-bar.tsx";
-import { toModelDto } from "../src/server/model-catalog.ts";
+import { ContextWindowProbe } from "@brainharness/core/agent/claude-code/context-window";
+import { CLAUDE_CODE_MODELS } from "@brainharness/core/agent/claude-code/provider";
+import { asAgentMessages, cliContextWindowOf, toLlmMessages, type LhMessage } from "@brainharness/util/native-messages";
+import { catalogLimits } from "../packages/app/src/components/model-picker.tsx";
+import { contextLimitForModel, formatContextMeasurement } from "../packages/app/src/components/stats-bar.tsx";
+import { toModelDto } from "../packages/server/src/runtime/model-catalog.ts";
 
 function setup() {
 	const writes: { type: string; request_id: string; request: Record<string, string> }[] = [];

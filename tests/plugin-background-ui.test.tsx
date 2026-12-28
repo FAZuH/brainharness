@@ -3,14 +3,18 @@ import React from "react";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { pluginBackgroundPart } from "../components/artifacts/plugin-worker-card.tsx";
-import { SubagentSteerCard } from "../components/artifacts/steer-card.tsx";
-import { DispatchCard } from "../components/artifacts/dispatch-card.tsx";
-import { JobsContext } from "../components/jobs-context.ts";
-import { ToolPartRenderer } from "../components/plugin-renderers.tsx";
-import { PluginWorkerResultSurface } from "../components/plugin-worker-result.tsx";
-import { ActivitySection, toBlobs, type FeedJob } from "../components/activity-dock.tsx";
-import { buildAbortSteer, buildSubagentSteer, projectView, type LhMarkerMessage, type LhViewPart, type PluginBackgroundResult } from "../src/core/index.ts";
+import { pluginBackgroundPart } from "../packages/app/src/components/artifacts/plugin-worker-card.tsx";
+import { SubagentSteerCard } from "../packages/app/src/components/artifacts/steer-card.tsx";
+import { DispatchCard } from "../packages/app/src/components/artifacts/dispatch-card.tsx";
+import { JobsContext } from "../packages/app/src/components/jobs-context.ts";
+import { ToolPartRenderer } from "../packages/app/src/components/plugin-renderers.tsx";
+import { PluginWorkerResultSurface } from "../packages/app/src/components/plugin-worker-result.tsx";
+import { ActivitySection, toBlobs, type FeedJob } from "../packages/app/src/components/activity-dock.tsx";
+import { buildAbortSteer, buildSubagentSteer } from "@brainharness/schema/contracts/jobs";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import type { LhMarkerMessage } from "@brainharness/schema/native-message-types";
+import type { LhViewPart } from "@brainharness/schema/view-types";
+import type { PluginBackgroundResult } from "@brainharness/schema/plugin-workers";
 
 const result: PluginBackgroundResult = {
 	pluginId: "uninstalled-proof", toolName: "check_sources", input: { topic: "original accepted input" },

@@ -6,8 +6,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
 import { compile } from "tailwindcss";
-import { Button, buttonVariants } from "../components/ui/button.tsx";
-import type { PluginButtonColors } from "../src/core/plugin-ui.ts";
+import { Button, buttonVariants } from "../packages/app/src/components/ui/button.tsx";
+import type { PluginButtonColors } from "@brainharness/schema/plugin-ui";
 
 type Props = React.ComponentProps<typeof Button>;
 function render(props: Props = {}) {

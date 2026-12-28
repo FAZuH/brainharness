@@ -7,13 +7,13 @@ import type { TestContext } from "node:test";
 import { Type } from "typebox";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
-import { createPluginHost } from "../src/server/plugin-host.ts";
-import type { PluginBackendContext, PluginInference, PluginLearningData, PluginToolContext } from "../src/core/plugins.ts";
-import type { PluginAgentService } from "../src/core/plugin-agents.ts";
-import type { PluginWorkerService } from "../src/core/plugin-workers.ts";
-import { validatePluginSchema, validatePluginInferenceOptions } from "../src/core/plugin-validation.ts";
-import type { AgentBuildOptions } from "../src/agent/teacher-agent.ts";
-import type { PiEngine } from "../src/agent/models.ts";
+import { createPluginHost } from "../packages/server/src/runtime/plugin-host.ts";
+import type { PluginBackendContext, PluginInference, PluginLearningData, PluginToolContext } from "@brainharness/schema/plugins";
+import type { PluginAgentService } from "@brainharness/schema/plugin-agents";
+import type { PluginWorkerService } from "@brainharness/schema/plugin-workers";
+import { validatePluginSchema, validatePluginInferenceOptions } from "@brainharness/schema/plugin-validation";
+import type { AgentBuildOptions } from "@brainharness/core/agent/teacher-agent";
+import type { PiEngine } from "@brainharness/core/agent/models";
 
 // Agent/server imports happen only after redirecting all app storage to a fresh
 // directory. Every inference call below uses the native SDK's in-process faux.
@@ -23,7 +23,7 @@ process.env.LH_AUTH_FILE = path.join(DATA, "auth.json");
 const originalFetch = globalThis.fetch;
 globalThis.fetch = async () => { throw Error("Unexpected network request in plugin contribution tests"); };
 after(() => { globalThis.fetch = originalFetch; fs.rmSync(DATA, { recursive: true, force: true }); });
-const { createTeacherAgent, createProberAgent, createPracticeAgent, composeInstructions, CONVERSATION_TOOL_NAMES } = await import("../src/agent/teacher-agent.ts");
+const { createTeacherAgent, createProberAgent, createPracticeAgent, composeInstructions, CONVERSATION_TOOL_NAMES } = await import("@brainharness/core/agent/teacher-agent");
 
 const textResult = (text = "native"): AgentToolResult => ({ content: [{ type: "text", text }], details: undefined });
 function native(name = "plugin_tool", execute: AgentTool<any>["execute"] = async () => textResult()): AgentTool<any> {
@@ -199,7 +199,7 @@ test("Claude-conditional send_to_user stays reserved when hidden and plugins app
 	addon.registerTools({ agents: ["prober", "teacher", "practice"], create: () => [native("addon")] });
 	shadow.registerInstructions({ agents: ["prober", "teacher", "practice"], text: "Must not replace output mechanics" });
 	shadow.registerTools({ agents: ["prober", "teacher", "practice"], create: () => [native("send_to_user")] });
-	const { readTool } = await import("../src/agent/tools/read.ts");
+	const { readTool } = await import("@brainharness/core/agent/tools/read");
 	const builders = {
 		prober: (opts: AgentBuildOptions) => createProberAgent({ chatId: opts.chatId } as never, opts),
 		teacher: (opts: AgentBuildOptions) => createTeacherAgent(undefined, opts),
@@ -420,7 +420,7 @@ test("server contribution accessor uses the initialized process-global host", as
 	const previous = global.__lhPlugins;
 	global.__lhPlugins = { host: f.host, ready: Promise.resolve() };
 	try {
-		const { getPluginAgentContributions } = await import("../src/server/plugins.ts");
+		const { getPluginAgentContributions } = await import("../packages/server/src/runtime/plugins.ts");
 		const contributions = await getPluginAgentContributions();
 		assert.deepEqual(contributions(turn(), []).instructions, ["Accessor contribution"]);
 	} finally { if (previous === undefined) delete global.__lhPlugins; else global.__lhPlugins = previous; }

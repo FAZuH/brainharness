@@ -12,7 +12,7 @@ test("PCM worklet flushes a short final frame exactly once, after full frames", 
 		};
 	}
 	let Processor!: new () => WorkletProcessor & { process(inputs: Float32Array[][]): boolean };
-	runInNewContext(readFileSync(new URL("../public/worklets/pcm-capture.js", import.meta.url), "utf8"), {
+	runInNewContext(readFileSync(new URL("../packages/app/public/worklets/pcm-capture.js", import.meta.url), "utf8"), {
 		AudioWorkletProcessor: WorkletProcessor,
 		Int16Array,
 		registerProcessor(name: string, Constructor: typeof Processor) {
@@ -41,7 +41,7 @@ test("PCM worklet acknowledges a flush with no pending frame and stops processin
 		};
 	}
 	let Processor!: new () => WorkletProcessor & { process(inputs: Float32Array[][]): boolean };
-	runInNewContext(readFileSync(new URL("../public/worklets/pcm-capture.js", import.meta.url), "utf8"), {
+	runInNewContext(readFileSync(new URL("../packages/app/public/worklets/pcm-capture.js", import.meta.url), "utf8"), {
 		AudioWorkletProcessor: WorkletProcessor,
 		Int16Array,
 		registerProcessor(name: string, Constructor: typeof Processor) {

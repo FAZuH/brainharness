@@ -18,10 +18,10 @@ import {
 	fauxToolCall,
 	type FauxResponseStep,
 } from "@earendil-works/pi-ai";
-import type { PiEngine } from "../src/agent/models.ts";
-import type { SteerMessage } from "../src/core/contracts.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import type { TurnInput } from "../src/core/input-events.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import type { SteerMessage } from "@brainharness/schema/contracts";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import type { TurnInput } from "@brainharness/util/input-events";
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-probe-done-stop-"));
 const originalEnv = process.env;
@@ -45,24 +45,25 @@ after(() => {
 	fs.rmSync(scratch, { recursive: true, force: true });
 });
 
-const { createPracticeAgent, createProberAgent, createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
-const { probeDoneTool } = await import("../src/agent/tools/probe.ts");
-const { SEND_TO_USER_TOOL, hasProbeDone, hasUnresolvedQuestion, endsInDismissal, newAnswerResult } = await import("../src/core/native-messages.ts");
-const { HANDOFF_TEXT } = await import("../src/core/contracts.ts");
-const { dismissAppends } = await import("../src/core/input-events.ts");
-const { dismissedAnswer } = await import("../src/core/question-core.ts");
-const { phaseAt3Lh } = await import("../src/core/phases.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { jobStore } = await import("../src/store/jobs.ts");
-const { handleChatInput } = await import("../src/server/chat-handler.ts");
-const { SessionModel } = await import("../components/session-core.ts");
-const { deliverJobResult, discardChatDeliveries, listJobs, noteSteersDurable, recoverStaleJobs, registerLiveAgent, setTurnRunner, unregisterLiveAgent } = await import("../src/server/jobs.ts");
-const { activityFeed } = await import("../src/server/observability.ts");
-const { stores } = await import("../src/server/stores.ts");
-const { projectView } = await import("../src/core/view.ts");
-const { buildProbeHandoffSteer, buildSubagentSteer } = await import("../src/core/contracts.ts");
-const { runningTurn } = await import("../src/server/turn-runs.ts");
-const { isTurnRunning } = await import("../src/server/turn-liveness.ts");
+const { createPracticeAgent, createProberAgent, createTeacherAgent } = await import("@brainharness/core/agent/teacher-agent");
+const { probeDoneTool } = await import("@brainharness/core/agent/tools/probe");
+const { SEND_TO_USER_TOOL, hasProbeDone, hasUnresolvedQuestion, endsInDismissal, newAnswerResult } = await import("@brainharness/util/native-messages");
+const { HANDOFF_TEXT } = await import("@brainharness/schema/contracts");
+const { dismissAppends } = await import("@brainharness/util/input-events");
+const { dismissedAnswer } = await import("@brainharness/schema/question-core");
+const { phaseAt3Lh } = await import("@brainharness/util/phases");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { jobStore } = await import("@brainharness/core/store/jobs");
+const { handleChatInput } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { SessionModel } = await import("../packages/app/src/components/session-core.ts");
+const { deliverJobResult, discardChatDeliveries, listJobs, noteSteersDurable, recoverStaleJobs, registerLiveAgent, setTurnRunner, unregisterLiveAgent } = await import("../packages/server/src/runtime/jobs.ts");
+const { activityFeed } = await import("../packages/server/src/runtime/observability.ts");
+const { stores } = await import("../packages/server/src/runtime/stores.ts");
+const { projectView } = await import("../packages/app/src/lib/view.ts");
+const { buildSubagentSteer } = await import("@brainharness/schema/contracts");
+const { buildProbeHandoffSteer } = await import("@brainharness/util/job-steers");
+const { runningTurn } = await import("../packages/server/src/runtime/turn-runs.ts");
+const { isTurnRunning } = await import("../packages/server/src/runtime/turn-liveness.ts");
 
 const ASSESSMENT = {
 	strands: [

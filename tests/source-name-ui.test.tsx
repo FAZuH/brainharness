@@ -3,7 +3,7 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { after, it } from "node:test";
 import { parseHTML } from "linkedom";
-import type { SourceDirectory } from "../src/core/index.ts";
+import type { SourceDirectory } from "@brainharness/schema/source-organization";
 const dom = parseHTML("<html><head></head><body></body></html>");
 // Enable React's input-event path before loading react-dom, and make focus observable.
 Object.defineProperty(dom.document, "oninput", { configurable: true, value: null });
@@ -19,9 +19,9 @@ dom.window.HTMLInputElement.prototype.select = function () {};
 Object.defineProperty(dom.document, "activeElement", { configurable: true, get: () => focused ?? dom.document.body });
 Object.assign(globalThis, { window: dom.window, document: dom.document, Element: dom.window.Element, IS_REACT_ACT_ENVIRONMENT: true });
 const { createRoot } = await import("react-dom/client");
-const { ChainTableOverlay } = await import("../components/chain-table.tsx");
-const { ServerEventsProvider } = await import("../components/server-events.tsx");
-const { InteractionLayersProvider } = await import("../components/interaction-layers.tsx");
+const { ChainTableOverlay } = await import("../packages/app/src/components/chain-table.tsx");
+const { ServerEventsProvider } = await import("../packages/app/src/components/server-events.tsx");
+const { InteractionLayersProvider } = await import("../packages/app/src/components/interaction-layers.tsx");
 const originalFetch = globalThis.fetch;
 after(() => { globalThis.fetch = originalFetch; });
 

@@ -22,7 +22,7 @@ import { after, describe, it, type TestContext } from "node:test";
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-compaction-"));
 process.env.LH_DATA_DIR = TMP_DATA;
 
-const { chatStore } = await import("../src/store/chats.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
 const {
 	ensureCompacted,
 	kickCompaction,
@@ -30,16 +30,21 @@ const {
 	compactionInFlight,
 	effectiveThresholdTokens,
 	projectedContextTokens,
-} = await import("../src/server/compaction.ts");
-import type { CompactionDeps } from "../src/server/compaction.ts";
+} = await import("../packages/server/src/runtime/compaction.ts");
+import type { CompactionDeps } from "../packages/server/src/runtime/compaction.ts";
 import { createFauxCore, fauxAssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
-const { subscribe } = await import("../src/core/events.ts");
-const { activeCompactionOf, newCompactionMarker, newUserMessage, measuredContextTokens, toLlmMessages, COMPACTED_HISTORY_HEADER, activeProblemOf, buildSubagentSteer, danglingQuestionOf, dismissedAnswer, endsInDismissal, newMessageId } = await import("../src/core/index.ts");
-const dismissRoute = await import("../app/api/chats/[id]/dismiss/route.ts");
-const artifactUiRoute = await import("../app/api/chats/[id]/artifact-ui/route.ts");
-import type { LhMessage } from "../src/core/index.ts";
-const { claimPreparingTurn } = await import("../src/server/turn-preparation.ts");
-const { beginTurn, endTurn } = await import("../src/server/turn-liveness.ts");
+const { subscribe } = await import("@brainharness/schema/events");
+const { activeCompactionOf, newCompactionMarker } = await import("@brainharness/util/compaction");
+const { newUserMessage, toLlmMessages, activeProblemOf, danglingQuestionOf, endsInDismissal, newMessageId } = await import("@brainharness/util/native-messages");
+const { measuredContextTokens } = await import("@brainharness/util/context-usage");
+const { COMPACTED_HISTORY_HEADER } = await import("@brainharness/schema/contracts/chat");
+const { buildSubagentSteer } = await import("@brainharness/schema/contracts/jobs");
+const { dismissedAnswer } = await import("@brainharness/schema/question-core");
+const dismissRoute = await import("../packages/server/src/handlers/routes/chats/[id]/dismiss/route.ts");
+const artifactUiRoute = await import("../packages/server/src/handlers/routes/chats/[id]/artifact-ui/route.ts");
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+const { claimPreparingTurn } = await import("../packages/server/src/runtime/turn-preparation.ts");
+const { beginTurn, endTurn } = await import("../packages/server/src/runtime/turn-liveness.ts");
 
 after(() => {
 	fs.rmSync(TMP_DATA, { recursive: true, force: true });

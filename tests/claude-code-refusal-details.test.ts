@@ -16,9 +16,9 @@ import test, { type TestContext } from "node:test";
 import type { AssistantMessageEvent, AssistantMessageEventStream, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 
-import { parseCliLine } from "../src/agent/claude-code/cli-events.ts";
-import { CLAUDE_CODE_MODELS } from "../src/agent/claude-code/provider.ts";
-import { createClaudeCodeStreamFunction, type RunClaude } from "../src/agent/claude-code/stream.ts";
+import { parseCliLine } from "@brainharness/core/agent/claude-code/cli-events";
+import { CLAUDE_CODE_MODELS } from "@brainharness/core/agent/claude-code/provider";
+import { createClaudeCodeStreamFunction, type RunClaude } from "@brainharness/core/agent/claude-code/stream";
 
 const FAKE_CLAUDE = fileURLToPath(new URL("./fixtures/claude-code/fake-claude.mjs", import.meta.url));
 const HOLD = JSON.stringify({ fake: "hold" });

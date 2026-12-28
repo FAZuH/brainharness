@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, beforeEach, it } from "node:test";
-import { SEARCH_ENGINES, type SearchEngineId } from "../src/core/search.ts";
+import { SEARCH_ENGINES, type SearchEngineId } from "@brainharness/schema/search";
 
 // Real settings/auth composition with fake keys and an injected transport only.
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lh-search-expansion-"));
@@ -11,9 +11,9 @@ process.env.LH_DATA_DIR = path.join(dir, "data");
 process.env.LH_AUTH_FILE = path.join(dir, "auth.json");
 delete process.env.DEEPSEEK_API_KEY;
 for (const { envVar } of SEARCH_ENGINES) delete process.env[envVar];
-const { saveKey, deleteKey, keyStatuses } = await import("../src/server/keys.ts");
-const { writeSettings, readSettings } = await import("../src/store/settings.ts");
-const { searchStatus, searchProvider } = await import("../src/server/search.ts");
+const { saveKey, deleteKey, keyStatuses } = await import("../packages/server/src/runtime/keys.ts");
+const { writeSettings, readSettings } = await import("@brainharness/core/store/settings");
+const { searchStatus, searchProvider } = await import("../packages/server/src/runtime/search.ts");
 const realFetch = globalThis.fetch;
 
 beforeEach(() => {
@@ -106,9 +106,9 @@ it("a configured later engine does not become a network-error fallback", async (
 });
 
 it("DeepSeek model credentials never activate search or reach the search service", async () => {
-	const { createWebTools } = await import("../src/agent/tools/web.ts");
-	const { GET } = await import("../app/api/search/route.ts");
-	const { keyValue } = await import("../src/server/keys.ts");
+	const { createWebTools } = await import("@brainharness/core/agent/tools/web");
+	const { GET } = await import("../packages/server/src/handlers/routes/search/route.ts");
+	const { keyValue } = await import("../packages/server/src/runtime/keys.ts");
 	const model = "DEEPSEEK_API_KEY";
 	const search = "DEEPSEEK_SEARCH_API_KEY";
 	assert.ok(saveKey(model, "fake-model-credential").ok);
@@ -160,8 +160,8 @@ it("the dedicated environment key opts into search without a saved key", async (
 
 for (const guard of ["Stop", "tool deadline"] as const) {
 	it(`web_search releases a stalled response on ${guard}`, { timeout: 1_000 }, async () => {
-		const { createWebTools } = await import("../src/agent/tools/web.ts");
-		const { toolTimeoutMs } = await import("../src/agent/tool-execute.ts");
+		const { createWebTools } = await import("@brainharness/core/agent/tools/web");
+		const { toolTimeoutMs } = await import("@brainharness/core/agent/tool-execute");
 		assert.ok(saveKey("DEEPSEEK_SEARCH_API_KEY", "fake-search-credential").ok);
 		const { web_search } = createWebTools(searchProvider);
 		const secret = "fake-cancellation-reason";

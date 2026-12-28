@@ -2,10 +2,10 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
-import { SettingsDialogProvider, useSettingsDialog } from "../components/settings/settings-dialog.tsx";
-import { promptSegmentName } from "../components/settings/prompt-segment-row.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import type { AgentSettings } from "../src/core/index.ts";
+import { SettingsDialogProvider, useSettingsDialog } from "../packages/app/src/components/settings/settings-dialog.tsx";
+import { promptSegmentName } from "../packages/app/src/components/settings/prompt-segment-row.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
+import type { AgentSettings } from "@brainharness/schema/settings";
 import { installModalDom } from "./modal-dom.ts";
 
 it("derives prompt titles from segment paths without a mapping", () => {

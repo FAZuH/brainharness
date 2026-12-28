@@ -11,8 +11,8 @@ import { installModalDom } from "./modal-dom.ts";
 const bootstrap = parseHTML("<html><body></body></html>");
 const bootstrapSaved = new Map(["window", "document"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
 Object.assign(globalThis, { window: bootstrap.window, document: bootstrap.document });
-const { PluginWorkerResultSurface } = await import("../components/plugin-worker-result.tsx");
-const { TOOLTIP_DELAY_MS } = await import("../components/ui/tooltip.tsx");
+const { PluginWorkerResultSurface } = await import("../packages/app/src/components/plugin-worker-result.tsx");
+const { TOOLTIP_DELAY_MS } = await import("../packages/app/src/components/ui/tooltip.tsx");
 for (const [key, descriptor] of bootstrapSaved) {
 	if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key);
 }

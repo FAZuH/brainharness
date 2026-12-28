@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { PluginTaskRecord } from "../src/core/plugin-workers.ts";
-import { createPluginTaskRecordStore, readPluginTaskRecord, recoverPluginTaskRecords } from "../src/store/plugin-task-records.ts";
+import type { PluginTaskRecord } from "@brainharness/schema/plugin-workers";
+import { createPluginTaskRecordStore, readPluginTaskRecord, recoverPluginTaskRecords } from "@brainharness/core/store/plugin-task-records";
 function fixture(t: TestContext) {
 	const directory = mkdtempSync(join(tmpdir(), "lh-task-records-"));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));

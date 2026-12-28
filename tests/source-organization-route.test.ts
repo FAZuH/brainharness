@@ -10,10 +10,10 @@ process.env.LH_DATA_DIR = root;
 process.env.LH_AUTH_FILE = path.join(root, "auth.json");
 fs.writeFileSync(process.env.LH_AUTH_FILE, "{}\n");
 after(() => fs.rmSync(root, { recursive: true, force: true }));
-const { GET, POST } = await import("../app/api/graph/sources/route.ts");
-const { stores } = await import("../src/server/stores.ts");
-const { sourceDirectory } = await import("../src/server/source-organization.ts");
-const { SOURCE_ORGANIZATION_FILE } = await import("../config.ts");
+const { GET, POST } = await import("../packages/server/src/handlers/routes/graph/sources/route.ts");
+const { stores } = await import("../packages/server/src/runtime/stores.ts");
+const { sourceDirectory } = await import("../packages/server/src/runtime/source-organization.ts");
+const { SOURCE_ORGANIZATION_FILE } = await import("@brainharness/core/config");
 const change = (action: unknown) => POST(new Request("http://localhost/api/graph/sources", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(action) }));
 const sourceId = (filePath: string) => `src_${createHash("sha256").update(filePath).digest("hex").slice(0, 12)}`;
 

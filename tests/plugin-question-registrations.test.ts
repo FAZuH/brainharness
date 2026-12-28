@@ -4,11 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 import { Type } from "typebox";
-import type { PluginBackendContext, PluginInference, PluginLearningData } from "../src/core/plugins.ts";
-import type { PluginQuestionTypeDefinition } from "../src/core/plugin-questions.ts";
-import type { PluginAgentService } from "../src/core/plugin-agents.ts";
-import type { PluginWorkerService } from "../src/core/plugin-workers.ts";
-import { createPluginHost } from "../src/server/plugin-host.ts";
+import type { PluginBackendContext, PluginInference, PluginLearningData } from "@brainharness/schema/plugins";
+import type { PluginQuestionTypeDefinition } from "@brainharness/schema/plugin-questions";
+import type { PluginAgentService } from "@brainharness/schema/plugin-agents";
+import type { PluginWorkerService } from "@brainharness/schema/plugin-workers";
+import { createPluginHost } from "../packages/server/src/runtime/plugin-host.ts";
 
 function fixture(t: TestContext) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "plugin-question-registration-"));

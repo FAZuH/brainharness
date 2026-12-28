@@ -1,10 +1,10 @@
 /** Entirely synthetic native records for session-evidence tests. Nothing was copied from learning data. */
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import type { ChatRecord } from "../../src/core/contracts/chat.ts";
-import type { LhMessage } from "../../src/core/native-messages.ts";
-import type { PluginProblemSnapshot } from "../../src/core/plugin-problems.ts";
-import type { PluginQuestionSnapshot } from "../../src/core/plugin-questions.ts";
+import type { ChatRecord } from "@brainharness/schema/contracts/chat";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import type { PluginProblemSnapshot } from "@brainharness/schema/plugin-problems";
+import type { PluginQuestionSnapshot } from "@brainharness/schema/plugin-questions";
 
 const legacyStart = Date.parse("2025-01-03T10:00:00Z");
 const checkStart = Date.parse("2025-02-14T10:00:00Z");

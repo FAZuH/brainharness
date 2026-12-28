@@ -26,17 +26,17 @@ let POST: Post;
 let createChat: (title: string, kind?: "practice") => { id: string; title: string };
 let saveMessages: (id: string, messages: unknown[]) => void;
 let getChat: (id: string) => { messages: unknown[] } | undefined;
-let buildSubagentSteerFn: typeof import("../src/core/contracts.ts").buildSubagentSteer;
+let buildSubagentSteerFn: typeof import("@brainharness/schema/contracts").buildSubagentSteer;
 
 before(async () => {
-	const route = await import("../app/api/chats/[id]/artifact-ui/route.ts");
+	const route = await import("../packages/server/src/handlers/routes/chats/[id]/artifact-ui/route.ts");
 	POST = route.POST;
-	const server = await import("../src/server/chats.ts");
+	const server = await import("../packages/server/src/runtime/chats.ts");
 	createChat = server.createChat;
 	getChat = server.getChat as typeof getChat;
-	const { chatStore } = await import("../src/store/chats.ts");
+	const { chatStore } = await import("@brainharness/core/store/chats");
 	saveMessages = (id, messages) => chatStore.saveMessages(id, messages as never);
-	const contracts = await import("../src/core/contracts.ts");
+	const contracts = await import("@brainharness/schema/contracts");
 	buildSubagentSteerFn = contracts.buildSubagentSteer;
 });
 

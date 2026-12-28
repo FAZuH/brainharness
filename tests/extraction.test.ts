@@ -26,10 +26,10 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { after, describe, it } from "node:test";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall, type FauxResponseStep, type ToolCall, type Usage } from "@earendil-works/pi-ai";
-import type { PiEngine } from "../src/agent/models.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import { newPlanBlockMessage } from "../src/core/native-messages.ts";
-import { projectView as projectNative } from "../src/core/view.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import { newPlanBlockMessage } from "@brainharness/util/native-messages";
+import { projectView as projectNative } from "../packages/app/src/lib/view.ts";
 import type {
 	AuditVerdicts,
 	CoverageEntry,
@@ -40,8 +40,8 @@ import type {
 	NotesSource,
 	SessionCheckpoint,
 	SessionFindings,
-} from "../src/core/contracts.ts";
-import type { CoverageLedger, GraphStore } from "../src/core/ports.ts";
+} from "@brainharness/schema/contracts";
+import type { CoverageLedger, GraphStore } from "@brainharness/schema/ports";
 import {
 	abortExtraction,
 	clearExtractionError,
@@ -60,13 +60,13 @@ import {
 	NOTES_PREAMBLE,
 	EXTRACTOR_INSTRUCTIONS,
 	NOTES_EXTRACTOR_INSTRUCTIONS,
-} from "../src/agent/subagents/extraction.ts";
-import { getGraph, mergeFindings, simplifyChains, type GraphLedgers } from "../src/core/graph.ts";
-import { ModelsNotConfiguredError, ProviderKeyMissingError, providerKeyMissing, type ModelSlotName } from "../src/core/settings.ts";
-import { coverageOf, coverageSlots, messageViewLines } from "../src/core/coverage.ts";
-import { chatStore } from "../src/store/chats.ts";
-import { subscribe } from "../src/core/events.ts";
-import { PATHS } from "../config.ts";
+} from "@brainharness/core/agent/subagents/extraction";
+import { getGraph, mergeFindings, simplifyChains, type GraphLedgers } from "@brainharness/core/graph";
+import { ModelsNotConfiguredError, ProviderKeyMissingError, providerKeyMissing, type ModelSlotName } from "@brainharness/schema/settings";
+import { coverageOf, coverageSlots, messageViewLines } from "@brainharness/core/coverage";
+import { chatStore } from "@brainharness/core/store/chats";
+import { subscribe } from "@brainharness/schema/events";
+import { PATHS } from "@brainharness/core/config";
 
 // ─── fixtures ────────────────────────────────────────────────────────────────
 

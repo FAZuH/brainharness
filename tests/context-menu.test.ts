@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
 import { it } from "node:test";
-const { contextMenuTemplate, attachContextMenu } = createRequire(import.meta.url)("../electron/context-menu.cjs");
+const { contextMenuTemplate, attachContextMenu } = createRequire(import.meta.url)("../packages/desktop/context-menu.cjs");
 
 type Item = { label?: string; role?: string; type?: string; enabled?: boolean; click?: () => void };
 
@@ -68,7 +68,7 @@ it("the window's context-menu event pops the menu over that window only for edit
 });
 
 it("the real app window (main.cjs createWindow) pops the menu for a misspelled word", () => {
-	const mainFile = fileURLToPath(new URL("../electron/main.cjs", import.meta.url));
+	const mainFile = fileURLToPath(new URL("../packages/desktop/main.cjs", import.meta.url));
 	const mainRequire = createRequire(mainFile);
 	const popups: Item[][] = [];
 	class FakeWebContents extends EventEmitter {

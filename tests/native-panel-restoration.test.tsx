@@ -3,19 +3,21 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { PathnameContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime.js";
-import { Chat } from "../components/chat.tsx";
-import { ServerEventsProvider, type NotifySource } from "../components/server-events.tsx";
-import { resolveOverviewTarget } from "../components/session-navigation.tsx";
-import { kbdEventForAction } from "../src/core/index.ts";
-import { planBlocksFor } from "../src/core/plan-blocks.ts";
-import { buildProbeHandoffSteer } from "../src/core/contracts/jobs.ts";
-import type { PluginSelectedQuestionSnapshot } from "../src/core/plugin-questions.ts";
-import { findCurrentSurfaceBoundary } from "../components/plugin-surface-targets.ts";
-import { rightPanelLayouts, type PanelLayout } from "../components/right-panel-layout.ts";
-import { NATIVE_SIDE_PANEL, NATIVE_SIDE_PANEL_IDENTITY } from "../components/right-panel-state.ts";
-import { NATIVE_PLAN_IDENTITY } from "../components/session-plan-opening.ts";
-import type { ChatKind, LhMessage, PlanTree, SideChatThread, PluginInfo, PluginSessionShape, PluginSidePanelRegistration } from "../src/core/index.ts";
+import { Chat } from "../packages/app/src/components/chat.tsx";
+import { ServerEventsProvider, type NotifySource } from "../packages/app/src/components/server-events.tsx";
+import { resolveOverviewTarget } from "../packages/app/src/components/session-navigation.tsx";
+import { kbdEventForAction } from "../packages/app/src/lib/keyboard.ts";
+import { planBlocksFor } from "@brainharness/core/plan-blocks";
+import { buildProbeHandoffSteer } from "@brainharness/util/job-steers";
+import type { PluginSelectedQuestionSnapshot } from "@brainharness/schema/plugin-questions";
+import { findCurrentSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";
+import { rightPanelLayouts, type PanelLayout } from "../packages/app/src/components/right-panel-layout.ts";
+import { NATIVE_SIDE_PANEL, NATIVE_SIDE_PANEL_IDENTITY } from "../packages/app/src/components/right-panel-state.ts";
+import { NATIVE_PLAN_IDENTITY } from "../packages/app/src/components/session-plan-opening.ts";
+import type { ChatKind, SideChatThread } from "@brainharness/schema/contracts/chat";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+import type { PlanTree } from "@brainharness/schema/contracts/plan";
+import type { PluginInfo, PluginSessionShape, PluginSidePanelRegistration } from "@brainharness/schema/plugins";
 import { mountPluginChrome, pluginInfo } from "./helpers/plugin-chrome.tsx";
 
 const KEY = "lh:right-panel-layout";
@@ -57,9 +59,7 @@ async function fixture(storage = new Map<string, string>(), { list = () => liste
 	const connect = (): NotifySource => ({ close() {}, onOpen() {}, onEvent(name, fn) { if (name === "plugins-changed") signalKind = fn; } });
 	const chat = <Chat chatId="one" title="Native restoration fixture" initialMessages={recordMessages} initialConfigured={false}
 		kind={kind} initialShape={initialShape} initialKindAppearance={initialKindAppearance} />;
-	const view = (hidden = false) => <PathnameContext.Provider value={hidden ? "/" : "/chat/one"}>
-		<ServerEventsProvider connect={connect}><React.Activity mode={hidden ? "hidden" : "visible"}>{chat}</React.Activity></ServerEventsProvider>
-	</PathnameContext.Provider>;
+	const view = (hidden = false) => <ServerEventsProvider connect={connect}><React.Activity mode={hidden ? "hidden" : "visible"}>{chat}</React.Activity></ServerEventsProvider>;
 	const f = await mountPluginChrome({ activate(ctx) {
 		registration = ctx.registerSidePanel({ id: "notes", title: "Notes", mount(root, context) {
 			pluginMounts.push(context.signal);
@@ -105,7 +105,7 @@ async function fixture(storage = new Map<string, string>(), { list = () => liste
 	return { ...f, requests, pluginMounts, pluginCleanups, pluginSessions,
 		panel() { const panel = findCurrentSurfaceBoundary(document)?.rightPanel; assert.ok(panel); return panel; },
 		layout: () => rightPanelLayouts(document).get(sessionKey),
-		async enter(hidden = false) { await f.render(view(hidden)); },
+		async enter(hidden = false) { await f.render(view(hidden), hidden ? "/" : "/chat/one"); },
 		async openPlugin() { await act(async () => { registration.open(); }); },
 		setList(read: typeof listRead) { listRead = read; },
 		setAttach(read: typeof attachRead) { attachRead = read; },

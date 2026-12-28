@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { describe, it } from "node:test";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
-import { convertPdf, createPdfConverter, openPdfBytes } from "../src/agent/subagents/pdf-ops.ts";
-import { documentToMarkdown } from "../src/agent/subagents/pdf-markdown.ts";
+import { convertPdf, createPdfConverter, openPdfBytes } from "@brainharness/core/agent/subagents/pdf-ops";
+import { documentToMarkdown } from "@brainharness/core/agent/subagents/pdf-markdown";
 import { tinyPdf } from "./helpers/tiny-pdf.ts";
 
 function deferred<T>() {

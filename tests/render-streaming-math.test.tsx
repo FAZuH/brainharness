@@ -5,9 +5,9 @@ import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { MessageResponse, ToolContentResponse } from "../components/ai-elements/message.tsx";
-import { Reasoning, ReasoningContent } from "../components/ai-elements/reasoning.tsx";
-import { transformMathDelimiters } from "../src/core/math-delims.ts";
+import { MessageResponse, ToolContentResponse } from "../packages/app/src/components/ai-elements/message.tsx";
+import { Reasoning, ReasoningContent } from "../packages/app/src/components/ai-elements/reasoning.tsx";
+import { transformMathDelimiters } from "@brainharness/util/math-delims";
 
 const surfaces = {
 	// Unfinished-Markdown repair runs only while text streams.

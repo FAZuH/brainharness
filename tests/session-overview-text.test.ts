@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { compactOverviewText, OVERVIEW_PREVIEW_SOURCE_LIMIT, readOverviewText } from "../components/session-overview-text";
+import { compactOverviewText, OVERVIEW_PREVIEW_SOURCE_LIMIT, readOverviewText } from "../packages/app/src/components/session-overview-text";
 
 describe("session overview Markdown", () => {
 	it("reads ATX and Setext headings in source order without indexing examples", () => {

@@ -4,8 +4,8 @@ import { createRequire } from "node:module";
 import type { ChildProcess, ForkOptions } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { createLocalTranscriber, transcriberEnv } from "../src/server/local-stt/runtime.ts";
-import { LOCAL_STT_MAX_BYTES } from "../src/core/local-stt.ts";
+import { createLocalTranscriber, transcriberEnv } from "../packages/server/src/runtime/local-stt/runtime.ts";
+import { LOCAL_STT_MAX_BYTES } from "@brainharness/schema/local-stt";
 
 class FakeWorker extends EventEmitter {
 	killed = false;
@@ -37,7 +37,7 @@ function fixture(overrides: Parameters<typeof createLocalTranscriber>[0] = {}) {
 }
 
 const signal = () => new AbortController().signal;
-const { splitAtQuietPoints, pcm16ToFloat32 } = createRequire(import.meta.url)("../src/server/local-stt/split.cjs") as {
+const { splitAtQuietPoints, pcm16ToFloat32 } = createRequire(import.meta.url)("../packages/server/src/runtime/local-stt/split.cjs") as {
 	splitAtQuietPoints: (samples: Float32Array, sampleRate: number, maxSeconds?: number) => [number, number][];
 	pcm16ToFloat32: (pcm: Uint8Array) => Float32Array;
 };

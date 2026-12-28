@@ -13,14 +13,14 @@ import assert from "node:assert/strict";
 import { z } from "zod";
 import { describe, it } from "node:test";
 import { Type } from "typebox";
-import { questionResult } from "../src/agent/tool-execute.ts";
-import { createProberAgent, createTeacherAgent } from "../src/agent/teacher-agent.ts";
-import type { ProberToolContext } from "../src/agent/tools.ts";
-import { jobStore } from "../src/store/jobs.ts";
-import { parseAgentSettingsBody } from "../src/server/settings-body.ts";
-import { chatStore } from "../src/store/chats.ts";
+import { questionResult } from "@brainharness/core/agent/tool-execute";
+import { createProberAgent, createTeacherAgent } from "@brainharness/core/agent/teacher-agent";
+import type { ProberToolContext } from "@brainharness/core/agent/tools";
+import { jobStore } from "@brainharness/core/store/jobs";
+import { parseAgentSettingsBody } from "../packages/server/src/runtime/settings-body.ts";
+import { chatStore } from "@brainharness/core/store/chats";
 import { createFauxCore } from "@earendil-works/pi-ai";
-import type { PiEngine } from "../src/agent/models.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
 
 /** A scripted pi engine — the agent builds need an injected engine since
  *  BYOK removed the factory pins (owner, 2026-09-22). */
@@ -28,7 +28,7 @@ function fauxEngine(): PiEngine {
 	const faux = createFauxCore({});
 	return { model: faux.getModel(), streamFn: faux.streamSimple };
 }
-import type { AgentSettings } from "../src/core/settings.ts";
+import type { AgentSettings } from "@brainharness/schema/settings";
 
 describe("AgentBuildOptions.toolToggles (the P2 bridge)", () => {
 	const toolNames = (agent: { state: { tools: Array<{ name: string }> } }) =>

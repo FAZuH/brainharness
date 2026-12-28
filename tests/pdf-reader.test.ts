@@ -10,10 +10,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, type FauxResponseStep } from "@earendil-works/pi-ai";
-import type { PiEngine } from "../src/agent/models.ts";
-import { runPdfReaderAgent } from "../src/agent/subagents/pdf-reader.ts";
-import type { HeadlessApi, RenderPdfOptions } from "../src/agent/subagents/headless.ts";
-import type { ModelImageResizeOptions } from "../src/agent/image-processing/index.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import { runPdfReaderAgent } from "@brainharness/core/agent/subagents/pdf-reader";
+import type { HeadlessApi, RenderPdfOptions } from "@brainharness/core/agent/subagents/headless";
+import type { ModelImageResizeOptions } from "@brainharness/core/agent/image-processing/index";
 
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "sample-3page.pdf");
 

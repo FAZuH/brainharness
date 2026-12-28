@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import * as fs from "node:fs";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import { newAnswerResult, newPlanBlockMessage, newUserMessage } from "../src/core/native-messages.ts";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import { newAnswerResult, newPlanBlockMessage, newUserMessage } from "@brainharness/util/native-messages";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 
 import {
@@ -13,8 +13,8 @@ import {
 	messageFingerprint,
 	messageViewLines,
 	teacherProseBlocks,
-} from "../src/core/coverage.ts";
-import type { CoverageEntry } from "../src/core/contracts/graph.ts";
+} from "@brainharness/core/coverage";
+import type { CoverageEntry } from "@brainharness/schema/contracts/graph";
 
 /**
  * Extraction coverage — the pure core under the TEACHER-PROSE ruling
@@ -244,9 +244,9 @@ describe("the all-sessions coverage GET is dead (extraction-UX close-out, 2026-0
 		// all-sessions list anymore — the sidebar block and the ring both
 		// read GET /api/chats/[id]'s coverage block. This pin guards against
 		// a merge resurrecting the dead surface.
-		assert.equal(fs.existsSync("app/api/graph/coverage/route.ts"), false, "the all-sessions GET route is deleted");
+		assert.equal(fs.existsSync("packages/server/src/handlers/routes/graph/coverage/route.ts"), false, "the all-sessions GET route is deleted");
 		// stays by design: the manual-extract front door (sidebar block's
 		// Extract affordance) lives on.
-		assert.equal(fs.existsSync("app/api/graph/coverage/extract/route.ts"), true, "the Extract POST survives");
+		assert.equal(fs.existsSync("packages/server/src/handlers/routes/graph/coverage/extract/route.ts"), true, "the Extract POST survives");
 	});
 });

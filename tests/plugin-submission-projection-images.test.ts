@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import { nativeAnswerContent, nativeInlineImageContent, newAnswerResult, newUserMessage, newThinkingMessage, toLlmMessages } from "../src/core/native-messages.ts";
-import { projectView } from "../src/core/view.ts";
-import { answerForPresentation } from "../src/core/answer-presentation.ts";
-import { compactAnswerForModel, dismissedAnswer } from "../src/core/question-core.ts";
-import { readPluginQuestionAnswer, type PluginQuestionSnapshot } from "../src/core/plugin-questions.ts";
+import { nativeAnswerContent, nativeInlineImageContent, newAnswerResult, newUserMessage, newThinkingMessage, toLlmMessages } from "@brainharness/util/native-messages";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import { answerForPresentation } from "@brainharness/util/answer-presentation";
+import { compactAnswerForModel, dismissedAnswer } from "@brainharness/schema/question-core";
+import { readPluginQuestionAnswer, type PluginQuestionSnapshot } from "@brainharness/schema/plugin-questions";
 
 const image = (data: string): ImageContent => ({ type: "image", mimeType: "image/png", data });
 const answerImage = image("YWJj"), thinkingImage = image("ZGVm"), readingImage = image("Z2hp");

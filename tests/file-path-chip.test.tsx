@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { FilePathChip, PathText } from "../components/file-path-chip.tsx";
-import { quoteFilePath } from "../src/core/file-paths.ts";
-import { serializeCitation } from "../src/core/citations.ts";
+import { FilePathChip, PathText } from "../packages/app/src/components/file-path-chip.tsx";
+import { quoteFilePath } from "../packages/app/src/lib/file-paths.ts";
+import { serializeCitation } from "@brainharness/schema/citations";
 
 function documentFor(node: React.ReactNode) {
 	return parseHTML(`<html><body>${renderToStaticMarkup(node)}</body></html>`).document;

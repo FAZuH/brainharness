@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { HostMarkdown } from "../components/host-markdown.tsx";
-import { ToolContentResponse } from "../components/ai-elements/message.tsx";
+import { HostMarkdown } from "../packages/app/src/components/host-markdown.tsx";
+import { ToolContentResponse } from "../packages/app/src/components/ai-elements/message.tsx";
 
 // Exact learner-facing strings from the reported determinant question. Recovery
 // is display-only: neither persisted source nor option/answer identities change.

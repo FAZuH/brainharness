@@ -17,26 +17,26 @@ import assert from "node:assert/strict";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
 import { describe, it } from "node:test";
 
-import { PracticeDock } from "../components/practice-dock.tsx";
-import { nextProblemReady } from "../components/practice-pause.ts";
-import { DraftShell, startDraftSession } from "../components/new-session.tsx";
-import { SessionRow } from "../components/sidebar.tsx";
-import { ConcludeCard, ProblemCard, ThinkingCard } from "../components/practice-cards.tsx";
-import { ToolPartRenderer } from "../components/plugin-renderers.tsx";
+import { PracticeDock } from "../packages/app/src/components/practice-dock.tsx";
+import { nextProblemReady } from "../packages/app/src/components/practice-pause.ts";
+import { DraftShell, startDraftSession } from "../packages/app/src/components/new-session.tsx";
+import { SessionRow } from "../packages/app/src/components/sidebar.tsx";
+import { ConcludeCard, ProblemCard, ThinkingCard } from "../packages/app/src/components/practice-cards.tsx";
+import { ToolPartRenderer } from "../packages/app/src/components/plugin-renderers.tsx";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
-import { GraphContextCard } from "../components/graph-context-card.tsx";
-import { newGraphContextMessage } from "../src/core/native-messages.ts";
-import { projectView } from "../src/core/view.ts";
-import { SessionModel } from "../components/session-core.ts";
-import { isPluginRecordBoundPractice } from "../src/core/session-kinds.ts";
-import { BOUND_PLUGIN_CHAT_VERSION, type ArtifactPartProps, type SavedChatRecord } from "../src/core/contracts/chat.ts";
+import { GraphContextCard } from "../packages/app/src/components/graph-context-card.tsx";
+import { newGraphContextMessage } from "@brainharness/util/native-messages";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
+import { isPluginRecordBoundPractice } from "@brainharness/schema/session-kinds";
+import { BOUND_PLUGIN_CHAT_VERSION, type ArtifactPartProps, type SavedChatRecord } from "@brainharness/schema/contracts/chat";
 import {
 	newThinkingMessage,
 	PRACTICE_CONCLUDE_TOOL,
 	PRACTICE_PROBLEM_TOOL,
 	type LhMessage,
 	type PracticeTargetAnnotation,
-} from "../src/core/native-messages.ts";
+} from "@brainharness/util/native-messages";
 
 const part = (over: Partial<ArtifactPartProps["part"]>): ArtifactPartProps["part"] => ({
 	type: "tool-problem",

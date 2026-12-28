@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import { test } from "node:test";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import { pendingPluginQuestionOf, pluginQuestionCallsOf, pluginQuestionResultMatches, questionCallsOf, hasUnresolvedQuestion, toLlmMessages, needsContinuation, endsInDismissal, nativeInputCause, newUserMessage } from "../src/core/native-messages.ts";
-import { inputAppends, dismissAppends, parseChatInput, parseDismissInput, questionRecoveryAppends } from "../src/core/input-events.ts";
-import { projectView } from "../src/core/view.ts";
-import { phaseAt3, phaseAt3Lh, teachStepIndex } from "../src/core/phases.ts";
-import { derivePlanStatuses, derivePlanStatusesLh } from "../src/core/contracts/plan.ts";
-import { sessionMarkdown } from "../src/core/session-markdown.ts";
-import type { PluginQuestionSnapshot, PluginQuestionAnswer, PluginQuestionOccurrence, JsonValue } from "../src/core/plugin-questions.ts";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import { pendingPluginQuestionOf, pluginQuestionCallsOf, pluginQuestionResultMatches, questionCallsOf, hasUnresolvedQuestion, toLlmMessages, needsContinuation, endsInDismissal, nativeInputCause, newUserMessage } from "@brainharness/util/native-messages";
+import { inputAppends, dismissAppends, parseChatInput, parseDismissInput, questionRecoveryAppends } from "@brainharness/util/input-events";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import { phaseAt3, phaseAt3Lh, teachStepIndex } from "@brainharness/util/phases";
+import { derivePlanStatuses, derivePlanStatusesLh } from "@brainharness/util/plan-status";
+import { sessionMarkdown } from "@brainharness/util/session-markdown";
+import type { PluginQuestionSnapshot, PluginQuestionAnswer, PluginQuestionOccurrence, JsonValue } from "@brainharness/schema/plugin-questions";
 
 function assistant(id = "pose", callId = "call_0", teach = false): LhMessage & { role: "assistant" } {
 	const snapshot: PluginQuestionSnapshot = {

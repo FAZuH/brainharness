@@ -12,18 +12,18 @@ import test, { after } from "node:test";
 import { Agent, type AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { askUserQuestionTool } from "../src/agent/tools.ts";
-import { readTool } from "../src/agent/tools/read.ts";
-import { questionResult } from "../src/agent/tool-execute.ts";
-import { newAnswerResult, newGraphContextMessage, toLlmMessages } from "../src/core/native-messages.ts";
-import { newCompactionMarker } from "../src/core/compaction.ts";
-import { buildJobFailureSteer } from "../src/core/contracts/jobs.ts";
-import { createAcpFrontendAgent, closeLiveAcpSession, commitLiveAcpSession, hasEphemeralAcpResume, verifyAcpResumePrefix, type AcpFrontendOptions, type RunAcpBinary } from "../src/agent/antigravity/acp-agent.ts";
-import { modelFromAntigravityOffer } from "../src/agent/antigravity/catalog.ts";
-import { AcpClient } from "../src/agent/antigravity/acp-client.ts";
-import { ANTIGRAVITY_MAX_PROMPT_BYTES } from "../src/agent/antigravity/prompt-budget.ts";
-import { rejectAntigravityStream } from "../src/agent/antigravity/provider.ts";
-import { PATHS } from "../config.ts";
+import { askUserQuestionTool } from "@brainharness/core/agent/tools";
+import { readTool } from "@brainharness/core/agent/tools/read";
+import { questionResult } from "@brainharness/core/agent/tool-execute";
+import { newAnswerResult, newGraphContextMessage, toLlmMessages } from "@brainharness/util/native-messages";
+import { newCompactionMarker } from "@brainharness/util/compaction";
+import { buildJobFailureSteer } from "@brainharness/schema/contracts/jobs";
+import { createAcpFrontendAgent, closeLiveAcpSession, commitLiveAcpSession, hasEphemeralAcpResume, verifyAcpResumePrefix, type AcpFrontendOptions, type RunAcpBinary } from "@brainharness/core/agent/antigravity/acp-agent";
+import { modelFromAntigravityOffer } from "@brainharness/core/agent/antigravity/catalog";
+import { AcpClient } from "@brainharness/core/agent/antigravity/acp-client";
+import { ANTIGRAVITY_MAX_PROMPT_BYTES } from "@brainharness/core/agent/antigravity/prompt-budget";
+import { rejectAntigravityStream } from "@brainharness/core/agent/antigravity/provider";
+import { PATHS } from "@brainharness/core/config";
 
 // Resumable workdirs outlive individual runs but must not outlive this suite.
 const tmpEnv = process.platform === "win32" ? "TEMP" : "TMPDIR";
@@ -604,8 +604,8 @@ for (const stage of ["render completion", "render error", "visual nudge response
 			onActivity: (line: string) => { if (lifetime.signal.aborted) lateActivity.push(line); },
 		};
 		const result = pdf
-			? (await import("../src/agent/subagents/pdf-reader.ts")).runPdfReaderAgent({ path: `${import.meta.dirname}/fixtures/sample-3page.pdf`, question: "Inspect the PDF" }, options)
-			: (await import("../src/agent/subagents/visual-maker.ts")).runVisualMaker({ brief: "Draw a figure" }, {
+			? (await import("@brainharness/core/agent/subagents/pdf-reader")).runPdfReaderAgent({ path: `${import.meta.dirname}/fixtures/sample-3page.pdf`, question: "Inspect the PDF" }, options)
+			: (await import("@brainharness/core/agent/subagents/visual-maker")).runVisualMaker({ brief: "Draw a figure" }, {
 				...options,
 				headless: { unavailableReason: () => null, renderSvg: async () => {
 					if (duringRender) { held.resolve(); await release.promise; }

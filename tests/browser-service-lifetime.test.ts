@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { stopBrowserService } from "../scripts/smoke-demo-runtime.mjs";
 
-const mainFile = fileURLToPath(new URL("../electron/main.cjs", import.meta.url));
+const mainFile = fileURLToPath(new URL("../packages/desktop/main.cjs", import.meta.url));
 const mainSource = readFileSync(mainFile, "utf8");
 const requireMain = createRequire(mainFile);
 

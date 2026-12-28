@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { after, beforeEach, describe, it } from "node:test";
 import { createCanvas } from "@napi-rs/canvas";
-import type { ImageSnapshot, ShowImageDetails } from "../src/core/contracts.ts";
-import type { FileAccessPolicy } from "../src/agent/tools/file-access.ts";
+import type { ImageSnapshot, ShowImageDetails } from "@brainharness/schema/contracts";
+import type { FileAccessPolicy } from "@brainharness/core/agent/tools/file-access";
 
 const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "lh-practice-show-image-")));
 const allowedDir = path.join(root, "allowed");
@@ -21,9 +21,9 @@ const allowedImage = path.join(allowedDir, "diagram.png");
 await fs.writeFile(allowedImage, png);
 await fs.writeFile(authFile, JSON.stringify({ synthetic: "token" }));
 
-const { setFileAccessPolicy } = await import("../src/agent/tools/file-access.ts");
-const { practiceTools } = await import("../src/agent/tools/practice.ts");
-const { createShowImageTool } = await import("../src/agent/tools/show-image.ts");
+const { setFileAccessPolicy } = await import("@brainharness/core/agent/tools/file-access");
+const { practiceTools } = await import("@brainharness/core/agent/tools/practice");
+const { createShowImageTool } = await import("@brainharness/core/agent/tools/show-image");
 
 let policy: FileAccessPolicy = { restricted: false, folders: [] };
 beforeEach(() => {

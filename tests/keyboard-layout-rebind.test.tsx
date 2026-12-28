@@ -6,8 +6,8 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { parseHTML } from "linkedom";
 import type { Root } from "react-dom/client";
-import { KeyboardSection } from "../components/settings/keyboard-section.tsx";
-import { actionForBinding, eventBinding, formatBinding, loadOverrides } from "../src/core/keyboard.ts";
+import { KeyboardSection } from "../packages/app/src/components/settings/keyboard-section.tsx";
+import { actionForBinding, eventBinding, formatBinding, loadOverrides } from "../packages/app/src/lib/keyboard.ts";
 
 const { window, document } = parseHTML("<html><body></body></html>");
 const storage = new Map<string, string>();

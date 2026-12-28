@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import type { AsyncLocalStorage } from "node:async_hooks";
-import type { BackgroundCapture } from "../src/agent/background-capture.ts";
+import type { BackgroundCapture } from "@brainharness/core/agent/background-capture";
 import * as fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { Type } from "typebox";
-import type { PiEngine } from "../src/agent/models.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-background-capture-"));
@@ -27,16 +27,16 @@ after(() => {
 	fs.rmSync(scratch, { recursive: true, force: true });
 });
 
-const { createBackgroundCapture, backgroundCaptureEnabled, backgroundCaptureDir, capturePreparedBackgroundPayload } = await import("../src/agent/background-capture.ts");
-const { runSubagent } = await import("../src/agent/subagents/pi-run.ts");
+const { createBackgroundCapture, backgroundCaptureEnabled, backgroundCaptureDir, capturePreparedBackgroundPayload } = await import("@brainharness/core/agent/background-capture");
+const { runSubagent } = await import("@brainharness/core/agent/subagents/pi-run");
 const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-completions");
 const { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } = await import("@earendil-works/pi-ai");
 const { getBuiltinModel } = await import("@earendil-works/pi-ai/providers/all");
 const model = getBuiltinModel("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b");
 assert.equal(model?.api, "openai-completions");
 const identity = { provider: model.provider, id: model.id, api: model.api };
-const { runPdfReaderAgent } = await import("../src/agent/subagents/pdf-reader.ts");
-const { runVisualMaker } = await import("../src/agent/subagents/visual-maker.ts");
+const { runPdfReaderAgent } = await import("@brainharness/core/agent/subagents/pdf-reader");
+const { runVisualMaker } = await import("@brainharness/core/agent/subagents/visual-maker");
 const { createCanvas } = await import("@napi-rs/canvas");
 const fixturePng = createCanvas(8, 8).toBuffer("image/png");
 const headless = {

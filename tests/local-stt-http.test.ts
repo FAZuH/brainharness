@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { localSttDownloadResponse, localSttRemoveResponse, localSttStatusResponse, transcribeParakeet, type LocalSttDeps } from "../src/server/local-stt/http.ts";
-import { PARAKEET_V3 } from "../src/server/local-stt/model.ts";
+import { localSttDownloadResponse, localSttRemoveResponse, localSttStatusResponse, transcribeParakeet, type LocalSttDeps } from "../packages/server/src/runtime/local-stt/http.ts";
+import { PARAKEET_V3 } from "../packages/server/src/runtime/local-stt/model.ts";
 
 function fixture() {
 	let ready = true;

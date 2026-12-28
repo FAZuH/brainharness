@@ -3,8 +3,8 @@ import { test } from "node:test";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { MessageResponse } from "../components/ai-elements/message.tsx";
-import { MathDisplay } from "../components/md-blocks.tsx";
+import { MessageResponse } from "../packages/app/src/components/ai-elements/message.tsx";
+import { MathDisplay } from "../packages/app/src/components/md-blocks.tsx";
 
 (globalThis as { React?: typeof React }).React = React;
 const { window, document } = parseHTML("<html><body></body></html>");

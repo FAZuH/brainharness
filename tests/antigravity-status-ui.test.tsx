@@ -5,8 +5,8 @@ import { afterEach, test } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { AntigravityInstallationStatus, antigravityStatusLabel } from "../components/settings/antigravity-status.tsx";
-import { ANTIGRAVITY_MINIMUM_VERSION } from "../src/core/contracts/antigravity.ts";
+import { AntigravityInstallationStatus, antigravityStatusLabel } from "../packages/app/src/components/settings/antigravity-status.tsx";
+import { ANTIGRAVITY_MINIMUM_VERSION } from "@brainharness/schema/contracts/antigravity";
 
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, Element: dom.window.Element, HTMLElement: dom.window.HTMLElement,

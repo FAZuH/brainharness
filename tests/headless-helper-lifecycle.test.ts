@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { setImmediate } from "node:timers/promises";
 import { it, mock } from "node:test";
 import puppeteer, { type Browser } from "puppeteer-core";
-import { realHeadless } from "../src/agent/subagents/headless.ts";
+import { realHeadless } from "@brainharness/core/agent/subagents/headless";
 
 function deferred() {
 	let resolve!: () => void;

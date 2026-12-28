@@ -7,25 +7,25 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import type { RunAcpBinary } from "../src/agent/antigravity/acp-agent.ts";
-import type { PiEngine } from "../src/agent/models.ts";
-import type { SideChatThread } from "../src/core/contracts/chat.ts";
-import type { PluginAgentSnapshot } from "../src/core/plugin-agents.ts";
-import type { SideStreamEvent } from "../src/server/side-chat.ts";
+import type { RunAcpBinary } from "@brainharness/core/agent/antigravity/acp-agent";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import type { SideChatThread } from "@brainharness/schema/contracts/chat";
+import type { PluginAgentSnapshot } from "@brainharness/schema/plugin-agents";
+import type { SideStreamEvent } from "../packages/server/src/runtime/side-chat.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "lh-agy-conversation-continuation-"));
 process.env.LH_DATA_DIR = join(scratch, "data");
 process.env.LH_AUTH_FILE = join(scratch, "auth.json");
 writeFileSync(process.env.LH_AUTH_FILE, "{}");
 after(() => rmSync(scratch, { recursive: true, force: true }));
-const { createAssistantSnapshot } = await import("../src/agent/antigravity/acp-agent.ts");
-const { modelFromAntigravityOffer, setAntigravityModels } = await import("../src/agent/antigravity/catalog.ts");
-const { createPluginAgentService } = await import("../src/agent/plugin-agents.ts");
-const { newCompactionMarker } = await import("../src/core/compaction.ts");
-const { newUserMessage } = await import("../src/core/native-messages.ts");
-const { createSideChatService } = await import("../src/server/side-chat.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { createPluginAgentRecordStore } = await import("../src/store/plugin-agent-records.ts");
+const { createAssistantSnapshot } = await import("@brainharness/core/agent/antigravity/acp-agent");
+const { modelFromAntigravityOffer, setAntigravityModels } = await import("@brainharness/core/agent/antigravity/catalog");
+const { createPluginAgentService } = await import("@brainharness/core/agent/plugin-agents");
+const { newCompactionMarker } = await import("@brainharness/util/compaction");
+const { newUserMessage } = await import("@brainharness/util/native-messages");
+const { createSideChatService } = await import("../packages/server/src/runtime/side-chat.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { createPluginAgentRecordStore } = await import("@brainharness/core/store/plugin-agent-records");
 
 const nativeEngine = (id: string): PiEngine => ({
 	model: modelFromAntigravityOffer({ id, name: id }), level: "off",
@@ -180,7 +180,7 @@ test("a switched side thread gets the safe open problem across compaction, not i
 	const history = [...before, problem, { id: "problem-ack", role: "toolResult" as const, content: [], toolCallId: "p1", toolName: "problem", isError: false, details: null, timestamp: Date.now() }, kept,
 		newCompactionMarker("Private handoff summary", { firstKeptMessageId: kept.id, tokensBefore: 1, at: new Date().toISOString() })];
 	chatStore.saveMessages(id, history);
-	const { sideChatLessonDocument } = await import("../src/core/side-chat.ts");
+	const { sideChatLessonDocument } = await import("@brainharness/util/side-chat");
 	const visible = "### OPEN problem — the learner is working on it now (its solution is hidden from you)\n\nOpen problem witness";
 	assert.ok(sideChatLessonDocument(history).includes(visible));
 

@@ -7,16 +7,16 @@ import { normalizeContext, type AssistantMessage, type AssistantMessageEvent, ty
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
-import { createPluginInference, type PluginInferenceDeps } from "../src/server/plugin-inference.ts";
-import { createPluginAgentService } from "../src/agent/plugin-agents.ts";
-import { createPluginAgentRecordStore } from "../src/store/plugin-agent-records.ts";
-import { runSubagent } from "../src/agent/subagents/pi-run.ts";
-import type { ModelCatalogResponse } from "../src/core/contracts/models.ts";
-import type { PluginModelSpec } from "../src/core/plugin-agents.ts";
-import type { PluginInferenceOptions, PluginInferenceRequest } from "../src/core/plugins.ts";
-import { usageWasAdmitted, type SubscriptionDispatchLifecycle } from "../src/agent/subscription-request-cycle.ts";
-import { CLAUDE_CODE_PROVIDER } from "../src/agent/claude-code/constants.ts";
-import { ANTIGRAVITY_PROVIDER } from "../src/agent/antigravity/constants.ts";
+import { createPluginInference, type PluginInferenceDeps } from "../packages/server/src/runtime/plugin-inference.ts";
+import { createPluginAgentService } from "@brainharness/core/agent/plugin-agents";
+import { createPluginAgentRecordStore } from "@brainharness/core/store/plugin-agent-records";
+import { runSubagent } from "@brainharness/core/agent/subagents/pi-run";
+import type { ModelCatalogResponse } from "@brainharness/schema/contracts/models";
+import type { PluginModelSpec } from "@brainharness/schema/plugin-agents";
+import type { PluginInferenceOptions, PluginInferenceRequest } from "@brainharness/schema/plugins";
+import { usageWasAdmitted, type SubscriptionDispatchLifecycle } from "@brainharness/core/agent/subscription-request-cycle";
+import { CLAUDE_CODE_PROVIDER } from "@brainharness/core/agent/claude-code/constants";
+import { ANTIGRAVITY_PROVIDER } from "@brainharness/core/agent/antigravity/constants";
 
 const spec = { provider: "fixture", id: "explicit-model", thinkingLevel: "medium" } as const;
 const usage = () => ({ input: 3, output: 4, cacheRead: 1, cacheWrite: 0, totalTokens: 8, cost: { input: 0.1, output: 0.2, cacheRead: 0.01, cacheWrite: 0, total: 0.31 } });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import type { PluginSessionKindId } from "../../src/core/contracts/chat.ts";
-import type { ChatStore } from "../../src/core/ports.ts";
-import type { PluginSessionKindResolution } from "../../src/server/plugin-host.ts";
+import type { PluginSessionKindId } from "@brainharness/schema/contracts/chat";
+import type { ChatStore } from "@brainharness/schema/ports";
+import type { PluginSessionKindResolution } from "../../packages/server/src/runtime/plugin-host.ts";
 
 /** Store-level fixture for suites that exercise a turn/record, not the creation route. */
 export function createBoundFixtureChat(store: ChatStore, host: { resolveSessionKind(id: string): PluginSessionKindResolution }, title: string, id: PluginSessionKindId) {

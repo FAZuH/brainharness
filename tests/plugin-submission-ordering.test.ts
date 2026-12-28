@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PluginFrontendManager } from "../components/plugin-manager.ts";
-import { PluginSubmissionRunner } from "../components/plugin-submission-runner.ts";
-import type { PluginFrontendContext, PluginInfo, PluginSubmissionTarget, PluginSurfaceTarget } from "../src/core/index.ts";
+import { PluginFrontendManager } from "../packages/app/src/components/plugin-manager.ts";
+import { PluginSubmissionRunner } from "../packages/app/src/components/plugin-submission-runner.ts";
+import type { PluginFrontendContext, PluginInfo } from "@brainharness/schema/plugins";
+import type { PluginSubmissionTarget } from "@brainharness/schema/plugin-submissions";
+import type { PluginSurfaceTarget } from "@brainharness/schema/plugin-ui";
 
 const target: PluginSubmissionTarget = { type: "text", sessionId: "chat", sessionKind: "teaching", sessionKindId: "teach", channels: ["content"], surfaceTarget: {} as PluginSurfaceTarget };
 const tick = async () => { for (let i = 0; i < 15; i++) await Promise.resolve(); };

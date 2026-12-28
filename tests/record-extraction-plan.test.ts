@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { CoverageEntry } from "../src/core/contracts/graph.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import { captureRecordTranscript, fingerprintRecordMessage, planRecordExtraction, type RecordTranscript } from "../src/core/record-extraction-plan.ts";
+import type { CoverageEntry } from "@brainharness/schema/contracts/graph";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import { captureRecordTranscript, fingerprintRecordMessage, planRecordExtraction, type RecordTranscript } from "@brainharness/core/record-extraction-plan";
 
 type Assistant = Extract<LhMessage, { role: "assistant" }>;
 type Result = Extract<LhMessage, { role: "toolResult" }>;

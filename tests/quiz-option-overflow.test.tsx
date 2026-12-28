@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { AnsweredCard } from "../components/answered-card.tsx";
-import { QuestionDock } from "../components/question-dock.tsx";
-import { buildAnswer, normalizeOptions, resolveCorrect, type QuizToolInput, type QuestionData } from "../src/core/question-core.ts";
+import { AnsweredCard } from "../packages/app/src/components/answered-card.tsx";
+import { QuestionDock } from "../packages/app/src/components/question-dock.tsx";
+import { buildAnswer, normalizeOptions, resolveCorrect, type QuizToolInput, type QuestionData } from "@brainharness/schema/question-core";
 
 const longCode = "resources | where type =~ 'microsoft.storage/storageaccounts' | where properties.allowSharedKeyAccess != false";
 const input: QuizToolInput = {

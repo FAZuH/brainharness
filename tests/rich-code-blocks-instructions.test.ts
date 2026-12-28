@@ -5,10 +5,10 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
 import { createFauxCore } from "@earendil-works/pi-ai";
-import type { AgentBuildOptions } from "../src/agent/teacher-agent.ts";
-import type { PluginAgentService } from "../src/core/plugin-agents.ts";
-import type { PluginWorkerService } from "../src/core/plugin-workers.ts";
-import type { PluginInference, PluginLearningData } from "../src/core/plugins.ts";
+import type { AgentBuildOptions } from "@brainharness/core/agent/teacher-agent";
+import type { PluginAgentService } from "@brainharness/schema/plugin-agents";
+import type { PluginWorkerService } from "@brainharness/schema/plugin-workers";
+import type { PluginInference, PluginLearningData } from "@brainharness/schema/plugins";
 import { FAMILIES, INSTRUCTIONS, type Family } from "../plugins/rich-code-blocks/src/contract.ts";
 
 // Redirect storage before importing the host/agents. No provider or user data is used.
@@ -19,8 +19,8 @@ fs.writeFileSync(process.env.LH_AUTH_FILE, "{}");
 const originalFetch = globalThis.fetch;
 globalThis.fetch = async () => { throw new Error("Unexpected network in Rich code blocks instruction tests"); };
 after(() => { globalThis.fetch = originalFetch; fs.rmSync(root, { recursive: true, force: true }); });
-const { createPluginHost } = await import("../src/server/plugin-host.ts");
-const { createProberAgent, createTeacherAgent, createPracticeAgent } = await import("../src/agent/teacher-agent.ts");
+const { createPluginHost } = await import("../packages/server/src/runtime/plugin-host.ts");
+const { createProberAgent, createTeacherAgent, createPracticeAgent } = await import("@brainharness/core/agent/teacher-agent");
 
 test("actual Rich code blocks backend appends enabled-family instructions to every lesson role, including probing", async t => {
   const directory = path.join(root, "plugins");

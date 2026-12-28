@@ -3,7 +3,7 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
-import type { PluginSettingsSchema, PluginWidgetHandle } from "../src/core/index.ts";
+import type { PluginSettingsSchema, PluginWidgetHandle } from "@brainharness/schema/plugin-ui";
 
 function deferred() {
 	let resolve!: () => void, reject!: (error: Error) => void;
@@ -33,7 +33,7 @@ async function fixture(
 	Object.assign(globalThis, globals);
 	// React's native input support must be detected after the fixture DOM exists.
 	const { createRoot } = await import("react-dom/client");
-	const { createPluginUiStore, PluginUiHost } = await import("../components/plugin-ui-host.tsx");
+	const { createPluginUiStore, PluginUiHost } = await import("../packages/app/src/components/plugin-ui-host.tsx");
 	const store = createPluginUiStore(), scope = new AbortController(), errors: unknown[] = [];
 	const ui = store.createUi({ signal: scope.signal, onError: error => errors.push(error) });
 	const root = createRoot(document.querySelector("#root")!);

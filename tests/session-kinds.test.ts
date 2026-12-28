@@ -13,8 +13,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, it } from "node:test";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import type { PluginBackendContext, PluginRecordBatch } from "../src/core/plugins.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
+import type { PluginBackendContext, PluginRecordBatch } from "@brainharness/schema/plugins";
+import type { LhMessage } from "@brainharness/util/native-messages";
 import { createBoundFixtureChat } from "./helpers/bound-chat.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-session-kinds-"));
@@ -28,22 +28,22 @@ const PLUGIN = "kinds-fixture", LESSON = "kinds-fixture:lesson", GRAPH_LESSON = 
 // The fixture is stored without its dist/ level (dist/ is gitignored repo-wide).
 fs.cpSync(path.resolve("tests/fixtures/session-kinds-plugin"), path.join(data, "plugins", PLUGIN, "dist"), { recursive: true });
 
-const { getPluginHost } = await import("../src/server/plugins.ts");
-const { handleChatRequest } = await import("../src/server/chat-handler.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { stores } = await import("../src/server/stores.ts");
-const { runningTurn } = await import("../src/server/turn-runs.ts");
-const { createProberAgent, createTeacherAgent, createPracticeAgent, composeInstructions, composeSessionKindInstructions } = await import("../src/agent/teacher-agent.ts");
-const { resolveChatRecord } = await import("../src/server/record-kinds.ts");
-const { runRecordExtraction } = await import("../src/server/record-extraction.ts");
-const { resolveChatSessionKind, sessionShape, sessionKindStatus, turnPhaseOf } = await import("../src/server/session-kinds.ts");
-const { sessionCoverage, deleteChatSession } = await import("../src/server/chats.ts");
-const { sideChats } = await import("../src/server/side-chat.ts");
-const { rawCoverageSlots, coverageSlots } = await import("../src/core/coverage.ts");
-const { preparePluginRecordKind, preparePluginSessionKind, applySessionKindToolDelta } = await import("../src/core/plugin-session-kinds.ts");
-const { newUserMessage } = await import("../src/core/native-messages.ts");
-const { POST: createChatRoute } = await import("../app/api/chats/route.ts");
-const { GET: getChatRoute } = await import("../app/api/chats/[id]/route.ts");
+const { getPluginHost } = await import("../packages/server/src/runtime/plugins.ts");
+const { handleChatRequest } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { stores } = await import("../packages/server/src/runtime/stores.ts");
+const { runningTurn } = await import("../packages/server/src/runtime/turn-runs.ts");
+const { createProberAgent, createTeacherAgent, createPracticeAgent, composeInstructions, composeSessionKindInstructions } = await import("@brainharness/core/agent/teacher-agent");
+const { resolveChatRecord } = await import("../packages/server/src/runtime/record-kinds.ts");
+const { runRecordExtraction } = await import("../packages/server/src/runtime/record-extraction.ts");
+const { resolveChatSessionKind, sessionShape, sessionKindStatus, turnPhaseOf } = await import("../packages/server/src/runtime/session-kinds.ts");
+const { sessionCoverage, deleteChatSession } = await import("../packages/server/src/runtime/chats.ts");
+const { sideChats } = await import("../packages/server/src/runtime/side-chat.ts");
+const { rawCoverageSlots, coverageSlots } = await import("@brainharness/core/coverage");
+const { preparePluginRecordKind, preparePluginSessionKind, applySessionKindToolDelta } = await import("@brainharness/core/plugin-session-kinds");
+const { newUserMessage } = await import("@brainharness/util/native-messages");
+const { POST: createChatRoute } = await import("../packages/server/src/handlers/routes/chats/route.ts");
+const { GET: getChatRoute } = await import("../packages/server/src/handlers/routes/chats/[id]/route.ts");
 
 const host = await getPluginHost();
 await host.setCommunityEnabled(true);
@@ -226,7 +226,7 @@ describe("P2 — the session kind replaces only its phase text and narrows nativ
 
 	it("an ordered prompt recipe keeps exactly the requested text and effective host segments", async () => {
 		const segment = "shared/15-accuracy.md";
-		const hostText = fs.readFileSync(path.resolve("src/agent/prompts", segment), "utf8").trim();
+		const hostText = fs.readFileSync(path.resolve("packages/core/src/agent/prompts", segment), "utf8").trim();
 		const definition = { id: "custom-prompt", label: "Custom prompt", record: "graph", prompts: {
 			prober: [{ text: "Only this." }],
 			teacher: [{ text: "Before" }, { segment }, { text: "After" }],

@@ -3,12 +3,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { it, type TestContext } from "node:test";
-import { PluginFrontendManager } from "../components/plugin-manager.ts";
-import type { PluginFrontendContext } from "../src/core/plugins.ts";
-import { createPluginHost } from "../src/server/plugin-host.ts";
-import { createPluginDocumentRoute, createPluginTransport } from "../src/server/plugin-transport.ts";
-import { createPluginDocumentConverter } from "../src/server/plugin-documents.ts";
-import { convertPdf } from "../src/agent/subagents/pdf-ops.ts";
+import { PluginFrontendManager } from "../packages/app/src/components/plugin-manager.ts";
+import type { PluginFrontendContext } from "@brainharness/schema/plugins";
+import { createPluginHost } from "../packages/server/src/runtime/plugin-host.ts";
+import { createPluginDocumentRoute, createPluginTransport } from "../packages/server/src/runtime/plugin-transport.ts";
+import { createPluginDocumentConverter } from "../packages/server/src/runtime/plugin-documents.ts";
+import { convertPdf } from "@brainharness/core/agent/subagents/pdf-ops";
 import { tinyPdf } from "./helpers/tiny-pdf.ts";
 
 const tick = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); };

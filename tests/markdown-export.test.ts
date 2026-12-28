@@ -31,11 +31,11 @@ let createChat: (title: string, kind?: "practice") => { id: string; title: strin
 let saveMessages: (id: string, messages: unknown[]) => void;
 
 before(async () => {
-	const route = await import("../app/api/chats/[id]/markdown/route.ts");
+	const route = await import("../packages/server/src/handlers/routes/chats/[id]/markdown/route.ts");
 	GET = route.GET;
-	const server = await import("../src/server/chats.ts");
+	const server = await import("../packages/server/src/runtime/chats.ts");
 	createChat = server.createChat;
-	const { chatStore } = await import("../src/store/chats.ts");
+	const { chatStore } = await import("@brainharness/core/store/chats");
 	saveMessages = (id, messages) => chatStore.saveMessages(id, messages as never);
 });
 

@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { renderToStaticMarkup } from "react-dom/server";
 import React from "react";
 import { describe, it } from "node:test";
-import { KnowledgeSummary } from "../components/minimal-home.tsx";
+import { KnowledgeSummary } from "../packages/app/src/components/minimal-home.tsx";
 
 function render(props: Partial<Parameters<typeof KnowledgeSummary>[0]> = {}) {
 	return renderToStaticMarkup(

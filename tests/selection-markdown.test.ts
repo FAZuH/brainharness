@@ -6,7 +6,7 @@ import { gfmFromMarkdown } from "mdast-util-gfm";
 import { mathFromMarkdown } from "mdast-util-math";
 import { gfm } from "micromark-extension-gfm";
 import { math } from "micromark-extension-math";
-import { selectedHtmlToMarkdown } from "../components/selection-markdown.ts";
+import { selectedHtmlToMarkdown } from "../packages/app/src/components/selection-markdown.ts";
 
 function convert(html: string): string {
 	const { document } = parseHTML(`<html><body>${html}</body></html>`);

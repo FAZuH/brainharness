@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AgentEvent } from "@earendil-works/pi-agent-core";
-import { ToolCallIdUniquifier, collectToolCallIds } from "../src/server/pi/call-ids.ts";
+import { ToolCallIdUniquifier, collectToolCallIds } from "../packages/server/src/runtime/pi/call-ids.ts";
 
 /**
  * THE LACAN INCIDENT (owner-approved fix, 2026-10-04): DeepSeek (via

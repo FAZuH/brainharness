@@ -1,12 +1,12 @@
-import { act } from "react";
+import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ActivitySection, formatElapsed, toBlobs, type ActivityFeed, type FeedExtraction } from "../components/activity-dock.tsx";
-import { formatTokens, formatUsd } from "../components/usage-format.ts";
-import { jobCost } from "../src/server/pricing.ts";
+import { ActivitySection, formatElapsed, toBlobs, type ActivityFeed, type FeedExtraction } from "../packages/app/src/components/activity-dock.tsx";
+import { formatTokens, formatUsd } from "../packages/app/src/components/usage-format.ts";
+import { jobCost } from "../packages/server/src/runtime/pricing.ts";
 
 // The section's pure layer: folds, formatting, and blob order — then the SSR
 // render (blobs, "—" doctrine, the abort affordance, the always-present

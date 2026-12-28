@@ -2,9 +2,10 @@ import React, { act, StrictMode, type ReactNode } from "react";
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { parseHTML } from "linkedom";
-import { PluginQuestionAnswered, PluginQuestionPresentation } from "../components/plugin-question-slots.tsx";
-import type { PluginCleanup, PluginQuestionAnswer, PluginQuestionRenderer, PluginQuestionSnapshot } from "../src/core/index.ts";
-import type { QuestionRendererRegistration } from "../components/plugin-manager.ts";
+import { PluginQuestionAnswered, PluginQuestionPresentation } from "../packages/app/src/components/plugin-question-slots.tsx";
+import type { PluginCleanup } from "@brainharness/schema/plugins";
+import type { PluginQuestionAnswer, PluginQuestionRenderer, PluginQuestionSnapshot } from "@brainharness/schema/plugin-questions";
+import type { QuestionRendererRegistration } from "../packages/app/src/components/plugin-manager.ts";
 
 (globalThis as Record<string, unknown>).React = React;
 

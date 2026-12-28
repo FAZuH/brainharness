@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import type { ActivityFeed } from "../components/activity-dock.tsx";
+import type { ActivityFeed } from "../packages/app/src/components/activity-dock.tsx";
 
 // The activity feed is global: isolate application imports from other test processes.
 const directory = mkdtempSync(join(tmpdir(), "lh-activity-destinations-"));
@@ -18,10 +18,10 @@ mkdirSync(process.env.HOME, { recursive: true });
 writeFileSync(process.env.LH_AUTH_FILE, "{}");
 after(() => rmSync(directory, { recursive: true, force: true }));
 
-const { GET } = await import("../app/api/activity/route.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { jobStore } = await import("../src/store/jobs.ts");
-const { ActivitySection } = await import("../components/activity-dock.tsx");
+const { GET } = await import("../packages/server/src/handlers/routes/activity/route.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { jobStore } = await import("@brainharness/core/store/jobs");
+const { ActivitySection } = await import("../packages/app/src/components/activity-dock.tsx");
 
 test("activity route and expanded dock link only existing sessions", async () => {
 	const chat = chatStore.createChat("Lesson");

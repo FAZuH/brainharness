@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { clearOpeningPrompt, readOpeningPrompt, readOpeningPromptEntry, stashOpeningPrompt, updateOpeningPromptAfterImageRemoval } from "../components/opening-prompt.ts";
-import { ClipboardImageDraft } from "../components/clipboard-images.ts";
-import { SessionStarter } from "../components/start-session.ts";
+import { clearOpeningPrompt, readOpeningPrompt, readOpeningPromptEntry, stashOpeningPrompt, updateOpeningPromptAfterImageRemoval } from "../packages/app/src/components/opening-prompt.ts";
+import { ClipboardImageDraft } from "../packages/app/src/components/clipboard-images.ts";
+import { SessionStarter } from "../packages/app/src/components/start-session.ts";
 
 const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
 let data: Map<string, string>;

@@ -9,9 +9,9 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { beginTurn, endTurn, isTurnRunning } from "../src/server/turn-liveness.ts";
-import { subscribe, type ServerEvent } from "../src/core/events.ts";
-import { rememberTurnFailure, settledTurnResponse } from "../src/server/turn-runs.ts";
+import { beginTurn, endTurn, isTurnRunning } from "../packages/server/src/runtime/turn-liveness.ts";
+import { subscribe, type ServerEvent } from "@brainharness/schema/events";
+import { rememberTurnFailure, settledTurnResponse } from "../packages/server/src/runtime/turn-runs.ts";
 
 describe("turn liveness registry", () => {
 	it("retains a late-attach failure notice until the next accepted begin", async () => {

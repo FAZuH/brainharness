@@ -6,7 +6,7 @@ import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import type { PluginBackendContext } from "../src/core/plugins.ts";
+import type { PluginBackendContext } from "@brainharness/schema/plugins";
 
 // Exercise the real chat and abort routes, including ACP catalogue probing,
 // by putting a keyless, loopback-only fake CLI first on PATH.
@@ -29,22 +29,22 @@ for (const id of [plugin, other]) {
 	writeFileSync(join(dist, "manifest.json"), JSON.stringify({ apiVersion: 1, id, name: id, version: "1.0.0", minAppVersion: "0.4.1", backend: "backend.cjs" }));
 	writeFileSync(join(dist, "backend.cjs"), 'exports.activate = ctx => ctx.handle("context", () => ctx);');
 }
-const { settingsStore } = await import("../src/store/settings.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { jobStore } = await import("../src/store/jobs.ts");
-const { POST: postChat } = await import("../app/api/chat/route.ts");
-const { POST: newChat } = await import("../app/api/chats/route.ts");
-const { POST: postSide } = await import("../app/api/chats/[id]/side-chats/route.ts");
-const { POST: stop } = await import("../app/api/activity/abort/route.ts");
-const { runningTurn, turnFailure } = await import("../src/server/turn-runs.ts");
-const { getPluginHost } = await import("../src/server/plugins.ts");
-const { danglingQuestionOf, newUserMessage } = await import("../src/core/native-messages.ts");
-const { buildSubagentSteer } = await import("../src/core/contracts.ts");
-const { newSideThread, newSideQuestion } = await import("../src/core/side-chat.ts");
-const { setTurnRunner, deliverJobResult, discardChatDeliveries } = await import("../src/server/jobs.ts");
-const { handleChatInput } = await import("../src/server/chat-handler.ts");
-const { closeLiveAcpSession } = await import("../src/agent/antigravity/acp-agent.ts");
-const { refreshAntigravityCatalog } = await import("../src/server/antigravity-config.ts");
+const { settingsStore } = await import("@brainharness/core/store/settings");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { jobStore } = await import("@brainharness/core/store/jobs");
+const { POST: postChat } = await import("../packages/server/src/handlers/routes/chat/route.ts");
+const { POST: newChat } = await import("../packages/server/src/handlers/routes/chats/route.ts");
+const { POST: postSide } = await import("../packages/server/src/handlers/routes/chats/[id]/side-chats/route.ts");
+const { POST: stop } = await import("../packages/server/src/handlers/routes/activity/abort/route.ts");
+const { runningTurn, turnFailure } = await import("../packages/server/src/runtime/turn-runs.ts");
+const { getPluginHost } = await import("../packages/server/src/runtime/plugins.ts");
+const { danglingQuestionOf, newUserMessage } = await import("@brainharness/util/native-messages");
+const { buildSubagentSteer } = await import("@brainharness/schema/contracts");
+const { newSideThread, newSideQuestion } = await import("@brainharness/util/side-chat");
+const { setTurnRunner, deliverJobResult, discardChatDeliveries } = await import("../packages/server/src/runtime/jobs.ts");
+const { handleChatInput } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { closeLiveAcpSession } = await import("@brainharness/core/agent/antigravity/acp-agent");
+const { refreshAntigravityCatalog } = await import("../packages/server/src/runtime/antigravity-config.ts");
 settingsStore.writeSettings({ version: 1, antigravity: { enabled: true }, agent: { tools: { pdf: false } } });
 const host = await getPluginHost();
 const chats: string[] = [];
@@ -123,7 +123,7 @@ test("a free session runs ordinary tools, pauses for a question and resumes over
 	const first = setups()[0]!;
 	assert.equal(first.method, "session/new");
 	assert.deepEqual(first.names, gatedDefaults, "the first loadout has no quiz, problem, conclude, plan or probe_done tools");
-	const base = readFileSync(new URL("../src/agent/system-prompt.md", import.meta.url), "utf8").trim();
+	const base = readFileSync(new URL("../packages/core/src/agent/system-prompt.md", import.meta.url), "utf8").trim();
 	assert.equal(first.system, `${base}\n\n---\n\nFREE KIND BODY\n\n---\n\nOTHER FREE INSTRUCTIONS\n\nFor learner files, use the LearnHarness file tools. If no LearnHarness file tool can read it or the result is unreadable, tell the learner what happened and ask for the file in a supported format. Don’t use a shell command to work around it.`);
 	assert.match(JSON.stringify(events().find(event => event.method === "ordinary-tool")?.result), /Ordinary tool response/);
 	assert.match(JSON.stringify(read(id).messages), /Ordinary tool response/);

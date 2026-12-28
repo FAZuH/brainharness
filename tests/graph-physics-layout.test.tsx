@@ -4,12 +4,12 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { GraphView } from "../components/graph-view.tsx";
-import { GraphCanvasRenderer, type CanvasData } from "../components/graph-canvas.ts";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import { ServerEventsProvider } from "../components/server-events.tsx";
-import { DEFAULT_RENDER_SETTINGS } from "../src/core/render-settings.ts";
-import type { GraphSnapshot, Position } from "../src/core/index.ts";
+import { GraphView } from "../packages/app/src/components/graph-view.tsx";
+import { GraphCanvasRenderer, type CanvasData } from "../packages/app/src/components/graph-canvas.ts";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
+import { ServerEventsProvider } from "../packages/app/src/components/server-events.tsx";
+import { DEFAULT_RENDER_SETTINGS } from "@brainharness/util/render-settings";
+import type { GraphSnapshot, Position } from "@brainharness/schema/contracts/graph";
 import { installModalDom } from "./modal-dom.ts";
 
 it("opening and recreating the canvas preserve saved positions; a physics edit moves and commits them", async (t) => {

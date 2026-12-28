@@ -3,14 +3,14 @@ import React, { act, type ReactNode } from "react";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { createRoot } from "react-dom/client";
-import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
-import { PathnameContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime.js";
+import { MemoryRouter } from "react-router";
 import { parseHTML } from "linkedom";
-import { PluginsProvider, createPluginWindowOwner } from "../components/plugins.tsx";
-import { ServerEventsProvider, type NotifySource } from "../components/server-events.tsx";
-import { ToolPartRenderer } from "../components/plugin-renderers.tsx";
-import { PluginWorkerCard } from "../components/artifacts/plugin-worker-card.tsx";
-import type { PluginBackgroundResult, PluginInfo, PluginToolRenderProps } from "../src/core/index.ts";
+import { PluginsProvider, createPluginWindowOwner } from "../packages/app/src/components/plugins.tsx";
+import { ServerEventsProvider, type NotifySource } from "../packages/app/src/components/server-events.tsx";
+import { ToolPartRenderer } from "../packages/app/src/components/plugin-renderers.tsx";
+import { PluginWorkerCard } from "../packages/app/src/components/artifacts/plugin-worker-card.tsx";
+import type { PluginBackgroundResult } from "@brainharness/schema/plugin-workers";
+import type { PluginInfo, PluginToolRenderProps } from "@brainharness/schema/plugins";
 
 it("registered renderers override native plugin dispatch/result bodies; disable restores host defaults", async () => {
 	const dom = parseHTML("<html><head></head><body><div id='test-root'></div></body></html>");
@@ -33,9 +33,8 @@ it("registered renderers override native plugin dispatch/result bodies; disable 
 	});
 	window.__lhPluginWindow = owner;
 	const root = createRoot(document.querySelector("#test-root")!);
-	const router = { bfcacheId: "fixture", back() {}, forward() {}, refresh() {}, hmrRefresh() {}, push() {}, replace() {}, async prefetch() {} };
 	const connect = (): NotifySource => ({ close() {}, onOpen() {}, onEvent() {} });
-	const render = async (children: ReactNode) => { await act(async () => { root.render(<AppRouterContext.Provider value={router}><PathnameContext.Provider value="/"><ServerEventsProvider connect={connect}><PluginsProvider>{children}</PluginsProvider></ServerEventsProvider></PathnameContext.Provider></AppRouterContext.Provider>); }); };
+	const render = async (children: ReactNode) => { await act(async () => { root.render(<MemoryRouter initialEntries={["/"]}><ServerEventsProvider connect={connect}><PluginsProvider>{children}</PluginsProvider></ServerEventsProvider></MemoryRouter>); }); };
 	const ack = { type: "tool-check_sources", toolCallId: "original-call", state: "output-available" as const, input: {}, result: { content: [{ type: "text" as const, text: "Accepted ACK" }], details: { jobId: "plugin-job", dispatched: true }, isError: false } };
 	const result: PluginBackgroundResult = { pluginId: "producer-uninstalled", toolName: "check_sources", input: {}, text: "Persisted **result** text", formatError: "Formatter unavailable", outcome: { id: "task-1", status: "succeeded", result: { raw: "Authoritative outcome" } } };
 	try {

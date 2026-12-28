@@ -34,9 +34,9 @@ import {
 	shuffleOptions,
 	type QuestionData,
 	toClientQuestion,
-} from "../src/core/question-core.ts";
-import { toolQuestionKind } from "../src/core/pending.ts";
-import { parseQuizInput } from "../src/core/tool-parts.ts";
+} from "@brainharness/schema/question-core";
+import { toolQuestionKind } from "@brainharness/util/pending";
+import { parseQuizInput } from "@brainharness/util/tool-parts";
 
 // ─── the authoring contract (TypeBox schemas + execute-time refinements) ──
 // Schema-valid ⇔ gradeable: a quiz whose correctAnswer can't be resolved

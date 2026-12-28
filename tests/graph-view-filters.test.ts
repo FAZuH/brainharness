@@ -5,9 +5,11 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { displayCostTotals, graphVisibleIds, isNodeVisible } from "../components/graph-view.tsx";
-import { graphFolderVisibleIds, type GraphNode, type SourceOrganization } from "../src/core/index.ts";
-import { deriveView } from "../src/core/graph.ts";
+import { displayCostTotals, graphVisibleIds, isNodeVisible } from "../packages/app/src/components/graph-view.tsx";
+import { graphFolderVisibleIds } from "@brainharness/util/session-folders";
+import type { GraphNode } from "@brainharness/schema/contracts/graph";
+import type { SourceOrganization } from "@brainharness/schema/source-organization";
+import { deriveView } from "@brainharness/core/graph";
 
 const node = {
 	name: "Money multiplier",

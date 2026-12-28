@@ -3,17 +3,19 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import { HostDialog } from "../components/host-dialog.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
+import { HostDialog } from "../packages/app/src/components/host-dialog.tsx";
 import { installModalDom } from "./modal-dom.ts";
-import { BUILTIN_THEMES, DEFAULT_THEME, type AgentSettings, type AppearanceSettings, type CompactionSettings, type GraphSettings, type PluginSettingsSchema, type UserSettings } from "../src/core/index.ts";
+import { BUILTIN_THEMES, DEFAULT_THEME } from "@brainharness/schema/themes";
+import type { AgentSettings, AppearanceSettings, CompactionSettings, GraphSettings, UserSettings } from "@brainharness/schema/settings";
+import type { PluginSettingsSchema } from "@brainharness/schema/plugin-ui";
 
-let CommitInput: typeof import("../components/settings/controls.tsx").CommitInput;
-let AppearanceSection: typeof import("../components/settings/appearance-section.tsx").AppearanceSection;
-let GraphSection: typeof import("../components/settings/appearance-section.tsx").GraphSection;
-let AgentSection: typeof import("../components/settings/agent-section.tsx").AgentSection;
-let SettingsDialogBody: typeof import("../components/settings/settings-dialog.tsx").SettingsDialogBody;
-let PluginSettingsRows: typeof import("../components/plugin-settings-rows.tsx").PluginSettingsRows;
+let CommitInput: typeof import("../packages/app/src/components/settings/controls.tsx").CommitInput;
+let AppearanceSection: typeof import("../packages/app/src/components/settings/appearance-section.tsx").AppearanceSection;
+let GraphSection: typeof import("../packages/app/src/components/settings/appearance-section.tsx").GraphSection;
+let AgentSection: typeof import("../packages/app/src/components/settings/agent-section.tsx").AgentSection;
+let SettingsDialogBody: typeof import("../packages/app/src/components/settings/settings-dialog.tsx").SettingsDialogBody;
+let PluginSettingsRows: typeof import("../packages/app/src/components/plugin-settings-rows.tsx").PluginSettingsRows;
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -70,11 +72,11 @@ async function fixture(run: (f: {
 	Object.defineProperty(proto, "focus", { configurable: true, writable: true, value(this: HTMLElement) {
 		active = this; modalFocus.call(this);
 	} });
-	({ CommitInput } = await import("../components/settings/controls.tsx"));
-	({ AppearanceSection, GraphSection } = await import("../components/settings/appearance-section.tsx"));
-	({ AgentSection } = await import("../components/settings/agent-section.tsx"));
-	({ SettingsDialogBody } = await import("../components/settings/settings-dialog.tsx"));
-	({ PluginSettingsRows } = await import("../components/plugin-settings-rows.tsx"));
+	({ CommitInput } = await import("../packages/app/src/components/settings/controls.tsx"));
+	({ AppearanceSection, GraphSection } = await import("../packages/app/src/components/settings/appearance-section.tsx"));
+	({ AgentSection } = await import("../packages/app/src/components/settings/agent-section.tsx"));
+	({ SettingsDialogBody } = await import("../packages/app/src/components/settings/settings-dialog.tsx"));
+	({ PluginSettingsRows } = await import("../packages/app/src/components/plugin-settings-rows.tsx"));
 	const { createRoot } = await import("react-dom/client");
 	const root = createRoot(document.querySelector("#root")!);
 	try {
@@ -377,8 +379,8 @@ it("an older Settings failure cannot add a stale error after a newer accepted sa
 }));
 
 it("Settings ACK authority survives close/reopen and protects the live appearance", async () => fixture(async f => {
-	const { SettingsDialogProvider, useSettingsDialog } = await import("../components/settings/settings-dialog.tsx");
-	const { AppearanceProvider, useAppearance } = await import("../components/settings/appearance.tsx");
+	const { SettingsDialogProvider, useSettingsDialog } = await import("../packages/app/src/components/settings/settings-dialog.tsx");
+	const { AppearanceProvider, useAppearance } = await import("../packages/app/src/components/settings/appearance.tsx");
 	const first = deferred<Response>(), second = deferred<Response>();
 	let settings!: ReturnType<typeof useSettingsDialog>, liveSize = 0, writes = 0;
 	let stored: UserSettings = { version: 1, appearance: { proseFontSize: 12 } };
@@ -403,8 +405,8 @@ it("Settings ACK authority survives close/reopen and protects the live appearanc
 }));
 
 it("a newer nonappearance acknowledgement applies its full canonical live appearance", async () => fixture(async f => {
-	const { SettingsDialogProvider, useSettingsDialog } = await import("../components/settings/settings-dialog.tsx");
-	const { AppearanceProvider, useAppearance } = await import("../components/settings/appearance.tsx");
+	const { SettingsDialogProvider, useSettingsDialog } = await import("../packages/app/src/components/settings/settings-dialog.tsx");
+	const { AppearanceProvider, useAppearance } = await import("../packages/app/src/components/settings/appearance.tsx");
 	const appearanceSave = deferred<Response>(), generalSave = deferred<Response>();
 	let settings!: ReturnType<typeof useSettingsDialog>, liveSize = 0;
 	let stored: UserSettings = { version: 1, appearance: { proseFontSize: 12 } };
@@ -434,8 +436,8 @@ it("a newer nonappearance acknowledgement applies its full canonical live appear
 
 for (const arrival of ["before", "after", "failure-after"] as const) {
 	it(`reopened Settings receives a previous instance's ACK when its GET arrives ${arrival}`, async () => fixture(async f => {
-		const { SettingsDialogProvider, useSettingsDialog } = await import("../components/settings/settings-dialog.tsx");
-		const { AppearanceProvider, useAppearance } = await import("../components/settings/appearance.tsx");
+		const { SettingsDialogProvider, useSettingsDialog } = await import("../packages/app/src/components/settings/settings-dialog.tsx");
+		const { AppearanceProvider, useAppearance } = await import("../packages/app/src/components/settings/appearance.tsx");
 		const save = deferred<Response>(), reopenedRead = deferred<Response>();
 		let settings!: ReturnType<typeof useSettingsDialog>, liveSize = 0, reads = 0;
 		const old: UserSettings = { version: 1, appearance: { proseFontSize: 12 } };
@@ -467,8 +469,8 @@ for (const arrival of ["before", "after", "failure-after"] as const) {
 }
 
 it("server appearance refresh cannot undo a newer canonical live save", async () => fixture(async f => {
-	const { SettingsDialogProvider, useSettingsDialog } = await import("../components/settings/settings-dialog.tsx");
-	const { AppearanceProvider, useAppearance } = await import("../components/settings/appearance.tsx");
+	const { SettingsDialogProvider, useSettingsDialog } = await import("../packages/app/src/components/settings/settings-dialog.tsx");
+	const { AppearanceProvider, useAppearance } = await import("../packages/app/src/components/settings/appearance.tsx");
 	let settings!: ReturnType<typeof useSettingsDialog>, liveSize = 0, reads = 0;
 	f.setFetch(async (url, init) => {
 		if (init?.method === "PUT") return Response.json({ settings: { version: 1, appearance: { proseFontSize: 20 } } });

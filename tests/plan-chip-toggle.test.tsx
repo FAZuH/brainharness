@@ -2,11 +2,11 @@ import React, { act } from "react";
 (globalThis as Record<string, unknown>).React = React;
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Chat } from "../components/chat.tsx";
-import { findCurrentSurfaceBoundary } from "../components/plugin-surface-targets.ts";
-import type { PlanTree } from "../src/core/contracts.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import { planBlocksFor } from "../src/core/plan-blocks.ts";
+import { Chat } from "../packages/app/src/components/chat.tsx";
+import { findCurrentSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";
+import type { PlanTree } from "@brainharness/schema/contracts";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import { planBlocksFor } from "@brainharness/core/plan-blocks";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 
 const TREE: PlanTree = {

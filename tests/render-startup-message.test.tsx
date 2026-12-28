@@ -4,10 +4,10 @@ import { afterEach, it } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { HostDialog } from "../components/host-dialog.tsx";
-import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
-import { StartupMessage, StartupMessageBody, type StartupMessageOffer } from "../components/startup-message.tsx";
-import { CatalogReadmeMarkdown, PassiveMarkdown } from "../components/passive-markdown.tsx";
+import { HostDialog } from "../packages/app/src/components/host-dialog.tsx";
+import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
+import { StartupMessage, StartupMessageBody, type StartupMessageOffer } from "../packages/app/src/components/startup-message.tsx";
+import { CatalogReadmeMarkdown, PassiveMarkdown } from "../packages/app/src/components/passive-markdown.tsx";
 import { installModalDom } from "./modal-dom.ts";
 
 const message = { id: "new-message", title: "An update", publishedAt: "2026-11-13T01:01:00Z", bodyMarkdown: "Some **formatted** text." };

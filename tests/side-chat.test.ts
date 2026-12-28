@@ -13,14 +13,24 @@ import { after, describe, it } from "node:test";
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-side-chat-"));
 process.env.LH_DATA_DIR = TMP_DATA;
 
-const { chatStore } = await import("../src/store/chats.ts");
-const { createSideChatService } = await import("../src/server/side-chat.ts");
-const { composeSideChatInstructions } = await import("../src/agent/side-chat.ts");
-const { subscribe } = await import("../src/core/events.ts");
-const core = await import("../src/core/index.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { createSideChatService } = await import("../packages/server/src/runtime/side-chat.ts");
+const { composeSideChatInstructions } = await import("@brainharness/core/agent/side-chat");
+const { subscribe } = await import("@brainharness/schema/events");
+const core = {
+	...(await import("@brainharness/util/side-chat")),
+	...(await import("@brainharness/util/native-messages")),
+	...(await import("@brainharness/util/phases")),
+	...(await import("@brainharness/util/answer-presentation")),
+	...(await import("@brainharness/util/tool-parts")),
+	...(await import("@brainharness/util/compaction")),
+	...(await import("@brainharness/schema/question-core")),
+};
 import { createFauxCore, fauxAssistantMessage, type AssistantMessage, type ToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
-import type { LhMessage, SideChatAnchor, SideChatThread, QuestionAnswerData } from "../src/core/index.ts";
-import type { PiEngine } from "../src/agent/models.ts";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+import type { SideChatAnchor, SideChatThread } from "@brainharness/schema/contracts/chat";
+import type { QuestionAnswerData } from "@brainharness/schema/question-core";
+import type { PiEngine } from "@brainharness/core/agent/models";
 
 const {
 	parseSideAskInput,
@@ -328,7 +338,7 @@ describe("side instructions", () => {
 		assert.doesNotMatch(prompt, /probe_done|plan_init/, "no teaching base or tool doctrine");
 	});
 	it("keeps side brevity last while still honoring enabled shared overrides", async () => {
-		const { PROMPTS_OVERRIDE_DIR } = await import("../config.ts");
+		const { PROMPTS_OVERRIDE_DIR } = await import("@brainharness/core/config");
 		assert.ok(PROMPTS_OVERRIDE_DIR.startsWith(TMP_DATA + path.sep));
 		const file = path.join(PROMPTS_OVERRIDE_DIR, "shared", "10-voice.md");
 		fs.mkdirSync(path.dirname(file), { recursive: true });

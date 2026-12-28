@@ -5,13 +5,15 @@ import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { ToolContentResponse, MessageResponse } from "../components/ai-elements/message.tsx";
-import { QuestionDock } from "../components/question-dock.tsx";
-import { AnsweredCard } from "../components/answered-card.tsx";
-import { QuestionPreview } from "../components/question-preview.tsx";
-import { readContentSpans } from "../src/core/content-reader.ts";
-import { repairMathForDisplay, parseQuizInput, parseAskInput, parseExplainInput, newAnswerResult,
-	type QuestionAnswerData } from "../src/core/index.ts";
+import { ToolContentResponse, MessageResponse } from "../packages/app/src/components/ai-elements/message.tsx";
+import { QuestionDock } from "../packages/app/src/components/question-dock.tsx";
+import { AnsweredCard } from "../packages/app/src/components/answered-card.tsx";
+import { QuestionPreview } from "../packages/app/src/components/question-preview.tsx";
+import { readContentSpans } from "@brainharness/util/content-reader";
+import { repairMathForDisplay } from "@brainharness/util/math-delims";
+import { parseQuizInput, parseAskInput, parseExplainInput } from "@brainharness/util/tool-parts";
+import { newAnswerResult } from "@brainharness/util/native-messages";
+import type { QuestionAnswerData } from "@brainharness/schema/question-core";
 
 const body = [
 	String.raw`print("\n")`,

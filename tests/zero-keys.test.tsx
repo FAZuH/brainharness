@@ -10,12 +10,12 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { hasProviderKey, strongKeyless, ZeroKeysPill } from "../components/setup-cta.tsx";
-import type { ModelCatalogResponse } from "../src/core/index.ts";
-import { SetupKeysBody } from "../components/setup-dialog.tsx";
-import { DICTATION_KEYLESS, DEEPGRAM_KEY_ID } from "../components/dictation.tsx";
-import type { AuthKeyStatus } from "../src/core/auth-keys.ts";
-import type { ProviderKeyInfo } from "../components/settings/keys-section.tsx";
+import { hasProviderKey, strongKeyless, ZeroKeysPill } from "../packages/app/src/components/setup-cta.tsx";
+import type { ModelCatalogResponse } from "@brainharness/schema/contracts/models";
+import { SetupKeysBody } from "../packages/app/src/components/setup-dialog.tsx";
+import { DICTATION_KEYLESS, DEEPGRAM_KEY_ID } from "../packages/app/src/components/dictation.tsx";
+import type { AuthKeyStatus } from "@brainharness/schema/auth-keys";
+import type { ProviderKeyInfo } from "../packages/app/src/components/settings/keys-section.tsx";
 
 const status = (id: string, present: boolean, source: AuthKeyStatus["source"] = present ? "file" : "none"): AuthKeyStatus => ({
 	id,

@@ -3,14 +3,15 @@ import React from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
-import { CLAUDE_CODE_MODELS } from "../src/agent/claude-code/provider.ts";
-import { isSubscriptionModel, sumSteps, type TurnUsage } from "../src/core/index.ts";
-import { graphCostSummary } from "../src/core/cost-summary.ts";
-import { accumulateJobUsage } from "../src/core/contracts/jobs.ts";
-import { callCost, jobCost, sessionCost } from "../src/server/pricing.ts";
-import { toModelDto } from "../src/server/model-catalog.ts";
-import { ModelMenuList } from "../components/settings/model-menu.tsx";
-import { StatsBar } from "../components/stats-bar.tsx";
+import { CLAUDE_CODE_MODELS } from "@brainharness/core/agent/claude-code/provider";
+import { isSubscriptionModel, sumSteps } from "@brainharness/util/prices";
+import type { TurnUsage } from "@brainharness/schema/contracts/chat";
+import { graphCostSummary } from "@brainharness/util/cost-summary";
+import { accumulateJobUsage } from "@brainharness/schema/contracts/jobs";
+import { callCost, jobCost, sessionCost } from "../packages/server/src/runtime/pricing.ts";
+import { toModelDto } from "../packages/server/src/runtime/model-catalog.ts";
+import { ModelMenuList } from "../packages/app/src/components/settings/model-menu.tsx";
+import { StatsBar } from "../packages/app/src/components/stats-bar.tsx";
 
 const step = { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: 0, reasoningTokens: undefined };
 for (const model of CLAUDE_CODE_MODELS) test(`${model.id}: token usage is retained but dollars are unpriced, not free or subscription use`, () => {

@@ -2,7 +2,7 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { parseHTML } from "linkedom";
-import type { ModelCatalogEntry } from "../src/core/index.ts";
+import type { ModelCatalogEntry } from "@brainharness/schema/contracts/models";
 
 // #1041: a model newer than the bundled catalog (GLM-5.4 on 0.7.0) must be
 // reachable from the picker's no-match state, not only from Agent settings.
@@ -39,8 +39,8 @@ async function fixture(post: () => Response | Promise<Response>) {
 		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
 	}
 	const { createRoot } = await import("react-dom/client");
-	const { useModelCatalog } = await import("../components/model-catalog.ts");
-	const { ModelMenuList } = await import("../components/settings/model-menu.tsx");
+	const { useModelCatalog } = await import("../packages/app/src/components/model-catalog.ts");
+	const { ModelMenuList } = await import("../packages/app/src/components/settings/model-menu.tsx");
 	const picked: string[] = [];
 	function Picker() {
 		const { catalog: current } = useModelCatalog();

@@ -6,19 +6,18 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
 import { code as nativeCode } from "@streamdown/code";
-import { uncachedMarkdownCode } from "../components/code-highlighting.ts";
-import type { PluginUi } from "../src/core/plugin-ui.ts";
-import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
-import { PathnameContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime.js";
-import { HostMarkdown } from "../components/host-markdown.tsx";
-import { CatalogReadmeMarkdown, PassiveMarkdown } from "../components/passive-markdown.tsx";
-import { MessageResponse } from "../components/ai-elements/message.tsx";
-import { MermaidError } from "../components/mermaid-error.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import { PluginsProvider, createPluginWindowOwner } from "../components/plugins.tsx";
-import { ServerEventsProvider, type NotifySource } from "../components/server-events.tsx";
-import { SessionMermaidContext } from "../components/session-overlay.tsx";
-import type { PluginFrontendModule, PluginInfo } from "../src/core/index.ts";
+import { uncachedMarkdownCode } from "../packages/app/src/components/code-highlighting.ts";
+import type { PluginUi } from "@brainharness/schema/plugin-ui";
+import { MemoryRouter } from "react-router";
+import { HostMarkdown } from "../packages/app/src/components/host-markdown.tsx";
+import { CatalogReadmeMarkdown, PassiveMarkdown } from "../packages/app/src/components/passive-markdown.tsx";
+import { MessageResponse } from "../packages/app/src/components/ai-elements/message.tsx";
+import { MermaidError } from "../packages/app/src/components/mermaid-error.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
+import { PluginsProvider, createPluginWindowOwner } from "../packages/app/src/components/plugins.tsx";
+import { ServerEventsProvider, type NotifySource } from "../packages/app/src/components/server-events.tsx";
+import { SessionMermaidContext } from "../packages/app/src/components/session-overlay.tsx";
+import type { PluginFrontendModule, PluginInfo } from "@brainharness/schema/plugins";
 import { installModalDom } from "./modal-dom.ts";
 
 const source = "## Heading **ink**\n\nFirst line\nsecond line with `inline` and *emphasis*.\n\n> [!IMPORTANT]\n> Preserve this idea.\n\n| A | B |\n| --- | --- |\n| one | two |\n\n$x^2$ and \\(y^2\\).\n\n$$\n\\int_0^1 x^2\\,dx = \\tfrac13\n$$\n\n```js startLine=4\nconst answer = 42;\n```\n\n![Alt text](https://example.invalid/image.png \"Image title\")\n\n[Ordinary link](https://example.invalid/page)";
@@ -62,7 +61,7 @@ async function fixture(frontend?: PluginFrontendModule) {
 	return {
 		async render(children: ReactNode) {
 			await act(async () => root.render(<InteractionLayersProvider>{owner
-				? <AppRouterContext.Provider value={router}><PathnameContext.Provider value="/"><ServerEventsProvider connect={connect}><PluginsProvider>{children}</PluginsProvider></ServerEventsProvider></PathnameContext.Provider></AppRouterContext.Provider>
+				? <MemoryRouter initialEntries={["/"]}><ServerEventsProvider connect={connect}><PluginsProvider>{children}</PluginsProvider></ServerEventsProvider></MemoryRouter>
 				: children}</InteractionLayersProvider>));
 		},
 		async close() {

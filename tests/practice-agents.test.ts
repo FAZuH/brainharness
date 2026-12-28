@@ -21,14 +21,14 @@ import {
 	PRACTICE_CONCLUDE_TOOL,
 	PRACTICE_PROBLEM_TOOL,
 	type LhMessage,
-} from "../src/core/native-messages.ts";
-import { CONCLUDE_ACK_TEXT } from "../src/core/contracts/chat.ts";
-import { concludeInputObject, concludeTool, createPracticeGate, problemTool, practiceTools } from "../src/agent/tools/practice.ts";
-import { composeInstructions, composeSessionKindInstructions, createPracticeAgent } from "../src/agent/teacher-agent.ts";
-import { allSegmentPaths } from "../src/agent/prompt-segments.ts";
-import type { PracticeTargetSource } from "../src/agent/practice-targets.ts";
-import { preparePluginProblemType, readPluginProblemSnapshot } from "../src/core/plugin-problems.ts";
-import { runPiTurn } from "../src/server/pi/ui-stream.ts";
+} from "@brainharness/util/native-messages";
+import { CONCLUDE_ACK_TEXT } from "@brainharness/schema/contracts/chat";
+import { concludeInputObject, concludeTool, createPracticeGate, problemTool, practiceTools } from "@brainharness/core/agent/tools/practice";
+import { composeInstructions, composeSessionKindInstructions, createPracticeAgent } from "@brainharness/core/agent/teacher-agent";
+import { allSegmentPaths } from "@brainharness/core/agent/prompt-segments";
+import type { PracticeTargetSource } from "@brainharness/core/agent/practice-targets";
+import { preparePluginProblemType, readPluginProblemSnapshot } from "@brainharness/schema/plugin-problems";
+import { runPiTurn } from "../packages/server/src/runtime/pi/ui-stream.ts";
 
 // ── fixtures ─────────────────────────────────────────────────────────────────
 
@@ -374,7 +374,7 @@ describe("the practice agent", () => {
 // ── persistent nudges (shipped defaults, no model calls) ──────────────────────
 
 describe("persistent practice nudges", () => {
-	const doctrine = readFileSync(new URL("../src/agent/prompts/practice/10-doctrine.md", import.meta.url), "utf8");
+	const doctrine = readFileSync(new URL("../packages/core/src/agent/prompts/practice/10-doctrine.md", import.meta.url), "utf8");
 	const normalizeWhitespace = (text: string) => text.replace(/\s+/g, " ").trim();
 	const approvedParagraphs = [
 		"- When a nudge does not land, reassess where the learner is stuck and offer only the next necessary piece of information. Do not jump to the full solution. Tentative answers, questions, and thinking aloud remain work in progress.",
@@ -581,7 +581,7 @@ describe("a practice-shaped plugin kind's prompt and tool delta", () => {
 	});
 
 	it("an ordered list defines the whole practice prompt", () => {
-		const doctrine = readFileSync(new URL("../src/agent/prompts/practice/10-doctrine.md", import.meta.url), "utf8").trim();
+		const doctrine = readFileSync(new URL("../packages/core/src/agent/prompts/practice/10-doctrine.md", import.meta.url), "utf8").trim();
 		assert.equal(composeSessionKindInstructions("practice", [{ text: "Lead" }, { segment: "practice/10-doctrine.md" }]), ["Lead", doctrine].join(SEP));
 	});
 

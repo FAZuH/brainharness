@@ -17,9 +17,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, it } from "node:test";
-import { createPdfReadTools } from "../src/agent/tools/pdf-read.ts";
-import { createWebTools } from "../src/agent/tools/web.ts";
-import { safeFetchOverride } from "../src/agent/tools/safe-fetch.ts";
+import { createPdfReadTools } from "@brainharness/core/agent/tools/pdf-read";
+import { createWebTools } from "@brainharness/core/agent/tools/web";
+import { safeFetchOverride } from "@brainharness/core/agent/tools/safe-fetch";
 
 /** Build a valid N-page PDF in memory — ASCII-only so string offsets ARE
  *  byte offsets; xref entries computed as we assemble. */

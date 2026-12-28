@@ -7,17 +7,18 @@
  * no longer ships #ee928c/#6fa9d6 — unset inks are the text color).
  */
 
+import React from "react";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
 import { describe, it } from "node:test";
-import { FontMenuList, customFamilyFor, fontMenuResults } from "../components/settings/model-menu";
+import { FontMenuList, customFamilyFor, fontMenuResults } from "../packages/app/src/components/settings/model-menu";
 import {
 	CURATED_FALLBACK_FONTS,
 	DEFAULT_READING_FONT,
 	AppearanceSection,
 	composeFontFamily,
-} from "../components/settings/appearance-section";
+} from "../packages/app/src/components/settings/appearance-section";
 
 describe("fontMenuResults — the DEFAULT row is a candidate, never a ghost pick", () => {
 	const families = ["Arial", "CMU Serif", "Georgia", "Helvetica Neue", "Menlo"];
@@ -134,13 +135,13 @@ describe("the appearance section's font control (thin SSR)", () => {
 
 describe("the emphasis-ink factory ruling (globals.css)", () => {
 	it("the old emphasis hexes are GONE from the ink token declarations", () => {
-		const css = fs.readFileSync("app/globals.css", "utf-8");
+		const css = fs.readFileSync("packages/app/src/globals.css", "utf-8");
 		assert.ok(!css.includes("--lh-ink-strong: #ee928c"), "bold factory is not the old orange");
 		assert.ok(!css.includes("--lh-ink-italic: #6fa9d6"), "italic factory is not the old blue");
 	});
 
 	it("the Default theme's inks are the regular text color", () => {
-		const css = fs.readFileSync("app/globals.css", "utf-8");
+		const css = fs.readFileSync("packages/app/src/globals.css", "utf-8");
 		const text = css.match(/--foreground: (#[0-9a-f]{6});/)?.[1];
 		assert.ok(text, "the factory text color");
 		assert.ok(css.includes(`--lh-ink-strong: ${text};`), "bold ink = text");

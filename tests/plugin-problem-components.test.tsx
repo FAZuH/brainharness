@@ -2,17 +2,20 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { parseHTML } from "linkedom";
-import { PluginProblemDockContent } from "../components/plugin-problem-dock.tsx";
-import { createPluginUiStore, PluginUiHost } from "../components/plugin-ui-host.tsx";
+import { PluginProblemDockContent } from "../packages/app/src/components/plugin-problem-dock.tsx";
+import { createPluginUiStore, PluginUiHost } from "../packages/app/src/components/plugin-ui-host.tsx";
 import { mountChoiceEditor } from "./helpers/plugin-choice-editor.ts";
-import { PluginProblemSubmittedContent } from "../components/plugin-problem-submitted.tsx";
-import { PluginSubmissionRunner } from "../components/plugin-submission-runner.ts";
-import { capturePluginQuestionKey } from "../components/plugin-question-keys.ts";
-import { clearFocusFlash } from "../components/arrival-flash.ts";
-import type { PluginProblemDraft } from "../components/session-core.ts";
-import type { ProblemRendererRegistration } from "../components/plugin-manager.ts";
-import type { PluginProblemSnapshot, PluginProblemEditorProps, PluginProblemRenderer, PluginProblemSubmission, PluginSubmissionTarget, PluginSurfaceTarget, PluginQuestionEditorKey } from "../src/core/index.ts";
-import type { PreparePluginProblemSubmission } from "../components/plugin-submission-adapters.ts";
+import { PluginProblemSubmittedContent } from "../packages/app/src/components/plugin-problem-submitted.tsx";
+import { PluginSubmissionRunner } from "../packages/app/src/components/plugin-submission-runner.ts";
+import { capturePluginQuestionKey } from "../packages/app/src/components/plugin-question-keys.ts";
+import { clearFocusFlash } from "../packages/app/src/components/arrival-flash.ts";
+import type { PluginProblemDraft } from "../packages/app/src/components/session-core.ts";
+import type { ProblemRendererRegistration } from "../packages/app/src/components/plugin-manager.ts";
+import type { PluginProblemSnapshot, PluginProblemEditorProps, PluginProblemRenderer, PluginProblemSubmission } from "@brainharness/schema/plugin-problems";
+import type { PluginSubmissionTarget } from "@brainharness/schema/plugin-submissions";
+import type { PluginSurfaceTarget } from "@brainharness/schema/plugin-ui";
+import type { PluginQuestionEditorKey } from "@brainharness/schema/plugin-questions";
+import type { PreparePluginProblemSubmission } from "../packages/app/src/components/plugin-submission-adapters.ts";
 
 const snapshot: PluginProblemSnapshot = { protocolVersion: 1, problemId: "problem-one", pluginId: "fixture", typeId: "code", label: "Coding problem", contractVersion: 1,
   input: { statement: "Public statement", mode: "composition", modelSolution: "PRIVATE_SOLUTION", payload: { starter: "initial code" } },

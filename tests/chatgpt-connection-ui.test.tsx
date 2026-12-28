@@ -7,14 +7,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
 import { createRequire } from "node:module";
 import { generateKeyPair, exportJWK, SignJWT } from "jose";
-import { ChatGPTBackgroundAccess, ChatGPTConnection, ChatGPTUIProvider, CHATGPT_NOTICE, CHATGPT_DISCONNECT_COPY } from "../components/settings/chatgpt-connection.tsx";
-import { SettingsDialogBody } from "../components/settings/settings-dialog.tsx";
-import { KeysSection } from "../components/settings/keys-section.tsx";
-import { ModelControl } from "../components/model-picker.tsx";
-import { AUTH_KEYS } from "../src/core/auth-keys.ts";
-import type { ChatGPTStatus, ChatGPTControlBridge } from "../src/core/index.ts";
+import { ChatGPTBackgroundAccess, ChatGPTConnection, ChatGPTUIProvider, CHATGPT_NOTICE, CHATGPT_DISCONNECT_COPY } from "../packages/app/src/components/settings/chatgpt-connection.tsx";
+import { SettingsDialogBody } from "../packages/app/src/components/settings/settings-dialog.tsx";
+import { KeysSection } from "../packages/app/src/components/settings/keys-section.tsx";
+import { ModelControl } from "../packages/app/src/components/model-picker.tsx";
+import { AUTH_KEYS } from "@brainharness/schema/auth-keys";
+import type { ChatGPTStatus, ChatGPTControlBridge } from "@brainharness/schema/contracts/chatgpt";
 import { completedWithin } from "./completion.ts";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 import { chooseDropdown, dropdownMenu } from "./helpers/dropdown.ts";
 import { installModalDom } from "./modal-dom.ts";
 
@@ -49,7 +49,7 @@ function fixture(initial = disconnected(), overrides: Partial<ChatGPTControlBrid
  return { calls, bridge, push, get status() { return status; }, complete() { push({ ...connected(status.allowBackgroundUse), pending: false }); } };
 }
 function recoveryController({ writeFails = false, tokens = "valid" }: { writeFails?: boolean; tokens?: "valid" | "missing" | "restricted" | "scope" | "expired" } = {}) {
- const require = createRequire(import.meta.url); const { createChatGPT, SCOPES } = require("../electron/chatgpt.cjs"); const { chatGPTControl } = require("../electron/chatgpt-ipc.cjs");
+ const require = createRequire(import.meta.url); const { createChatGPT, SCOPES } = require("../packages/desktop/chatgpt.cjs"); const { chatGPTControl } = require("../packages/desktop/chatgpt-ipc.cjs");
  const registration: any = { id: "fixture", clientId: "oaiapp_fixture", issuer: "https://auth.openai.com", subject: "fixture", email: "fixture@example.invalid", tokens: { accessToken: "fake-access", refreshToken: "fake-refresh", idToken: "fake-id", expiresAt: tokens === "expired" ? 0 : Date.now() + 3600000, scopes: tokens === "scope" ? ["openid"] : [...SCOPES] } };
  if (tokens === "missing") delete registration.tokens; if (tokens === "restricted") registration.reconnectRequired = true;
  let saved = { version: 1, hostId: "urn:uuid:offline-recovery", activeId: "fixture", allowBackgroundUse: true, registrations: [registration] };
@@ -527,7 +527,7 @@ test("canceled attempt's late reply cannot release a newer pending attempt or ap
 });
 
 for (const holdSave of [false, true]) test(`real main/control bridge: immediate pending, actual cancellation, verified callback, then explicit global draft persistence${holdSave ? " (completion held beyond old wait budget)" : ""}`, async () => {
- const require = createRequire(import.meta.url); const { createChatGPT, SCOPES } = require("../electron/chatgpt.cjs"); const { chatGPTControl } = require("../electron/chatgpt-ipc.cjs");
+ const require = createRequire(import.meta.url); const { createChatGPT, SCOPES } = require("../packages/desktop/chatgpt.cjs"); const { chatGPTControl } = require("../packages/desktop/chatgpt-ipc.cjs");
  const { privateKey, publicKey } = await generateKeyPair("RS256"); const jwk = { ...await exportJWK(publicKey), kid: "ui-fixture", alg: "RS256", use: "sig" };
  const consentCompleted = deferred<ChatGPTStatus>(), saveEntered = deferred<void>(), releaseSave = deferred<void>();
  let saved: any = null, authorize!: URL, tokenCalls = 0, completionArmed = false; const listeners = new Set<() => void>();

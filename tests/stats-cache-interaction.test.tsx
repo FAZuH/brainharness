@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { StatsBar } from "../components/stats-bar.tsx";
-import { InteractionLayersProvider, useInteractionLayer } from "../components/interaction-layers.tsx";
-import { SurfaceRegion, usePageSurfaceBoundary } from "../components/plugin-surfaces.tsx";
-import { INTERACTION_LAYER_Z_BASE } from "../components/host-dialog.tsx";
-import type { ModelCatalogResponse, TurnUsage } from "../src/core/index.ts";
+import { StatsBar } from "../packages/app/src/components/stats-bar.tsx";
+import { InteractionLayersProvider, useInteractionLayer } from "../packages/app/src/components/interaction-layers.tsx";
+import { SurfaceRegion, usePageSurfaceBoundary } from "../packages/app/src/components/plugin-surfaces.tsx";
+import { INTERACTION_LAYER_Z_BASE } from "../packages/app/src/components/host-dialog.tsx";
+import type { ModelCatalogResponse } from "@brainharness/schema/contracts/models";
+import type { TurnUsage } from "@brainharness/schema/contracts/chat";
 
 (globalThis as Record<string, unknown>).React = React;
 const dom = parseHTML("<html><body></body></html>");

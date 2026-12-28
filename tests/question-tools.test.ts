@@ -25,12 +25,12 @@ import {
 	teachExplainToolFor,
 	teachQuizToolFor,
 	type TeacherToolContext,
-} from "../src/agent/tools.ts";
-import { TOGGLEABLE_TOOLS } from "../src/core/pending.ts";
-import { jobStore } from "../src/store/jobs.ts";
-import { probeQuizInputSchema, quizInputObject, quizInputProblems } from "../src/core/question-core.ts";
-import { chatStore } from "../src/store/chats.ts";
-import { PATHS } from "../config.ts";
+} from "@brainharness/core/agent/tools";
+import { TOGGLEABLE_TOOLS } from "@brainharness/util/pending";
+import { jobStore } from "@brainharness/core/store/jobs";
+import { probeQuizInputSchema, quizInputObject, quizInputProblems } from "@brainharness/schema/question-core";
+import { chatStore } from "@brainharness/core/store/chats";
+import { PATHS } from "@brainharness/core/config";
 
 const dataDir = path.join(PATHS.root, "data");
 fs.mkdirSync(dataDir, { recursive: true });
@@ -481,7 +481,7 @@ describe("tool descriptions carry mechanics only, no question-craft", () => {
 	});
 	it("the craft now lives in the shared prompt chunk (both agents compose it)", async () => {
 		const shared = await fs.promises.readFile(
-			path.join(PATHS.root, "src/agent/prompts/shared/20-question-tools.md"),
+			path.join(PATHS.root, "packages/core/src/agent/prompts/shared/20-question-tools.md"),
 			"utf-8",
 		);
 		assert.ok(shared.includes("asymmetry"), "the option craft moved here, not deleted");

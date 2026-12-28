@@ -20,16 +20,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
-import type { CoverageEntry } from "../src/core/contracts.ts";
+import type { CoverageEntry } from "@brainharness/schema/contracts";
 
 // The data-dir seam BEFORE any config-loading import (config.ts reads
 // LH_DATA_DIR once at load): the wired graphCoverage must land in TMP.
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "lh-coverage-ledger-"));
 process.env.LH_DATA_DIR = TMP;
 after(() => fs.rmSync(TMP, { recursive: true, force: true }));
-const { createCoverageLedger, graphCoverage } = await import("../src/store/coverage.ts");
-const { LEDGER_FILES, GRAPH_FORMAT_FILE } = await import("../config.ts");
-const { CURRENT_GRAPH_FORMAT_VERSION } = await import("../src/core/contracts/graph.ts");
+const { createCoverageLedger, graphCoverage } = await import("@brainharness/core/store/coverage");
+const { LEDGER_FILES, GRAPH_FORMAT_FILE } = await import("@brainharness/core/config");
+const { CURRENT_GRAPH_FORMAT_VERSION } = await import("@brainharness/schema/contracts/graph");
 
 const row = (chatId: string, i = 0): CoverageEntry => ({ chatId, fp: `${chatId}-${i}`, tokens: 10 + i, foldedAt: "2026-11-16T00:00:00.000Z" });
 

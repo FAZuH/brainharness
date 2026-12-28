@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PluginSubmissionRunner, type SubmissionAttempt, type SubmissionInterceptorRegistration } from "../components/plugin-submission-runner.ts";
-import { SessionModel } from "../components/session-core.ts";
-import type { PluginSubmission, PluginSubmissionTarget, PluginSurfaceTarget, LhMessage } from "../src/core/index.ts";
+import { PluginSubmissionRunner, type SubmissionAttempt, type SubmissionInterceptorRegistration } from "../packages/app/src/components/plugin-submission-runner.ts";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
+import type { PluginSubmission, PluginSubmissionTarget } from "@brainharness/schema/plugin-submissions";
+import type { PluginSurfaceTarget } from "@brainharness/schema/plugin-ui";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
 
 const target: PluginSubmissionTarget = { type: "text", sessionId: "chat", sessionKind: "teaching", sessionKindId: "teach", channels: ["content"], surfaceTarget: {} as PluginSurfaceTarget };
 const input: PluginSubmission = { type: "text", content: { text: "draft", images: [] } };

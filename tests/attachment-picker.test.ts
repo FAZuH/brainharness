@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { it } from "node:test";
-const { pickAttachmentPath } = createRequire(import.meta.url)("../electron/attachment-picker.cjs");
+const { pickAttachmentPath } = createRequire(import.meta.url)("../packages/desktop/attachment-picker.cjs");
 
 function fixture() {
 	const win = {};
@@ -48,6 +48,6 @@ it("dialog errors propagate without manufacturing a path", async () => {
 	await assert.rejects(pickAttachmentPath(f.event, "folder", f.deps), /fixture failure/);
 });
 it("production IPC registration supplies the owned windows and exact application origin", () => {
-	const main = readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+	const main = readFileSync(new URL("../packages/desktop/main.cjs", import.meta.url), "utf8");
 	assert.match(main, /ipcMain\.handle\("lh:attachment:pick", \(event, mode\) => pickAttachmentPath\(event, mode, \{\s*BrowserWindow, dialog, trustedAppWindows, origin: new URL\(url\)\.origin,/);
 });

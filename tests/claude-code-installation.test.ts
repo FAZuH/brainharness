@@ -5,8 +5,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import { inspectClaudeInstallation } from "../src/agent/claude-code/installation.ts";
-import { ClaudeLaunchError, createClaudeLauncher } from "../src/agent/claude-code/launch.ts";
+import { inspectClaudeInstallation } from "@brainharness/core/agent/claude-code/installation";
+import { ClaudeLaunchError, createClaudeLauncher } from "@brainharness/core/agent/claude-code/launch";
 
 const binary = "/fake/claude";
 const options = { cwd: "/fake/work", env: { NODE_ENV: "test" as const, ANTHROPIC_API_KEY: "native-test-key" } };

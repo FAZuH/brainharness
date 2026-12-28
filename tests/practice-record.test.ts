@@ -27,11 +27,11 @@ import {
 	practiceProblemForCall,
 	problemInputForConclude,
 	type LhMessage,
-} from "../src/core/native-messages.ts";
-import { CONCLUDE_ACK_TEXT } from "../src/core/contracts/chat.ts";
-import { dismissAppends, inputAppends, parseChatInput, parseDismissInput } from "../src/core/input-events.ts";
-import { modelSolutionForConclude } from "../src/core/native-messages.ts";
-import { projectView } from "../src/core/index.ts";
+} from "@brainharness/util/native-messages";
+import { CONCLUDE_ACK_TEXT } from "@brainharness/schema/contracts/chat";
+import { dismissAppends, inputAppends, parseChatInput, parseDismissInput } from "@brainharness/util/input-events";
+import { modelSolutionForConclude } from "@brainharness/util/native-messages";
+import { projectView } from "../packages/app/src/lib/view.ts";
 
 // ── builders (native-shaped test fixtures) ───────────────────────────────────
 

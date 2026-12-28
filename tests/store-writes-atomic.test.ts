@@ -18,18 +18,18 @@ const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-store-writes-atomic-"
 process.env.LH_DATA_DIR = TMP_DATA;
 process.env.LH_AUTH_FILE = path.join(TMP_DATA, "auth.json");
 
-const config = await import("../config.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { jobStore } = await import("../src/store/jobs.ts");
-const { writeSettings } = await import("../src/store/settings.ts");
-const { graphStore } = await import("../src/store/graph.ts");
-const { writeRenderSettings } = await import("../src/store/render-settings.ts");
-const { ensureGraphFormat } = await import("../src/store/graph-format.ts");
-const { promptOverrides } = await import("../src/store/prompt-overrides.ts");
-const { authStore } = await import("../src/store/auth.ts");
-const { sourceOrganizationStore } = await import("../src/store/source-organization.ts");
-const { themeStore } = await import("../src/store/themes.ts");
-const { DEFAULT_THEME } = await import("../src/core/themes.ts");
+const config = await import("@brainharness/core/config");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { jobStore } = await import("@brainharness/core/store/jobs");
+const { writeSettings } = await import("@brainharness/core/store/settings");
+const { graphStore } = await import("@brainharness/core/store/graph");
+const { writeRenderSettings } = await import("@brainharness/core/store/render-settings");
+const { ensureGraphFormat } = await import("@brainharness/core/store/graph-format");
+const { promptOverrides } = await import("@brainharness/core/store/prompt-overrides");
+const { authStore } = await import("@brainharness/core/store/auth");
+const { sourceOrganizationStore } = await import("@brainharness/core/store/source-organization");
+const { themeStore } = await import("@brainharness/core/store/themes");
+const { DEFAULT_THEME } = await import("@brainharness/schema/themes");
 
 after(() => fs.rmSync(TMP_DATA, { recursive: true, force: true }));
 

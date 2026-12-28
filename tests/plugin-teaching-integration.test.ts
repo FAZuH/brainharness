@@ -4,12 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import type { ModelCatalogResponse } from "../src/core/contracts/models.ts";
-import type { PluginAgentService } from "../src/core/plugin-agents.ts";
-import type { PluginBackgroundResult, PluginWorkerService } from "../src/core/plugin-workers.ts";
-import type { PluginLearningData } from "../src/core/plugins.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import type { SteerMessage } from "../src/core/contracts/jobs.ts";
+import type { ModelCatalogResponse } from "@brainharness/schema/contracts/models";
+import type { PluginAgentService } from "@brainharness/schema/plugin-agents";
+import type { PluginBackgroundResult, PluginWorkerService } from "@brainharness/schema/plugin-workers";
+import type { PluginLearningData } from "@brainharness/schema/plugins";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import type { SteerMessage } from "@brainharness/schema/contracts/jobs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-teaching-plugin-"));
 const data = path.join(root, "data");
@@ -20,16 +20,16 @@ globalThis.fetch = async () => { throw new Error("Unexpected network in teaching
 after(() => { globalThis.fetch = originalFetch; fs.rmSync(root, { recursive: true, force: true }); });
 
 // Configure storage BEFORE loading any module which reads app paths.
-const { createPluginHost } = await import("../src/server/plugin-host.ts");
-const { createPluginInference } = await import("../src/server/plugin-inference.ts");
-const { createPluginWorkerService } = await import("../src/agent/plugin-workers.ts");
-const { createPluginTaskRecordStore } = await import("../src/store/plugin-task-records.ts");
-const { createPluginBackgroundTool } = await import("../src/server/plugin-background-tools.ts");
-const { createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { jobStore } = await import("../src/store/jobs.ts");
-const { registerJobAbort, unregisterJobAbort, isJobLive } = await import("../src/agent/subagents/aborts.ts");
-const { projectView } = await import("../src/core/view.ts");
+const { createPluginHost } = await import("../packages/server/src/runtime/plugin-host.ts");
+const { createPluginInference } = await import("../packages/server/src/runtime/plugin-inference.ts");
+const { createPluginWorkerService } = await import("@brainharness/core/agent/plugin-workers");
+const { createPluginTaskRecordStore } = await import("@brainharness/core/store/plugin-task-records");
+const { createPluginBackgroundTool } = await import("../packages/server/src/runtime/plugin-background-tools.ts");
+const { createTeacherAgent } = await import("@brainharness/core/agent/teacher-agent");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { jobStore } = await import("@brainharness/core/store/jobs");
+const { registerJobAbort, unregisterJobAbort, isJobLive } = await import("@brainharness/core/agent/subagents/aborts");
+const { projectView } = await import("../packages/app/src/lib/view.ts");
 
 test("external teaching example composes native tools, validated workers, separate delivery and automatic native-record storage", { timeout: 10000 }, async t => {
 	const directory = path.join(data, "plugins");

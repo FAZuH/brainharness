@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { parseHTML } from "linkedom";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { collectCitations, type LhMessage, type SideChatThread } from "../src/core/index.ts";
-import { ServerEventsProvider, type NotifySource } from "../components/server-events.tsx";
-import { useSideThread, type SideThreadIdentity, type SideThreadRestoreHistory, type SideThreadRestoreResult } from "../components/use-side-thread.ts";
+import { collectCitations } from "@brainharness/schema/citations";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
+import type { SideChatThread } from "@brainharness/schema/contracts/chat";
+import { ServerEventsProvider, type NotifySource } from "../packages/app/src/components/server-events.tsx";
+import { useSideThread, type SideThreadIdentity, type SideThreadRestoreHistory, type SideThreadRestoreResult } from "../packages/app/src/components/use-side-thread.ts";
 
 test("a delayed GET cannot rewind newer streamed text; selected quote retains its actual native source", async () => {
 	const { document, window } = parseHTML("<html><body><div id='root'></div></body></html>");

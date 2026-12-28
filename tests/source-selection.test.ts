@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { folderEntries, folderEntryCheck, toggleSourceEntries, type SourceDirectory, type SourceEntrySelection } from "../src/core/index.ts";
+import { folderEntries, folderEntryCheck, toggleSourceEntries, type SourceEntrySelection } from "../packages/app/src/lib/source-selection.ts";
+import type { SourceDirectory } from "@brainharness/schema/source-organization";
 const directory: SourceDirectory = {
 	organization: { version: 1, folders: [
 		{ id: "outer", name: "Outer", parentId: null, createdAt: "now" },

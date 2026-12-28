@@ -7,9 +7,9 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { Type } from "typebox";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall, normalizeContext, type FauxResponseStep } from "@earendil-works/pi-ai";
-import type { PiEngine } from "../src/agent/models.ts";
-import type { CoverageLedger, GraphStore } from "../src/core/ports.ts";
-import type { HeadlessApi } from "../src/agent/subagents/headless.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
+import type { CoverageLedger, GraphStore } from "@brainharness/schema/ports";
+import type { HeadlessApi } from "@brainharness/core/agent/subagents/headless";
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-worker-admission-integration-"));
 const originalEnv = process.env;
@@ -23,17 +23,18 @@ process.env = {
 	LH_DATA_DIR: path.join(scratch, "data"), LH_AUTH_FILE: path.join(scratch, "auth.json"),
 };
 globalThis.fetch = async () => { throw new Error("CLOSED: unexpected network request"); };
-const { configureWorkerRequestAdmission } = await import("../src/agent/worker-request-admission.ts");
-const { runSubagent } = await import("../src/agent/subagents/pi-run.ts");
-const { runVisualMaker } = await import("../src/agent/subagents/visual-maker.ts");
-const { runPdfReaderAgent } = await import("../src/agent/subagents/pdf-reader.ts");
-const { createTeacherAgent, createProberAgent, createPracticeAgent } = await import("../src/agent/teacher-agent.ts");
-const { kickCompaction, awaitCompaction } = await import("../src/server/compaction.ts");
-const { activeCompactionOf, newUserMessage } = await import("../src/core/index.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { createPluginWorkerService } = await import("../src/agent/plugin-workers.ts");
-const { createPluginTaskRecordStore } = await import("../src/store/plugin-task-records.ts");
-const { createExtractionPipeline, extractionStatuses, abortExtraction } = await import("../src/agent/subagents/extraction.ts");
+const { configureWorkerRequestAdmission } = await import("@brainharness/core/agent/worker-request-admission");
+const { runSubagent } = await import("@brainharness/core/agent/subagents/pi-run");
+const { runVisualMaker } = await import("@brainharness/core/agent/subagents/visual-maker");
+const { runPdfReaderAgent } = await import("@brainharness/core/agent/subagents/pdf-reader");
+const { createTeacherAgent, createProberAgent, createPracticeAgent } = await import("@brainharness/core/agent/teacher-agent");
+const { kickCompaction, awaitCompaction } = await import("../packages/server/src/runtime/compaction.ts");
+const { activeCompactionOf } = await import("@brainharness/util/compaction");
+const { newUserMessage } = await import("@brainharness/util/native-messages");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { createPluginWorkerService } = await import("@brainharness/core/agent/plugin-workers");
+const { createPluginTaskRecordStore } = await import("@brainharness/core/store/plugin-task-records");
+const { createExtractionPipeline, extractionStatuses, abortExtraction } = await import("@brainharness/core/agent/subagents/extraction");
 after(() => {
 	configureWorkerRequestAdmission(() => 8);
 	process.env = originalEnv;

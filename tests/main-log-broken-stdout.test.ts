@@ -12,7 +12,7 @@ import { it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 
-const mainFile = fileURLToPath(new URL("../electron/main.cjs", import.meta.url));
+const mainFile = fileURLToPath(new URL("../packages/desktop/main.cjs", import.meta.url));
 
 // The fake app declines the single-instance lock, so main() never starts.
 // errorMonitor observes a real stream error without handling it for log().

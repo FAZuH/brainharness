@@ -22,12 +22,12 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createProberAgent, createTeacherAgent, type TeachingAgent } from "../src/agent/teacher-agent.ts";
-import type { ProberToolContext } from "../src/agent/tools.ts";
-import { jobStore } from "../src/store/jobs.ts";
-import { chatStore } from "../src/store/chats.ts";
+import { createProberAgent, createTeacherAgent, type TeachingAgent } from "@brainharness/core/agent/teacher-agent";
+import type { ProberToolContext } from "@brainharness/core/agent/tools";
+import { jobStore } from "@brainharness/core/store/jobs";
+import { chatStore } from "@brainharness/core/store/chats";
 import { createFauxCore } from "@earendil-works/pi-ai";
-import type { PiEngine } from "../src/agent/models.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
 
 /** A scripted pi engine — the agent builds need an injected engine since
  * BYOK removed the factory pins (owner, 2026-09-22). */

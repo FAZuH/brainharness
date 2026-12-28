@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isSubagentSteer, newestLearnerTurnFrom } from "../components/transcript-rows.ts";
-import { newGraphContextMessage, newUserMessage, type LhMarkerMessage } from "../src/core/native-messages.ts";
-import { projectView, type LhViewMessage } from "../src/core/view.ts";
+import { isSubagentSteer, newestLearnerTurnFrom } from "../packages/app/src/components/transcript-rows.ts";
+import { newGraphContextMessage, newUserMessage, type LhMarkerMessage } from "@brainharness/util/native-messages";
+import { projectView, type LhViewMessage } from "../packages/app/src/lib/view.ts";
 
 const learner = newUserMessage("Explain this step.");
 const answer: LhViewMessage = { id: "answer", role: "assistant", parts: [{ type: "text", text: "Here is the next step." }] };

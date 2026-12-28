@@ -5,9 +5,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
 import { parseHTML } from "linkedom";
-import { ComposerActions, NodePickerControl } from "../components/composer-actions.tsx";
-import { ZeroKeysPill } from "../components/setup-cta.tsx";
-import { DraftShell } from "../components/new-session.tsx";
+import { ComposerActions, NodePickerControl } from "../packages/app/src/components/composer-actions.tsx";
+import { ZeroKeysPill } from "../packages/app/src/components/setup-cta.tsx";
+import { DraftShell } from "../packages/app/src/components/new-session.tsx";
 
 const modelSetup = <button data-testid="setup-cta">Set up your models</button>;
 const keySetup = <ZeroKeysPill inline onOpen={() => {}} />;

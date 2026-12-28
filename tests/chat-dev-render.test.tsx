@@ -1,23 +1,24 @@
 import { describe, it } from "node:test";
+import React from "react";
 import assert from "node:assert/strict";
 import { renderToString } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
-import { PathnameContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime.js";
-import { Chat } from "../components/chat.tsx";
-import { ActivityProvider } from "../components/activity-dock.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import { PluginsProvider } from "../components/plugins.tsx";
-import { ServerEventsProvider } from "../components/server-events.tsx";
-import { AppearanceProvider } from "../components/settings/appearance.tsx";
-import { SettingsDialogProvider } from "../components/settings/settings-dialog.tsx";
-import { SidebarProvider } from "../components/sidebar.tsx";
-import { DEFAULT_THEME } from "../src/core/themes.ts";
-import { ANTIGRAVITY_TOOL_REQUEST_UNANSWERED } from "../src/core/contracts/antigravity.ts";
-import { messageAnchorId } from "../src/core/session-navigation.ts";
-import { newAnswerResult, type LhMessage } from "../src/core/native-messages.ts";
-import { newCompactionMarker } from "../src/core/compaction.ts";
-import { buildAbortSteer, buildJobFailureSteer, buildProbeHandoffSteer, buildSubagentSteer, type JobRecord } from "../src/core/contracts/jobs.ts";
+import { MemoryRouter } from "react-router";
+import { Chat } from "../packages/app/src/components/chat.tsx";
+import { ActivityProvider } from "../packages/app/src/components/activity-dock.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
+import { PluginsProvider } from "../packages/app/src/components/plugins.tsx";
+import { ServerEventsProvider } from "../packages/app/src/components/server-events.tsx";
+import { AppearanceProvider } from "../packages/app/src/components/settings/appearance.tsx";
+import { SettingsDialogProvider } from "../packages/app/src/components/settings/settings-dialog.tsx";
+import { SidebarProvider } from "../packages/app/src/components/sidebar.tsx";
+import { DEFAULT_THEME } from "@brainharness/schema/themes";
+import { ANTIGRAVITY_TOOL_REQUEST_UNANSWERED } from "@brainharness/schema/contracts/antigravity";
+import { messageAnchorId } from "../packages/app/src/lib/session-navigation.ts";
+import { newAnswerResult, type LhMessage } from "@brainharness/util/native-messages";
+import { newCompactionMarker } from "@brainharness/util/compaction";
+import { buildAbortSteer, buildJobFailureSteer, buildSubagentSteer, type JobRecord } from "@brainharness/schema/contracts/jobs";
+import { buildProbeHandoffSteer } from "@brainharness/util/job-steers";
 
 // `next dev` server-renders every chat page with React's development build,
 // which seals each useRef object (Object.seal). A property assigned to a ref
@@ -25,10 +26,8 @@ import { buildAbortSteer, buildJobFailureSteer, buildProbeHandoffSteer, buildSub
 // Production builds skip the seal, so only dev broke. This renders the chat
 // the same way, inside the providers app/layout.tsx and AppShell give it.
 function renderChat(messages: LhMessage[], initialJobs: JobRecord[] = []) {
-	const router = { bfcacheId: "fixture", back() {}, forward() {}, refresh() {}, hmrRefresh() {}, push() {}, replace() {}, async prefetch() {} };
 	return renderToString(
-			<AppRouterContext.Provider value={router}>
-			<PathnameContext.Provider value="/chat/chat_dev_render">
+			<MemoryRouter initialEntries={["/chat/chat_dev_render"]}>
 			<ServerEventsProvider>
 				<PluginsProvider>
 					<AppearanceProvider initialAppearance={undefined} initialTheme={DEFAULT_THEME}>
@@ -44,8 +43,7 @@ function renderChat(messages: LhMessage[], initialJobs: JobRecord[] = []) {
 					</AppearanceProvider>
 				</PluginsProvider>
 			</ServerEventsProvider>
-			</PathnameContext.Provider>
-			</AppRouterContext.Provider>,
+			</MemoryRouter>,
 	);
 }
 

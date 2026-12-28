@@ -21,11 +21,11 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "lh-auth-store-"));
 process.env.LH_AUTH_FILE = path.join(TMP, "auth.json");
 
 // Import AFTER the env redirect — module-load-bound seam.
-const { authStore, readCustomAuth } = await import("../src/store/auth.ts");
-const { CUSTOM_AUTH_BINDING } = await import("../src/core/custom-provider-auth.ts");
-const { CUSTOM_PROVIDER } = await import("../src/core/auth-keys.ts");
-const { AUTH_FILE } = await import("../config.ts");
-const { isSensitivePath, resolveSourcePath } = await import("../src/agent/tools/fs-shared.ts");
+const { authStore, readCustomAuth } = await import("@brainharness/core/store/auth");
+const { CUSTOM_AUTH_BINDING } = await import("@brainharness/core/custom-provider-auth");
+const { CUSTOM_PROVIDER } = await import("@brainharness/schema/auth-keys");
+const { AUTH_FILE } = await import("@brainharness/core/config");
+const { isSensitivePath, resolveSourcePath } = await import("@brainharness/core/agent/tools/fs-shared");
 
 after(() => {
 	fs.rmSync(TMP, { recursive: true, force: true });

@@ -8,19 +8,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { describe, it } from "node:test";
-import {
-	BUILTIN_THEMES,
-	DEFAULT_THEME,
-	effectiveColors,
-	exportThemeFile,
-	parseThemeFile,
-	resolveTheme,
-	sanitizeThemeFile,
-	THEME_COLOR_KEYS,
-	themeIdFromName,
-	themeVars,
-	type Theme,
-} from "../src/core/index.ts";
+import { BUILTIN_THEMES, DEFAULT_THEME, effectiveColors, exportThemeFile, parseThemeFile, resolveTheme, sanitizeThemeFile, THEME_COLOR_KEYS, themeIdFromName, themeVars, type Theme } from "@brainharness/schema/themes";
 
 const mocha = BUILTIN_THEMES.find((t) => t.id === "catppuccin-mocha")!;
 const validFile = { name: "My Ayu", mode: "dark", colors: { ...mocha.colors } };
@@ -93,7 +81,7 @@ function cssBlock(css: string, selector: string): Map<string, string> {
 
 describe("themeVars — the adapter", () => {
 	it("Default reproduces app/globals.css's literals exactly", () => {
-		const css = fs.readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+		const css = fs.readFileSync(new URL("../packages/app/src/globals.css", import.meta.url), "utf8");
 		const block = cssBlock(css, ":root,\n.dark");
 		for (const [token, value] of Object.entries(themeVars(DEFAULT_THEME.colors, "dark"))) {
 			assert.equal(block.get(token), value, token);
@@ -147,7 +135,7 @@ describe("graph edges", () => {
 		for (const t of BUILTIN_THEMES) {
 			assert.equal(themeVars(t.colors, t.mode)["--muted-foreground"], t.colors.textMuted, t.id);
 		}
-		const view = fs.readFileSync(new URL("../components/graph-view.tsx", import.meta.url), "utf8");
+		const view = fs.readFileSync(new URL("../packages/app/src/components/graph-view.tsx", import.meta.url), "utf8");
 		assert.match(view, /edge: tokenHex\("--muted-foreground"\)/);
 	});
 });

@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFauxCore, createProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import type { EmissionStats } from "../src/core/graph.ts";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import type { EmissionStats } from "@brainharness/core/graph";
 
 // Real route and app composition, with an isolated synthetic data store and
 // no upstream requests. Inference below uses only a locally registered faux
@@ -22,17 +22,17 @@ after(() => {
 	globalThis.fetch = realFetch;
 	rmSync(root, { recursive: true, force: true });
 });
-const { POST } = await import("../app/api/graph/coverage/extract/route.ts");
-const { extraction, sessionCoverage, stores, deleteChatSession, isTurnRunning } = await import("../src/server/index.ts");
-const { createExtractionPipeline, isChatExtractionRunning, extractionStatuses } = await import("../src/agent/subagents/extraction.ts");
-const { folderDeletionScope } = await import("../src/core/session-folders.ts");
-const { subscribe } = await import("../src/core/events.ts");
-const { chatDeletionReserved } = await import("../src/server/chat-deletion-reservation.ts");
-const { deleteSources, deleteFolderWithSessions } = await import("../src/server/source-deletion.ts");
-const { sourceDirectory } = await import("../src/server/source-organization.ts");
-const { awaitCompaction, compactionInFlight, kickCompaction } = await import("../src/server/compaction.ts");
-const { piModels } = await import("../src/agent/models.ts");
-const { chatGPTModels } = await import("../src/agent/chatgpt-bridge.ts");
+const { POST } = await import("../packages/server/src/handlers/routes/graph/coverage/extract/route.ts");
+const { extraction, sessionCoverage, stores, deleteChatSession, isTurnRunning } = await import("../packages/server/src/runtime/index.ts");
+const { createExtractionPipeline, isChatExtractionRunning, extractionStatuses } = await import("@brainharness/core/agent/subagents/extraction");
+const { folderDeletionScope } = await import("@brainharness/util/session-folders");
+const { subscribe } = await import("@brainharness/schema/events");
+const { chatDeletionReserved } = await import("../packages/server/src/runtime/chat-deletion-reservation.ts");
+const { deleteSources, deleteFolderWithSessions } = await import("../packages/server/src/runtime/source-deletion.ts");
+const { sourceDirectory } = await import("../packages/server/src/runtime/source-organization.ts");
+const { awaitCompaction, compactionInFlight, kickCompaction } = await import("../packages/server/src/runtime/compaction.ts");
+const { piModels } = await import("@brainharness/core/agent/models");
+const { chatGPTModels } = await import("@brainharness/core/agent/chatgpt-bridge");
 
 function assistant(id: string, text: string): LhMessage {
 	return {

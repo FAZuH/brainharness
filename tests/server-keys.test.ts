@@ -17,7 +17,7 @@ import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, it } from "node:test";
-import { externalCliEnv } from "../src/core/auth-env.ts";
+import { externalCliEnv } from "@brainharness/core/auth-env";
 
 // THIS PROCESS'S ENV IS THE TEST SUBJECT — strip any inherited catalog vars
 // (a developer shell may export REAL keys; tests use throwaway values only,
@@ -65,11 +65,11 @@ process.env.OPENROUTER_API_KEY = "sk-or-v1-envvalue99";
 
 // Import AFTER env setup — module init runs the boot fill-gap + snapshot.
 const { deleteKey, initAuthEnv, keyStatuses, keyValue, resolveKeyStatuses, saveKey, isWritableAuthKey, providerKeyPresent } = await import(
-	"../src/server/keys.ts"
+	"../packages/server/src/runtime/keys.ts"
 );
-const { authStore } = await import("../src/store/auth.ts");
-const { catalogProviders } = await import("../src/server/model-catalog.ts");
-const { piEngineForSpec, piModels } = await import("../src/agent/models.ts");
+const { authStore } = await import("@brainharness/core/store/auth");
+const { catalogProviders } = await import("../packages/server/src/runtime/model-catalog.ts");
+const { piEngineForSpec, piModels } = await import("@brainharness/core/agent/models");
 const { normalizeContext } = await import("@earendil-works/pi-ai");
 
 const ENV_OWNED = "sk-or-v1-envvalue99";
@@ -307,7 +307,7 @@ describe("corrupt auth.json: saves and deletes fail, nothing changes", () => {
 	});
 
 	it("PUT / DELETE /api/keys/:id answer 500 and succeed on retry after repair", async () => {
-		const route = await import("../app/api/keys/[id]/route.ts");
+		const route = await import("../packages/server/src/handlers/routes/keys/[id]/route.ts");
 		fs.writeFileSync(AUTH, repaired);
 		assert.ok(saveKey("DEEPGRAM_API_KEY", value).ok);
 		fs.writeFileSync(AUTH, damaged);
@@ -331,7 +331,7 @@ describe("corrupt auth.json: saves and deletes fail, nothing changes", () => {
 	});
 
 	it("failed atomic replacement returns the same nonsecret error before changing live keys", async (t) => {
-		const route = await import("../app/api/keys/[id]/route.ts");
+		const route = await import("../packages/server/src/handlers/routes/keys/[id]/route.ts");
 		fs.writeFileSync(AUTH, repaired);
 		assert.ok(saveKey("DEEPGRAM_API_KEY", value).ok);
 		const before = fs.readFileSync(AUTH, "utf8");
@@ -347,7 +347,7 @@ describe("corrupt auth.json: saves and deletes fail, nothing changes", () => {
 	});
 
 	it("unavailable parent directory refuses both mutations without changing live keys", async (t) => {
-		const route = await import("../app/api/keys/[id]/route.ts");
+		const route = await import("../packages/server/src/handlers/routes/keys/[id]/route.ts");
 		fs.writeFileSync(AUTH, repaired);
 		assert.ok(saveKey("DEEPGRAM_API_KEY", value).ok);
 		const before = fs.readFileSync(AUTH, "utf8");
@@ -372,7 +372,7 @@ describe("corrupt auth.json: saves and deletes fail, nothing changes", () => {
 	});
 
 	it("genuinely missing parent directory still permits first save", async () => {
-		const route = await import("../app/api/keys/[id]/route.ts");
+		const route = await import("../packages/server/src/handlers/routes/keys/[id]/route.ts");
 		fs.unlinkSync(AUTH);
 		fs.rmdirSync(AUTH_DIR);
 		assert.equal((await route.DELETE(deleteRequest(), params("DEEPGRAM_API_KEY"))).status, 200);

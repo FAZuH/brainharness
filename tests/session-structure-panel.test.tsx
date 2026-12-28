@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import type { PlanTree } from "../src/core";
-import type { OverviewPhase } from "../components/session-overview-model";
-import { SessionStructurePanel, SessionStructureTab, type StructureOptions } from "../components/session-structure-panel";
+import type { PlanTree } from "@brainharness/schema/contracts/plan";
+import type { OverviewPhase } from "../packages/app/src/components/session-overview-model";
+import { SessionStructurePanel, SessionStructureTab, type StructureOptions } from "../packages/app/src/components/session-structure-panel";
 
 const mainHeading = { kind: "heading", depth: 1, text: "Main heading", markdown: "Main **heading**", target: { id: "main", heading: { index: 0, depth: 1 } } } as const;
 const phases: OverviewPhase[] = [{ phase: "probe", entries: [

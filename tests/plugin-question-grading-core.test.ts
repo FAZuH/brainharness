@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Type } from "typebox";
 import type { Agent, AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
-import { PluginQuestionLedger } from "../src/agent/plugin-question-tools.ts";
+import { PluginQuestionLedger } from "@brainharness/core/agent/plugin-question-tools";
 import {
 	freezePluginQuestionValue, preparePluginQuestionType, readPluginQuestionAnnotation, readPluginQuestionAnswer,
 	readPluginQuestionSnapshot, validatePluginQuestionAnswer,
 	type PluginQuestionSnapshot, type PluginQuestionTypeDefinition,
-} from "../src/core/plugin-questions.ts";
+} from "@brainharness/schema/plugin-questions";
 
 const occurrence = { messageId: "assistant", contentIndex: 0, toolCallId: "call", toolName: "ask_example" };
 function definition(extra: Record<string, unknown> = {}): PluginQuestionTypeDefinition {

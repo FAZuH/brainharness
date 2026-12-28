@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { blockLayout, chartMeasure } from "../components/plan-layout.ts";
+import { blockLayout, chartMeasure } from "../packages/app/src/components/plan-layout.ts";
 
 const RESERVED_IDS = ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"];
 

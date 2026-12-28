@@ -2,12 +2,12 @@ import React, { act, useRef } from "react";
 (globalThis as Record<string, unknown>).React = React;
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { RightPanelRegion, RightPanelRevealButton } from "../components/right-panel";
-import { SurfaceRegion, usePageSurfaceBoundary } from "../components/plugin-surfaces";
-import { findCurrentSurfaceBoundary } from "../components/plugin-surface-targets";
-import { PluginWidgets } from "../components/plugins";
-import { rightPanelLayouts } from "../components/right-panel-layout";
-import type { PluginFrontendContext, PluginSidePanelRegistration, PluginSidePanelContext } from "../src/core/plugins";
+import { RightPanelRegion, RightPanelRevealButton } from "../packages/app/src/components/right-panel";
+import { SurfaceRegion, usePageSurfaceBoundary } from "../packages/app/src/components/plugin-surfaces";
+import { findCurrentSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets";
+import { PluginWidgets } from "../packages/app/src/components/plugins";
+import { rightPanelLayouts } from "../packages/app/src/components/right-panel-layout";
+import type { PluginFrontendContext, PluginSidePanelRegistration, PluginSidePanelContext } from "@brainharness/schema/plugins";
 import { mountPluginChrome, pluginInfo } from "./helpers/plugin-chrome";
 
 const a = ["plugin", "fixture", "alpha"] as const;

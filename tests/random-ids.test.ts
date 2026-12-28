@@ -8,7 +8,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseHTML } from "linkedom";
 import { mountDisclosure } from "../plugins/coding-questions/src/disclosure.ts";
-import { newMessageId, newPlanBlockMessage, newSideThreadId, newUserMessage, randomHex } from "../src/core/index.ts";
+import { newMessageId, newPlanBlockMessage, newUserMessage } from "@brainharness/util/native-messages";
+import { newSideThreadId } from "@brainharness/util/side-chat";
+import { randomHex } from "@brainharness/util/random-id";
 
 function withoutRandomUUID(run: () => void) {
 	const original = Object.getOwnPropertyDescriptor(globalThis.crypto, "randomUUID");

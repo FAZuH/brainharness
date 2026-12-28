@@ -7,7 +7,7 @@ import { parseHTML } from "linkedom";
 import { BookOpenIcon, LayersIcon, type LucideIcon } from "lucide-react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PluginIcon } from "../components/plugin-icon.tsx";
+import { PluginIcon } from "../packages/app/src/components/plugin-icon.tsx";
 import { waitForPluginIcon } from "./helpers/plugin-icon.ts";
 
 test("plugin icons render a decorative Puzzle in the same slot before resolving", () => {

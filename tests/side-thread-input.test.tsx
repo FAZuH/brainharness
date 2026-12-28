@@ -3,9 +3,9 @@ import { keyboardFocus } from "./helpers/keyboard-focus.ts";
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { parseHTML } from "linkedom";
-import { SideThreadBody } from "../components/side-thread.tsx";
-import { useEnterSubmits } from "../components/enter-submits.ts";
-import type { SideThreadState } from "../components/use-side-thread.ts";
+import { SideThreadBody } from "../packages/app/src/components/side-thread.tsx";
+import { useEnterSubmits } from "../packages/app/src/components/enter-submits.ts";
+import type { SideThreadState } from "../packages/app/src/components/use-side-thread.ts";
 
 let dispose: (() => Promise<void>) | undefined;
 afterEach(async () => { await dispose?.(); dispose = undefined; });

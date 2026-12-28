@@ -7,9 +7,9 @@ import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { Type } from "typebox";
-import type { JobRecord } from "../src/core/contracts/jobs.ts";
-import type { PluginBackendContext } from "../src/core/plugins.ts";
-import type { PluginBackgroundResult } from "../src/core/plugin-workers.ts";
+import type { JobRecord } from "@brainharness/schema/contracts/jobs";
+import type { PluginBackendContext } from "@brainharness/schema/plugins";
+import type { PluginBackgroundResult } from "@brainharness/schema/plugin-workers";
 
 // The restart probe uses this same host composition in a fresh process, with
 // only the parent fixture's persisted data (not its registrations or queues).
@@ -59,17 +59,17 @@ globalThis.fetch = async (input, init) => {
 	return new Response(`${events.map(value => `data: ${JSON.stringify(value)}\n\n`).join("")}data: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
 };
 
-const { stores: { chatStore, jobStore } } = await import("../src/server/stores.ts");
-const { getPluginHost } = await import("../src/server/plugins.ts");
-const { createPluginTaskRecordStore } = await import("../src/store/plugin-task-records.ts");
-const { handleChatInput } = await import("../src/server/chat-handler.ts");
-const { runningTurn } = await import("../src/server/turn-runs.ts");
-const { reserveChatDeletion } = await import("../src/server/chat-deletion-reservation.ts");
-const { DELETE: deleteChat } = await import("../app/api/chats/[id]/route.ts");
-const { discardChatDeliveries, noteSteersDurable, recoverStaleJobs, setTurnRunner } = await import("../src/server/jobs.ts");
-const { isJobLive } = await import("../src/agent/subagents/aborts.ts");
-const { subscribe } = await import("../src/core/events.ts");
-const { pluginWorkerActivities } = await import("../src/server/plugin-worker-activity.ts");
+const { stores: { chatStore, jobStore } } = await import("../packages/server/src/runtime/stores.ts");
+const { getPluginHost } = await import("../packages/server/src/runtime/plugins.ts");
+const { createPluginTaskRecordStore } = await import("@brainharness/core/store/plugin-task-records");
+const { handleChatInput } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { runningTurn } = await import("../packages/server/src/runtime/turn-runs.ts");
+const { reserveChatDeletion } = await import("../packages/server/src/runtime/chat-deletion-reservation.ts");
+const { DELETE: deleteChat } = await import("../packages/server/src/handlers/routes/chats/[id]/route.ts");
+const { discardChatDeliveries, noteSteersDurable, recoverStaleJobs, setTurnRunner } = await import("../packages/server/src/runtime/jobs.ts");
+const { isJobLive } = await import("@brainharness/core/agent/subagents/aborts");
+const { subscribe } = await import("@brainharness/schema/events");
+const { pluginWorkerActivities } = await import("../packages/server/src/runtime/plugin-worker-activity.ts");
 const host = await getPluginHost();
 await host.setCommunityEnabled(true);
 await host.setEnabled(pluginId, true);

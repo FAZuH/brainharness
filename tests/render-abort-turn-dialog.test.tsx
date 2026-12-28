@@ -4,10 +4,11 @@
  * (the DeleteNodeBody pattern); the wrapper owns effects + portal.
  */
 
+import React from "react";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { AbortTurnBody } from "@/components/abort-turn-dialog";
+import { AbortTurnBody } from "../packages/app/src/components/abort-turn-dialog";
 
 describe("AbortTurnBody", () => {
 	it("turn mode: names the turn, the partial-stays promise, Abort", () => {

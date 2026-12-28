@@ -4,9 +4,9 @@ import { test } from "node:test";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { SubmittedImages } from "../components/submitted-images.tsx";
-import { MermaidOverlay, SessionMermaidContext, type SessionImage } from "../components/session-overlay.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { SubmittedImages } from "../packages/app/src/components/submitted-images.tsx";
+import { MermaidOverlay, SessionMermaidContext, type SessionImage } from "../packages/app/src/components/session-overlay.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 
 Object.assign(globalThis, { React });
 const image = { type: "image" as const, mimeType: "image/png", data: "iVBORw0KGgo=" };

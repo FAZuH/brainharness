@@ -1,15 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import {
-	buildSessionTree,
-	flattenSessionTree,
-	graphFolderCheck,
-	graphFolderIds,
-	graphFolderVisibleIds,
-	toggleGraphFolder,
-	type SessionTreeNode,
-	type SourceOrganization,
-} from "../src/core/index.ts";
+import { buildSessionTree, flattenSessionTree, graphFolderCheck, graphFolderIds, graphFolderVisibleIds, toggleGraphFolder, type SessionTreeNode } from "@brainharness/util/session-folders";
+import type { SourceOrganization } from "@brainharness/schema/source-organization";
 
 type S = { id: string; title: string; updatedAt: string; kind?: "teach" | "practice" };
 const s = (id: string, title: string, day: number): S => ({ id, title, updatedAt: `2026-01-${String(day).padStart(2, "0")}T00:00:00.000Z` });

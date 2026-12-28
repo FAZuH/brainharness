@@ -11,9 +11,9 @@ process.env.LH_DATA_DIR = path.join(dir, "data");
 process.env.LH_AUTH_FILE = path.join(dir, "auth.json");
 for (const name of ["TAVILY_API_KEY", "BRAVE_API_KEY", "EXA_API_KEY", "FIRECRAWL_API_KEY", "OLLAMA_API_KEY", "DEEPSEEK_SEARCH_API_KEY"]) delete process.env[name];
 
-const { saveKey, keyStatuses } = await import("../src/server/keys.ts");
-const { writeSettings } = await import("../src/store/settings.ts");
-const { searchStatus, searchProvider } = await import("../src/server/search.ts");
+const { saveKey, keyStatuses } = await import("../packages/server/src/runtime/keys.ts");
+const { writeSettings } = await import("@brainharness/core/store/settings");
+const { searchStatus, searchProvider } = await import("../packages/server/src/runtime/search.ts");
 const realFetch = globalThis.fetch;
 
 after(() => {

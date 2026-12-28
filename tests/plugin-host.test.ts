@@ -4,14 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { createPluginHost, isPluginHostError, PluginHostError } from "../src/server/plugin-host.ts";
-import type { PluginHostDependencies } from "../src/server/plugin-host.ts";
-import type { PluginBackendContext, PluginLearningData, PluginInference } from "../src/core/plugins.ts";
-import type { PluginAgentService } from "../src/core/plugin-agents.ts";
-import type { PluginWorkerService } from "../src/core/plugin-workers.ts";
-import type { ServerEvent } from "../src/core/events.ts";
-import { createPluginWorkerService } from "../src/agent/plugin-workers.ts";
-import { createPluginTaskRecordStore } from "../src/store/plugin-task-records.ts";
+import { createPluginHost, isPluginHostError, PluginHostError } from "../packages/server/src/runtime/plugin-host.ts";
+import type { PluginHostDependencies } from "../packages/server/src/runtime/plugin-host.ts";
+import type { PluginBackendContext, PluginLearningData, PluginInference } from "@brainharness/schema/plugins";
+import type { PluginAgentService } from "@brainharness/schema/plugin-agents";
+import type { PluginWorkerService } from "@brainharness/schema/plugin-workers";
+import type { ServerEvent } from "@brainharness/schema/events";
+import { createPluginWorkerService } from "@brainharness/core/agent/plugin-workers";
+import { createPluginTaskRecordStore } from "@brainharness/core/store/plugin-task-records";
 
 function fixture(t: TestContext, authPath?: (root: string) => string) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "plugin-host-"));

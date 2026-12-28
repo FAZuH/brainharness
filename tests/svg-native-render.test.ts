@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import puppeteer from "puppeteer-core";
 import { Resvg } from "@resvg/resvg-js";
 import * as photon from "@silvia-odwyer/photon-node";
-import { realHeadless } from "../src/agent/subagents/headless.ts";
+import { realHeadless } from "@brainharness/core/agent/subagents/headless";
 
 function pngFacts(buf: Buffer): { w: number; h: number; idats: number } {
 	assert.equal(buf.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", "PNG signature");

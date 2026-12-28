@@ -18,16 +18,16 @@ import {
 	parseModelIds,
 	sanitizeCustomModelOverrides,
 	sanitizeUserSettings,
-} from "../src/core/settings.ts";
-import { resolveSettings } from "../src/core/settings-resolution.ts";
-import { parseCustomModelOverridesBody } from "../src/server/settings-body.ts";
-import { CUSTOM_PROVIDER } from "../src/core/auth-keys.ts";
+} from "@brainharness/schema/settings";
+import { resolveSettings } from "@brainharness/schema/settings-resolution";
+import { parseCustomModelOverridesBody } from "../packages/server/src/runtime/settings-body.ts";
+import { CUSTOM_PROVIDER } from "@brainharness/schema/auth-keys";
 import {
 	buildOpenAiCompatibleProvider,
 	discoverModels,
 	mergeManualModels,
-} from "../src/server/custom-provider.ts";
-import { piModels } from "../src/agent/models.ts";
+} from "../packages/server/src/runtime/custom-provider.ts";
+import { piModels } from "@brainharness/core/agent/models";
 import { getSupportedThinkingLevels, normalizeContext } from "@earendil-works/pi-ai";
 
 // ─── normalizeBaseUrl ────────────────────────────────────────────────────────

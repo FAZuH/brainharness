@@ -10,10 +10,10 @@ import {
 	detectSupportedImageMimeType,
 	detectSupportedImageMimeTypeFromFile,
 	processImage,
-} from "../src/agent/image-processing/index.ts";
-import { applyExifOrientation } from "../src/agent/image-processing/exif-orientation.mjs";
-import { resizeImageInProcess } from "../src/agent/image-processing/resize-core.mjs";
-import { resizeImage } from "../src/agent/image-processing/resize.ts";
+} from "@brainharness/core/agent/image-processing/index";
+import { applyExifOrientation } from "../packages/core/src/agent/image-processing/exif-orientation.mjs";
+import { resizeImageInProcess } from "../packages/core/src/agent/image-processing/resize-core.mjs";
+import { resizeImage } from "@brainharness/core/agent/image-processing/resize";
 
 // Synthetic, offline fixtures only. Canvas generates inputs; Photon is the
 // actual processing implementation and supplies independent encoding oracles.
@@ -329,7 +329,7 @@ test("MIME sniffing matches native supported signatures and rejects APNG/JPEG-LS
 test("unbundled Node worker responds with tagged output and matches the in-process fallback", async () => {
 	const bytes = png(96, 96, true);
 	const options = { maxWidth: 64, maxHeight: 64, maxBytes: 4000 };
-	const worker = new Worker(path.join(process.cwd(), "src/agent/image-processing/resize-worker.mjs"));
+	const worker = new Worker(path.join(process.cwd(), "packages/core/src/agent/image-processing/resize-worker.mjs"));
 	try {
 		const reply = new Promise<{ type: string; result: unknown }>((resolve, reject) => {
 			worker.once("message", resolve);

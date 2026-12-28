@@ -7,9 +7,9 @@ const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-pricing-transport-"));
 process.env.LH_DATA_DIR = scratch;
 process.env.LH_AUTH_FILE = path.join(scratch, "empty-auth.json");
 fs.writeFileSync(process.env.LH_AUTH_FILE, "{}", { mode: 0o600 });
-const { chatStore } = await import("../src/store/chats.ts");
-const { GET } = await import("../app/api/chats/[id]/route.ts");
-const { sessionCost } = await import("../src/server/pricing.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { GET } = await import("../packages/server/src/handlers/routes/chats/[id]/route.ts");
+const { sessionCost } = await import("../packages/server/src/runtime/pricing.ts");
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 test("chat GET supplies derived Pi costs without persisting dollars or changing native history", async () => {

@@ -3,9 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import type { CoverageEntry } from "../src/core/contracts/graph.ts";
-import { createPluginRecordCoverage } from "../src/store/plugin-record-coverage.ts";
-import { createPluginStorage } from "../src/store/plugin-storage.ts";
+import type { CoverageEntry } from "@brainharness/schema/contracts/graph";
+import { createPluginRecordCoverage } from "@brainharness/core/store/plugin-record-coverage";
+import { createPluginStorage } from "@brainharness/core/store/plugin-storage";
 
 const now = "2026-01-02T00:00:00.000Z";
 const row = (chatId: string, fp: string): CoverageEntry => ({ chatId, fp, tokens: 10, foldedAt: now });

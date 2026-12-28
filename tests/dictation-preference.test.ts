@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createDictationLanguageStore } from "../components/dictation-preference.ts";
-import type { DictationSettings } from "../src/core/settings.ts";
+import { createDictationLanguageStore } from "../packages/app/src/components/dictation-preference.ts";
+import type { DictationSettings } from "@brainharness/schema/settings";
 
 test("engine and language saves preserve the entire confirmed dictation section", async () => {
 	let section: DictationSettings = { engine: "custom", language: "en", customBaseUrl: "http://localhost:8000/v1", customModel: "speech" };

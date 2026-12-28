@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { SessionModel } from "../components/session-core.ts";
-import { newUserMessage } from "../src/core/native-messages.ts";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
+import { newUserMessage } from "@brainharness/util/native-messages";
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;

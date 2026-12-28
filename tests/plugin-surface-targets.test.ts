@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
-import { createInteractionLayers } from "../components/interaction-layers.tsx";
-import type { PluginDockableWidgetOptions, PluginFloatingWindowProps, PluginSurfaceProps, PluginSurfaceTarget, PluginUi, PluginWidgetHandle, PluginWidgetOptions } from "../src/core/plugin-ui.ts";
+import { createInteractionLayers } from "../packages/app/src/components/interaction-layers.tsx";
+import type { PluginDockableWidgetOptions, PluginFloatingWindowProps, PluginSurfaceProps, PluginSurfaceTarget, PluginUi, PluginWidgetHandle, PluginWidgetOptions } from "@brainharness/schema/plugin-ui";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Assert<T extends true> = T;
@@ -10,7 +10,7 @@ export type LegacySurfaceParameterInference = Assert<Equal<Parameters<PluginUi["
 export type TargetlessSurfaceSignature = Assert<PluginUi["openSurface"] extends (props: PluginSurfaceProps, options: PluginWidgetOptions) => PluginWidgetHandle<PluginSurfaceProps> ? true : false>;
 export type ExplicitFloatingWindowSignature = Assert<Equal<Parameters<PluginUi["openFloatingWindow"]>, [target: PluginSurfaceTarget, props: PluginFloatingWindowProps, options: PluginDockableWidgetOptions]>>;
 export type TargetlessFloatingWindowSignature = Assert<PluginUi["openFloatingWindow"] extends (props: PluginFloatingWindowProps, options: PluginDockableWidgetOptions) => PluginWidgetHandle<PluginFloatingWindowProps> ? true : false>;
-import { findCurrentSurfaceBoundary, findSurfaceBoundary, registerSurfaceBoundary, requireSurfaceBoundary } from "../components/plugin-surface-targets.ts";
+import { findCurrentSurfaceBoundary, findSurfaceBoundary, registerSurfaceBoundary, requireSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";
 
 const region = '<div data-session-surface-region=""><div data-session-surface-mounts=""></div></div>';
 function page(html = region) {

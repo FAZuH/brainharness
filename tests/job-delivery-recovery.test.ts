@@ -6,25 +6,25 @@ import { spawnSync } from "node:child_process";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { after, afterEach, test } from "node:test";
 import { createFauxCore, fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { toLlmMessages, type LhMessage } from "../src/core/native-messages.ts";
-import { buildSubagentSteer, type JobKind, type SteerMessage } from "../src/core/contracts.ts";
+import { toLlmMessages, type LhMessage } from "@brainharness/util/native-messages";
+import { buildSubagentSteer, type JobKind, type SteerMessage } from "@brainharness/schema/contracts";
 
 // Install isolation before importing any storage/configuration composition.
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lh-job-delivery-"));
 process.env.LH_DATA_DIR = path.join(directory, "data");
 process.env.LH_AUTH_FILE = path.join(directory, "auth.json");
 fs.writeFileSync(process.env.LH_AUTH_FILE, "{}");
-const { stores } = await import("../src/server/stores.ts");
-const { jobTools } = await import("../src/agent/tools/jobs.ts");
-const { createJobRunner, researchModelOverride } = await import("../src/agent/subagents/runner.ts");
-const { isJobLive } = await import("../src/agent/subagents/aborts.ts");
-const { beginTurn, endTurn } = await import("../src/server/turn-liveness.ts");
+const { stores } = await import("../packages/server/src/runtime/stores.ts");
+const { jobTools } = await import("@brainharness/core/agent/tools/jobs");
+const { createJobRunner, researchModelOverride } = await import("@brainharness/core/agent/subagents/runner");
+const { isJobLive } = await import("@brainharness/core/agent/subagents/aborts");
+const { beginTurn, endTurn } = await import("../packages/server/src/runtime/turn-liveness.ts");
 const {
 	deliverJobResult, discardChatDeliveries, noteSteersDurable, recoverStaleJobs,
 	registerLiveAgent, unregisterLiveAgent, settleSteers, setTurnRunner,
-} = await import("../src/server/jobs.ts");
-const { activityFeed } = await import("../src/server/observability.ts");
-const { deleteChatSession } = await import("../src/server/chats.ts");
+} = await import("../packages/server/src/runtime/jobs.ts");
+const { activityFeed } = await import("../packages/server/src/runtime/observability.ts");
+const { deleteChatSession } = await import("../packages/server/src/runtime/chats.ts");
 const chats: string[] = [];
 const result = { brief: "Fixture research result", sources: [] };
 const question = {
@@ -276,9 +276,9 @@ test("old running results become finished pending work; old terminal records are
 test("fresh process restores a pending delivery on registration without a jobs poll", () => {
 	const owner = chat(true); const { job, steer } = pending(owner.id);
 	const script = `
-		const { stores } = await import('./src/server/stores.ts');
-		const { registerLiveAgent, noteSteersDurable, unregisterLiveAgent } = await import('./src/server/jobs.ts');
-		const { beginTurn, endTurn } = await import('./src/server/turn-liveness.ts');
+		const { stores } = await import('./packages/server/src/runtime/stores.ts');
+		const { registerLiveAgent, noteSteersDurable, unregisterLiveAgent } = await import('./packages/server/src/runtime/jobs.ts');
+		const { beginTurn, endTurn } = await import('./packages/server/src/runtime/turn-liveness.ts');
 		const handed = []; beginTurn(${JSON.stringify(owner.id)});
 		registerLiveAgent(${JSON.stringify(owner.id)}, { steer: marker => handed.push(marker) });
 		const record = stores.chatStore.getChat(${JSON.stringify(owner.id)});

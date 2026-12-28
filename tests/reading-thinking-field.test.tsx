@@ -3,7 +3,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ReadingThinkingField } from "../components/reading-thinking.tsx";
+import { ReadingThinkingField } from "../packages/app/src/components/reading-thinking.tsx";
 
 describe("the reading-thinking field (owner round, 2026-10-07)", () => {
 	it("carries vertical padding — the 1px-scrollbar absorption", () => {

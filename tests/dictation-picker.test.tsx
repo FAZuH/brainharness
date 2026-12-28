@@ -2,11 +2,14 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { parseHTML } from "linkedom";
-import { setDictationActive } from "../components/dictation-state.ts";
-import { notifySettingsSaved } from "../components/settings-signal.ts";
-import { AUTH_KEYS, DICTATION_LANGUAGES, selectedDictationEngine, type DictationEngineId, type AuthKeyStatus, type ModelCatalogEntry, type UserSettings } from "../src/core/index.ts";
-import { ModelMenuList } from "../components/settings/model-menu.tsx";
-import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
+import { setDictationActive } from "../packages/app/src/components/dictation-state.ts";
+import { notifySettingsSaved } from "../packages/app/src/components/settings-signal.ts";
+import { AUTH_KEYS, type AuthKeyStatus } from "@brainharness/schema/auth-keys";
+import { DICTATION_LANGUAGES, selectedDictationEngine, type DictationEngineId } from "@brainharness/schema/dictation";
+import type { ModelCatalogEntry } from "@brainharness/schema/contracts/models";
+import type { UserSettings } from "@brainharness/schema/settings";
+import { ModelMenuList } from "../packages/app/src/components/settings/model-menu.tsx";
+import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
 let interactionController: InteractionLayersController | undefined;
 function InteractionFixture({ children }: { children: React.ReactNode }) { interactionController = useInteractionLayers(); return children; }
 function WithLayers({ children }: { children: React.ReactNode }) { return <InteractionLayersProvider><InteractionFixture>{children}</InteractionFixture></InteractionLayersProvider>; }
@@ -87,7 +90,7 @@ async function fixture(failRead = false) {
 		if ((event as KeyboardEvent).key === "Escape" && !interactionController?.getEventOwner(event as KeyboardEvent)) state.outerEscapes++;
 	});
 	const { createRoot } = await import("react-dom/client");
-	const { DictationLanguageSetting } = await import("../components/dictation-language.tsx");
+	const { DictationLanguageSetting } = await import("../packages/app/src/components/dictation-language.tsx");
 	let root = createRoot(doc.getElementById("root")!);
 	const mount = async () => { await act(async () => { root.render(<WithLayers><DictationLanguageSetting /></WithLayers>); }); };
 	dispose = async () => { await act(async () => { setDictationActive(false); root.unmount(); }); };
@@ -237,7 +240,7 @@ for (const source of ["none", "file", "env"] as const) test(`Language is below t
 		present: source !== "none", masked: source === "none" ? null : "…test (32 chars)",
 		source, shadowedByEnv: false,
 	}];
-	const { KeysSection } = await import("../components/settings/keys-section.tsx");
+	const { KeysSection } = await import("../packages/app/src/components/settings/keys-section.tsx");
 	await f.render(<KeysSection />);
 	const group = byTest("group-dictation");
 	const rows = group.lastElementChild!.children;
@@ -268,7 +271,7 @@ for (const source of ["none", "file", "env"] as const) test(`Language is below t
 test("engine display follows live selection metadata instead of stale key inventory", async () => {
 	const f = await fixture();
 	f.state.keys = [{ id: "DEEPGRAM_API_KEY", info: AUTH_KEYS.find(key => key.id === "DEEPGRAM_API_KEY")!, present: true, masked: "…test", source: "file", shadowedByEnv: false }];
-	const { KeysSection } = await import("../components/settings/keys-section.tsx");
+	const { KeysSection } = await import("../packages/app/src/components/settings/keys-section.tsx");
 	await f.render(<KeysSection />);
 	assert.match(byTest("dictation-engine").textContent!, /Deepgram/);
 	// The key inventory stays stale, but the selection response is authoritative.
@@ -284,7 +287,7 @@ test("engine display follows live selection metadata instead of stale key invent
 
 test("choosing Parakeet saves one engine, offers an explicit download, and locks selection during recording", async () => {
 	const f = await fixture();
-	const { KeysSection } = await import("../components/settings/keys-section.tsx");
+	const { KeysSection } = await import("../packages/app/src/components/settings/keys-section.tsx");
 	await f.render(<KeysSection />);
 	const select = byTest("dictation-engine");
 	assert.equal(select.tagName, "BUTTON");
@@ -324,7 +327,7 @@ test("Groq model selection uses the same menu, and capture or an outside click d
 	const f = await fixture();
 	f.state.record.dictation = { engine: "groq", language: "pl" };
 	await act(async () => { notifySettingsSaved("dictation"); });
-	const { KeysSection } = await import("../components/settings/keys-section.tsx");
+	const { KeysSection } = await import("../packages/app/src/components/settings/keys-section.tsx");
 	await f.render(<KeysSection />);
 	const engine = byTest("dictation-engine");
 	const model = byTest("dictation-groq-model");
@@ -402,7 +405,7 @@ for (const engine of ["openai", "groq", "custom"] as const) test(`${engine} show
 	const f = await fixture();
 	f.state.record.dictation = { engine: "deepgram", language: "zh-HK" };
 	await act(async () => { notifySettingsSaved("dictation"); });
-	const { KeysSection } = await import("../components/settings/keys-section.tsx");
+	const { KeysSection } = await import("../packages/app/src/components/settings/keys-section.tsx");
 	await f.render(<KeysSection />);
 	assert.match(trigger().textContent!, /Cantonese, Traditional/);
 	await click(byTest("dictation-engine"));

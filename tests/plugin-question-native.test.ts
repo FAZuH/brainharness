@@ -5,8 +5,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import type { NativePluginQuestionContribution } from "../src/agent/plugin-question-tools.ts";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import type { NativePluginQuestionContribution } from "@brainharness/core/agent/plugin-question-tools";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-native-question-"));
 process.env.LH_DATA_DIR = path.join(root, "data");
@@ -14,15 +14,15 @@ process.env.LH_AUTH_FILE = path.join(root, "auth.json");
 const originalFetch = globalThis.fetch;
 globalThis.fetch = async () => { throw new Error("Unexpected network in isolated native-question tests"); };
 after(() => { globalThis.fetch = originalFetch; fs.rmSync(root, { recursive: true, force: true }); });
-const { preparePluginQuestionType, readPluginQuestionSnapshot, readPluginQuestionAnswer } = await import("../src/core/plugin-questions.ts");
-const { createProberAgent } = await import("../src/agent/teacher-agent.ts");
-const { runPiTurn } = await import("../src/server/pi/ui-stream.ts");
-const { newAnswerResult, newUserMessage, pendingPluginQuestionOf, toLlmMessages } = await import("../src/core/native-messages.ts");
-const { preparePluginQuestionAnswer, preparePluginQuestionDismissal, pluginQuestionCompatibilityAppends, pluginQuestionAvailabilityOf } = await import("../src/server/plugin-questions.ts");
-const { assertPluginQuestionInputAllowed } = await import("../src/core/input-events.ts");
-const { projectView } = await import("../src/core/view.ts");
-const { SubscriptionRequestCycle } = await import("../src/agent/subscription-request-cycle.ts");
-const { persistTurn } = await import("../src/server/turn-service.ts");
+const { preparePluginQuestionType, readPluginQuestionSnapshot, readPluginQuestionAnswer } = await import("@brainharness/schema/plugin-questions");
+const { createProberAgent } = await import("@brainharness/core/agent/teacher-agent");
+const { runPiTurn } = await import("../packages/server/src/runtime/pi/ui-stream.ts");
+const { newAnswerResult, newUserMessage, pendingPluginQuestionOf, toLlmMessages } = await import("@brainharness/util/native-messages");
+const { preparePluginQuestionAnswer, preparePluginQuestionDismissal, pluginQuestionCompatibilityAppends, pluginQuestionAvailabilityOf } = await import("../packages/server/src/runtime/plugin-questions.ts");
+const { assertPluginQuestionInputAllowed } = await import("@brainharness/util/input-events");
+const { projectView } = await import("../packages/app/src/lib/view.ts");
+const { SubscriptionRequestCycle } = await import("@brainharness/core/agent/subscription-request-cycle");
+const { persistTurn } = await import("../packages/server/src/runtime/turn-service.ts");
 
 const definition = preparePluginQuestionType({
 	id: "code", label: "Code answer", contractVersion: 1, showThinking: true,
@@ -133,9 +133,9 @@ test("a successful pose stops a mixed batch despite a failed sibling; ordinary r
 test("a disk-backed captured transcript drops only top-level donor confidence from a settled plugin answer", async () => {
 	const { canonical } = await nativePose(true);
 	const snapshot = pendingPluginQuestionOf(canonical)!;
-	const { PATHS } = await import("../config.ts");
-	const { chatStore } = await import("../src/store/chats.ts");
-	const { capturePluginSessionView } = await import("../src/core/plugin-view-context.ts");
+	const { PATHS } = await import("@brainharness/core/config");
+	const { chatStore } = await import("@brainharness/core/store/chats");
+	const { capturePluginSessionView } = await import("@brainharness/schema/plugin-view-context");
 	const chat = chatStore.createChat("Legacy plugin answer");
 	const prepared = preparePluginQuestionAnswer({ id: chat.id, messages: canonical }, {
 		type: "plugin-question-answer", questionId: snapshot.questionId, occurrence: snapshot.occurrence, answer: { confidence: 0.91 },
@@ -272,13 +272,13 @@ test("saved required refinement absence remains unavailable; GET readiness uses 
 test("chat-handler saves the genuine native answer before teacher construction, rejects duplicate input, and manual dismissal starts no turn", async () => {
 	const { canonical } = await nativePose();
 	const snapshot = pendingPluginQuestionOf(canonical)!;
-	const { stores } = await import("../src/server/stores.ts");
-	const { handleChatInput } = await import("../src/server/chat-handler.ts");
-	const { runningTurn } = await import("../src/server/turn-runs.ts");
-	const { isTurnRunning, beginTurn, endTurn } = await import("../src/server/turn-liveness.ts");
-	const { createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
-	const dismiss = await import("../app/api/chats/[id]/dismiss/route.ts");
-	const recordRoute = await import("../app/api/chats/[id]/route.ts");
+	const { stores } = await import("../packages/server/src/runtime/stores.ts");
+	const { handleChatInput } = await import("../packages/server/src/runtime/chat-handler.ts");
+	const { runningTurn } = await import("../packages/server/src/runtime/turn-runs.ts");
+	const { isTurnRunning, beginTurn, endTurn } = await import("../packages/server/src/runtime/turn-liveness.ts");
+	const { createTeacherAgent } = await import("@brainharness/core/agent/teacher-agent");
+	const dismiss = await import("../packages/server/src/handlers/routes/chats/[id]/dismiss/route.ts");
+	const recordRoute = await import("../packages/server/src/handlers/routes/chats/[id]/route.ts");
 	process.env.OPENROUTER_API_KEY = "isolated-test-fixture-only";
 	const global = globalThis as typeof globalThis & { __lhPlugins?: unknown };
 	const previous = global.__lhPlugins;

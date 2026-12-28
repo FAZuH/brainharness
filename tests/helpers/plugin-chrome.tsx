@@ -2,12 +2,11 @@ import React, { act, type ReactNode } from "react";
 import { createRoot, hydrateRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
-import { PathnameContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime.js";
-import { PluginsProvider, createPluginWindowOwner } from "../../components/plugins.tsx";
-import { ServerEventsProvider, type NotifySource } from "../../components/server-events.tsx";
-import type { PluginFrontendModule, PluginInfo } from "../../src/core/plugins.ts";
-import { InteractionLayersProvider } from "../../components/interaction-layers.tsx";
+import { Router, type Navigator } from "react-router";
+import { PluginsProvider, createPluginWindowOwner } from "../../packages/app/src/components/plugins.tsx";
+import { ServerEventsProvider, type NotifySource } from "../../packages/app/src/components/server-events.tsx";
+import type { PluginFrontendModule, PluginInfo } from "@brainharness/schema/plugins";
+import { InteractionLayersProvider } from "../../packages/app/src/components/interaction-layers.tsx";
 import { installModalDom } from "../modal-dom.ts";
 
 export const pluginInfo = (id = "fixture"): PluginInfo => ({
@@ -18,9 +17,10 @@ export const pluginInfo = (id = "fixture"): PluginInfo => ({
 /** In-memory plugins/fetch only: never opens a real data directory or provider. */
 export async function mountPluginChrome(frontend: PluginFrontendModule, children: ReactNode, { strictMode = false, pathname = "/plugins/fixture/overview", fetch: fixtureFetch = async () => { throw new Error("No real requests in chrome fixtures"); }, catalogFetch, prepareDom, hydrate = false }: { strictMode?: boolean; pathname?: string; fetch?: typeof globalThis.fetch; catalogFetch?: typeof globalThis.fetch; prepareDom?: (dom: ReturnType<typeof parseHTML>) => void | (() => void); hydrate?: boolean } = {}) {
 	const connect = (): NotifySource => ({ close() {}, onOpen() {}, onEvent() {} });
-	const router = { bfcacheId: "fixture", back() {}, forward() {}, refresh() {}, hmrRefresh() {}, push() {}, replace() {}, async prefetch() {} };
+	let currentPath = pathname;
+	const navigator: Navigator = { createHref: (to) => typeof to === "string" ? to : to.pathname ?? "/", go() {}, push() {}, replace() {} };
 	const tree = (content: ReactNode) => {
-		const wrapped = <InteractionLayersProvider><AppRouterContext.Provider value={router}><PathnameContext.Provider value={pathname}><ServerEventsProvider connect={connect}><PluginsProvider>{content}</PluginsProvider></ServerEventsProvider></PathnameContext.Provider></AppRouterContext.Provider></InteractionLayersProvider>;
+		const wrapped = <InteractionLayersProvider><Router location={currentPath} navigator={navigator}><ServerEventsProvider connect={connect}><PluginsProvider>{content}</PluginsProvider></ServerEventsProvider></Router></InteractionLayersProvider>;
 		return strictMode ? <React.StrictMode>{wrapped}</React.StrictMode> : wrapped;
 	};
 	const html = hydrate ? renderToString(tree(children)) : "";
@@ -63,13 +63,14 @@ export async function mountPluginChrome(frontend: PluginFrontendModule, children
 	const restorePreparedDom = prepareDom?.(dom);
 	const owner = createPluginWindowOwner({
 		fetch: catalogFetch ?? (async () => Response.json({ plugins: [pluginInfo()], directory: "/in-memory-plugins" })),
-		importModule: async () => frontend, pathname: () => pathname, navigate() {},
+		importModule: async () => frontend, pathname: () => currentPath, navigate() {},
 	});
 	window.__lhPluginWindow = owner;
 	const container = document.querySelector("#root")!;
 	const hydrationErrors: unknown[] = [];
 	let root: ReturnType<typeof createRoot>;
-	const render = async (content: ReactNode) => {
+	const render = async (content: ReactNode, nextPathname = currentPath) => {
+		currentPath = nextPathname;
 		await act(async () => { root.render(tree(content)); });
 	};
 	try {

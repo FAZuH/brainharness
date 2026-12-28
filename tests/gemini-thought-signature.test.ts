@@ -30,8 +30,8 @@ globalThis.fetch = async () => {
 	throw new Error("CLOSED: unexpected network request");
 };
 
-const { ensureGeminiFunctionCallSignatures, piEngineForSpec } = await import("../src/agent/models.ts");
-const { backgroundCaptureStream, backgroundCaptureDir, createBackgroundCapture } = await import("../src/agent/background-capture.ts");
+const { ensureGeminiFunctionCallSignatures, piEngineForSpec } = await import("@brainharness/core/agent/models");
+const { backgroundCaptureStream, backgroundCaptureDir, createBackgroundCapture } = await import("@brainharness/core/agent/background-capture");
 
 after(() => {
 	process.env = originalEnv;

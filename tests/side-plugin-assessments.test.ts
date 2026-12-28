@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { sideChatLessonDocument, sideEntryPoints, sideSegmentId } from "../src/core/side-chat.ts";
-import { sessionMarkdown } from "../src/core/session-markdown.ts";
-import { newCompactionMarker } from "../src/core/compaction.ts";
-import { projectView } from "../src/core/view.ts";
-import type { LhMarkerMessage, LhMessage } from "../src/core/native-messages.ts";
-import type { PluginQuestionSnapshot } from "../src/core/plugin-questions.ts";
-import type { PluginProblemSnapshot } from "../src/core/plugin-problems.ts";
+import { sideChatLessonDocument, sideEntryPoints, sideSegmentId } from "@brainharness/util/side-chat";
+import { sessionMarkdown } from "@brainharness/util/session-markdown";
+import { newCompactionMarker } from "@brainharness/util/compaction";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import type { LhMarkerMessage, LhMessage } from "@brainharness/util/native-messages";
+import type { PluginQuestionSnapshot } from "@brainharness/schema/plugin-questions";
+import type { PluginProblemSnapshot } from "@brainharness/schema/plugin-problems";
 
 process.env.TZ = "Europe/Helsinki";
 

@@ -23,18 +23,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import { healEncodedArguments } from "../src/core/argument-heal.ts";
-import { stripModelValueDebris } from "../src/core/value-debris.ts";
+import { healEncodedArguments } from "@brainharness/util/argument-heal";
+import { stripModelValueDebris } from "@brainharness/schema/value-debris";
 import {
 	coerceCorrectAnswer,
 	normalizeQuizType,
 	quizInputObject,
 	quizInputProblems,
-} from "../src/core/question-core.ts";
-import { parseQuizInput } from "../src/core/tool-parts.ts";
-import { resolveTargetId } from "../src/core/chains.ts";
-import { bareQuestionTools } from "../src/agent/teacher-agent.ts";
-import { probeQuizTool } from "../src/agent/tools.ts";
+} from "@brainharness/schema/question-core";
+import { parseQuizInput } from "@brainharness/util/tool-parts";
+import { resolveTargetId } from "@brainharness/util/chains";
+import { bareQuestionTools } from "@brainharness/core/agent/teacher-agent";
+import { probeQuizTool } from "@brainharness/core/agent/tools";
 
 /** The incident's exact encoding: the value wrapped in literal quotes. */
 function QUOTED(value: string): string {

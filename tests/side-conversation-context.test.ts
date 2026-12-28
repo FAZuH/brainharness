@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { sideConversationEntries, sideSegmentId, sideEntryPoints, sideChatLessonDocument } from "../src/core/side-chat.ts";
-import { asAgentMessages, endsInDismissal, nativeInputCause, needsContinuation, toLlmMessages, type LhMessage } from "../src/core/native-messages.ts";
-import { projectView } from "../src/core/view.ts";
-import { serializeForSummary } from "../src/core/compaction.ts";
-import { sessionMarkdown } from "../src/core/session-markdown.ts";
-import type { SideChatThread } from "../src/core/contracts/chat.ts";
+import { sideConversationEntries, sideSegmentId, sideEntryPoints, sideChatLessonDocument } from "@brainharness/util/side-chat";
+import { asAgentMessages, endsInDismissal, nativeInputCause, needsContinuation, toLlmMessages, type LhMessage } from "@brainharness/util/native-messages";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import { serializeForSummary } from "@brainharness/util/compaction";
+import { sessionMarkdown } from "@brainharness/util/session-markdown";
+import type { SideChatThread } from "@brainharness/schema/contracts/chat";
 
 const teacher = (id: string, text: string): LhMessage => ({ ...fauxAssistantMessage(text), id });
 const learner = (id: string, text: string): LhMessage => ({ id, role: "user", content: text, timestamp: 1 });

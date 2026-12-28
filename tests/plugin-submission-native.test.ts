@@ -6,11 +6,11 @@ import * as path from "node:path";
 import { Worker } from "node:worker_threads";
 import { createCanvas } from "@napi-rs/canvas";
 import { Type } from "typebox";
-import type { PluginQuestionSnapshot } from "../src/core/plugin-questions.ts";
+import type { PluginQuestionSnapshot } from "@brainharness/schema/plugin-questions";
 import * as photon from "@silvia-odwyer/photon-node";
 import { createFauxCore, createProvider, fauxAssistantMessage, fauxToolCall, type ImageContent, type StreamFunction } from "@earendil-works/pi-ai";
 import type { Agent } from "@earendil-works/pi-agent-core";
-import type { LhMessage } from "../src/core/native-messages.ts";
+import type { LhMessage } from "@brainharness/util/native-messages";
 
 // Completely isolated synthetic learner data and offline provider only.
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-submission-native-"));
@@ -19,18 +19,18 @@ process.env.LH_AUTH_FILE = path.join(root, "auth.json");
 const originalFetch = globalThis.fetch;
 globalThis.fetch = async () => { throw new Error("Unexpected network in native submission tests"); };
 after(() => { globalThis.fetch = originalFetch; fs.rmSync(root, { recursive: true, force: true }); });
-const { prepareSubmissionImages, prepareSubmissionImageChannels } = await import("../src/server/submission-images.ts");
-const { prepareAndSteerChat, registerLiveAgent, unregisterLiveAgent, discardChatDeliveries } = await import("../src/server/jobs.ts");
-const { stores } = await import("../src/server/stores.ts");
-const { piModels, piEngineForSpec, configureProviderSource } = await import("../src/agent/models.ts");
-const { handleChatInput } = await import("../src/server/chat-handler.ts");
-const { createTeacherAgent, createPracticeAgent, createProberAgent } = await import("../src/agent/teacher-agent.ts");
-const { runningTurn } = await import("../src/server/turn-runs.ts");
-const { isTurnRunning } = await import("../src/server/turn-liveness.ts");
-const { dismissedAnswer } = await import("../src/core/question-core.ts");
-const { toLlmMessages } = await import("../src/core/native-messages.ts");
-const { preparePluginQuestionAnswer } = await import("../src/server/plugin-questions.ts");
-const { preparePluginQuestionType, clonePluginQuestionJson } = await import("../src/core/plugin-questions.ts");
+const { prepareSubmissionImages, prepareSubmissionImageChannels } = await import("../packages/server/src/runtime/submission-images.ts");
+const { prepareAndSteerChat, registerLiveAgent, unregisterLiveAgent, discardChatDeliveries } = await import("../packages/server/src/runtime/jobs.ts");
+const { stores } = await import("../packages/server/src/runtime/stores.ts");
+const { piModels, piEngineForSpec, configureProviderSource } = await import("@brainharness/core/agent/models");
+const { handleChatInput } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { createTeacherAgent, createPracticeAgent, createProberAgent } = await import("@brainharness/core/agent/teacher-agent");
+const { runningTurn } = await import("../packages/server/src/runtime/turn-runs.ts");
+const { isTurnRunning } = await import("../packages/server/src/runtime/turn-liveness.ts");
+const { dismissedAnswer } = await import("@brainharness/schema/question-core");
+const { toLlmMessages } = await import("@brainharness/util/native-messages");
+const { preparePluginQuestionAnswer } = await import("../packages/server/src/runtime/plugin-questions.ts");
+const { preparePluginQuestionType, clonePluginQuestionJson } = await import("@brainharness/schema/plugin-questions");
 const faux = createFauxCore({});
 const provider = "native-submission-fixture";
 const model = { ...faux.getModel(), provider, id: "vision", input: ["text", "image"] as ("text" | "image")[], inputLimits: { images: { resize: { maxWidth: 2, maxHeight: 2, maxBytes: 2048 } } } };
@@ -246,7 +246,7 @@ test("plugin answer images stay outside arbitrary answer JSON and retain native 
 });
 
 test("steer HTTP route distinguishes stale replacements from the ordinary settled fallback", async () => {
-	const { POST } = await import("../app/api/chats/[id]/steer/route.ts");
+	const { POST } = await import("../packages/server/src/handlers/routes/chats/[id]/steer/route.ts");
 	for (const settled of [false, true]) {
 		const chat = stores.chatStore.createChat("Synthetic steer route race");
 		registerLiveAgent(chat.id, { state: { model }, steer() { throw new Error("must not hand off"); } } as unknown as Agent);

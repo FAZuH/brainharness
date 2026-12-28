@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createCanvas } from "@napi-rs/canvas";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import { SessionModel } from "../components/session-core.ts";
-import { newThinkingMessage, newUserMessage, type ChatInput, type LhMessage } from "../src/core/index.ts";
+import { SessionModel } from "../packages/app/src/components/session-core.ts";
+import { newThinkingMessage, newUserMessage } from "@brainharness/util/native-messages";
+import type { ChatInput } from "@brainharness/util/input-events";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
 
 const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; };
 function image(width: number, height: number): ImageContent {

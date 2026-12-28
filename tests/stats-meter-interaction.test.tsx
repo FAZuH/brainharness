@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { StatsBar as StatsBarBase } from "../components/stats-bar.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { StatsBar as StatsBarBase } from "../packages/app/src/components/stats-bar.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 function StatsBar(props: React.ComponentProps<typeof StatsBarBase>) { return <InteractionLayersProvider><StatsBarBase {...props} /></InteractionLayersProvider>; }
-import { notifySettingsSaved } from "../components/settings-signal.ts";
-import type { ModelCatalogResponse, TurnUsage } from "../src/core/index.ts";
+import { notifySettingsSaved } from "../packages/app/src/components/settings-signal.ts";
+import type { ModelCatalogResponse } from "@brainharness/schema/contracts/models";
+import type { TurnUsage } from "@brainharness/schema/contracts/chat";
 
 (globalThis as Record<string, unknown>).React = React;
 const dom = parseHTML("<html><body></body></html>");

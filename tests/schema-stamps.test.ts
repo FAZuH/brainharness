@@ -21,10 +21,10 @@ import test from "node:test";
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-stamps-"));
 process.env.LH_DATA_DIR = TMP_DATA;
 
-const { chatStore } = await import("../src/store/chats.ts");
-const { graphStore } = await import("../src/store/graph.ts");
-const { readRenderSettings, writeRenderSettings } = await import("../src/store/render-settings.ts");
-const { GRAPH_FORMAT_FILE } = await import("../config.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { graphStore } = await import("@brainharness/core/store/graph");
+const { readRenderSettings, writeRenderSettings } = await import("@brainharness/core/store/render-settings");
+const { GRAPH_FORMAT_FILE } = await import("@brainharness/core/config");
 
 test.after(() => {
 	fs.rmSync(TMP_DATA, { recursive: true, force: true });

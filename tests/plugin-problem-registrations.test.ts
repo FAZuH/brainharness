@@ -4,11 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 import { Type } from "typebox";
-import type { PluginBackendContext } from "../src/core/plugins.ts";
-import { createPluginHost } from "../src/server/plugin-host.ts";
-import { pluginProblemTools } from "../src/agent/plugin-problem-tools.ts";
-import { problemTool, concludeTool } from "../src/agent/tools/practice.ts";
-import { activeProblemOf, type LhMessage } from "../src/core/native-messages.ts";
+import type { PluginBackendContext } from "@brainharness/schema/plugins";
+import { createPluginHost } from "../packages/server/src/runtime/plugin-host.ts";
+import { pluginProblemTools } from "@brainharness/core/agent/plugin-problem-tools";
+import { problemTool, concludeTool } from "@brainharness/core/agent/tools/practice";
+import { activeProblemOf, type LhMessage } from "@brainharness/util/native-messages";
 
 async function fixture(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "plugin-problems-")), directory = path.join(root, "plugins"), dist = path.join(directory, "example", "dist");

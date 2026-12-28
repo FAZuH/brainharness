@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { projectSessionEvidence } from "../src/core/session-evidence.ts";
-import { concludedByDismissalPair } from "../src/core/native-messages.ts";
+import { projectSessionEvidence } from "@brainharness/core/session-evidence";
+import { concludedByDismissalPair } from "@brainharness/util/native-messages";
 import { assistedPractice, cuedCheck, dismissedPractice, incompleteChecks, legacyRecall, longThinking, pluginCheck, pluginPractice } from "./helpers/session-query-fixtures.ts";
 
 function project(record: Parameters<typeof projectSessionEvidence>[0]) {

@@ -4,10 +4,10 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
 import { createRoot } from "react-dom/client";
-import { createPluginUiStore, PluginUiHost } from "../components/plugin-ui-host.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { createPluginUiStore, PluginUiHost } from "../packages/app/src/components/plugin-ui-host.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 import { installModalDom } from "./modal-dom.ts";
-import type { PluginBadgeProps, PluginWidgetHandle } from "../src/core/plugin-ui.ts";
+import type { PluginBadgeProps, PluginWidgetHandle } from "@brainharness/schema/plugin-ui";
 
 const colors = ["red", "#123456", "var(--plugin-accent)", "rgb(1 2 3 / .5)", "transparent", "currentColor", "color-mix(in srgb, red 50%, blue)"];
 async function withBadge(run: (f: {

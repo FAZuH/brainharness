@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
 import { createRoot } from "react-dom/client";
-import { CitationChip } from "../components/citation-chip.tsx";
-import { CitationCommentPopover } from "../components/citation-comment-popover.tsx";
-import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
+import { CitationChip } from "../packages/app/src/components/citation-chip.tsx";
+import { CitationCommentPopover } from "../packages/app/src/components/citation-comment-popover.tsx";
+import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
 import { installModalDom } from "./modal-dom.ts";
 
 const citation = { version: 1 as const, chatId: "chat", messageId: "teacher", text: "A public quotation", start: 0, end: 18, prefix: "", suffix: "" };

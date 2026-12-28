@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import { newCompactionMarker } from "../src/core/compaction.ts";
-import { SIDE_CONTEXT_BUDGET_ERROR, sideContextWindow } from "../src/server/side-context-budget.ts";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import { newCompactionMarker } from "@brainharness/util/compaction";
+import { SIDE_CONTEXT_BUDGET_ERROR, sideContextWindow } from "../packages/server/src/runtime/side-context-budget.ts";
 
 const selected = { provider: "claude-code", id: "opus" };
 const stamp = { provider: "claude-code", api: "claude-code-cli", model: "opus" };

@@ -3,17 +3,16 @@ import React, { act, type ReactNode } from "react";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { it } from "node:test";
-import { PathnameContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime.js";
-import { Home } from "../components/home.tsx";
-import { GraphCanvasRenderer } from "../components/graph-canvas.ts";
-import { DraftShell, NewSession } from "../components/new-session.tsx";
-import { PluginViewScreen } from "../components/plugin-view.tsx";
-import { PluginWidgets } from "../components/plugins.tsx";
-import { SettingsDialogProvider } from "../components/settings/settings-dialog.tsx";
-import { useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
-import { findCurrentSurfaceBoundary, findSurfaceBoundary } from "../components/plugin-surface-targets.ts";
-import type { PluginUi, PluginWidgetHandle, PluginSurfaceProps } from "../src/core/plugin-ui.ts";
-import type { GraphSnapshot } from "../src/core/contracts.ts";
+import { Home } from "../packages/app/src/components/home.tsx";
+import { GraphCanvasRenderer } from "../packages/app/src/components/graph-canvas.ts";
+import { DraftShell, NewSession } from "../packages/app/src/components/new-session.tsx";
+import { PluginViewScreen } from "../packages/app/src/components/plugin-view.tsx";
+import { PluginWidgets } from "../packages/app/src/components/plugins.tsx";
+import { SettingsDialogProvider } from "../packages/app/src/components/settings/settings-dialog.tsx";
+import { useInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
+import { findCurrentSurfaceBoundary, findSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";
+import type { PluginUi, PluginWidgetHandle, PluginSurfaceProps } from "@brainharness/schema/plugin-ui";
+import type { GraphSnapshot } from "@brainharness/schema/contracts";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 import { renderWithInteractionLayers } from "./interaction-layer-render.tsx";
 import { parseHTML } from "linkedom";
@@ -48,11 +47,11 @@ async function withPage(page: Page, run: (f: {
 	let unregisterView!: () => void;
 	let viewCleanups = 0;
 	function Capture() { controller = useInteractionLayers(); return null; }
-	const wrap = (path = page.path, hidden = false) => <PathnameContext.Provider value={path}><SettingsDialogProvider>
+	const wrap = (hidden = false) => <SettingsDialogProvider>
 		<Capture /><aside data-page-sidebar=""><button>Fixture sidebar</button></aside>
 		<main data-page-main="" className="relative isolate"><React.Activity mode={hidden ? "hidden" : "visible"}>{page.node}</React.Activity></main>
 		<PluginWidgets />
-	</SettingsDialogProvider></PathnameContext.Provider>;
+	</SettingsDialogProvider>;
 	const observerDescriptor = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
 	Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, writable: true, value: class {
 		observe() {} unobserve() {} disconnect() {}
@@ -69,13 +68,13 @@ async function withPage(page: Page, run: (f: {
 			} });
 		};
 		registerView();
-	} }, wrap(), options);
+	} }, wrap(), { ...options, pathname: page.path });
 	try {
 		await run({ document: f.document as unknown as Document, get controller() { return controller; }, get ui() { return ui; },
 			get activationSignal() { return activationSignal; }, get viewCleanups() { return viewCleanups; },
 			registerView: async () => { await act(async () => { registerView(); }); },
 			unregisterView: async () => { await act(async () => { unregisterView(); }); },
-			render: async (path, hidden) => { await f.render(wrap(path, hidden)); },
+			render: async (path, hidden) => { await f.render(wrap(hidden), path ?? page.path); },
 			open: async () => {
 				const boundary = findCurrentSurfaceBoundary(document); assert.ok(boundary?.stack);
 				let handle!: PluginWidgetHandle<PluginSurfaceProps>;
@@ -218,7 +217,7 @@ it("the graph folder filter and its open panel become ineligible under a page su
 });
 
 it("standard TopBar bounds overlay padding and gives the visible reveal a non-scrolling sibling slot", () => {
-	const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+	const css = readFileSync(new URL("../packages/app/src/globals.css", import.meta.url), "utf8");
 	assert.match(css, /padding-right: calc\(0\.75rem \+ min\(var\(--lh-wco-right, 0px\), max\(0px,/);
 	assert.match(css, /header\.lh-wco-gutter:has\(> \[data-right-panel-reveal\]:not\(\[hidden\]\)\)\s*\{\s*padding-right: calc\(0\.75rem \+ var\(--lh-wco-right, 0px\)\);/);
 	const rail = /header:has\(> \[data-right-panel-reveal\]:not\(\[hidden\]\)\) > \[data-top-bar-flow\]\s*\{([^}]*)\}/.exec(css)?.[1];
@@ -227,7 +226,7 @@ it("standard TopBar bounds overlay padding and gives the visible reveal a non-sc
 });
 
 it("floating reveal and graph chrome reserve additive native overlay clearance", () => {
-	const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+	const css = readFileSync(new URL("../packages/app/src/globals.css", import.meta.url), "utf8");
 	assert.match(css, /\.lh-wco-reveal\s*\{\s*margin-right: var\(--lh-wco-right, 0px\);/);
 	const graph = /\.lh-wco-floating\s*\{([^}]*)\}/.exec(css)?.[1];
 	assert.ok(graph);

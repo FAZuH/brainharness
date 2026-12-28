@@ -8,8 +8,8 @@ import { renderWithInteractionLayers as renderToStaticMarkup } from "./interacti
 import { createCanvas } from "@napi-rs/canvas";
 import { createFauxCore } from "@earendil-works/pi-ai";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { ChatStore, JobStore } from "../src/core/ports.ts";
-import type { FileAccessPolicy } from "../src/agent/tools/file-access.ts";
+import type { ChatStore, JobStore } from "@brainharness/schema/ports";
+import type { FileAccessPolicy } from "@brainharness/core/agent/tools/file-access";
 
 (globalThis as Record<string, unknown>).React = React;
 const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "lh-folder-access-")));
@@ -45,21 +45,21 @@ await dirLink(outside, path.join(a, "escape"));
 await dirLink(a, path.join(root, "alias-a"));
 await dirLink(b, path.join(a, "other-root"));
 
-const { guardSourcePath, isWithin, resolvePolicy, setFileAccessPolicy } = await import("../src/agent/tools/file-access.ts");
-const { resolveSourcePath, sourceSearchRoots, walkFiles, WALK_TIMEOUT_MS } = await import("../src/agent/tools/fs-shared.ts");
-const { readTool, createReadTool } = await import("../src/agent/tools/read.ts");
-const { lsTool } = await import("../src/agent/tools/ls.ts");
-const { findTool } = await import("../src/agent/tools/find.ts");
-const { grepTool } = await import("../src/agent/tools/grep.ts");
-const { runPdfReaderAgent } = await import("../src/agent/subagents/pdf-reader.ts");
-const { createShowImageTool } = await import("../src/agent/tools/show-image.ts");
-const { loadLearnerImage } = await import("../src/agent/tools/learner-image.ts");
-const { createProberTools, createTeacherTools } = await import("../src/agent/tools.ts");
-const { practiceTools } = await import("../src/agent/tools/practice.ts");
-const { parseAgentSettingsBody } = await import("../src/server/settings-body.ts");
-const { sanitizeUserSettings } = await import("../src/core/settings.ts");
-const { expandFolder } = await import("../src/server/file-access.ts");
-const { AgentSection, composeAddFolder, composeRemoveFolder, composeFileRestriction, isFolderEntry } = await import("../components/settings/agent-section.tsx");
+const { guardSourcePath, isWithin, resolvePolicy, setFileAccessPolicy } = await import("@brainharness/core/agent/tools/file-access");
+const { resolveSourcePath, sourceSearchRoots, walkFiles, WALK_TIMEOUT_MS } = await import("@brainharness/core/agent/tools/fs-shared");
+const { readTool, createReadTool } = await import("@brainharness/core/agent/tools/read");
+const { lsTool } = await import("@brainharness/core/agent/tools/ls");
+const { findTool } = await import("@brainharness/core/agent/tools/find");
+const { grepTool } = await import("@brainharness/core/agent/tools/grep");
+const { runPdfReaderAgent } = await import("@brainharness/core/agent/subagents/pdf-reader");
+const { createShowImageTool } = await import("@brainharness/core/agent/tools/show-image");
+const { loadLearnerImage } = await import("@brainharness/core/agent/tools/learner-image");
+const { createProberTools, createTeacherTools } = await import("@brainharness/core/agent/tools");
+const { practiceTools } = await import("@brainharness/core/agent/tools/practice");
+const { parseAgentSettingsBody } = await import("../packages/server/src/runtime/settings-body.ts");
+const { sanitizeUserSettings } = await import("@brainharness/schema/settings");
+const { expandFolder } = await import("../packages/server/src/runtime/file-access.ts");
+const { AgentSection, composeAddFolder, composeRemoveFolder, composeFileRestriction, isFolderEntry } = await import("../packages/app/src/components/settings/agent-section.tsx");
 let policy: FileAccessPolicy = { restricted: false, folders: [] };
 beforeEach(() => { policy = { restricted: false, folders: [] }; setFileAccessPolicy(() => policy); });
 after(async () => {
@@ -240,10 +240,10 @@ describe("live policy and all learner-source surfaces", () => {
 		assert.equal((await readTool.execute!("x", { path: path.join(a, "image.png") })).content[1]?.type, "image");
 	});
 	it("queued PDF/annotation starts use fresh permissions, preserving raw inputs and replay IDs", async () => {
-		const { chatStore } = await import("../src/store/chats.ts");
-		const { jobStore } = await import("../src/store/jobs.ts");
-		const { jobTools } = await import("../src/agent/tools/jobs.ts");
-		const { createJobRunner } = await import("../src/agent/subagents/runner.ts");
+		const { chatStore } = await import("@brainharness/core/store/chats");
+		const { jobStore } = await import("@brainharness/core/store/jobs");
+		const { jobTools } = await import("@brainharness/core/agent/tools/jobs");
+		const { createJobRunner } = await import("@brainharness/core/agent/subagents/runner");
 		const faux = createFauxCore({ tokenSize: { min: 64, max: 64 } });
 		let calls = 0;
 		const engine = { model: faux.getModel(), streamFn: (() => { calls++; throw new Error("must not call model"); }) as typeof faux.streamSimple };
@@ -276,7 +276,7 @@ describe("live policy and all learner-source surfaces", () => {
 	});
 	it("the researcher's job-scoped PDF tools retain their own independent boundary", async () => {
 		policy = { restricted: true, folders: [] };
-		const { createPdfReadTools } = await import("../src/agent/tools/pdf-read.ts");
+		const { createPdfReadTools } = await import("@brainharness/core/agent/tools/pdf-read");
 		const tools = createPdfReadTools(outside);
 		assert.match(await text(tools.pdf_info!, { path: path.join(outside, "sample.pdf") }), /"page_count":\s*3/);
 		assert.match(await text(tools.pdf_info!, { path: path.join(a, "sample.pdf") }), /path must stay inside this job/);

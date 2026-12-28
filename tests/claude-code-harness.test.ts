@@ -17,29 +17,29 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import test, { after, type TestContext } from "node:test";
 
-import type { RunClaude } from "../src/agent/claude-code/stream.ts";
-import type { PiEngine } from "../src/agent/models.ts";
+import type { RunClaude } from "@brainharness/core/agent/claude-code/stream";
+import type { PiEngine } from "@brainharness/core/agent/models";
 
 // Opt-in writes must not race another test process's settings record.
 const testData = mkdtempSync(join(tmpdir(), "lh-cli-harness-data-"));
 process.env.LH_DATA_DIR = testData;
 after(() => rmSync(testData, { recursive: true, force: true }));
-const { PATHS, SETTINGS_FILE } = await import("../config.ts");
-const { readSettings, writeSettings } = await import("../src/store/settings.ts");
-const { LIVE_PROCESS_IDLE_TIMEOUT_MS, liveProcessIdleTimeoutMs } = await import("../src/agent/claude-code/live-processes.ts");
-const { CLAUDE_CODE_MODELS } = await import("../src/agent/claude-code/provider.ts");
-const { createClaudeCodeStreamFunction } = await import("../src/agent/claude-code/stream.ts");
-const { createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
-const { cliContextWindowOf, danglingQuestionOf } = await import("../src/core/native-messages.ts");
-const { handleChatRequest } = await import("../src/server/chat-handler.ts");
-const { isTurnRunning } = await import("../src/server/turn-liveness.ts");
-const { runningTurn } = await import("../src/server/turn-runs.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { graphStore } = await import("../src/store/graph.ts");
-const { graphCoverage } = await import("../src/store/coverage.ts");
-const { createPluginLearningData } = await import("../src/server/plugin-learning.ts");
-const { copyPluginSubmissionHistory } = await import("../src/core/plugin-submissions.ts");
-const { projectView } = await import("../src/core/view.ts");
+const { PATHS, SETTINGS_FILE } = await import("@brainharness/core/config");
+const { readSettings, writeSettings } = await import("@brainharness/core/store/settings");
+const { LIVE_PROCESS_IDLE_TIMEOUT_MS, liveProcessIdleTimeoutMs } = await import("@brainharness/core/agent/claude-code/live-processes");
+const { CLAUDE_CODE_MODELS } = await import("@brainharness/core/agent/claude-code/provider");
+const { createClaudeCodeStreamFunction } = await import("@brainharness/core/agent/claude-code/stream");
+const { createTeacherAgent } = await import("@brainharness/core/agent/teacher-agent");
+const { cliContextWindowOf, danglingQuestionOf } = await import("@brainharness/util/native-messages");
+const { handleChatRequest } = await import("../packages/server/src/runtime/chat-handler.ts");
+const { isTurnRunning } = await import("../packages/server/src/runtime/turn-liveness.ts");
+const { runningTurn } = await import("../packages/server/src/runtime/turn-runs.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { graphStore } = await import("@brainharness/core/store/graph");
+const { graphCoverage } = await import("@brainharness/core/store/coverage");
+const { createPluginLearningData } = await import("../packages/server/src/runtime/plugin-learning.ts");
+const { copyPluginSubmissionHistory } = await import("@brainharness/schema/plugin-submissions");
+const { projectView } = await import("../packages/app/src/lib/view.ts");
 
 const FAKE_CLAUDE = fileURLToPath(new URL("./fixtures/claude-code/fake-claude.mjs", import.meta.url));
 const TEXT_FIXTURE = fileURLToPath(new URL("./fixtures/claude-code/text.jsonl", import.meta.url));

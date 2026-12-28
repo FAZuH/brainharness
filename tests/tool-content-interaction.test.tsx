@@ -5,9 +5,10 @@ import { katexMatrixRows } from "./katex-html-fixture.ts";
 import { test } from "node:test";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { QuestionDock } from "../components/question-dock.tsx";
-import { AnsweredCard } from "../components/answered-card.tsx";
-import { newAnswerResult, type QuestionAnswerData } from "../src/core/index.ts";
+import { QuestionDock } from "../packages/app/src/components/question-dock.tsx";
+import { AnsweredCard } from "../packages/app/src/components/answered-card.tsx";
+import { newAnswerResult } from "@brainharness/util/native-messages";
+import type { QuestionAnswerData } from "@brainharness/schema/question-core";
 
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, { window: dom.window, document: dom.document, Element: dom.window.Element,

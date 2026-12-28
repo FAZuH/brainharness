@@ -3,10 +3,10 @@ import { it } from "node:test";
 import {
 	createPluginDocumentConverter, MAX_DOCUMENT_BODY_BYTES, MAX_DOCUMENT_FILE_BYTES,
 	MAX_DOCUMENT_MARKDOWN_BYTES, MAX_DOCUMENT_PDF_PAGES,
-} from "../src/server/plugin-documents.ts";
-import { PluginHostError } from "../src/server/plugin-host.ts";
-import type { convertPdf, PdfConversion } from "../src/agent/subagents/pdf-ops.ts";
-import { joinPages, type PdfPage } from "../src/agent/subagents/pdf-markdown.ts";
+} from "../packages/server/src/runtime/plugin-documents.ts";
+import { PluginHostError } from "../packages/server/src/runtime/plugin-host.ts";
+import type { convertPdf, PdfConversion } from "@brainharness/core/agent/subagents/pdf-ops";
+import { joinPages, type PdfPage } from "@brainharness/core/agent/subagents/pdf-markdown";
 
 const signal = () => new AbortController().signal;
 const converted = (pages: PdfPage[] = [{ kind: "text", number: 1, markdown: "PDF text" }]): PdfConversion => ({ kind: "converted", pages });

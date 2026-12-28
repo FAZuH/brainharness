@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
 import { code as nativeCode } from "@streamdown/code";
-import { codeRuntime, uncachedMarkdownCode } from "../components/code-highlighting.ts";
+import { codeRuntime, uncachedMarkdownCode } from "../packages/app/src/components/code-highlighting.ts";
 import { bundledLanguages } from "shiki/langs";
-import { createPluginUiStore } from "../components/plugin-ui-host.tsx";
-import type { PluginHighlightCodeResult } from "../src/core/plugin-ui.ts";
+import { createPluginUiStore } from "../packages/app/src/components/plugin-ui-host.tsx";
+import type { PluginHighlightCodeResult } from "@brainharness/schema/plugin-ui";
 
 function fixture() {
 	const activation = new AbortController(), caller = new AbortController();

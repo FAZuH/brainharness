@@ -3,8 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
-import { DICTATION_MAX_PCM_BYTES } from "../src/core/dictation.ts";
-import type { DictationSettings } from "../src/core/settings.ts";
+import { DICTATION_MAX_PCM_BYTES } from "@brainharness/schema/dictation";
+import type { DictationSettings } from "@brainharness/schema/settings";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lh-batch-stt-"));
 const authFile = path.join(tmp, "auth.json");
@@ -12,13 +12,13 @@ process.env.LH_AUTH_FILE = authFile;
 process.env.LH_DATA_DIR = path.join(tmp, "data");
 process.env.LH_IGNORE_ENV_KEYS = "1";
 fs.writeFileSync(authFile, "{}");
-const { batchTranscriptionPost } = await import("../src/server/batch-stt.ts");
-const { customSttKeyGet, customSttKeyMutation } = await import("../src/server/custom-stt-key.ts");
-const { writeSettings } = await import("../src/store/settings.ts");
-const { authStore, writeCustomSttAuth } = await import("../src/store/auth.ts");
-const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
-const { GET: getSettings } = await import("../app/api/settings/route.ts");
-const { SETTINGS_FILE } = await import("../config.ts");
+const { batchTranscriptionPost } = await import("../packages/server/src/runtime/batch-stt.ts");
+const { customSttKeyGet, customSttKeyMutation } = await import("../packages/server/src/runtime/custom-stt-key.ts");
+const { writeSettings } = await import("@brainharness/core/store/settings");
+const { authStore, writeCustomSttAuth } = await import("@brainharness/core/store/auth");
+const { PUT: putSettings } = await import("../packages/server/src/handlers/routes/settings/[section]/route.ts");
+const { GET: getSettings } = await import("../packages/server/src/handlers/routes/settings/route.ts");
+const { SETTINGS_FILE } = await import("@brainharness/core/config");
 
 const defaults: Required<DictationSettings> = {
 	engine: "openai", language: "en", customBaseUrl: "", customModel: "", groqModel: "whisper-large-v3-turbo",

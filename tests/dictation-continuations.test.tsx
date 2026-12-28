@@ -1,16 +1,16 @@
 import React, { act, useState } from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Home } from "../components/home.tsx";
-import { DraftShell } from "../components/new-session.tsx";
-import { Chat } from "../components/chat.tsx";
-import { PluginStandardComposer } from "../components/plugin-composer.tsx";
-import { notifySettingsSaved } from "../components/settings-signal.ts";
-import { ServerEventsProvider, type NotifySource } from "../components/server-events.tsx";
-import { rightPanelLayouts } from "../components/right-panel-layout.ts";
-import { NATIVE_SIDE_PANEL_IDENTITY } from "../components/right-panel-state.ts";
-import { findCurrentSurfaceBoundary } from "../components/plugin-surface-targets.ts";
-import type { LhMessage } from "../src/core/index.ts";
+import { Home } from "../packages/app/src/components/home.tsx";
+import { DraftShell } from "../packages/app/src/components/new-session.tsx";
+import { Chat } from "../packages/app/src/components/chat.tsx";
+import { PluginStandardComposer } from "../packages/app/src/components/plugin-composer.tsx";
+import { notifySettingsSaved } from "../packages/app/src/components/settings-signal.ts";
+import { ServerEventsProvider, type NotifySource } from "../packages/app/src/components/server-events.tsx";
+import { rightPanelLayouts } from "../packages/app/src/components/right-panel-layout.ts";
+import { NATIVE_SIDE_PANEL_IDENTITY } from "../packages/app/src/components/right-panel-state.ts";
+import { findCurrentSurfaceBoundary } from "../packages/app/src/components/plugin-surface-targets.ts";
+import type { LhMessage } from "@brainharness/schema/native-message-types";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 
 const error = "Fixture transcription failed";

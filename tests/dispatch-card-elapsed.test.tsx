@@ -3,9 +3,9 @@ import { afterEach, describe, it } from "node:test";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { DispatchCard } from "../components/artifacts/dispatch-card.tsx";
-import { JobsContext } from "../components/jobs-context.ts";
-import type { JobRecord } from "../src/core/contracts/jobs.ts";
+import { DispatchCard } from "../packages/app/src/components/artifacts/dispatch-card.tsx";
+import { JobsContext } from "../packages/app/src/components/jobs-context.ts";
+import type { JobRecord } from "@brainharness/schema/contracts/jobs";
 
 (globalThis as { React?: typeof React }).React = React;
 

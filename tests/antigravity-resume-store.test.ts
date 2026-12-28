@@ -3,14 +3,14 @@ import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import type { SideChatThread } from "../src/core/contracts/chat.ts";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import type { SideChatThread } from "@brainharness/schema/contracts/chat";
 
 const scratch = mkdtempSync(join(tmpdir(), "lh-agy-resume-store-"));
 process.env.LH_DATA_DIR = scratch;
 after(() => rmSync(scratch, { recursive: true, force: true }));
-const { chatStore } = await import("../src/store/chats.ts");
-const { PATHS } = await import("../config.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { PATHS } = await import("@brainharness/core/config");
 const userMessage = (id: string, content: string): LhMessage => ({ id, role: "user", content, timestamp: 1 });
 const reference = { sessionId: "private-cli-session", messageCount: 1, fingerprint: "a".repeat(64) };
 

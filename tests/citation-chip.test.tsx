@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { CitationChip } from "../components/citation-chip.tsx";
-import type { TutorCitation } from "../src/core/citations.ts";
+import { CitationChip } from "../packages/app/src/components/citation-chip.tsx";
+import type { TutorCitation } from "@brainharness/schema/citations";
 
 const citation: TutorCitation = { version: 1, chatId: "c", messageId: "m", text: "the derivatives multiply", start: 0, end: 24, prefix: "", suffix: "" };
 function documentFor(node: React.ReactNode) {
@@ -34,7 +34,7 @@ describe("CitationChip", () => {
 
 describe("CitationQuoteCard", () => {
 	it("shows the full quote, the comment and a Go to source button", async () => {
-		const { CitationQuoteCard } = await import("../components/citation-chip.tsx");
+		const { CitationQuoteCard } = await import("../packages/app/src/components/citation-chip.tsx");
 		const document = documentFor(<CitationQuoteCard citation={{ ...citation, text: "line one\nline two", comment: "why?" }} onOpenSource={() => {}} />);
 		assert.equal(document.querySelector("blockquote")!.textContent, "line one\nline two");
 		assert.match(document.body.textContent!, /why\?/);

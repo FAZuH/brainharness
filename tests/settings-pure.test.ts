@@ -7,9 +7,9 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { appearanceVars, resolveAppearance, staleVarNames } from "../components/settings/appearance.tsx";
-import { clearColorOverrides, colorOverride, composeColorOverride } from "../components/settings/appearance-section.tsx";
-import { BUILTIN_THEMES, DEFAULT_THEME } from "../src/core";
+import { appearanceVars, resolveAppearance, staleVarNames } from "../packages/app/src/components/settings/appearance.tsx";
+import { clearColorOverrides, colorOverride, composeColorOverride } from "../packages/app/src/components/settings/appearance-section.tsx";
+import { BUILTIN_THEMES, DEFAULT_THEME } from "@brainharness/schema/themes";
 import {
 	composePromptSwitch,
 	composeSearchEngine,
@@ -18,13 +18,15 @@ import {
 	composeWorkerRequestConcurrency,
 	composeQuizMechanics,
 	sectionedSegments,
-} from "../components/settings/agent-section.tsx";
-import { nextOverrides } from "../components/settings/keyboard-section.tsx";
-import { classifyKeys, keyStatusLine, providerKeyLabel, type ProviderKeyInfo } from "../components/settings/keys-section.tsx";
-import { AUTH_KEYS, AUTH_PROVIDER_KEYS } from "../src/core/auth-keys.ts";
-import type { AgentSettings, AuthKeyStatus, ModelsSettings } from "../src/core";
-import { resolveSettings, slotsConfigured } from "../src/core";
-import { setupStage } from "../components/setup-dialog.tsx";
+} from "../packages/app/src/components/settings/agent-section.tsx";
+import { nextOverrides } from "../packages/app/src/components/settings/keyboard-section.tsx";
+import { classifyKeys, keyStatusLine, providerKeyLabel, type ProviderKeyInfo } from "../packages/app/src/components/settings/keys-section.tsx";
+import { AUTH_KEYS, AUTH_PROVIDER_KEYS } from "@brainharness/schema/auth-keys";
+import type { AgentSettings, ModelsSettings } from "@brainharness/schema/settings";
+import type { AuthKeyStatus } from "@brainharness/schema/auth-keys";
+import { resolveSettings } from "@brainharness/schema/settings-resolution";
+import { slotsConfigured } from "@brainharness/schema/settings";
+import { setupStage } from "../packages/app/src/components/setup-dialog.tsx";
 
 const mocha = BUILTIN_THEMES.find((t) => t.id === "catppuccin-mocha")!;
 

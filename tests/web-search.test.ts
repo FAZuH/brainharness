@@ -5,14 +5,14 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createWebTools } from "../src/agent/tools/web.ts";
-import { safeFetchOverride } from "../src/agent/tools/safe-fetch.ts";
-import { jobTools } from "../src/agent/tools/jobs.ts";
-import { runResearcherAgent } from "../src/agent/subagents/researcher.ts";
+import { createWebTools } from "@brainharness/core/agent/tools/web";
+import { safeFetchOverride } from "@brainharness/core/agent/tools/safe-fetch";
+import { jobTools } from "@brainharness/core/agent/tools/jobs";
+import { runResearcherAgent } from "@brainharness/core/agent/subagents/researcher";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, type FauxResponseStep } from "@earendil-works/pi-ai";
-import type { JobStore } from "../src/core/ports.ts";
-import type { JobRecord } from "../src/core/contracts.ts";
-import type { SearchHit, SearchProvider } from "../src/core/search.ts";
+import type { JobStore } from "@brainharness/schema/ports";
+import type { JobRecord } from "@brainharness/schema/contracts";
+import type { SearchHit, SearchProvider } from "@brainharness/schema/search";
 
 function stubProvider(hits: SearchHit[] = [{ title: "t", url: "https://e.com/", snippet: "s" }]): SearchProvider {
 	return {
@@ -257,8 +257,8 @@ describe("keyless research dispatch (jobTools)", () => {
 // Exercise live registry factories too: search status must not override
 // the existing per-role/user-toggle policy.
 
-import { createProberTools, createTeacherTools } from "../src/agent/tools.ts";
-import type { ChatStore } from "../src/core/ports.ts";
+import { createProberTools, createTeacherTools } from "@brainharness/core/agent/tools";
+import type { ChatStore } from "@brainharness/schema/ports";
 
 /** A chat-store stub — the registry factories only CLOSE OVER it at build
  *  time (quiz/plan superRefines read it at execute time, never here). */

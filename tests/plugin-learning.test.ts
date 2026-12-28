@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import type { ChatStore, CoverageLedger, GraphStore } from "../src/core/ports.ts";
-import { createPluginLearningData } from "../src/server/plugin-learning.ts";
+import type { ChatStore, CoverageLedger, GraphStore } from "@brainharness/schema/ports";
+import { createPluginLearningData } from "../packages/server/src/runtime/plugin-learning.ts";
 
 it("plugin learning reader preserves native data and provides reads only", () => {
 	const record = { id: "chat_a", createdAt: "2026-01-01", updatedAt: "2026-01-01", messages: [{ role: "user", content: "Learner thought", timestamp: 1 }], title: "Source" };

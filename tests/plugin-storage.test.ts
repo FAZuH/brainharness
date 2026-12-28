@@ -5,9 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import type { JsonValue, PluginWriteScope } from "../src/core/plugins.ts";
-import { captureRecordStorageAuthority, runRecordHook } from "../src/server/record-lock.ts";
-import { createPluginStorage } from "../src/store/plugin-storage.ts";
+import type { JsonValue, PluginWriteScope } from "@brainharness/schema/plugins";
+import { captureRecordStorageAuthority, runRecordHook } from "../packages/server/src/runtime/record-lock.ts";
+import { createPluginStorage } from "@brainharness/core/store/plugin-storage";
 
 function fixture(t: TestContext) {
 	const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lh-plugin-storage-")));
@@ -437,7 +437,7 @@ test("bounded invalid input fails before crossing the durability boundary", asyn
 
 test("actual process exit immediately before and after the atomic rename leaves old or new bytes", async t => {
 	const { root, storage, file } = fixture(t);
-	const impl = new URL("../src/store/plugin-storage.ts", import.meta.url).href;
+	const impl = new URL("../packages/core/src/store/plugin-storage.ts", import.meta.url).href;
 	await storage.withWriteScope(s => s.replaceText("pending.json", "original\n"));
 	for (const when of ["before", "after"]) {
 		const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
@@ -461,7 +461,7 @@ test("actual process exit immediately before and after the atomic rename leaves 
 
 test("process exit after a flushed parent and observation, then a short append, recovers without duplicates", async t => {
 	const { root, storage, file } = fixture(t);
-	const impl = new URL("../src/store/plugin-storage.ts", import.meta.url).href;
+	const impl = new URL("../packages/core/src/store/plugin-storage.ts", import.meta.url).href;
 	const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
 		import fs from 'node:fs';
 		import { createPluginStorage } from ${JSON.stringify(impl)};

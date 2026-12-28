@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { claimPreparingTurn } from "../src/server/turn-preparation.ts";
-import { beginTurn, endTurn, isTurnRunning } from "../src/server/turn-liveness.ts";
-import { abortTurn, registerTurn, rememberTurnFailure, runningTurn, settledTurnResponse, unregisterTurn } from "../src/server/turn-runs.ts";
-import type { PiTurnHandle } from "../src/server/pi/ui-stream.ts";
-import { subscribe } from "../src/core/events.ts";
+import { claimPreparingTurn } from "../packages/server/src/runtime/turn-preparation.ts";
+import { beginTurn, endTurn, isTurnRunning } from "../packages/server/src/runtime/turn-liveness.ts";
+import { abortTurn, registerTurn, rememberTurnFailure, runningTurn, settledTurnResponse, unregisterTurn } from "../packages/server/src/runtime/turn-runs.ts";
+import type { PiTurnHandle } from "../packages/server/src/runtime/pi/ui-stream.ts";
+import { subscribe } from "@brainharness/schema/events";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const terminal = 'data: {"type":"turn-settled"}\n\ndata: [DONE]\n\n';

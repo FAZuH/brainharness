@@ -2,8 +2,8 @@
  *  must not re-anneal (and re-save) the layout; a real change still does. */
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { GraphCanvasRenderer } from "../components/graph-canvas.ts";
-import { DEFAULT_PHYSICS_TUNING } from "../src/core/render-settings.ts";
+import { GraphCanvasRenderer } from "../packages/app/src/components/graph-canvas.ts";
+import { DEFAULT_PHYSICS_TUNING } from "@brainharness/util/render-settings";
 
 // The class is DOM-bound; drive the one method on a stub instance.
 function stub() {

@@ -5,8 +5,8 @@ import React from "react";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PhaseDivider, planNodeCount } from "../components/phase-divider.tsx";
-import { teachStepIndex } from "../src/core/phases.ts";
+import { PhaseDivider, planNodeCount } from "../packages/app/src/components/phase-divider.tsx";
+import { teachStepIndex } from "@brainharness/util/phases";
 
 describe("PhaseDivider (transcript boundary)", () => {
 	it("the plan seam: monochrome dotted rules + node count", () => {

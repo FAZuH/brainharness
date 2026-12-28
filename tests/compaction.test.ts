@@ -1,36 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import {
-	activeCompactionOf,
-	ANTIGRAVITY_PROVIDER,
-	calculateContextTokens,
-	buildProbeHandoffSteer,
-	dismissedAnswer,
-	endsInDismissal,
-	endsInQuestionRecovery,
-	estimateContextTokens,
-	estimateMessageTokens,
-	buildCompactionPrompt,
-	compactionCutIndex,
-	estimateTokens,
-	keptIndexFor,
-	needsContinuation,
-	newAnswerResult,
-	newCompactionMarker,
-	newPlanBlockMessage,
-	newUserMessage,
-	newUserSteer,
-	planTreeToText,
-	probeHandoffOwed,
-	serializeForSummary,
-	serializeCitation,
-	toLlmMessages,
-	COMPACTED_HISTORY_HEADER,
-	type LhMessage,
-	type LhMarkerMessage,
-} from "../src/core/index.ts";
+import { activeCompactionOf, calculateContextTokens, estimateContextTokens, estimateMessageTokens, buildCompactionPrompt, compactionCutIndex, estimateTokens, keptIndexFor, newCompactionMarker, planTreeToText, serializeForSummary } from "@brainharness/util/compaction";
+import { ANTIGRAVITY_PROVIDER } from "@brainharness/schema/contracts/antigravity";
+import { buildProbeHandoffSteer } from "@brainharness/util/job-steers";
+import { dismissedAnswer } from "@brainharness/schema/question-core";
+import { endsInDismissal, endsInQuestionRecovery, needsContinuation, newAnswerResult, newPlanBlockMessage, newUserMessage, newUserSteer, probeHandoffOwed, toLlmMessages } from "@brainharness/util/native-messages";
+import { serializeCitation } from "@brainharness/schema/citations";
+import { COMPACTED_HISTORY_HEADER } from "@brainharness/schema/contracts/chat";
+import type { LhMessage, LhMarkerMessage } from "@brainharness/schema/native-message-types";
 import type { Api, AssistantMessage, Model, ToolResultMessage } from "@earendil-works/pi-ai";
-import { projectView } from "../src/core/view.ts";
+import { projectView } from "../packages/app/src/lib/view.ts";
 
 /**
  * COMPACTION (owner round 14, 2026-10-05) — the pure core: the cut walk,

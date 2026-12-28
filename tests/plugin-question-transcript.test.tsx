@@ -4,11 +4,11 @@ import { readFileSync } from "node:fs";
 import { afterEach, test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { PluginQuestionAnswered } from "../components/plugin-question-slots.tsx";
-import { readingThinkingEntry } from "../components/thinking-block.tsx";
-import { renderTranscriptFlow, type TranscriptEntry } from "../components/transcript-flow.tsx";
-import { readPluginQuestionAnswer, type PluginQuestionAnswer, type PluginQuestionSnapshot } from "../src/core/plugin-questions.ts";
-import type { QuestionRendererRegistration } from "../components/plugin-manager.ts";
+import { PluginQuestionAnswered } from "../packages/app/src/components/plugin-question-slots.tsx";
+import { readingThinkingEntry } from "../packages/app/src/components/thinking-block.tsx";
+import { renderTranscriptFlow, type TranscriptEntry } from "../packages/app/src/components/transcript-flow.tsx";
+import { readPluginQuestionAnswer, type PluginQuestionAnswer, type PluginQuestionSnapshot } from "@brainharness/schema/plugin-questions";
+import type { QuestionRendererRegistration } from "../packages/app/src/components/plugin-manager.ts";
 
 (globalThis as Record<string, unknown>).React = React;
 
@@ -212,7 +212,7 @@ test("SourcePart leaves reading thinking to the transcript and preserves answer 
 	// The direct component tests above exercise rendering and expansion. This
 	// structural boundary assertion avoids importing the private plugin runtime
 	// merely to prove Part does not add a second image-only ThinkingBlock.
-	const source = readFileSync(new URL("../components/plugin-question-part.tsx", import.meta.url), "utf8");
+	const source = readFileSync(new URL("../packages/app/src/components/plugin-question-part.tsx", import.meta.url), "utf8");
 	assert.equal((source.match(/<PluginQuestionAnswered\b/g) ?? []).length, 1);
 	assert.match(source, /<PluginQuestionAnswered\b[^>]*snapshot=\{snapshot\}[^>]*answer=\{answer\}/);
 	assert.doesNotMatch(source, /\bThinkingBlock\b|answer\.images\?\.(?:readingThinking|thinking)/);
@@ -221,7 +221,7 @@ test("SourcePart leaves reading thinking to the transcript and preserves answer 
 });
 
 test("plugin question dismissals use the saved prompt and never expose plugin payload or render an answer", async () => {
-	const { PluginQuestionPart } = await import("../components/plugin-question-part.tsx");
+	const { PluginQuestionPart } = await import("../packages/app/src/components/plugin-question-part.tsx");
 	const posed = { ...snapshot, input: { ...snapshot.input, question: "Saved **public** question" } };
 	const part = { type: "tool-code", state: "output-available" as const, pluginQuestion: { status: "posed" as const, snapshot: posed },
 		output: { kind: "plugin-question-cancelled", occurrence: posed.occurrence, questionId: posed.questionId, reason: "dismissed" } };
@@ -242,7 +242,7 @@ test("plugin question dismissals use the saved prompt and never expose plugin pa
 });
 
 test("a pending plugin question shown in the dock leaves no \"Preparing question…\" line in the transcript", async () => {
-	const { PluginQuestionPart } = await import("../components/plugin-question-part.tsx");
+	const { PluginQuestionPart } = await import("../packages/app/src/components/plugin-question-part.tsx");
 	const part = { type: "tool-code", toolCallId: "call", sourceMessageId: "assistant", sourceContentIndex: 0, state: "input-available" as const, pluginQuestion: { status: "posed" as const, snapshot } };
 	assert.equal(renderToStaticMarkup(<PluginQuestionPart part={part} chatId="chat" shownInDock />), "", "the dock shows the question; the transcript says nothing");
 	assert.match(renderToStaticMarkup(<PluginQuestionPart part={part} chatId="chat" shownInDock={false} />), /Preparing question…/, "until the dock shows it");

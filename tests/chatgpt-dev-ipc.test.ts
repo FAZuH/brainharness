@@ -5,19 +5,19 @@ import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
-import type { ModelCatalogHttpResponse } from "../src/core/index.ts";
+import type { ModelCatalogHttpResponse } from "@brainharness/schema/contracts/model-catalog-http";
 const require = createRequire(import.meta.url);
-const { createChatGPT, SCOPES } = require("../electron/chatgpt.cjs");
-const { attachChatGPTChild } = require("../electron/chatgpt-ipc.cjs");
+const { createChatGPT, SCOPES } = require("../packages/desktop/chatgpt.cjs");
+const { attachChatGPTChild } = require("../packages/desktop/chatgpt-ipc.cjs");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dev-ipc-"));
 process.env.LH_DATA_DIR = scratch;
 process.env.LH_AUTH_FILE = path.join(scratch, "auth.json");
 fs.writeFileSync(process.env.LH_AUTH_FILE, "{}", { mode: 0o600 });
 process.env.OPENAI_API_KEY = "sk-fixture-not-used-for-generation";
-const { GET, POST } = await import("../app/api/models/route.ts");
-const { chatGPTRequest, chatGPTConnected, chatGPTModels, chatGPTStatus } = await import("../src/agent/chatgpt-bridge.ts");
-const { createPluginInference } = await import("../src/server/plugin-inference.ts");
-const { refreshConnectionCatalog } = await import("../src/server/model-catalog.ts");
+const { GET, POST } = await import("../packages/server/src/handlers/routes/models/route.ts");
+const { chatGPTRequest, chatGPTConnected, chatGPTModels, chatGPTStatus } = await import("@brainharness/core/agent/chatgpt-bridge");
+const { createPluginInference } = await import("../packages/server/src/runtime/plugin-inference.ts");
+const { refreshConnectionCatalog } = await import("../packages/server/src/runtime/model-catalog.ts");
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 test("Next-style IPC is not desktop transport; web ownership works without delaying keyed catalogs", async () => {

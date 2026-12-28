@@ -2,9 +2,9 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { Chat } from "../components/chat.tsx";
-import * as recordingSign from "../components/recording-sign.tsx";
-import { notifySettingsSaved } from "../components/settings-signal.ts";
+import { Chat } from "../packages/app/src/components/chat.tsx";
+import * as recordingSign from "../packages/app/src/components/recording-sign.tsx";
+import { notifySettingsSaved } from "../packages/app/src/components/settings-signal.ts";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 
 // Mounted beside the top bars where there is one sign for the whole page.

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { it } from "node:test";
 
 const require = createRequire(import.meta.url);
-const { dismissalStore, selectMessage, startMessages } = require("../electron/startup-messages.cjs");
+const { dismissalStore, selectMessage, startMessages } = require("../packages/desktop/startup-messages.cjs");
 const first = { id: "a", title: "First", publishedAt: "2026-11-01T00:00:00Z", bodyMarkdown: "**First**" };
 const newest = { ...first, id: "b", title: "Newest", publishedAt: "2026-11-02T00:00:00Z" };
 const releaseNotes = { ...newest, minAppVersion: "0.9.2" };

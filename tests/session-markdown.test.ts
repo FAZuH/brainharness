@@ -9,14 +9,14 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import { messageMarkdown, sessionMarkdown } from "../src/core/session-markdown.ts";
-import { serializeCitation } from "../src/core/citations.ts";
-import { messageViewLines } from "../src/core/coverage.ts";
-import { coverageSlots } from "../src/core/coverage.ts";
-import { newThinkingMessage, newAnswerResult } from "../src/core/native-messages.ts";
-import { buildAnswer, questionDisplayOptions, resolveCorrect, dismissedAnswer, type AnswerRequest, type QuestionData } from "../src/core/question-core.ts";
-import { sideChatLessonDocument } from "../src/core/side-chat.ts";
+import type { LhMessage } from "@brainharness/util/native-messages";
+import { messageMarkdown, sessionMarkdown } from "@brainharness/util/session-markdown";
+import { serializeCitation } from "@brainharness/schema/citations";
+import { messageViewLines } from "@brainharness/core/coverage";
+import { coverageSlots } from "@brainharness/core/coverage";
+import { newThinkingMessage, newAnswerResult } from "@brainharness/util/native-messages";
+import { buildAnswer, questionDisplayOptions, resolveCorrect, dismissedAnswer, type AnswerRequest, type QuestionData } from "@brainharness/schema/question-core";
+import { sideChatLessonDocument } from "@brainharness/util/side-chat";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { mathFromMarkdown } from "mdast-util-math";
 import { math } from "micromark-extension-math";

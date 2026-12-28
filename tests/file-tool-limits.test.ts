@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { it } from "node:test";
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import { findTool } from "../src/agent/tools/find.ts";
-import { lsTool } from "../src/agent/tools/ls.ts";
+import { findTool } from "@brainharness/core/agent/tools/find";
+import { lsTool } from "@brainharness/core/agent/tools/ls";
 
 for (const tool of [lsTool, findTool]) {
 	it(`${tool.name} rejects nonpositive limits before searching a populated directory`, async (t) => {

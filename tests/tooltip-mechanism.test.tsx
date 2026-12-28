@@ -15,10 +15,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Hint, hintText } from "../components/ui/hint.tsx";
-import { TOOLTIP_DELAY_MS } from "../components/ui/tooltip.tsx";
-import { AUTO_UPDATE_HINT } from "../components/settings/update-settings.tsx";
-import { IS_MAC } from "../src/core/keyboard.ts";
+import { Hint, hintText } from "../packages/app/src/components/ui/hint.tsx";
+import { TOOLTIP_DELAY_MS } from "../packages/app/src/components/ui/tooltip.tsx";
+import { AUTO_UPDATE_HINT } from "../packages/app/src/components/settings/update-settings.tsx";
+import { IS_MAC } from "../packages/app/src/lib/keyboard.ts";
 
 describe("hintText — the parenthesized composition", () => {
 	it("a registry action appends the LIVE binding (override-aware source)", () => {

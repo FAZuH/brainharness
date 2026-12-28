@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { it } from "node:test";
-import { panelChromeMinimum, panelExpansionTarget, panelMinimumFrame } from "../components/right-panel-state";
+import { panelChromeMinimum, panelExpansionTarget, panelMinimumFrame } from "../packages/app/src/components/right-panel-state";
 const require = createRequire(import.meta.url);
-const { expansionWidth, expandAppWindow } = require("../electron/window-expansion.cjs");
+const { expansionWidth, expandAppWindow } = require("../packages/desktop/window-expansion.cjs");
 
 it("preserves the legacy no-argument sidebar floor at every zoom", () => {
 	assert.equal(expansionWidth(640, undefined, 2, 800, 928), 928);
@@ -38,7 +38,7 @@ it("only an app-owned window's exact main-frame app origin may request expansion
 	expandAppWindow(event, 400, deps);
 	expandAppWindow(event, 565, deps);
 	assert.deepEqual(changes, [{ ...initial, width: 928 }, { ...initial, width: 808 }, { ...initial, width: 1024 }]);
-	const main = readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+	const main = readFileSync(new URL("../packages/desktop/main.cjs", import.meta.url), "utf8");
 	assert.match(main, /ipcMain\.on\("lh:expand-window", \(event, minimumCssWidth\) => expandAppWindow\(event, minimumCssWidth, \{\s*BrowserWindow, screen, trustedAppWindows, origin: new URL\(url\)\.origin,/);
 });
 it("one reveal survives real WCO and client/frame rerounding at fractional desktop zoom", () => {

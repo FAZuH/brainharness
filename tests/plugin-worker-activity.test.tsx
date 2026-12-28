@@ -9,7 +9,7 @@ import { parseHTML } from "linkedom";
 import { Type } from "typebox";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { PluginWorkerActivityMetadata } from "../src/agent/plugin-workers.ts";
+import type { PluginWorkerActivityMetadata } from "@brainharness/core/agent/plugin-workers";
 
 // Isolate every application import, including catalog/auth lookups, from real data/accounts.
 const directory = mkdtempSync(join(tmpdir(), "lh-worker-activity-"));
@@ -22,16 +22,16 @@ writeFileSync(process.env.LH_AUTH_FILE, "{}");
 (globalThis as Record<string, unknown>).React = React;
 after(() => rmSync(directory, { recursive: true, force: true }));
 
-const { createPluginWorkerService } = await import("../src/agent/plugin-workers.ts");
-const { createPluginTaskRecordStore } = await import("../src/store/plugin-task-records.ts");
-const { registerPluginWorkerActivity, pluginWorkerActivities, abortPluginWorkerActivity } = await import("../src/server/plugin-worker-activity.ts");
-const { activityFeed } = await import("../src/server/observability.ts");
-const { chatStore } = await import("../src/store/chats.ts");
-const { jobStore } = await import("../src/store/jobs.ts");
-const { subscribe } = await import("../src/core/events.ts");
-const { ActivityProvider, ActivitySection, toBlobs } = await import("../components/activity-dock.tsx");
-const { ServerEventsProvider } = await import("../components/server-events.tsx");
-const { POST } = await import("../app/api/activity/abort/route.ts");
+const { createPluginWorkerService } = await import("@brainharness/core/agent/plugin-workers");
+const { createPluginTaskRecordStore } = await import("@brainharness/core/store/plugin-task-records");
+const { registerPluginWorkerActivity, pluginWorkerActivities, abortPluginWorkerActivity } = await import("../packages/server/src/runtime/plugin-worker-activity.ts");
+const { activityFeed } = await import("../packages/server/src/runtime/observability.ts");
+const { chatStore } = await import("@brainharness/core/store/chats");
+const { jobStore } = await import("@brainharness/core/store/jobs");
+const { subscribe } = await import("@brainharness/schema/events");
+const { ActivityProvider, ActivitySection, toBlobs } = await import("../packages/app/src/components/activity-dock.tsx");
+const { ServerEventsProvider } = await import("../packages/app/src/components/server-events.tsx");
+const { POST } = await import("../packages/server/src/handlers/routes/activity/abort/route.ts");
 const pin = { provider: "offline-fixture", id: "held" };
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const metadata = (extra: Partial<PluginWorkerActivityMetadata> = {}): PluginWorkerActivityMetadata => ({
@@ -172,7 +172,7 @@ test("replacement activation owns shared registry across module entries; stale c
 	const calls: string[] = [];
 	const old = registerPluginWorkerActivity({ pluginId: "generation", pluginName: "Old", signal: first.signal, cancel: id => calls.push(`old:${id}`) });
 	old(metadata());
-	const duplicatePath = "../src/server/plugin-worker-activity.ts?duplicate=fixture";
+	const duplicatePath = "../packages/server/src/runtime/plugin-worker-activity.ts?duplicate=fixture";
 	const duplicateModule = await import(duplicatePath);
 	const fresh = duplicateModule.registerPluginWorkerActivity({ pluginId: "generation", pluginName: "New", signal: next.signal, cancel: (id: string) => calls.push(`new:${id}`) });
 	try {

@@ -15,7 +15,7 @@ const DATA = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lh-plugin-cr
 process.env.LH_DATA_DIR = DATA;
 
 // Import AFTER the env redirect.
-const { isSensitivePath, resolveSourcePath, walkFiles } = await import("../src/agent/tools/fs-shared.ts");
+const { isSensitivePath, resolveSourcePath, walkFiles } = await import("@brainharness/core/agent/tools/fs-shared");
 
 after(() => {
 	fs.rmSync(DATA, { recursive: true, force: true });

@@ -28,14 +28,14 @@ import assert from "node:assert/strict";
 import { katexMatrixRows } from "./katex-html-fixture.ts";
 import { renderToStaticMarkup as renderMarkup } from "react-dom/server";
 import { parseHTML } from "linkedom";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 const renderToStaticMarkup = (node: React.ReactNode) => renderMarkup(<InteractionLayersProvider>{node}</InteractionLayersProvider>);
 import { describe, it } from "node:test";
-import { ChainTableBody, ChainTableOverlay } from "../components/chain-table.tsx";
-import type { ChainSort } from "../components/chain-table.tsx";
-import type { GraphChain, GraphNode } from "../src/core/contracts.ts";
-import { ServerEventsProvider } from "../components/server-events.tsx";
-import { TreeCell, TreeCheckbox, TreeDisclosure, TreeGuide, TreeHeader, TreeRow, treeRowLayout } from "../components/tree-presentation.tsx";
+import { ChainTableBody, ChainTableOverlay } from "../packages/app/src/components/chain-table.tsx";
+import type { ChainSort } from "../packages/app/src/components/chain-table.tsx";
+import type { GraphChain, GraphNode } from "@brainharness/schema/contracts";
+import { ServerEventsProvider } from "../packages/app/src/components/server-events.tsx";
+import { TreeCell, TreeCheckbox, TreeDisclosure, TreeGuide, TreeHeader, TreeRow, treeRowLayout } from "../packages/app/src/components/tree-presentation.tsx";
 
 /** The fixture graph — two follows-chains + one standalone:
  *  a → c1 ← b  (chain one, conclusion born chat1), d → e (chain two,

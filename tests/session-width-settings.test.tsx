@@ -3,18 +3,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
-import {
-	DEFAULT_THEME,
-	FACTORY_SETTINGS,
-	isTranscriptMaxWidth,
-	resolveSettings,
-	sanitizeUserSettings,
-	type AppearanceSettings,
-} from "../src/core/index.ts";
-import { parseAppearanceSettingsBody } from "../src/server/settings-body.ts";
-import { AppearanceProvider, appearanceVars, resolveAppearance, useAppearance } from "../components/settings/appearance.tsx";
-import { AppearanceSection, transcriptWidthLabel } from "../components/settings/appearance-section.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { DEFAULT_THEME } from "@brainharness/schema/themes";
+import { FACTORY_SETTINGS, isTranscriptMaxWidth, sanitizeUserSettings, type AppearanceSettings } from "@brainharness/schema/settings";
+import { resolveSettings } from "@brainharness/schema/settings-resolution";
+import { parseAppearanceSettingsBody } from "../packages/server/src/runtime/settings-body.ts";
+import { AppearanceProvider, appearanceVars, resolveAppearance, useAppearance } from "../packages/app/src/components/settings/appearance.tsx";
+import { AppearanceSection, transcriptWidthLabel } from "../packages/app/src/components/settings/appearance-section.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 
 (globalThis as Record<string, unknown>).React = React;
 
@@ -70,7 +65,7 @@ it("the appearance mapping sets the transcript variable only when capped", () =>
 });
 
 it("session inline code, math and glued punctuation share a bounded box, except in the single-line preview", () => {
-	const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+	const css = readFileSync(new URL("../packages/app/src/globals.css", import.meta.url), "utf8");
 	const selector = '[data-session-surface] :is([data-streamdown="inline-code"], :not(.katex-display) > .katex, .lh-nobreak):not(:where([data-question-preview] *))';
 	const start = css.indexOf(`${selector} {`);
 	assert.notEqual(start, -1, "the shared rule is session-only and excludes the preview");
@@ -80,7 +75,7 @@ it("session inline code, math and glued punctuation share a bounded box, except 
 	assert.match(css, /\[data-streamdown="inline-code"\]:not\(:where\(\[data-question-preview\] \*\)\) \{\s*white-space: pre-wrap;\s*overflow-wrap: anywhere;/);
 	assert.match(css, /\.katex:not\(:where\(\[data-question-preview\] \*\)\) \{[^}]*white-space: normal;\s*overflow-wrap: normal;/);
 	assert.match(css, /\.katex-display \{\s*overflow-x: auto;/);
-	const chat = readFileSync(new URL("../components/chat.tsx", import.meta.url), "utf8");
+	const chat = readFileSync(new URL("../packages/app/src/components/chat.tsx", import.meta.url), "utf8");
 	assert.match(chat, /<div\b[^>]*data-session-surface=""[^>]*className="[^"\n]*\bh-dvh\b[^"\n]*">/);
 });
 

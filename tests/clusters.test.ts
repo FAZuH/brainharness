@@ -6,8 +6,8 @@
  */
 import { strict as assert } from "node:assert";
 import { describe, test } from "node:test";
-import { MIN_CLUSTER_SIZE } from "../src/core/clusters.ts";
-import { clusterHue } from "../components/cluster-geometry.ts";
+import { MIN_CLUSTER_SIZE } from "@brainharness/core/clusters";
+import { clusterHue } from "../packages/app/src/components/cluster-geometry.ts";
 
 describe("MIN_CLUSTER_SIZE", () => {
 	test("is 3 (the render threshold — below this, no hull)", () => {

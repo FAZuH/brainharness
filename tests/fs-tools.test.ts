@@ -6,11 +6,11 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { expandBraces, globToRegex, isSensitivePath, matchGlob, resolveSourcePath, walkFiles } from "../src/agent/tools/fs-shared.ts";
-import { findTool } from "../src/agent/tools/find.ts";
-import { grepTool } from "../src/agent/tools/grep.ts";
-import { lsTool } from "../src/agent/tools/ls.ts";
-import { readTool } from "../src/agent/tools/read.ts";
+import { expandBraces, globToRegex, isSensitivePath, matchGlob, resolveSourcePath, walkFiles } from "@brainharness/core/agent/tools/fs-shared";
+import { findTool } from "@brainharness/core/agent/tools/find";
+import { grepTool } from "@brainharness/core/agent/tools/grep";
+import { lsTool } from "@brainharness/core/agent/tools/ls";
+import { readTool } from "@brainharness/core/agent/tools/read";
 
 /**
  * The learner-filesystem tools (sources v1, 2026-09-19): ls/find/grep as

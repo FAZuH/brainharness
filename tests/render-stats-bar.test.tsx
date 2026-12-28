@@ -1,12 +1,13 @@
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
 import { describe, it } from "node:test";
+import React from "react";
 import assert from "node:assert/strict";
-import { StatsBar, formatContextMeasurement } from "../components/stats-bar.tsx";
-import { sessionCost } from "../src/server/pricing.ts";
-import { catalogLimits } from "../components/model-picker.tsx";
-import type { ModelCatalogEntry, ModelCatalogResponse } from "../src/core/contracts.ts";
-import { prettyModel } from "../components/usage-format.ts";
-import type { ChatSettings, TurnUsage } from "../src/core/contracts.ts";
+import { StatsBar, formatContextMeasurement } from "../packages/app/src/components/stats-bar.tsx";
+import { sessionCost } from "../packages/server/src/runtime/pricing.ts";
+import { catalogLimits } from "../packages/app/src/components/model-picker.tsx";
+import type { ModelCatalogEntry, ModelCatalogResponse } from "@brainharness/schema/contracts";
+import { prettyModel } from "../packages/app/src/components/usage-format.ts";
+import type { ChatSettings, TurnUsage } from "@brainharness/schema/contracts";
 
 // The stats bar: folds only (no cost math in the component), the "—"
 // doctrine for absent data, honest cost (never a fake $0), and the model +

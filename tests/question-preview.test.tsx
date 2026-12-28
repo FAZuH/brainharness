@@ -5,9 +5,9 @@ import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { QuestionPreview } from "../components/question-preview.tsx";
-import { QuestionDockBar } from "../components/question-dock.tsx";
-import { ProbeDoneCard } from "../components/artifacts/probe-done-card.tsx";
+import { QuestionPreview } from "../packages/app/src/components/question-preview.tsx";
+import { QuestionDockBar } from "../packages/app/src/components/question-dock.tsx";
+import { ProbeDoneCard } from "../packages/app/src/components/artifacts/probe-done-card.tsx";
 
 const dom = (element: React.ReactElement) => parseHTML(`<html><body>${renderToStaticMarkup(element)}</body></html>`).document;
 const preview = (source: string) => dom(<QuestionPreview>{source}</QuestionPreview>);

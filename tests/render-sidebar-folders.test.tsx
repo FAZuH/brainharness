@@ -1,7 +1,8 @@
+import React from "react";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { NewFolderRow, SidebarFolderRow, SidebarFolderRule, sidebarFolderBox, sidebarRail, sidebarRowBox, sidebarRuleInset } from "../components/sidebar-folders.tsx";
+import { NewFolderRow, SidebarFolderRow, SidebarFolderRule, sidebarFolderBox, sidebarRail, sidebarRowBox, sidebarRuleInset } from "../packages/app/src/components/sidebar-folders.tsx";
 
 const folder = { id: "f1", name: "Physics", parentId: null, createdAt: "2026-10-01T00:00:00.000Z" };
 const row = (depth: number, open: boolean, compact = false) => renderToStaticMarkup(
@@ -37,7 +38,7 @@ it("folder boundaries use top and bottom rules aligned to the parent rail", () =
 });
 
 it("the folder Delete reuses the session dialog's surface with plural wording", async () => {
-	const { DeleteSessionBody, folderDeleteCopy } = await import("../components/delete-session-dialog.tsx");
+	const { DeleteSessionBody, folderDeleteCopy } = await import("../packages/app/src/components/delete-session-dialog.tsx");
 	const copy = folderDeleteCopy({ sessions: 3, subfolders: 1, notes: 2, parentName: null });
 	const html = renderToStaticMarkup(<DeleteSessionBody chat={{ id: "f1", title: "Physics" }} copy={copy} traces={false} busy={false}
 		failure={null} onTraces={() => {}} onClose={() => {}} onRun={() => {}} />);
@@ -54,7 +55,7 @@ it("the folder Delete reuses the session dialog's surface with plural wording", 
 });
 
 it("folder deletion removes the graph copy only when all sessions have no record", async () => {
-	const { DeleteSessionBody, folderDeleteCopy } = await import("../components/delete-session-dialog.tsx");
+	const { DeleteSessionBody, folderDeleteCopy } = await import("../packages/app/src/components/delete-session-dialog.tsx");
 	const render = (noRecord: number) => renderToStaticMarkup(<DeleteSessionBody chat={{ id: "f1", title: "Local" }}
 		copy={folderDeleteCopy({ sessions: 2, noRecord, subfolders: 0, notes: 0, parentName: null })} traces={false} busy={false}
 		failure={null} onTraces={() => {}} onClose={() => {}} onRun={() => {}} />);

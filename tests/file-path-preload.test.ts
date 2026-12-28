@@ -28,7 +28,7 @@ function fixture(resolve: (file: unknown) => string) {
 			invoke: (...args: unknown[]) => { invoked.push(args); return Promise.resolve(); },
 		},
 	};
-	runInNewContext(readFileSync(new URL("../electron/preload.cjs", import.meta.url), "utf8"), {
+	runInNewContext(readFileSync(new URL("../packages/desktop/preload.cjs", import.meta.url), "utf8"), {
 		process: { platform: "darwin", argv: [] },
 		require: (name: string) => { imports.push(name); assert.equal(name, "electron"); return electron; },
 	});
@@ -103,7 +103,7 @@ describe("path-only preload bridge", () => {
 	});
 
 	it("retains context isolation, sandbox and disabled Node integration in the production window", () => {
-		const main = readFileSync(new URL("../electron/main.cjs", import.meta.url), "utf8");
+		const main = readFileSync(new URL("../packages/desktop/main.cjs", import.meta.url), "utf8");
 		assert.match(main, /webPreferences:\s*\{\s*contextIsolation:\s*true,\s*sandbox:\s*true,\s*nodeIntegration:\s*false,/);
 		assert.match(main, /preload:\s*path\.join\(__dirname,\s*"preload\.cjs"\)/);
 	});

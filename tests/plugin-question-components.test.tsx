@@ -1,22 +1,22 @@
 import React, { act, useRef, useState } from "react";
-import { clearFocusFlash } from "../components/arrival-flash";
+import { clearFocusFlash } from "../packages/app/src/components/arrival-flash";
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { parseHTML } from "linkedom";
-import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
-import { KeyboardShortcuts } from "../components/keyboard-shortcuts.tsx";
-import { createInteractionLayers } from "../components/interaction-layers.tsx";
-import { PluginQuestionDockContent } from "../components/plugin-question-dock.tsx";
-import { createPluginUiStore, PluginUiHost } from "../components/plugin-ui-host.tsx";
+import { MemoryRouter } from "react-router";
+import { KeyboardShortcuts } from "../packages/app/src/components/keyboard-shortcuts.tsx";
+import { createInteractionLayers } from "../packages/app/src/components/interaction-layers.tsx";
+import { PluginQuestionDockContent } from "../packages/app/src/components/plugin-question-dock.tsx";
+import { createPluginUiStore, PluginUiHost } from "../packages/app/src/components/plugin-ui-host.tsx";
 import { mountChoiceEditor } from "./helpers/plugin-choice-editor.ts";
-import type { PreparePluginQuestionSubmission } from "../components/plugin-submission-adapters.ts";
-import { ReadingThinkingField } from "../components/reading-thinking.tsx";
-import { DictationBar, useDictation, type Dictation } from "../components/dictation.tsx";
-import { capturePluginQuestionKey, pluginQuestionKeySuppressed } from "../components/plugin-question-keys.ts";
-import type { PluginQuestionDraft } from "../components/session-core.ts";
-import type { QuestionRendererRegistration } from "../components/plugin-manager.ts";
-import type { ChatInput } from "../src/core/index.ts";
-import type { PluginQuestionEditorProps, PluginQuestionEditorHandle, PluginQuestionSnapshot, PluginSavedQuestionSnapshot, PluginQuestionRenderer } from "../src/core/plugin-questions.ts";
+import type { PreparePluginQuestionSubmission } from "../packages/app/src/components/plugin-submission-adapters.ts";
+import { ReadingThinkingField } from "../packages/app/src/components/reading-thinking.tsx";
+import { DictationBar, useDictation, type Dictation } from "../packages/app/src/components/dictation.tsx";
+import { capturePluginQuestionKey, pluginQuestionKeySuppressed } from "../packages/app/src/components/plugin-question-keys.ts";
+import type { PluginQuestionDraft } from "../packages/app/src/components/session-core.ts";
+import type { QuestionRendererRegistration } from "../packages/app/src/components/plugin-manager.ts";
+import type { ChatInput } from "@brainharness/util/input-events";
+import type { PluginQuestionEditorProps, PluginQuestionEditorHandle, PluginQuestionSnapshot, PluginSavedQuestionSnapshot, PluginQuestionRenderer } from "@brainharness/schema/plugin-questions";
 
 const saved: PluginQuestionSnapshot = { protocolVersion: 1, pluginId: "fixture", typeId: "code", label: "Code", variant: "probe", questionId: "q1", contractVersion: 1, occurrence: { messageId: "a", contentIndex: 0, toolCallId: "call", toolName: "code" }, input: { question: "Public question", payload: { reference: "PRIVATE_REFERENCE" } }, questionSchema: { type: "object" }, answerSchema: { type: "string" }, showThinking: false, requiresAnswerRefinement: false };
 const deferred = <T,>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; };
@@ -81,7 +81,7 @@ async function fixture(options: { prepareSubmission?: PreparePluginQuestionSubmi
 				prepareSubmission={options.prepareSubmission} onExpand={() => { state.reveal = false; state.expanded = true; }} send={async input => { state.sent.push(input); return true; }} dismiss={async () => { state.dismissed++; }} />
 			<DictationBar dictation={dictation} disabled={!mic} />
 			{options.choiceEditor && <PluginUiHost store={uiStore} />}
-			{options.keyboard && <AppRouterContext.Provider value={{ bfcacheId: "plugin-question-fixture", back() {}, forward() {}, refresh() {}, push() {}, replace() {}, prefetch() {} }}><KeyboardShortcuts /></AppRouterContext.Provider>}
+			{options.keyboard && <MemoryRouter><KeyboardShortcuts /></MemoryRouter>}
 		</>;
 	}
 	const { createRoot } = await import("react-dom/client"); const root = createRoot(document.getElementById("root")!);

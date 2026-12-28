@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	firstSourceTextParts, firstTeachingStepByNode, messageAnchorId, messageIdFromHash, propositionSessionHref, sourceTextJumpId, textPartMessageId,
-} from "../src/core/session-navigation.ts";
-import { projectView } from "../src/core/view.ts";
-import { newAnswerResult, type LhMessage } from "../src/core/native-messages.ts";
+} from "../packages/app/src/lib/session-navigation.ts";
+import { projectView } from "../packages/app/src/lib/view.ts";
+import { newAnswerResult, type LhMessage } from "@brainharness/util/native-messages";
 
 function teacher(id: string, content: unknown[]): LhMessage {
 	return { id, role: "assistant", content, stopReason: "stop", timestamp: 0, provider: "openrouter", model: "test" } as LhMessage;

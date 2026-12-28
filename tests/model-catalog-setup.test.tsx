@@ -5,15 +5,17 @@ import { after, afterEach, test } from "node:test";
 import { installModalDom } from "./modal-dom.ts";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { SetupDialog } from "../components/setup-dialog.tsx";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import { AgentSection } from "../components/settings/agent-section.tsx";
-import { providerKeyLabel, classifyKeys } from "../components/settings/keys-section.tsx";
-import { checkAntigravityStatus, refreshRemoteModelCatalog, useModelCatalog } from "../components/model-catalog.ts";
-import { notifySettingsSaved } from "../components/settings-signal.ts";
-import { useModelSetup, savedSlotsConfigured, selectedModelUnavailable, strongKeyless, openModelPicker } from "../components/setup-cta.tsx";
-import { StatsBar } from "../components/stats-bar.tsx";
-import type { ModelCatalogEntry, ModelCatalogHttpResponse, ModelsSettings } from "../src/core/index.ts";
+import { SetupDialog } from "../packages/app/src/components/setup-dialog.tsx";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
+import { AgentSection } from "../packages/app/src/components/settings/agent-section.tsx";
+import { providerKeyLabel, classifyKeys } from "../packages/app/src/components/settings/keys-section.tsx";
+import { checkAntigravityStatus, refreshRemoteModelCatalog, useModelCatalog } from "../packages/app/src/components/model-catalog.ts";
+import { notifySettingsSaved } from "../packages/app/src/components/settings-signal.ts";
+import { useModelSetup, savedSlotsConfigured, selectedModelUnavailable, strongKeyless, openModelPicker } from "../packages/app/src/components/setup-cta.tsx";
+import { StatsBar } from "../packages/app/src/components/stats-bar.tsx";
+import type { ModelCatalogEntry } from "@brainharness/schema/contracts/models";
+import type { ModelCatalogHttpResponse } from "@brainharness/schema/contracts/model-catalog-http";
+import type { ModelsSettings } from "@brainharness/schema/settings";
 
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, {

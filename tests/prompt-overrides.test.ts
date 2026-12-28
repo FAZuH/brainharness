@@ -29,23 +29,23 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, it } from "node:test";
 import { createFauxCore } from "@earendil-works/pi-ai";
-import type { PiEngine } from "../src/agent/models.ts";
+import type { PiEngine } from "@brainharness/core/agent/models";
 
 // ── the seam, BEFORE any config-loading import ──────────────────────────────
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-prompt-overrides-"));
 process.env.LH_DATA_DIR = TMP_DATA;
 
-const { PROMPTS_OVERRIDE_DIR } = await import("../config.ts");
-const teacherAgent = await import("../src/agent/teacher-agent.ts");
-const { allSegmentPaths, effectivePromptSegments } = await import("../src/agent/prompt-segments.ts");
-const { isValidSegmentPath } = await import("../src/core/prompt-segments.ts");
-const { promptOverrides } = await import("../src/store/prompt-overrides.ts");
+const { PROMPTS_OVERRIDE_DIR } = await import("@brainharness/core/config");
+const teacherAgent = await import("@brainharness/core/agent/teacher-agent");
+const { allSegmentPaths, effectivePromptSegments } = await import("@brainharness/core/agent/prompt-segments");
+const { isValidSegmentPath } = await import("@brainharness/util/prompt-segments");
+const { promptOverrides } = await import("@brainharness/core/store/prompt-overrides");
 // Route-level pins drive the actual app/api handlers (framework-free
 // Request/Response), isolated under the same temp LH_DATA_DIR.
-const { PUT: putSettingsSection } = await import("../app/api/settings/[section]/route.ts");
-const { PUT: putPromptText, DELETE: deletePromptText } = await import("../app/api/settings/prompts/[...segment]/route.ts");
-const { GET: getPromptSegments } = await import("../app/api/settings/prompts/route.ts");
-const { readSettingsRecord } = await import("../src/server/index.ts");
+const { PUT: putSettingsSection } = await import("../packages/server/src/handlers/routes/settings/[section]/route.ts");
+const { PUT: putPromptText, DELETE: deletePromptText } = await import("../packages/server/src/handlers/routes/settings/prompts/[...segment]/route.ts");
+const { GET: getPromptSegments } = await import("../packages/server/src/handlers/routes/settings/prompts/route.ts");
+const { readSettingsRecord } = await import("../packages/server/src/runtime/index.ts");
 
 /** The REAL repo prompts dir this suite must never touch (read-only). */
 const REPO_PROMPTS = path.resolve(import.meta.dirname, "../data/prompts");
@@ -264,11 +264,11 @@ describe("composeInstructions: override honoring + the byte-identical source pat
 					.sort()
 					.map((f) => fs.readFileSync(path.join(dir, f), "utf-8").trim())
 					.filter(Boolean);
-			const base = fs.readFileSync("src/agent/system-prompt.md", "utf-8").trim();
+			const base = fs.readFileSync("packages/core/src/agent/system-prompt.md", "utf-8").trim();
 			return [
 				base,
-				...fragmentsOf(`src/agent/prompts/${kind}`),
-				...fragmentsOf("src/agent/prompts/shared"),
+				...fragmentsOf(`packages/core/src/agent/prompts/${kind}`),
+				...fragmentsOf("packages/core/src/agent/prompts/shared"),
 			].join("\n\n---\n\n");
 		};
 		assert.equal(composeInstructions("teacher", undefined, true), oldLoader("teacher"));

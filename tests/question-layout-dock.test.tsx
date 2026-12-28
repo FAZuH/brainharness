@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { QuestionDock, type QuestionLayoutRequest } from "../components/question-dock.tsx";
+import { QuestionDock, type QuestionLayoutRequest } from "../packages/app/src/components/question-dock.tsx";
 import {
 	CONFIDENCE_ROW_PAD,
 	QUESTION_COLUMN_PAD,
@@ -16,8 +16,8 @@ import {
 	questionContentFingerprint,
 	questionContentReady,
 	type QuestionLayout,
-} from "../components/question-layout.ts";
-import type { AskToolInput, QuizToolInput } from "../src/core/question-core.ts";
+} from "../packages/app/src/components/question-layout.ts";
+import type { AskToolInput, QuizToolInput } from "@brainharness/schema/question-core";
 
 // Synthetic geometry seam (linkedom has no layout): every box is 100px tall
 // and as wide as its inline width. Proves the card's arrangement and WHEN it

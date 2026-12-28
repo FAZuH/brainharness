@@ -7,11 +7,11 @@ import { createRequire } from "node:module";
 import { createModels, type OAuthCredential, type ProviderAuthInteraction } from "@earendil-works/pi-ai";
 import { githubCopilotProvider } from "@earendil-works/pi-ai/providers/github-copilot";
 import { xaiProvider } from "@earendil-works/pi-ai/providers/xai";
-import type { NativeSubscriptionScope } from "../src/core/contracts/subscriptions.ts";
+import type { NativeSubscriptionScope } from "@brainharness/schema/contracts/subscriptions";
 const require = createRequire(import.meta.url);
-const { createSubscriptions, loadSubscriptionSDK, validEndpoint, publicError } = require("../electron/subscriptions.cjs");
-const { fileStore, validateState } = require("../electron/subscription-store.cjs");
-const { subscriptionControl } = require("../electron/subscription-ipc.cjs");
+const { createSubscriptions, loadSubscriptionSDK, validEndpoint, publicError } = require("../packages/desktop/subscriptions.cjs");
+const { fileStore, validateState } = require("../packages/desktop/subscription-store.cjs");
+const { subscriptionControl } = require("../packages/desktop/subscription-ipc.cjs");
 const ids = ["github-copilot", "xai"] as const;
 const credential = (id: string, expires = Date.now() + 3600000): OAuthCredential => ({ type: "oauth", access: id === "xai" ? "fixture-xai-access" : "tid=fixture;proxy-ep=proxy.individual.githubcopilot.com;", refresh: "fixture-refresh", expires, ...(id === "github-copilot" ? { availableModelIds: [githubCopilotProvider().getModels()[0]!.id] } : {}) });
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>((done) => { resolve = done; }); return { resolve, promise }; }

@@ -1,12 +1,12 @@
 import { renderToStaticMarkup as renderMarkup } from "react-dom/server";
-import type { ReactNode } from "react";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import React, { type ReactNode } from "react";
+import { InteractionLayersProvider } from "../packages/app/src/components/interaction-layers.tsx";
 const renderToStaticMarkup = (node: ReactNode) => renderMarkup(<InteractionLayersProvider>{node}</InteractionLayersProvider>);
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { PlanBlock, PlanPopup, type PopupMessage } from "../components/plan-block.tsx";
-import { AppearanceProvider } from "../components/settings/appearance.tsx";
-import { DEFAULT_THEME } from "../src/core/themes.ts";
+import { PlanBlock, PlanPopup, type PopupMessage } from "../packages/app/src/components/plan-block.tsx";
+import { AppearanceProvider } from "../packages/app/src/components/settings/appearance.tsx";
+import { DEFAULT_THEME } from "@brainharness/schema/themes";
 import {
 	blockLayout,
 	chartMeasure,
@@ -16,8 +16,8 @@ import {
 	NODE_W_MIN,
 	PAD_X,
 	type LabelMeasure,
-} from "../components/plan-layout.ts";
-import type { PlanBlockData, PlanTree } from "../src/core/contracts.ts";
+} from "../packages/app/src/components/plan-layout.ts";
+import type { PlanBlockData, PlanTree } from "@brainharness/schema/contracts";
 
 // Plan blocks: the pure layered layout, the frozen-snapshot rendering
 // (full = borderless + column-filling

@@ -11,11 +11,11 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { parseHTML } from "linkedom";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Composer } from "../components/composer.tsx";
-import { attachmentPopupPlacement, pathsForFiles } from "../components/attach-files-button.tsx";
-import { restorePathSelection } from "../components/path-input-dom.ts";
-import { quoteFilePath } from "../src/core/file-paths.ts";
-import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
+import { Composer } from "../packages/app/src/components/composer.tsx";
+import { attachmentPopupPlacement, pathsForFiles } from "../packages/app/src/components/attach-files-button.tsx";
+import { restorePathSelection } from "../packages/app/src/components/path-input-dom.ts";
+import { quoteFilePath } from "../packages/app/src/lib/file-paths.ts";
+import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
 
 let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => { await cleanup?.(); cleanup = undefined; });

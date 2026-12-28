@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { afterEach, it } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
-import { HostDialog } from "../components/host-dialog.tsx";
-import { InteractionLayersProvider, useInteractionLayers, type CloseOutcome, type InteractionLayersController } from "../components/interaction-layers.tsx";
-import { SettingsDialogProvider, useSettingsDialog } from "../components/settings/settings-dialog.tsx";
+import { HostDialog } from "../packages/app/src/components/host-dialog.tsx";
+import { InteractionLayersProvider, useInteractionLayers, type CloseOutcome, type InteractionLayersController } from "../packages/app/src/components/interaction-layers.tsx";
+import { SettingsDialogProvider, useSettingsDialog } from "../packages/app/src/components/settings/settings-dialog.tsx";
 import { installModalDom } from "./modal-dom.ts";
 
 let root: Root | undefined;
