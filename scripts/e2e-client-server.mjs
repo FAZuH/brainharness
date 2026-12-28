@@ -586,7 +586,7 @@ async function verifySettingsPersistence(page, appOrigin, { expectSsrThemeBoot }
 		assertThemeBootHtml(htmlRes.body, "light", "catppuccin-latte");
 	}
 
-	await page.reload({ waitUntil: "networkidle2" });
+	await page.reload({ waitUntil: "domcontentloaded" });
 	await assertAppRendered(page, "after settings reload");
 	const isLight = await page.evaluate(() => document.documentElement.classList.contains("light"));
 	assert.equal(isLight, true, "Expected <html class=\"light\"> to persist after reload");
@@ -605,7 +605,7 @@ async function verifyChatTurnAndReload(page, appOrigin, fakeServer, label) {
 	const promptText = `Teach me about recursion (${label})`;
 	const beforeRequests = fakeServer.state.chatRequests;
 
-	await page.goto(`${appOrigin}/chat/new`, { waitUntil: "networkidle2" });
+	await page.goto(`${appOrigin}/chat/new`, { waitUntil: "domcontentloaded" });
 	await assertAppRendered(page, `${label} /chat/new`);
 
 	const editor = await page.waitForSelector('[data-testid="composer"] [data-file-path-input]', { visible: true });
@@ -653,7 +653,7 @@ async function verifyChatTurnAndReload(page, appOrigin, fakeServer, label) {
 	assert.equal(persisted, true, `${label}: assistant reply was not persisted to GET /api/chats/${chatId}`);
 
 	// Reload and confirm full conversation transcript persists.
-	await page.reload({ waitUntil: "networkidle2" });
+	await page.reload({ waitUntil: "domcontentloaded" });
 	await assertAppRendered(page, `${label} ${chatPath} after reload`);
 	const reloadedText = await page.evaluate(() => document.body.innerText);
 	assert.ok(reloadedText.includes(promptText), `${label}: user prompt missing after reload`);
@@ -768,7 +768,7 @@ async function runProdMode(chromePath) {
 		session = await launchBrowser(chromePath, profileDir);
 		const { page, assertCleanErrors } = session;
 
-		await page.goto(`${appOrigin}/`, { waitUntil: "networkidle2" });
+		await page.goto(`${appOrigin}/`, { waitUntil: "domcontentloaded" });
 		await assertAppRendered(page, "prod /");
 		console.log("[e2e:prod] home rendered cleanly");
 
@@ -779,7 +779,7 @@ async function runProdMode(chromePath) {
 		const chatId = await verifyChatTurnAndReload(page, appOrigin, fakeServer, "prod");
 		console.log(`[e2e:prod] chat turn streamed + persisted across reload (/chat/${chatId})`);
 
-		await page.goto(`${appOrigin}/`, { waitUntil: "networkidle2" });
+		await page.goto(`${appOrigin}/`, { waitUntil: "domcontentloaded" });
 		await assertAppRendered(page, "prod / (return to graph view)");
 		await verifyPluginsApi(appOrigin);
 		console.log("[e2e:prod] returned to graph view and /api/plugins verified");
@@ -875,16 +875,16 @@ async function runDevMode(chromePath) {
 		session = await launchBrowser(chromePath, profileDir);
 		const { page, assertCleanErrors } = session;
 
-		await page.goto(`${webOrigin}/`, { waitUntil: "networkidle2" });
+		await page.goto(`${webOrigin}/`, { waitUntil: "domcontentloaded" });
 		await assertAppRendered(page, "dev /");
 		console.log("[e2e:dev] home rendered cleanly through Vite");
 
 		// Open the session created through the Vite proxy and verify reload persistence.
-		await page.goto(`${webOrigin}/chat/${encodeURIComponent(seededChatId)}`, { waitUntil: "networkidle2" });
+		await page.goto(`${webOrigin}/chat/${encodeURIComponent(seededChatId)}`, { waitUntil: "domcontentloaded" });
 		await assertAppRendered(page, `dev /chat/${seededChatId}`);
 		const seededDetailRes = await httpGetText(`${webOrigin}/api/chats/${encodeURIComponent(seededChatId)}`);
 		assert.equal(seededDetailRes.status, 200, `GET /api/chats/${seededChatId} returned ${seededDetailRes.status}`);
-		await page.reload({ waitUntil: "networkidle2" });
+		await page.reload({ waitUntil: "domcontentloaded" });
 		await assertAppRendered(page, `dev /chat/${seededChatId} after reload`);
 		const seededDetailAfterRes = await httpGetText(`${webOrigin}/api/chats/${encodeURIComponent(seededChatId)}`);
 		assert.equal(

@@ -8,8 +8,34 @@ const require = createRequire(import.meta.url);
 const rootPkg = require("../../package.json") as { version: string; homepage: string };
 const API_TARGET = process.env.LH_API_URL ?? "http://127.0.0.1:3001";
 
+/** Vite dev serves CJS files outside root raw without named ESM exports;
+ *  wrap the 3 pure desktop codec `.cjs` modules during `vite serve`. */
+function desktopCodecCjsPlugin() {
+	return {
+		name: "desktop-codec-cjs",
+		apply: "serve" as const,
+		transform(code: string, id: string) {
+			const cleanId = id.split("?")[0]!;
+			if (!cleanId.endsWith("-codec.cjs") || !cleanId.includes("/packages/desktop/")) return null;
+			const mod = require(cleanId) as Record<string, unknown>;
+			const names = Object.keys(mod);
+			const wrapped = [
+				"const __cjsExports = (() => {",
+				"const module = { exports: {} };",
+				"const exports = module.exports;",
+				code,
+				"return module.exports;",
+				"})();",
+				...names.map((n) => `export const ${n} = __cjsExports[${JSON.stringify(n)}];`),
+				"export default __cjsExports;",
+			].join("\n");
+			return { code: wrapped, map: null };
+		},
+	};
+}
+
 export default defineConfig({
-	plugins: [react(), tailwindcss()],
+	plugins: [desktopCodecCjsPlugin(), react(), tailwindcss()],
 	resolve: {
 		alias: {
 			"@": path.resolve(import.meta.dirname, "src"),

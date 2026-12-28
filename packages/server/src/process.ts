@@ -92,6 +92,10 @@ async function sendWebResponse(res: http.ServerResponse, response: Response, req
 		else headers[key] = [existing, value];
 	});
 	res.writeHead(response.status, response.statusText, headers);
+	const ct = response.headers.get("content-type") ?? "";
+	if (ct.includes("text/event-stream") || ct.includes("application/x-ndjson")) {
+		res.flushHeaders();
+	}
 
 	if (!response.body || (req.method ?? "GET").toUpperCase() === "HEAD") {
 		res.end();
