@@ -1,0 +1,395 @@
+namespace core
+
+fn graph_test_node(id: str) -> GraphNode {
+    let e: Vec<(str, std.json.Value)> = Vec.new()
+    e.push(("id", json_str(id)))
+    e.push(("name", json_str("Node")))
+    e.push(("statement", json_str("Statement")))
+    e.push(("createdAt", json_str("2026-01-01T00:00:00.000Z")))
+    e.push(("aliases", json_list(Vec.new<std.json.Value>())))
+    e.push(("provenance", json_list(Vec.new<std.json.Value>())))
+    GraphNode { raw: json_object(e) }
+}
+
+fn graph_test_chain(id: str) -> GraphChain {
+    let premises: Vec<std.json.Value> = Vec.new()
+    premises.push(json_str("n_a"))
+    let e: Vec<(str, std.json.Value)> = Vec.new()
+    e.push(("id", json_str(id)))
+    e.push(("conclusion", json_str("Conclusion")))
+    e.push(("createdAt", json_str("2026-01-01T00:00:00.000Z")))
+    e.push(("premises", json_list(premises)))
+    e.push(("provenance", json_list(Vec.new<std.json.Value>())))
+    GraphChain { raw: json_object(e) }
+}
+
+fn graph_test_checkpoint(chat_id: str) -> SessionCheckpoint {
+    let e: Vec<(str, std.json.Value)> = Vec.new()
+    e.push(("chatId", json_str(chat_id)))
+    e.push(("foldedAt", json_str("2026-01-01T00:00:00.000Z")))
+    SessionCheckpoint { raw: json_object(e) }
+}
+
+fn graph_test_coverage(chat_id: str, fp: str, tokens: f64) -> CoverageEntry {
+    let e: Vec<(str, std.json.Value)> = Vec.new()
+    e.push(("chatId", json_str(chat_id)))
+    e.push(("fp", json_str(fp)))
+    e.push(("tokens", json_f64(tokens)))
+    e.push(("foldedAt", json_str("2026-01-01T00:00:00.000Z")))
+    CoverageEntry { raw: json_object(e) }
+}
+
+fn graph_test_source(id: str, file_path: str) -> NotesSource {
+    let e: Vec<(str, std.json.Value)> = Vec.new()
+    e.push(("id", json_str(id)))
+    e.push(("filePath", json_str(file_path)))
+    e.push(("importedAt", json_str("2026-01-01T00:00:00.000Z")))
+    e.push(("contentFp", json_str("fp1")))
+    NotesSource { raw: json_object(e) }
+}
+
+fn graph_test_usage(started_at: f64) -> ExtractionRunUsage {
+    let stage = ExtractionStageUsage { model: "m", steps: Vec.new<CallUsage>() }
+    ExtractionRunUsage {
+        started_at,
+        at: "2026-01-01T00:00:00.000Z",
+        duration_ms: 5.0f64,
+        stats: .None,
+        stages: ExtractionStages { extractor: stage.clone(), auditor: stage },
+    }
+}
+
+test "graph store format sidecar is lazy, refuses newer reads and rewrites corrupt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_fmt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let fmt_file = std.path.join(dir, "graph/format.json")
+        assert graph_store_read_nodes(dir)?.len() == 0u64
+        assert !std.sys.Fs.exists(fmt_file)?
+        graph_store_append_node(dir, graph_test_node("n_a"))?
+        std.test.assert_eq_str("format", std.sys.Fs.read_text(fmt_file)?, "{\n\t\"version\": 1\n}\n")
+        std.sys.Fs.write(fmt_file, std.bytes.of_str("{\"version\":2}"))?
+        let refused = try { graph_store_read_nodes(dir)?; false } catch { GraphFormatError { .. } => true }
+        assert refused
+        let refused_chain = try { graph_store_read_chains(dir)?; false } catch { GraphFormatError { .. } => true }
+        assert refused_chain
+        let refused_sources = try { graph_store_read_sources(dir)?; false } catch { GraphFormatError { .. } => true }
+        assert refused_sources
+        let refused_render = try { graph_store_read_render_settings(dir)?; false } catch { GraphFormatError { .. } => true }
+        assert refused_render
+        let refused_org = try { graph_store_read_source_organization(dir)?; false } catch { GraphFormatError { .. } => true, _ => ? }
+        assert refused_org
+        graph_store_append_node(dir, graph_test_node("n_b"))?
+        std.test.assert_eq_str("kept newer", std.sys.Fs.read_text(fmt_file)?, "{\"version\":2}")
+        std.sys.Fs.write(fmt_file, std.bytes.of_str("not json"))?
+        assert graph_store_read_nodes(dir)?.len() == 2u64
+        graph_store_append_node(dir, graph_test_node("n_c"))?
+        std.test.assert_eq_str("rewritten", std.sys.Fs.read_text(fmt_file)?, "{\n\t\"version\": 1\n}\n")
+    }
+}
+
+test "graph store ledgers append, read, skip corrupt lines and rewrite without stamping" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_ledger")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        graph_store_append_node(dir, graph_test_node("n_a"))?
+        graph_store_append_node(dir, graph_test_node("n_b"))?
+        graph_store_append_chain(dir, graph_test_chain("arg_a"))?
+        graph_store_append_checkpoint(dir, graph_test_checkpoint("chat_a"))?
+        graph_store_append_coverage(dir, graph_test_coverage("chat_a", "fp1", 10.0f64))?
+        let nodes_file = std.path.join(dir, "graph/nodes.jsonl")
+        let before = std.sys.Fs.read_text(nodes_file)?
+        std.sys.Fs.write(nodes_file, std.bytes.of_str("${before}not json\n{\"id\":\"bad\"}\n"))?
+        let nodes = graph_store_read_nodes(dir)?
+        assert nodes.len() == 2u64
+        std.test.assert_eq_str("node0", nodes.get(0u64)?.id() ?? "", "n_a")
+        std.test.assert_eq_str("node1", nodes.get(1u64)?.id() ?? "", "n_b")
+        assert graph_store_read_chains(dir)?.len() == 1u64
+        assert graph_store_read_checkpoints(dir)?.len() == 1u64
+        assert graph_store_read_coverage(dir)?.len() == 1u64
+        let td2: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_rewrite")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let dir2: str = std.r#test.TempDir.path(td2)
+        let cov: Vec<CoverageEntry> = Vec.new()
+        cov.push(graph_test_coverage("chat_b", "fp2", 3.0f64))
+        graph_store_rewrite_coverage(dir2, cov)?
+        assert !std.sys.Fs.exists(std.path.join(dir2, "graph/format.json"))?
+        std.test.assert_eq_str("cov bytes", std.sys.Fs.read_text(std.path.join(dir2, "graph/coverage.jsonl"))?, "{\"chatId\":\"chat_b\",\"fp\":\"fp2\",\"tokens\":3,\"foldedAt\":\"2026-01-01T00:00:00.000Z\"}\n")
+        let next = GraphLedgerRewrite {
+            nodes: .Some { value: {
+                let v: Vec<GraphNode> = Vec.new()
+                v.push(graph_test_node("n_z"))
+                v
+            } },
+            chains: .None,
+            checkpoints: .None,
+        }
+        graph_store_rewrite_ledgers(dir2, next)?
+        assert !std.sys.Fs.exists(std.path.join(dir2, "graph/format.json"))?
+        assert graph_store_read_nodes(dir2)?.len() == 1u64
+    }
+}
+
+test "graph store sources upsert preserves extractions and delete counts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_sources")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        graph_store_upsert_source(dir, graph_test_source("src_a", "a.md"))?
+        assert std.sys.Fs.exists(std.path.join(dir, "graph/format.json"))?
+        std.test.assert_eq_str("sources bytes", std.sys.Fs.read_text(std.path.join(dir, "graph/sources.json"))?, "{\n\t\"src_a\": {\n\t\t\"id\": \"src_a\",\n\t\t\"filePath\": \"a.md\",\n\t\t\"importedAt\": \"2026-01-01T00:00:00.000Z\",\n\t\t\"contentFp\": \"fp1\"\n\t}\n}")
+        graph_store_append_source_usage(dir, "src_a", graph_test_usage(100.0f64))?
+        graph_store_append_source_usage(dir, "src_a", graph_test_usage(100.0f64))?
+        let sources = graph_store_read_sources(dir)?
+        assert sources.len() == 1u64
+        assert sources.get(0u64)?.extractions().len() == 1u64
+        graph_store_upsert_source(dir, graph_test_source("src_a", "b.md"))?
+        let after = graph_store_read_sources(dir)?
+        std.test.assert_eq_str("path", after.get(0u64)?.file_path() ?? "", "b.md")
+        assert after.get(0u64)?.extractions().len() == 1u64
+        graph_store_upsert_source(dir, graph_test_source("src_b", "c.md"))?
+        let both = graph_store_read_sources(dir)?
+        assert both.len() == 2u64
+        match obj_get(both.get(1u64)?.raw, "extractions") {
+            .Some { .. } => assert false,
+            .None => {},
+        }
+        let before = std.sys.Fs.read_text(std.path.join(dir, "graph/sources.json"))?
+        graph_store_append_source_usage(dir, "missing", graph_test_usage(1.0f64))?
+        std.test.assert_eq_str("unchanged", std.sys.Fs.read_text(std.path.join(dir, "graph/sources.json"))?, before)
+        let ids: std.Set<str> = std.Set.new<str>()
+        assert graph_store_delete_sources(dir, ids)? == 0u64
+        ids.insert("missing")
+        assert graph_store_delete_sources(dir, ids)? == 0u64
+        ids.insert("src_a")
+        let leftover = std.path.join(dir, "graph/sources.json.tmp-crash")
+        std.sys.Fs.write(leftover, std.bytes.of_str("x"))?
+        assert graph_store_delete_sources(dir, ids)? == 1u64
+        assert !std.sys.Fs.exists(leftover)?
+        let left = graph_store_read_sources(dir)?
+        assert left.len() == 1u64
+        std.test.assert_eq_str("kept", left.get(0u64)?.id() ?? "", "src_b")
+    }
+}
+
+test "graph store positions read and write exact bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_pos")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        assert graph_store_read_positions(dir).len() == 0u64
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        let pos = match parse_json("{\"x\":1,\"y\":2.5}") {
+            .Some { value } => value,
+            .None => std.json.Value.Null,
+        }
+        entries.push(("n_a", pos))
+        graph_store_write_positions(dir, entries)?
+        let file = std.path.join(dir, "graph/positions.json")
+        let expected = "{\n\t\"positions\": {\n\t\t\"n_a\": {\n\t\t\t\"x\": 1,\n\t\t\t\"y\": 2.5\n\t\t}\n\t},\n\t\"updatedAt\": \"1970-01-01T00:00:00.000Z\"\n}"
+        std.test.assert_eq_str("bytes", std.sys.Fs.read_text(file)?, expected)
+        let read = graph_store_read_positions(dir)
+        assert read.len() == 1u64
+        match read.get_view(0u64) {
+            .Some { value } => {
+                std.test.assert_eq_str("id", value.0, "n_a")
+                assert value.1.x == 1.0f64
+                assert value.1.y == 2.5f64
+            },
+            .None => assert false,
+        }
+        std.sys.Fs.write(file, std.bytes.of_str("not json"))?
+        assert graph_store_read_positions(dir).len() == 0u64
+        std.sys.Fs.write(file, std.bytes.of_str("{\"positions\":{\"a\":{\"x\":1,\"y\":2,\"z\":3},\"b\":{\"x\":\"1\",\"y\":2}}}"))?
+        let filtered = graph_store_read_positions(dir)
+        assert filtered.len() == 1u64
+        match filtered.get_view(0u64) {
+            .Some { value } => std.test.assert_eq_str("filtered", value.0, "a"),
+            .None => assert false,
+        }
+    }
+}
+
+test "graph store render settings sanitize, stamp and refuse newer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_render")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        assert graph_store_read_render_settings(dir)?.is_none()
+        let raw = json_object(Vec.new<(str, std.json.Value)>())
+        let settings = graph_store_write_render_settings(dir, raw)?
+        assert std.sys.Fs.exists(std.path.join(dir, "graph/format.json"))?
+        let file = std.path.join(dir, "graph/render-settings.json")
+        let text = std.sys.Fs.read_text(file)?
+        assert !text.ends_with("\n")
+        std.test.assert_eq_str("roundtrip", serialize_render_settings(settings), text)
+        let back = match graph_store_read_render_settings(dir)? {
+            .Some { value } => value,
+            .None => {
+                assert false
+                settings.clone()
+            },
+        }
+        std.test.assert_eq_str("back", serialize_render_settings(back), text)
+        std.sys.Fs.write(file, std.bytes.of_str("not json"))?
+        assert graph_store_read_render_settings(dir)?.is_none()
+        std.sys.Fs.write(std.path.join(dir, "graph/format.json"), std.bytes.of_str("{\"version\":2}"))?
+        let refused = try { graph_store_read_render_settings(dir)?; false } catch { GraphFormatError { .. } => true }
+        assert refused
+    }
+}
+
+test "graph store source organization read, write, refuse invalid and announce" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_org")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let bus = new(8u64)
+        defer close(move bus)
+        let sub = subscribe(bus)
+        let org0 = graph_store_read_source_organization(dir)?
+        match org0.version() {
+            .Some { value } => assert value == 1.0f64,
+            .None => assert false,
+        }
+        let raw = org0.to_json()
+        graph_store_write_source_organization(dir, bus, raw)?
+        let file = std.path.join(dir, "graph/source-organization.json")
+        let text = std.sys.Fs.read_text(file)?
+        assert text.ends_with("\n")
+        assert std.sys.Fs.exists(std.path.join(dir, "graph/format.json"))?
+        let ev = poll(bus, sub)
+        assert ev.len() == 1u64
+        match ev.get_view(0u64) {
+            .Some { value } => {
+                std.test.assert_eq_str("kind", value.kind, "sources-changed")
+                std.test.assert_eq_str("data", value.data, "{}")
+            },
+            .None => assert false,
+        }
+        let bad_entries: Vec<(str, std.json.Value)> = Vec.new()
+        bad_entries.push(("version", json_u64(2u64)))
+        let bad = json_object(bad_entries)
+        let refused = try { graph_store_write_source_organization(dir, bus, bad)?; false } catch { GraphStoreError { .. } => true, _ => ? }
+        assert refused
+        std.sys.Fs.write(file, std.bytes.of_str("not json"))?
+        let corrupt = try { graph_store_read_source_organization(dir)?; false } catch { GraphStoreError { .. } => true, _ => ? }
+        assert corrupt
+    }
+}
+
+test "graph store purge removes legacy edges and events only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_purge")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let gdir = std.path.join(dir, "graph")
+        std.sys.Fs.make_dir_all(gdir)?
+        std.sys.Fs.write(std.path.join(gdir, "edges.jsonl"), std.bytes.of_str("x"))?
+        std.sys.Fs.write(std.path.join(gdir, "events.jsonl"), std.bytes.of_str("x"))?
+        std.sys.Fs.write(std.path.join(gdir, "nodes.jsonl"), std.bytes.of_str("x"))?
+        graph_store_purge_legacy(dir)
+        assert !std.sys.Fs.exists(std.path.join(gdir, "edges.jsonl"))?
+        assert !std.sys.Fs.exists(std.path.join(gdir, "events.jsonl"))?
+        assert std.sys.Fs.exists(std.path.join(gdir, "nodes.jsonl"))?
+    }
+}
+
+test "graph store purge follows symlinks like existsSync" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_purge_link")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let gdir = std.path.join(dir, "graph")
+        std.sys.Fs.make_dir_all(gdir)?
+        let target = std.path.join(gdir, "target.txt")
+        std.sys.Fs.write(target, std.bytes.of_str("x"))?
+        std.sys.Fs.symlink("missing-target", std.path.join(gdir, "edges.jsonl"))?
+        std.sys.Fs.symlink(target, std.path.join(gdir, "events.jsonl"))?
+        graph_store_purge_legacy(dir)
+        assert std.sys.Fs.exists(std.path.join(gdir, "edges.jsonl"))?
+        assert !std.sys.Fs.exists(std.path.join(gdir, "events.jsonl"))?
+        assert std.sys.Fs.exists(target)?
+    }
+}
+
+test "graph store keeps lone-surrogate source keys on rewrite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_sur")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let gdir = std.path.join(dir, "graph")
+        std.sys.Fs.make_dir_all(gdir)?
+        let raw_sources = "{\n\t\"\\ud800\": {\n\t\t\"id\": \"\\ud800\",\n\t\t\"filePath\": \"a.md\",\n\t\t\"importedAt\": \"2026-01-01T00:00:00.000Z\"\n\t},\n\t\"\\ud801\": {\n\t\t\"id\": \"\\ud801\",\n\t\t\"filePath\": \"b.md\",\n\t\t\"importedAt\": \"2026-01-01T00:00:00.000Z\"\n\t}\n}"
+        std.sys.Fs.write(std.path.join(gdir, "sources.json"), std.bytes.of_str(raw_sources))?
+        let src = match parse_json("{\"id\":\"\\ud800\",\"filePath\":\"c.md\",\"importedAt\":\"2026-01-01T00:00:00.000Z\"}") {
+            .Some { value } => NotesSource { raw: value },
+            .None => {
+                assert false
+                graph_test_source("x", "x")
+            },
+        }
+        graph_store_upsert_source(dir, src)?
+        let text = read_text_file(std.path.join(gdir, "sources.json")) ?? ""
+        assert std.text.contains(text, "\"\\ud800\": {")
+        assert std.text.contains(text, "\"\\ud801\": {")
+        assert !std.text.contains(text, "\"\u{FFFD}\": {")
+        let id800 = match parse_json("\"\\ud800\"") {
+            .Some { value } => value_as_internal_str(value) ?? "",
+            .None => "",
+        }
+        graph_store_append_source_usage(dir, id800, graph_test_usage(5.0f64))?
+        let text2 = read_text_file(std.path.join(gdir, "sources.json")) ?? ""
+        assert std.text.contains(text2, "\"\\ud800\": {")
+        assert std.text.contains(text2, "\"\\ud801\": {")
+        let ids: std.Set<str> = std.Set.new<str>()
+        ids.insert(id800)
+        assert graph_store_delete_sources(dir, ids)? == 1u64
+        let text3 = read_text_file(std.path.join(gdir, "sources.json")) ?? ""
+        assert !std.text.contains(text3, "\"\\ud800\": {")
+        assert std.text.contains(text3, "\"\\ud801\": {")
+    }
+}
+
+test "graph store positions preserve extra fields and lone-surrogate keys" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_pos_sur")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let id = match parse_json("\"\\ud800\"") {
+            .Some { value } => value_as_internal_str(value) ?? "",
+            .None => "",
+        }
+        let pos = match parse_json("{\"x\":1,\"y\":2,\"z\":3}") {
+            .Some { value } => value,
+            .None => std.json.Value.Null,
+        }
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push((id, pos))
+        graph_store_write_positions(dir, entries)?
+        let text = read_text_file(std.path.join(dir, "graph/positions.json")) ?? ""
+        assert std.text.contains(text, "\"\\ud800\": {")
+        assert std.text.contains(text, "\"z\": 3")
+        assert !std.text.contains(text, "\"\u{FFFD}\": {")
+    }
+}
+
+test "graph store purge leaves directories and unlinks directory symlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_graph_purge_dir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let gdir = std.path.join(dir, "graph")
+        std.sys.Fs.make_dir_all(gdir)?
+        std.sys.Fs.make_dir_all(std.path.join(gdir, "edges.jsonl"))?
+        let target = std.path.join(gdir, "target-dir")
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.Fs.symlink(target, std.path.join(gdir, "events.jsonl"))?
+        graph_store_purge_legacy(dir)
+        assert std.sys.Fs.exists(std.path.join(gdir, "edges.jsonl"))?
+        assert !std.sys.Fs.exists(std.path.join(gdir, "events.jsonl"))?
+        assert std.sys.Fs.exists(target)?
+    }
+}

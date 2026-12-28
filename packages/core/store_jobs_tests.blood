@@ -1,0 +1,196 @@
+namespace core
+
+fn jobs_test_init(kind: str, chat_id: str, tool_call_id: str) -> JobCreate {
+    JobCreate {
+        kind: kind.clone(),
+        chat_id: chat_id.clone(),
+        tool_call_id: tool_call_id.clone(),
+        input: .None,
+        activity: .None,
+        plugin: .None,
+    }
+}
+
+fn jobs_test_patch_status(status: str, activity: str, updated_at: str) -> std.json.Value {
+    let e: Vec<(str, std.json.Value)> = Vec.new()
+    e.push(("status", json_str(status)))
+    e.push(("activity", json_str(activity)))
+    e.push(("updatedAt", json_str(updated_at)))
+    json_object(e)
+}
+
+fn jobs_test_patch_updated(updated_at: str) -> std.json.Value {
+    let e: Vec<(str, std.json.Value)> = Vec.new()
+    e.push(("updatedAt", json_str(updated_at)))
+    json_object(e)
+}
+
+test "job store create writes exact bytes and announces" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_jobs_bytes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let bus = new(16u64)
+        defer close(move bus)
+        let sub = subscribe(bus)
+        let job = job_store_create(dir, bus, jobs_test_init("research", "chat_a", "tc_1"))?
+        std.test.assert_eq_str("id", job.id() ?? "", "job_0_e220a839")
+        let file = std.path.join(dir, "jobs/job_0_e220a839.json")
+        let expected = "{\n\t\"id\": \"job_0_e220a839\",\n\t\"kind\": \"research\",\n\t\"chatId\": \"chat_a\",\n\t\"toolCallId\": \"tc_1\",\n\t\"status\": \"running\",\n\t\"activity\": \"starting\",\n\t\"createdAt\": \"1970-01-01T00:00:00.000Z\",\n\t\"updatedAt\": \"1970-01-01T00:00:00.000Z\"\n}"
+        std.test.assert_eq_str("bytes", std.sys.Fs.read_text(file)?, expected)
+        let ev = poll(bus, sub)
+        assert ev.len() == 1u64
+        match ev.get_view(0u64) {
+            .Some { value } => {
+                std.test.assert_eq_str("kind", value.kind, "jobs-changed")
+                std.test.assert_eq_str("data", value.data, "{\"chatId\":\"chat_a\"}")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "job store get, update, list, find and delete" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_jobs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let bus = new(16u64)
+        defer close(move bus)
+        let sub = subscribe(bus)
+        let job = job_store_create(dir, bus, jobs_test_init("research", "chat_a", "tc_1"))?
+        let id = job.id() ?? ""
+        let got = match job_store_get(dir, id) {
+            .Some { value } => value,
+            .None => {
+                assert false
+                job.clone()
+            },
+        }
+        std.test.assert_eq_str("status", got.status() ?? "", "running")
+        let patch = jobs_test_patch_status("done", "done", "2026-01-01T00:00:00.000Z")
+        let updated = match job_store_update(dir, bus, id, patch)? {
+            .Some { value } => value,
+            .None => {
+                assert false
+                got.clone()
+            },
+        }
+        std.test.assert_eq_str("updated", updated.updated_at() ?? "", "2026-01-01T00:00:00.000Z")
+        std.test.assert_eq_str("status2", updated.status() ?? "", "done")
+        let ev = poll(bus, sub)
+        assert ev.len() == 1u64
+        assert job_store_update(dir, bus, "missing", jobs_test_patch_updated("2026-01-01T00:00:00.000Z"))?.is_none()
+        assert job_store_get(dir, "../escape").is_none()
+        assert job_store_get(dir, "missing").is_none()
+        let second = job_store_create(dir, bus, jobs_test_init("research", "chat_a", "tc_2"))?
+        let second_id = second.id() ?? ""
+        let _ = job_store_update(dir, bus, second_id, jobs_test_patch_updated("2025-01-01T00:00:00.000Z"))?
+        assert poll(bus, sub).len() == 1u64
+        let listed = job_store_list(dir, "chat_a")
+        assert listed.len() == 2u64
+        match listed.get_view(0u64) {
+            .Some { value } => std.test.assert_eq_str("newest", value.id() ?? "", id),
+            .None => assert false,
+        }
+        match listed.get_view(1u64) {
+            .Some { value } => std.test.assert_eq_str("oldest", value.id() ?? "", second_id),
+            .None => assert false,
+        }
+        let found = match job_store_find_by_tool_call(dir, "chat_a", "tc_2") {
+            .Some { value } => value,
+            .None => {
+                assert false
+                job.clone()
+            },
+        }
+        std.test.assert_eq_str("found", found.tool_call_id() ?? "", "tc_2")
+        assert job_store_find_by_tool_call(dir, "chat_a", "nope").is_none()
+        let leftover = std.path.join(dir, "jobs/${id}.json.tmp-crash")
+        std.sys.Fs.write(leftover, std.bytes.of_str("x"))?
+        let removed = job_store_delete_for_chat(dir, bus, "chat_a")
+        assert removed == 2u64
+        assert job_store_list(dir, "chat_a").len() == 0u64
+        assert !std.sys.Fs.exists(leftover)?
+        let ev2 = poll(bus, sub)
+        assert ev2.len() == 1u64
+        assert job_store_delete_for_chat(dir, bus, "chat_a") == 0u64
+        assert poll(bus, sub).len() == 0u64
+    }
+}
+
+test "job store strict writes use mode 0600 for plugin and plugin-linked jobs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_jobs_mode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let bus = new(8u64)
+        defer close(move bus)
+        let pe: Vec<(str, std.json.Value)> = Vec.new()
+        pe.push(("pluginId", json_str("example")))
+        let plugin = json_object(pe)
+        let init = JobCreate {
+            kind: "plugin",
+            chat_id: "chat_p",
+            tool_call_id: "tc_p",
+            input: .None,
+            activity: .None,
+            plugin: .Some { value: plugin.clone() },
+        }
+        let job = job_store_create(dir, bus, init)?
+        let file = std.path.join(dir, "jobs/${job.id() ?? ""}.json")
+        assert (std.sys.Fs.stat(file)?.mode & 4095u16) == 384u16
+        let linked = JobCreate {
+            kind: "research",
+            chat_id: "chat_p",
+            tool_call_id: "tc_l",
+            input: .None,
+            activity: .None,
+            plugin: .Some { value: plugin },
+        }
+        let job2 = job_store_create(dir, bus, linked)?
+        let file2 = std.path.join(dir, "jobs/${job2.id() ?? ""}.json")
+        assert (std.sys.Fs.stat(file2)?.mode & 4095u16) == 384u16
+    }
+}
+
+test "job store skips corrupt files and refuses invalid ids" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_jobs_corrupt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let jobs = std.path.join(dir, "jobs")
+        std.sys.Fs.make_dir_all(jobs)?
+        std.sys.Fs.write(std.path.join(jobs, "bad.json"), std.bytes.of_str("{not json"))?
+        std.sys.Fs.write(std.path.join(jobs, "no_time.json"), std.bytes.of_str("{\"id\":\"no_time\",\"chatId\":\"c\"}"))?
+        std.sys.Fs.write(std.path.join(jobs, "good.json"), std.bytes.of_str("{\"id\":\"good\",\"chatId\":\"c\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}"))?
+        assert job_store_get(dir, "bad").is_none()
+        assert job_store_get(dir, "no_time").is_some()
+        assert job_store_list(dir, "c").len() == 0u64
+        assert job_store_get(dir, "a/b").is_none()
+        assert job_store_get(dir, "a.b").is_none()
+        let bus = new(4u64)
+        defer close(move bus)
+        assert job_store_delete_for_chat(dir, bus, "c") == 0u64
+    }
+}
+
+test "job store update keeps lone-surrogate patch keys" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_jobs_sur")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let bus = new(8u64)
+        defer close(move bus)
+        let job = job_store_create(dir, bus, jobs_test_init("research", "chat_a", "tc_1"))?
+        let id = job.id() ?? ""
+        let patch = match parse_json("{\"\\ud800\":\"v\"}") {
+            .Some { value } => value,
+            .None => std.json.Value.Null,
+        }
+        let _ = job_store_update(dir, bus, id, patch)?
+        let text = read_text_file(std.path.join(dir, "jobs/${id}.json")) ?? ""
+        assert std.text.contains(text, "\"\\ud800\": \"v\"")
+        assert !std.text.contains(text, "\"\u{FFFD}\": \"v\"")
+    }
+}

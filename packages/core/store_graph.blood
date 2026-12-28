@@ -1,0 +1,432 @@
+namespace core
+
+// Graph store: data/graph JSONL ledgers, format sidecar, sources, positions,
+// render settings and source organization. No locking: the server holds one
+// data lock around each read-modify-write.
+// Lock-needed calls: graph_store_upsert_source, graph_store_delete_sources,
+// graph_store_append_source_usage, graph_store_write_positions,
+// graph_store_write_render_settings, graph_store_write_source_organization,
+// graph_store_rewrite_ledgers, graph_store_rewrite_coverage and the
+// graph_store_append_* ledger appends. Reads and format checks need no lock.
+
+@derive(Copy, Show)
+pub struct GraphFormatError {
+    pub version: f64,
+    pub current: u64,
+}
+
+@derive(Show)
+pub struct GraphStoreError {
+    pub reason: str,
+}
+
+pub struct GraphLedgerRewrite {
+    pub nodes: Option<Vec<GraphNode>>,
+    pub chains: Option<Vec<GraphChain>>,
+    pub checkpoints: Option<Vec<SessionCheckpoint>>,
+}
+
+fn graph_dir(data_dir: str) -> str {
+    std.path.join(data_dir, "graph")
+}
+
+fn graph_file(data_dir: str, name: str) -> str {
+    std.path.join(graph_dir(data_dir), name)
+}
+
+fn graph_stamped_version(data_dir: str) -> Option<f64> needs { std.sys.Fs } {
+    let text = match read_text_file(graph_file(data_dir, "format.json")) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    parse_graph_format_version(text)
+}
+
+pub fn graph_store_assert_format(data_dir: str) -> () needs { std.sys.Fs } fails { GraphFormatError } {
+    match graph_stamped_version(data_dir) {
+        .Some { value: v } => {
+            if v > CURRENT_GRAPH_FORMAT_VERSION.to_f64() {
+                fail GraphFormatError { version: v, current: CURRENT_GRAPH_FORMAT_VERSION }
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn graph_store_ensure_format(data_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if graph_stamped_version(data_dir).is_some() { return }
+    let file = graph_file(data_dir, "format.json")
+    ensure_parent_dir(file)?
+    write_file_atomic(file, serialize_graph_format(CURRENT_GRAPH_FORMAT_VERSION))?
+}
+
+fn graph_append_line(data_dir: str, file: str, record: std.json.Value) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    graph_store_ensure_format(data_dir)?
+    append_jsonl_line(file, record)?
+}
+
+pub fn graph_store_append_node(data_dir: str, node: GraphNode) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    graph_append_line(data_dir, graph_file(data_dir, "nodes.jsonl"), node.raw)?
+}
+
+pub fn graph_store_read_nodes(data_dir: str) -> Vec<GraphNode> needs { std.sys.Fs } fails { GraphFormatError } {
+    graph_store_assert_format(data_dir)?
+    let out: Vec<GraphNode> = Vec.new()
+    for v in read_jsonl_lines(graph_file(data_dir, "nodes.jsonl")) {
+        match parse_graph_node(v) {
+            .Some { value: node } => out.push(node),
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn graph_store_append_chain(data_dir: str, chain: GraphChain) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    graph_append_line(data_dir, graph_file(data_dir, "chains.jsonl"), chain.raw)?
+}
+
+pub fn graph_store_read_chains(data_dir: str) -> Vec<GraphChain> needs { std.sys.Fs } fails { GraphFormatError } {
+    graph_store_assert_format(data_dir)?
+    let out: Vec<GraphChain> = Vec.new()
+    for v in read_jsonl_lines(graph_file(data_dir, "chains.jsonl")) {
+        match parse_graph_chain(v) {
+            .Some { value: chain } => out.push(chain),
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn graph_store_append_checkpoint(data_dir: str, checkpoint: SessionCheckpoint) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    graph_append_line(data_dir, graph_file(data_dir, "sessions.jsonl"), checkpoint.raw)?
+}
+
+pub fn graph_store_read_checkpoints(data_dir: str) -> Vec<SessionCheckpoint> needs { std.sys.Fs } fails { GraphFormatError } {
+    graph_store_assert_format(data_dir)?
+    let out: Vec<SessionCheckpoint> = Vec.new()
+    for v in read_jsonl_lines(graph_file(data_dir, "sessions.jsonl")) {
+        match parse_session_checkpoint(v) {
+            .Some { value: checkpoint } => out.push(checkpoint),
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn graph_store_append_coverage(data_dir: str, entry: CoverageEntry) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    graph_append_line(data_dir, graph_file(data_dir, "coverage.jsonl"), entry.raw)?
+}
+
+pub fn graph_store_read_coverage(data_dir: str) -> Vec<CoverageEntry> needs { std.sys.Fs } fails { GraphFormatError } {
+    graph_store_assert_format(data_dir)?
+    let out: Vec<CoverageEntry> = Vec.new()
+    for v in read_jsonl_lines(graph_file(data_dir, "coverage.jsonl")) {
+        match parse_coverage_entry(v) {
+            .Some { value: entry } => out.push(entry),
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn graph_store_rewrite_coverage(data_dir: str, entries: Vec<CoverageEntry>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raws: Vec<std.json.Value> = Vec.new()
+    for entry in entries {
+        raws.push(entry.raw.clone())
+    }
+    write_jsonl_atomic(graph_file(data_dir, "coverage.jsonl"), raws)?
+}
+
+pub fn graph_store_rewrite_ledgers(data_dir: str, next: GraphLedgerRewrite) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    match next.nodes {
+        .Some { value: nodes } => {
+            let raws: Vec<std.json.Value> = Vec.new()
+            for node in nodes {
+                raws.push(node.raw.clone())
+            }
+            write_jsonl_atomic(graph_file(data_dir, "nodes.jsonl"), raws)?
+        },
+        .None => {},
+    }
+    match next.chains {
+        .Some { value: chains } => {
+            let raws: Vec<std.json.Value> = Vec.new()
+            for chain in chains {
+                raws.push(chain.raw.clone())
+            }
+            write_jsonl_atomic(graph_file(data_dir, "chains.jsonl"), raws)?
+        },
+        .None => {},
+    }
+    match next.checkpoints {
+        .Some { value: checkpoints } => {
+            let raws: Vec<std.json.Value> = Vec.new()
+            for checkpoint in checkpoints {
+                raws.push(checkpoint.raw.clone())
+            }
+            write_jsonl_atomic(graph_file(data_dir, "sessions.jsonl"), raws)?
+        },
+        .None => {},
+    }
+}
+
+fn graph_entries_any(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    match v {
+        .Object { .. } => {
+            for entry in object_entries_internal(v) {
+                out.push((entry.0.clone(), entry.1.clone()))
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(("${i}", items.get(i).clone()))
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+fn graph_read_source_map(data_dir: str) -> Vec<(str, NotesSource)> needs { std.sys.Fs } fails { GraphFormatError } {
+    graph_store_assert_format(data_dir)?
+    let text = match read_text_file(graph_file(data_dir, "sources.json")) {
+        .Some { value } => value,
+        .None => return Vec.new(),
+    }
+    let v = match parse_json(text) {
+        .Some { value } => value,
+        .None => return Vec.new(),
+    }
+    if !(v.is_object() || v.is_array()) { return Vec.new() }
+    let out: Vec<(str, NotesSource)> = Vec.new()
+    for entry in graph_entries_any(v) {
+        match parse_notes_source(entry.1) {
+            .Some { value: source } => out.push((entry.0.clone(), source.clone())),
+            .None => {},
+        }
+    }
+    out
+}
+
+fn graph_source_map_json(entries: Vec<(str, NotesSource)>) -> std.json.Value {
+    let obj_entries: Vec<(str, std.json.Value)> = Vec.new()
+    for entry in entries {
+        obj_entries.push((entry.0.clone(), entry.1.raw.clone()))
+    }
+    json_object_internal(obj_entries)
+}
+
+fn graph_write_source_map(data_dir: str, entries: Vec<(str, NotesSource)>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = graph_file(data_dir, "sources.json")
+    ensure_parent_dir(file)?
+    graph_store_ensure_format(data_dir)?
+    write_file_atomic(file, write_json_pretty(graph_source_map_json(entries)))?
+}
+
+pub fn graph_store_upsert_source(data_dir: str, source: NotesSource) -> () needs { std.sys.Fs } fails { GraphFormatError, GraphStoreError, std.sys.IoError } {
+    let id = match obj_get_internal_str(source.raw, "id") {
+        .Some { value } => value,
+        .None => fail GraphStoreError { reason: "source id missing" },
+    }
+    let all = graph_read_source_map(data_dir)?
+    let next: Vec<(str, NotesSource)> = Vec.new()
+    let replaced = false
+    for entry in all {
+        if entry.0 == id {
+            let merged = source.raw.clone()
+            match obj_get(entry.1.raw, "extractions") {
+                .Some { value: ex } => { merged = object_set(merged, "extractions", ex) },
+                .None => { merged = object_without(merged, "extractions") },
+            }
+            next.push((entry.0.clone(), NotesSource { raw: merged }))
+            replaced = true
+        } else {
+            next.push((entry.0.clone(), entry.1.clone()))
+        }
+    }
+    if !replaced {
+        next.push((id.clone(), NotesSource { raw: source.raw.clone() }))
+    }
+    graph_write_source_map(data_dir, next)?
+}
+
+pub fn graph_store_read_sources(data_dir: str) -> Vec<NotesSource> needs { std.sys.Fs } fails { GraphFormatError } {
+    let out: Vec<NotesSource> = Vec.new()
+    for entry in graph_read_source_map(data_dir)? {
+        out.push(entry.1.clone())
+    }
+    out
+}
+
+pub fn graph_store_delete_sources(data_dir: str, ids: std.Set<str>) -> u64 needs { std.sys.Fs } fails { GraphFormatError, std.sys.IoError } {
+    if ids.len() == 0u64 { return 0u64 }
+    let all = graph_read_source_map(data_dir)?
+    let kept: Vec<(str, NotesSource)> = Vec.new()
+    let removed: u64 = 0u64
+    for entry in all {
+        if ids.contains(entry.0) {
+            removed += 1u64
+        } else {
+            kept.push((entry.0.clone(), entry.1.clone()))
+        }
+    }
+    if removed == 0u64 { return 0u64 }
+    let file = graph_file(data_dir, "sources.json")
+    write_file_atomic(file, write_json_pretty(graph_source_map_json(kept)))?
+    let _ = remove_leftover_temps(file)
+    removed
+}
+
+pub fn graph_store_append_source_usage(data_dir: str, id: str, entry: ExtractionRunUsage) -> () needs { std.sys.Fs } fails { GraphFormatError, GraphStoreError, std.sys.IoError } {
+    let all = graph_read_source_map(data_dir)?
+    let next: Vec<(str, NotesSource)> = Vec.new()
+    let found = false
+    for item in all {
+        if item.0 == id {
+            found = true
+            let raw = item.1.raw.clone()
+            let list: Vec<std.json.Value> = match obj_get(raw, "extractions") {
+                .Some { value } => match value {
+                    .List { items } => {
+                        let out: Vec<std.json.Value> = Vec.new()
+                        for i in 0..items.len() {
+                            out.push(items.get(i).clone())
+                        }
+                        out
+                    },
+                    .Null => Vec.new(),
+                    _ => fail GraphStoreError { reason: "invalid extractions" },
+                },
+                .None => Vec.new(),
+            }
+            let present = false
+            for i in 0..list.len() {
+                match obj_get_f64(list.get(i) ?? std.json.Value.Null, "startedAt") {
+                    .Some { value: s } => if s == entry.started_at { present = true },
+                    .None => {},
+                }
+            }
+            if !present {
+                let appended = list
+                appended.push(entry.to_json())
+                raw = object_set(raw, "extractions", json_list(appended))
+            }
+            next.push((item.0.clone(), NotesSource { raw }))
+        } else {
+            next.push((item.0.clone(), item.1.clone()))
+        }
+    }
+    if !found { return }
+    graph_write_source_map(data_dir, next)?
+}
+
+pub fn graph_store_read_positions(data_dir: str) -> Vec<(str, Position)> needs { std.sys.Fs } {
+    let text = match read_text_file(graph_file(data_dir, "positions.json")) {
+        .Some { value } => value,
+        .None => return Vec.new(),
+    }
+    let v = match parse_json(text) {
+        .Some { value } => value,
+        .None => return Vec.new(),
+    }
+    if !(v.is_object() || v.is_array()) { return Vec.new() }
+    let positions = match obj_get(v, "positions") {
+        .Some { value } => value,
+        .None => return Vec.new(),
+    }
+    if !(positions.is_object() || positions.is_array()) { return Vec.new() }
+    let out: Vec<(str, Position)> = Vec.new()
+    for entry in graph_entries_any(positions) {
+        match parse_position(entry.1) {
+            .Some { value: pos } => out.push((entry.0.clone(), pos)),
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn graph_store_write_positions(data_dir: str, entries: Vec<(str, std.json.Value)>) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let file = graph_file(data_dir, "positions.json")
+    ensure_parent_dir(file)?
+    let pos_entries: Vec<(str, std.json.Value)> = Vec.new()
+    for entry in entries {
+        pos_entries.push((entry.0.clone(), entry.1.clone()))
+    }
+    let top: Vec<(str, std.json.Value)> = Vec.new()
+    top.push(("positions", json_object_internal(pos_entries)))
+    top.push(("updatedAt", json_str(iso_now())))
+    write_file_atomic(file, write_json_pretty(json_object_internal(top)))?
+}
+
+pub fn graph_store_read_render_settings(data_dir: str) -> Option<RenderSettings> needs { std.sys.Fs } fails { GraphFormatError } {
+    graph_store_assert_format(data_dir)?
+    let text = match read_text_file(graph_file(data_dir, "render-settings.json")) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    parse_render_settings(text)
+}
+
+pub fn graph_store_write_render_settings(data_dir: str, raw: std.json.Value) -> RenderSettings needs { std.sys.Fs } fails { std.sys.IoError } {
+    let settings = sanitize_render_settings(raw)
+    let file = graph_file(data_dir, "render-settings.json")
+    ensure_parent_dir(file)?
+    graph_store_ensure_format(data_dir)?
+    write_file_atomic(file, serialize_render_settings(settings))?
+    settings
+}
+
+pub fn graph_store_read_source_organization(data_dir: str) -> SourceOrganization needs { std.sys.Fs } fails { GraphFormatError, GraphStoreError, std.sys.IoError } {
+    graph_store_assert_format(data_dir)?
+    let file = graph_file(data_dir, "source-organization.json")
+    let bytes = try { std.sys.Fs.read(file)? } catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound { return empty_source_organization() }
+            fail e
+        },
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let v = match parse_json(text) {
+        .Some { value } => value,
+        .None => fail GraphStoreError { reason: "corrupt" },
+    }
+    match parse_source_organization(v) {
+        .Some { value: org } => org,
+        .None => fail GraphStoreError { reason: "invalid or newer" },
+    }
+}
+
+pub fn graph_store_write_source_organization(data_dir: str, bus: EventBus, state: std.json.Value) -> () needs { std.sys.Fs } fails { GraphFormatError, GraphStoreError, std.sys.IoError } {
+    graph_store_assert_format(data_dir)?
+    let valid = match parse_source_organization(state) {
+        .Some { value: org } => org,
+        .None => fail GraphStoreError { reason: "invalid or newer" },
+    }
+    let file = graph_file(data_dir, "source-organization.json")
+    ensure_parent_dir(file)?
+    graph_store_ensure_format(data_dir)?
+    write_file_atomic(file, serialize_source_organization(valid))?
+    let _ = remove_leftover_temps(file)
+    let _ = emit(bus, EVENT_SOURCES_CHANGED, "{}")
+}
+
+pub fn graph_store_purge_legacy(data_dir: str) needs { std.sys.Fs } {
+    let dir = graph_dir(data_dir)
+    let names: Vec<str> = Vec.new()
+    names.push("edges.jsonl")
+    names.push("events.jsonl")
+    for name in names {
+        let file = std.path.join(dir, name)
+        let present = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))?; true } catch { std.sys.IoError { .. } => false }
+        if present {
+            let is_dir = try {
+                let st = std.sys.Fs.stat(file)?
+                st.kind is std.sys.FileKind.Dir
+            } catch { std.sys.IoError { .. } => true }
+            if !is_dir {
+                let _ = try { std.sys.Fs.remove(file)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
+}
