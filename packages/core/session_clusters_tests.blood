@@ -100,3 +100,20 @@ test "attach_imp_to_communities attaches multi-premise live chains and re-sorts"
     assert communities[0].members[2] == "n_b"
     assert communities[1].members.len() == 1u64
 }
+
+test "cluster sorts use utf16 code units" {
+    let nodes: Vec<ClusterNode> = Vec.new()
+    nodes.push(sc_node("\u{E000}", "c1"))
+    nodes.push(sc_node("\u{1F600}", "c1"))
+    nodes.push(sc_node("\u{E000}\u{E001}", "c1"))
+    nodes.push(sc_node("n_a", "\u{1F600}"))
+    nodes.push(sc_node("n_b", "\u{E000}"))
+    let out = birth_session_partition(nodes)
+    assert out.len() == 3u64
+    assert out[0].id == "c1"
+    assert out[0].members[0] == "\u{E000}\u{E001}"
+    assert out[0].members[1] == "\u{1F600}"
+    assert out[0].members[2] == "\u{E000}"
+    assert out[1].id == "\u{1F600}"
+    assert out[2].id == "\u{E000}"
+}

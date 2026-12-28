@@ -1,0 +1,367 @@
+namespace core
+
+fn gt_parse(text: str) -> std.json.Value {
+    match parse_json(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+fn gt_nodes(text: str) -> Vec<GraphNode> {
+    let out: Vec<GraphNode> = Vec.new()
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.len() > 0u64 {
+            match parse_graph_node(gt_parse(t)) {
+                .Some { value } => out.push(value),
+                .None => assert false,
+            }
+        }
+    }
+    out
+}
+
+fn gt_chains(text: str) -> Vec<GraphChain> {
+    let out: Vec<GraphChain> = Vec.new()
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.len() > 0u64 {
+            match parse_graph_chain(gt_parse(t)) {
+                .Some { value } => out.push(value),
+                .None => assert false,
+            }
+        }
+    }
+    out
+}
+
+fn gt_coverage(text: str) -> Vec<CoverageEntry> {
+    let out: Vec<CoverageEntry> = Vec.new()
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.len() > 0u64 {
+            match parse_coverage_entry(gt_parse(t)) {
+                .Some { value } => out.push(value),
+                .None => assert false,
+            }
+        }
+    }
+    out
+}
+
+fn gt_chat(text: str) -> ChatRecord {
+    match parse_chat(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            ChatRecord { raw: std.json.Value.Null }
+        },
+    }
+}
+
+fn gt_positions(text: str) -> std.Map<str, Position> {
+    let out: std.Map<str, Position> = std.Map.new()
+    match parse_positions_file(text) {
+        .Some { value: file } => {
+            for entry in file.positions() {
+                out.insert(entry.0.clone(), entry.1)
+            }
+        },
+        .None => assert false,
+    }
+    out
+}
+
+test "golden graph derivation matches old counts" {
+    provide { std.sys.SystemFs } {
+        let nodes = gt_nodes(std.sys.Fs.read_text("tests/fixtures/golden-data/graph/nodes.jsonl")?)
+        let chains = gt_chains(std.sys.Fs.read_text("tests/fixtures/golden-data/graph/chains.jsonl")?)
+        let graph = get_graph(nodes, chains)
+        assert graph.nodes.len() == 278u64
+        assert graph.chains.len() == 173u64
+        let view = derive_view(graph)
+        assert view.nodes.len() == 371u64
+        assert view.edges.len() == 379u64
+        assert view.logical_edges.len() == 286u64
+        assert view.imp_links.len() == 93u64
+    }
+}
+
+test "golden graph snapshot matches old counts and clusters" {
+    provide { std.sys.SystemFs } {
+        let nodes = gt_nodes(std.sys.Fs.read_text("tests/fixtures/golden-data/graph/nodes.jsonl")?)
+        let chains = gt_chains(std.sys.Fs.read_text("tests/fixtures/golden-data/graph/chains.jsonl")?)
+        let graph = get_graph(nodes, chains)
+        let chats: Vec<ChatRecord> = Vec.new()
+        chats.push(gt_chat(std.sys.Fs.read_text("tests/fixtures/golden-data/chats/chat_mv27rrra_feff23b6.json")?))
+        chats.push(gt_chat(std.sys.Fs.read_text("tests/fixtures/golden-data/chats/chat_mv293wv5_10656952.json")?))
+        let sources: Vec<NotesSource> = Vec.new()
+        let sources_v = gt_parse(std.sys.Fs.read_text("tests/fixtures/golden-data/graph/sources.json")?)
+        for entry in parse_sources_map(sources_v) {
+            sources.push(entry.1.clone())
+        }
+        let positions = gt_positions(std.sys.Fs.read_text("tests/fixtures/golden-data/graph/positions.json")?)
+        let names: std.Map<str, str> = std.Map.new()
+        let snap = graph_snapshot(graph, chats, sources, positions, names)
+        assert snap.nodes.len() == 371u64
+        assert snap.propositions.len() == 278u64
+        assert snap.edges.len() == 379u64
+        assert snap.logical_edges.len() == 286u64
+        assert snap.imp_links.len() == 93u64
+        assert snap.chains.len() == 173u64
+        assert snap.sessions.len() == 0u64
+        assert snap.file_sources.len() == 4u64
+        assert snap.node_sessions.len() == 200u64
+        assert snap.clusters.len() == 9u64
+        match snap.positions {
+            .Some { value: p } => assert p.len() == 371u64,
+            .None => assert false,
+        }
+        assert snap.clusters[0].id == "src_d29e7ef2599a"
+        match snap.clusters[0].label {
+            .Some { value: l } => std.test.assert_eq_str("label0", l, "learn database"),
+            .None => assert false,
+        }
+        assert snap.clusters[1].id == "chat_musxkzk4_b84ec3f5"
+        match snap.clusters[1].label {
+            .Some { value: _ } => assert false,
+            .None => {},
+        }
+        assert snap.clusters[2].id == "src_31827b85d75f"
+        match snap.clusters[2].label {
+            .Some { value: l } => std.test.assert_eq_str("label2", l, "learning libertarianism"),
+            .None => assert false,
+        }
+    }
+}
+
+fn gt_node(text: str) -> GraphNode {
+    match parse_graph_node(gt_parse(text)) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            GraphNode { raw: std.json.Value.Null }
+        },
+    }
+}
+
+fn gt_chain(text: str) -> GraphChain {
+    match parse_graph_chain(gt_parse(text)) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            GraphChain { raw: std.json.Value.Null }
+        },
+    }
+}
+
+test "same point compares chat and message ids" {
+    let a = GraphProvenancePoint { chat_id: "c1", message_id: "m1" }
+    let b = GraphProvenancePoint { chat_id: "c1", message_id: "m1" }
+    let c = GraphProvenancePoint { chat_id: "c1", message_id: "m2" }
+    let d = GraphProvenancePoint { chat_id: "c2", message_id: "m1" }
+    assert same_point(a.clone(), b)
+    assert !same_point(a.clone(), c)
+    assert !same_point(a, d)
+}
+
+test "format chain line sorts premises by utf16 and falls back to ids" {
+    let names: std.Map<str, str> = std.Map.new()
+    names.insert("p2", "Second")
+    names.insert("p1", "First")
+    names.insert("c", "Conclusion")
+    let premises: Vec<str> = Vec.new()
+    premises.push("p2")
+    premises.push("p1")
+    std.test.assert_eq_str("line", format_chain_line(premises, "c", names.clone()), "First, Second → Conclusion")
+    let empty: Vec<str> = Vec.new()
+    std.test.assert_eq_str("singleton", format_chain_line(empty, "c", names.clone()), "Conclusion (no premises)")
+    let unknown: Vec<str> = Vec.new()
+    unknown.push("zz")
+    std.test.assert_eq_str("unknown", format_chain_line(unknown, "c", names), "zz → Conclusion")
+}
+
+test "get graph merges node lines and chain lines" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gt_node("{\"id\":\"n1\",\"name\":\"N1\",\"statement\":\"S1\",\"aliases\":[\"A1\"],\"createdAt\":\"t1\",\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m1\"}]}"))
+    nodes.push(gt_node("{\"id\":\"n1\",\"name\":\"N2\",\"statement\":\"S2\",\"aliases\":[\"A1\",\"A2\"],\"createdAt\":\"t2\",\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m1\"},{\"chatId\":\"c2\",\"messageId\":\"m2\"}]}"))
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gt_chain("{\"id\":\"arg_1\",\"premises\":[\"n1\"],\"conclusion\":\"n1\",\"createdAt\":\"t1\",\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m1\"}]}"))
+    chains.push(gt_chain("{\"id\":\"arg_2\",\"premises\":[\"n1\"],\"conclusion\":\"n1\",\"createdAt\":\"t2\",\"provenance\":[{\"chatId\":\"c2\",\"messageId\":\"m2\"}]}"))
+    let graph = get_graph(nodes, chains)
+    assert graph.nodes.len() == 1u64
+    assert graph.chains.len() == 1u64
+    let node = graph.nodes[0]
+    match node.name() {
+        .Some { value: n } => std.test.assert_eq_str("name", n, "N1"),
+        .None => assert false,
+    }
+    let aliases = node.aliases()
+    assert aliases.len() == 3u64
+    std.test.assert_eq_str("a0", aliases[0], "A1")
+    std.test.assert_eq_str("a1", aliases[1], "S2")
+    std.test.assert_eq_str("a2", aliases[2], "A2")
+    let prov = node.provenance()
+    assert prov.len() == 2u64
+    std.test.assert_eq_str("p0", prov[0].chat_id, "c1")
+    std.test.assert_eq_str("p1", prov[1].chat_id, "c2")
+    let chain = graph.chains[0]
+    match chain.id() {
+        .Some { value: id } => std.test.assert_eq_str("chain id", id, "arg_1"),
+        .None => assert false,
+    }
+    let cprov = chain.provenance()
+    assert cprov.len() == 2u64
+    std.test.assert_eq_str("cp0", cprov[0].chat_id, "c1")
+    std.test.assert_eq_str("cp1", cprov[1].chat_id, "c2")
+}
+
+test "derive view drops dangling chains and expands multi premise chains" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gt_node("{\"id\":\"a\",\"name\":\"Alpha\",\"statement\":\"sa\",\"aliases\":[],\"createdAt\":\"t\",\"provenance\":[]}"))
+    nodes.push(gt_node("{\"id\":\"b\",\"name\":\"Beta\",\"statement\":\"sb\",\"aliases\":[],\"createdAt\":\"t\",\"provenance\":[]}"))
+    nodes.push(gt_node("{\"id\":\"c\",\"name\":\"Gamma\",\"statement\":\"sc\",\"aliases\":[],\"createdAt\":\"t\",\"provenance\":[]}"))
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gt_chain("{\"id\":\"arg_single\",\"premises\":[\"a\"],\"conclusion\":\"b\",\"createdAt\":\"t\",\"provenance\":[]}"))
+    chains.push(gt_chain("{\"id\":\"arg_multi\",\"premises\":[\"a\",\"b\"],\"conclusion\":\"c\",\"createdAt\":\"t\",\"provenance\":[]}"))
+    chains.push(gt_chain("{\"id\":\"arg_dangle\",\"premises\":[\"a\",\"missing\"],\"conclusion\":\"c\",\"createdAt\":\"t\",\"provenance\":[]}"))
+    let graph = get_graph(nodes, chains)
+    let view = derive_view(graph)
+    assert view.nodes.len() == 4u64
+    assert view.imp_links.len() == 1u64
+    assert view.logical_edges.len() == 3u64
+    assert view.edges.len() == 4u64
+    let imp = view.nodes[3]
+    match imp.id() {
+        .Some { value: id } => std.test.assert_eq_str("imp id", id, "arg_multi"),
+        .None => assert false,
+    }
+    match imp.name() {
+        .Some { value: n } => std.test.assert_eq_str("imp name", n, "⟹"),
+        .None => assert false,
+    }
+    match imp.statement() {
+        .Some { value: s } => std.test.assert_eq_str("imp statement", s, "Alpha, Beta → Gamma"),
+        .None => assert false,
+    }
+    assert view.edges[0].from == "a"
+    assert view.edges[0].to == "b"
+    assert view.edges[1].from == "a"
+    assert view.edges[1].to == "arg_multi"
+    assert view.edges[2].from == "b"
+    assert view.edges[2].to == "arg_multi"
+    assert view.edges[3].from == "arg_multi"
+    assert view.edges[3].to == "c"
+    assert view.logical_edges[0].from == "a"
+    assert view.logical_edges[0].to == "b"
+    assert view.logical_edges[1].from == "a"
+    assert view.logical_edges[1].to == "c"
+    assert view.logical_edges[2].from == "b"
+    assert view.logical_edges[2].to == "c"
+}
+
+test "format chain line sorts marked lone surrogates by code units" {
+    let names: std.Map<str, str> = std.Map.new()
+    let premises: Vec<str> = Vec.new()
+    premises.push("\u{E000}\u{E001}")
+    premises.push("\u{E000}\u{E000}")
+    premises.push("\u{E000}\u{E401}")
+    premises.push("\u{FFFF}")
+    premises.push("\u{1F600}")
+    std.test.assert_eq_str("order", format_chain_line(premises, "c", names), "\u{E000}\u{E001}, \u{1F600}, \u{E000}\u{E401}, \u{E000}\u{E000}, \u{FFFF} → c")
+}
+
+test "lone surrogate and literal e000 graph ids keep old bytes" {
+    let nodes: Vec<GraphNode> = Vec.new()
+    nodes.push(gt_node("{\"id\":\"\\uD800\",\"name\":\"N \\uD800\",\"statement\":\"S \\uE000\",\"aliases\":[],\"createdAt\":\"t\",\"provenance\":[{\"chatId\":\"\\uD800\",\"messageId\":\"m1\"}]}"))
+    nodes.push(gt_node("{\"id\":\"\\uE000\",\"name\":\"N \\uE000\",\"statement\":\"S2\",\"aliases\":[],\"createdAt\":\"t\",\"provenance\":[{\"chatId\":\"\\uE000\",\"messageId\":\"m2\"}]}"))
+    nodes.push(gt_node("{\"id\":\"n3\",\"name\":\"N3\",\"statement\":\"S3\",\"aliases\":[],\"createdAt\":\"t\",\"provenance\":[{\"chatId\":\"\\uD800\",\"messageId\":\"m3\"}]}"))
+    nodes.push(gt_node("{\"id\":\"n4\",\"name\":\"N4\",\"statement\":\"S4\",\"aliases\":[],\"createdAt\":\"t\",\"provenance\":[{\"chatId\":\"\\uD800\",\"messageId\":\"m4\"}]}"))
+    nodes.push(gt_node("{\"id\":\"n5\",\"name\":\"N5\",\"statement\":\"S5\",\"aliases\":[],\"createdAt\":\"t\",\"provenance\":[{\"chatId\":\"\\uE000\",\"messageId\":\"m5\"}]}"))
+    nodes.push(gt_node("{\"id\":\"n6\",\"name\":\"N6\",\"statement\":\"S6\",\"aliases\":[],\"createdAt\":\"t\",\"provenance\":[{\"chatId\":\"\\uE000\",\"messageId\":\"m6\"}]}"))
+    let chains: Vec<GraphChain> = Vec.new()
+    chains.push(gt_chain("{\"id\":\"arg_1\",\"premises\":[\"\\uD800\",\"\\uE000\"],\"conclusion\":\"n3\",\"createdAt\":\"t\",\"provenance\":[{\"chatId\":\"\\uD800\",\"messageId\":\"m1\"}]}"))
+    let graph = get_graph(nodes.clone(), chains.clone())
+    let view = derive_view(graph.clone())
+    let imp = view.nodes[view.nodes.len() - 1u64]
+    match imp.statement() {
+        .Some { value: s } => std.test.assert_eq_str("imp statement", s, "N \u{E000}\u{E001}, N \u{E000}\u{E000} → N3"),
+        .None => assert false,
+    }
+    let names: std.Map<str, str> = std.Map.new()
+    names.insert("\u{E000}\u{E001}", "N \u{E000}\u{E001}")
+    names.insert("\u{E000}\u{E000}", "N \u{E000}\u{E000}")
+    names.insert("n3", "N3")
+    let premises: Vec<str> = Vec.new()
+    premises.push("\u{E000}\u{E000}")
+    premises.push("\u{E000}\u{E001}")
+    std.test.assert_eq_str("format", format_chain_line(premises, "n3", names), "N \u{E000}\u{E001}, N \u{E000}\u{E000} → N3")
+    let sources: Vec<NotesSource> = Vec.new()
+    match parse_notes_source(gt_parse("{\"id\":\"\\uD800\",\"filePath\":\"dir/\\uD800.md\",\"importedAt\":\"t\"}")) {
+        .Some { value: s } => sources.push(s),
+        .None => assert false,
+    }
+    match parse_notes_source(gt_parse("{\"id\":\"\\uE000\",\"filePath\":\"dir/\\uE000.md\",\"importedAt\":\"t\"}")) {
+        .Some { value: s } => sources.push(s),
+        .None => assert false,
+    }
+    let positions: std.Map<str, Position> = std.Map.new()
+    positions.insert("\u{E000}\u{E001}", Position { x: 1.0f64, y: 2.0f64 })
+    positions.insert("\u{E000}\u{E000}", Position { x: 3.0f64, y: 4.0f64 })
+    let source_names: std.Map<str, str> = std.Map.new()
+    source_names.insert("\u{E000}\u{E001}", "Src \u{E000}\u{E001}")
+    let chats: Vec<ChatRecord> = Vec.new()
+    let snap = graph_snapshot(graph, chats, sources, positions, source_names)
+    assert snap.clusters.len() == 2u64
+    std.test.assert_eq_str("c0 id", snap.clusters[0].id, "\u{E000}\u{E001}")
+    match snap.clusters[0].label {
+        .Some { value: l } => std.test.assert_eq_str("c0 label", l, "Src \u{E000}\u{E001}"),
+        .None => assert false,
+    }
+    assert snap.clusters[0].members.len() == 4u64
+    std.test.assert_eq_str("c0 m0", snap.clusters[0].members[0], "arg_1")
+    std.test.assert_eq_str("c0 m1", snap.clusters[0].members[1], "n3")
+    std.test.assert_eq_str("c0 m2", snap.clusters[0].members[2], "n4")
+    std.test.assert_eq_str("c0 m3", snap.clusters[0].members[3], "\u{E000}\u{E001}")
+    std.test.assert_eq_str("c1 id", snap.clusters[1].id, "\u{E000}\u{E000}")
+    match snap.clusters[1].label {
+        .Some { value: l } => std.test.assert_eq_str("c1 label", l, "\u{E000}\u{E000}"),
+        .None => assert false,
+    }
+    assert snap.clusters[1].members.len() == 3u64
+    std.test.assert_eq_str("c1 m0", snap.clusters[1].members[0], "n5")
+    std.test.assert_eq_str("c1 m1", snap.clusters[1].members[1], "n6")
+    std.test.assert_eq_str("c1 m2", snap.clusters[1].members[2], "\u{E000}\u{E000}")
+    match snap.file_sources.lookup("\u{E000}\u{E001}") {
+        .Some { value: fp } => std.test.assert_eq_str("fs0", fp, "dir/\u{E000}\u{E001}.md"),
+        .None => assert false,
+    }
+    match snap.file_sources.lookup("\u{E000}\u{E000}") {
+        .Some { value: fp } => std.test.assert_eq_str("fs1", fp, "dir/\u{E000}\u{E000}.md"),
+        .None => assert false,
+    }
+    match snap.node_sessions.lookup("\u{E000}\u{E001}") {
+        .Some { value: ids } => {
+            assert ids.len() == 1u64
+            std.test.assert_eq_str("ns0", ids[0], "\u{E000}\u{E001}")
+        },
+        .None => assert false,
+    }
+    match snap.positions {
+        .Some { value: p } => {
+            assert p.len() == 2u64
+            match p.lookup("\u{E000}\u{E001}") {
+                .Some { value: pos } => assert pos.x == 1.0f64 && pos.y == 2.0f64,
+                .None => assert false,
+            }
+            match p.lookup("\u{E000}\u{E000}") {
+                .Some { value: pos } => assert pos.x == 3.0f64 && pos.y == 4.0f64,
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}

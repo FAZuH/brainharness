@@ -1,0 +1,604 @@
+namespace core
+
+pub const MIN_CLUSTER_SIZE: u64 = 3u64
+
+pub struct GraphEdge {
+    pub from: str,
+    pub to: str,
+}
+
+pub struct DerivedGraph {
+    pub nodes: Vec<GraphNode>,
+    pub chains: Vec<GraphChain>,
+}
+
+pub struct DerivedView {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub logical_edges: Vec<GraphEdge>,
+    pub imp_links: Vec<ImpLink>,
+}
+
+pub struct GraphCluster {
+    pub id: str,
+    pub label: Option<str>,
+    pub members: Vec<str>,
+}
+
+pub struct GraphSnapshot {
+    pub nodes: Vec<GraphNode>,
+    pub propositions: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub logical_edges: Vec<GraphEdge>,
+    pub imp_links: Vec<ImpLink>,
+    pub chains: Vec<GraphChain>,
+    pub sessions: std.Map<str, str>,
+    pub file_sources: std.Map<str, str>,
+    pub node_sessions: std.Map<str, Vec<str>>,
+    pub clusters: Vec<GraphCluster>,
+    pub positions: Option<std.Map<str, Position>>,
+}
+
+fn graph_value_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+fn graph_obj_str(v: std.json.Value, key: str) -> Option<str> {
+    match obj_get(v, key) {
+        .Some { value } => graph_value_str(value),
+        .None => Option.None,
+    }
+}
+
+fn graph_opt_eq(opt: Option<str>, s: str) -> bool {
+    match opt {
+        .Some { value: v } => v == s,
+        .None => false,
+    }
+}
+
+fn graph_string_list(v: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match v {
+        .Some { value } => match value {
+            .List { items } => {
+                for i in 0..items.len() {
+                    match graph_value_str(items.get(i)) {
+                        .Some { value: s } => out.push(s),
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+fn graph_provenance_list(v: Option<std.json.Value>) -> Vec<GraphProvenancePoint> {
+    let out: Vec<GraphProvenancePoint> = Vec.new()
+    match v {
+        .Some { value } => match value {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    if !item.is_object() { return Vec.new() }
+                    let chat_id = match graph_obj_str(item, "chatId") {
+                        .Some { value: s } => s,
+                        .None => return Vec.new(),
+                    }
+                    let message_id = match graph_obj_str(item, "messageId") {
+                        .Some { value: s } => s,
+                        .None => return Vec.new(),
+                    }
+                    out.push(GraphProvenancePoint { chat_id, message_id })
+                }
+            },
+            _ => return Vec.new(),
+        },
+        .None => return Vec.new(),
+    }
+    out
+}
+
+fn graph_string_list_json(items: Vec<str>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = Vec.new()
+    for s in items { vals.push(json_str(s.clone())) }
+    json_list(vals)
+}
+
+fn graph_provenance_json(points: Vec<GraphProvenancePoint>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = Vec.new()
+    for pt in points {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("chatId", json_str(pt.chat_id.clone())))
+        entries.push(("messageId", json_str(pt.message_id.clone())))
+        vals.push(json_object(entries))
+    }
+    json_list(vals)
+}
+
+fn graph_utf16_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    let pending_e000 = false
+    for c in std.text.chars(s) {
+        if pending_e000 {
+            pending_e000 = false
+            if c == 0xE000u32 {
+                out.push(0xE000u16)
+                continue
+            }
+            if c >= 0xE001u32 && c <= 0xE800u32 {
+                out.push((0xD800u32 + (c - 0xE001u32)).to_u16())
+                continue
+            }
+            out.push(0xE000u16)
+        }
+        if c == 0xE000u32 {
+            pending_e000 = true
+        } else if c <= 0xFFFFu32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    if pending_e000 { out.push(0xE000u16) }
+    out
+}
+
+fn graph_utf16_cmp(a: str, b: str) -> std.Ordering {
+    let ua = graph_utf16_units(a)
+    let ub = graph_utf16_units(b)
+    let n = if ua.len() < ub.len() { ua.len() } else { ub.len() }
+    let i = 0u64
+    while i < n {
+        let x = ua[i]
+        let y = ub[i]
+        if x < y { return .Less }
+        if x > y { return .Greater }
+        i += 1u64
+    }
+    if ua.len() < ub.len() { .Less } else if ua.len() > ub.len() { .Greater } else { .Equal }
+}
+
+pub fn same_point(a: GraphProvenancePoint, b: GraphProvenancePoint) -> bool {
+    a.chat_id == b.chat_id && a.message_id == b.message_id
+}
+
+struct GraphMergedNode {
+    raw: std.json.Value,
+    aliases: Vec<str>,
+    alias_set: std.Set<str>,
+    provenance: Vec<GraphProvenancePoint>,
+    prov_chat_index: std.Map<str, u64>,
+    prov_seen: Vec<std.Set<str>>,
+}
+
+struct GraphMergedChain {
+    raw: std.json.Value,
+    premises: Vec<str>,
+    provenance: Vec<GraphProvenancePoint>,
+    prov_chat_index: std.Map<str, u64>,
+    prov_seen: Vec<std.Set<str>>,
+}
+
+fn graph_mark_seen(mut chat_index: std.Map<str, u64>, mut seen: Vec<std.Set<str>>, pt: GraphProvenancePoint) {
+    let chat = pt.chat_id.clone()
+    let msg = pt.message_id.clone()
+    let ci = match chat_index.lookup(chat.clone()) {
+        .Some { value: c } => c,
+        .None => {
+            let c = seen.len()
+            seen.push(std.Set.new<str>())
+            chat_index.insert(chat.clone(), c)
+            c
+        },
+    }
+    let _ = seen[ci].insert(msg)
+}
+
+fn graph_node_add_prov(mut states: Vec<GraphMergedNode>, idx: u64, pt: GraphProvenancePoint) {
+    let chat = pt.chat_id.clone()
+    let msg = pt.message_id.clone()
+    let ci = match states[idx].prov_chat_index.lookup(chat.clone()) {
+        .Some { value: c } => c,
+        .None => {
+            let c = states[idx].prov_seen.len()
+            states[idx].prov_seen.push(std.Set.new<str>())
+            states[idx].prov_chat_index.insert(chat.clone(), c)
+            c
+        },
+    }
+    if !states[idx].prov_seen[ci].contains(msg.clone()) {
+        states[idx].prov_seen[ci].insert(msg)
+        states[idx].provenance.push(pt.clone())
+    }
+}
+
+fn graph_chain_add_prov(mut states: Vec<GraphMergedChain>, idx: u64, pt: GraphProvenancePoint) {
+    let chat = pt.chat_id.clone()
+    let msg = pt.message_id.clone()
+    let ci = match states[idx].prov_chat_index.lookup(chat.clone()) {
+        .Some { value: c } => c,
+        .None => {
+            let c = states[idx].prov_seen.len()
+            states[idx].prov_seen.push(std.Set.new<str>())
+            states[idx].prov_chat_index.insert(chat.clone(), c)
+            c
+        },
+    }
+    if !states[idx].prov_seen[ci].contains(msg.clone()) {
+        states[idx].prov_seen[ci].insert(msg)
+        states[idx].provenance.push(pt.clone())
+    }
+}
+
+pub fn get_graph(nodes: Vec<GraphNode>, chains: Vec<GraphChain>) -> DerivedGraph {
+    let states: Vec<GraphMergedNode> = Vec.new()
+    let index: std.Map<str, u64> = std.Map.new()
+    for line in nodes {
+        let id = graph_obj_str(line.raw, "id") ?? ""
+        match index.lookup(id.clone()) {
+            .Some { value: idx } => {
+                let statement = graph_obj_str(line.raw, "statement") ?? ""
+                if !statement.is_empty() && !states[idx].alias_set.contains(statement.clone()) {
+                    states[idx].aliases.push(statement.clone())
+                    states[idx].alias_set.insert(statement)
+                }
+                let aliases = graph_string_list(obj_get(line.raw, "aliases"))
+                for a in aliases {
+                    if !a.is_empty() && !states[idx].alias_set.contains(a.clone()) {
+                        states[idx].aliases.push(a.clone())
+                        states[idx].alias_set.insert(a.clone())
+                    }
+                }
+                let prov = graph_provenance_list(obj_get(line.raw, "provenance"))
+                for pt in prov {
+                    graph_node_add_prov(mut states, idx, pt)
+                }
+            },
+            .None => {
+                let aliases = graph_string_list(obj_get(line.raw, "aliases"))
+                let alias_set: std.Set<str> = std.Set.new<str>()
+                for a in aliases.clone() { alias_set.insert(a.clone()) }
+                let prov = graph_provenance_list(obj_get(line.raw, "provenance"))
+                let prov_chat_index: std.Map<str, u64> = std.Map.new()
+                let prov_seen: Vec<std.Set<str>> = Vec.new()
+                for i in 0..prov.len() {
+                    graph_mark_seen(mut prov_chat_index, mut prov_seen, prov[i])
+                }
+                states.push(GraphMergedNode {
+                    raw: line.raw.clone(),
+                    aliases,
+                    alias_set,
+                    provenance: prov,
+                    prov_chat_index,
+                    prov_seen,
+                })
+                index.insert(id, states.len() - 1u64)
+            },
+        }
+    }
+    let out_nodes: Vec<GraphNode> = Vec.new()
+    for st in states {
+        let raw = object_set(st.raw, "aliases", graph_string_list_json(st.aliases))
+        let raw2 = object_set(raw, "provenance", graph_provenance_json(st.provenance))
+        out_nodes.push(GraphNode { raw: raw2 })
+    }
+
+    let chain_states: Vec<GraphMergedChain> = Vec.new()
+    let chain_index: std.Map<str, u64> = std.Map.new()
+    for line in chains {
+        let premises = graph_string_list(obj_get(line.raw, "premises"))
+        let conclusion = graph_obj_str(line.raw, "conclusion") ?? ""
+        let key = chain_key(premises.clone(), conclusion)
+        match chain_index.lookup(key.clone()) {
+            .Some { value: idx } => {
+                let prov = graph_provenance_list(obj_get(line.raw, "provenance"))
+                for pt in prov {
+                    graph_chain_add_prov(mut chain_states, idx, pt)
+                }
+            },
+            .None => {
+                let prov = graph_provenance_list(obj_get(line.raw, "provenance"))
+                let prov_chat_index: std.Map<str, u64> = std.Map.new()
+                let prov_seen: Vec<std.Set<str>> = Vec.new()
+                for i in 0..prov.len() {
+                    graph_mark_seen(mut prov_chat_index, mut prov_seen, prov[i])
+                }
+                chain_states.push(GraphMergedChain {
+                    raw: line.raw.clone(),
+                    premises,
+                    provenance: prov,
+                    prov_chat_index,
+                    prov_seen,
+                })
+                chain_index.insert(key, chain_states.len() - 1u64)
+            },
+        }
+    }
+    let out_chains: Vec<GraphChain> = Vec.new()
+    for st in chain_states {
+        let raw = object_set(st.raw, "premises", graph_string_list_json(st.premises))
+        let raw2 = object_set(raw, "provenance", graph_provenance_json(st.provenance))
+        out_chains.push(GraphChain { raw: raw2 })
+    }
+    DerivedGraph { nodes: out_nodes, chains: out_chains }
+}
+
+pub fn format_chain_line(premises: Vec<str>, conclusion: str, names: std.Map<str, str>) -> str {
+    let sorted = premises.clone()
+    sorted.sort_by { a, b => graph_utf16_cmp(a, b) }
+    let parts: Vec<str> = Vec.new()
+    for p in sorted {
+        let name = match names.lookup(p.clone()) {
+            .Some { value: n } => n,
+            .None => p.clone(),
+        }
+        parts.push(name)
+    }
+    let joined = std.text.join(parts, ", ")
+    let conclusion_name = match names.lookup(conclusion.clone()) {
+        .Some { value: n } => n,
+        .None => conclusion.clone(),
+    }
+    if !joined.is_empty() {
+        "${joined} → ${conclusion_name}"
+    } else {
+        "${conclusion_name} (no premises)"
+    }
+}
+
+pub fn derive_view(graph: DerivedGraph) -> DerivedView {
+    let names: std.Map<str, str> = std.Map.new()
+    let live: std.Set<str> = std.Set.new<str>()
+    for node in graph.nodes {
+        let id = graph_obj_str(node.raw, "id") ?? ""
+        match graph_obj_str(node.raw, "name") {
+            .Some { value: name } => { names.insert(id.clone(), name) },
+            .None => {},
+        }
+        live.insert(id)
+    }
+    let imp_nodes: Vec<GraphNode> = Vec.new()
+    let edges: Vec<GraphEdge> = Vec.new()
+    let imp_links: Vec<ImpLink> = Vec.new()
+    let logical_edges: Vec<GraphEdge> = Vec.new()
+    let logical_seen: std.Set<str> = std.Set.new<str>()
+    for chain in graph.chains {
+        let conclusion = graph_obj_str(chain.raw, "conclusion") ?? ""
+        let premises = graph_string_list(obj_get(chain.raw, "premises"))
+        if !live.contains(conclusion.clone()) { continue }
+        let all_live: bool = for p in premises.clone() {
+            if !live.contains(p) { break false }
+        } else { true }
+        if !all_live { continue }
+        for p in premises.clone() {
+            let key = "${p}\u{0000}${conclusion}"
+            if !logical_seen.contains(key.clone()) {
+                logical_seen.insert(key)
+                logical_edges.push(GraphEdge { from: p.clone(), to: conclusion.clone() })
+            }
+        }
+        if premises.len() == 1u64 {
+            edges.push(GraphEdge { from: premises[0].clone(), to: conclusion.clone() })
+            continue
+        }
+        let chain_id = graph_obj_str(chain.raw, "id") ?? ""
+        let statement = format_chain_line(premises.clone(), conclusion.clone(), names)
+        let prov = graph_provenance_list(obj_get(chain.raw, "provenance"))
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("id", json_str(chain_id.clone())))
+        entries.push(("name", json_str("⟹")))
+        entries.push(("statement", json_str(statement)))
+        entries.push(("aliases", json_list(Vec.new<std.json.Value>())))
+        match graph_obj_str(chain.raw, "createdAt") {
+            .Some { value: created } => entries.push(("createdAt", json_str(created))),
+            .None => {},
+        }
+        entries.push(("provenance", graph_provenance_json(prov)))
+        imp_nodes.push(GraphNode { raw: json_object(entries) })
+        imp_links.push(ImpLink { id: chain_id.clone(), premises: premises.clone(), conclusion: conclusion.clone() })
+        for p in premises.clone() {
+            edges.push(GraphEdge { from: p.clone(), to: chain_id.clone() })
+        }
+        edges.push(GraphEdge { from: chain_id.clone(), to: conclusion.clone() })
+    }
+    let nodes: Vec<GraphNode> = Vec.new()
+    for node in graph.nodes { nodes.push(node.clone()) }
+    for node in imp_nodes { nodes.push(node.clone()) }
+    DerivedView { nodes, edges, logical_edges, imp_links }
+}
+
+fn graph_source_file_label(file_path: str) -> str {
+    let bytes: [u8] = file_path
+    let sep: i64 = -1i64
+    let i = 0u64
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == 47u8 || b == 92u8 { sep = i.to_i64() }
+        i += 1u64
+    }
+    let base: str = if sep >= 0i64 { file_path[(sep + 1i64).to_u64()..].clone() } else { file_path.clone() }
+    let base2: str = if base.is_empty() { file_path.clone() } else { base }
+    let bbytes: [u8] = base2
+    let dot: i64 = -1i64
+    let j = 0u64
+    while j < bbytes.len {
+        if bbytes[j] == 46u8 { dot = j.to_i64() }
+        j += 1u64
+    }
+    if dot >= 0i64 && (dot + 1i64) < bbytes.len.to_i64() {
+        let stripped = base2[0u64..dot.to_u64()].clone()
+        if stripped.is_empty() { base2 } else { stripped }
+    } else {
+        base2
+    }
+}
+
+fn graph_cluster_nodes(nodes: Vec<GraphNode>) -> Vec<ClusterNode> {
+    let out: Vec<ClusterNode> = Vec.new()
+    for node in nodes {
+        let id = graph_obj_str(node.raw, "id") ?? ""
+        let prov = graph_provenance_list(obj_get(node.raw, "provenance"))
+        let cprov: Vec<ProvenancePoint> = Vec.new()
+        for pt in prov { cprov.push(ProvenancePoint { chat_id: pt.chat_id.clone() }) }
+        out.push(ClusterNode { id, provenance: cprov })
+    }
+    out
+}
+
+fn graph_cluster_chains(chains: Vec<GraphChain>) -> Vec<ClusterChain> {
+    let out: Vec<ClusterChain> = Vec.new()
+    for chain in chains {
+        let id = graph_obj_str(chain.raw, "id") ?? ""
+        let premises = graph_string_list(obj_get(chain.raw, "premises"))
+        let conclusion = graph_obj_str(chain.raw, "conclusion") ?? ""
+        let prov = graph_provenance_list(obj_get(chain.raw, "provenance"))
+        let cprov: Vec<ProvenancePoint> = Vec.new()
+        for pt in prov { cprov.push(ProvenancePoint { chat_id: pt.chat_id.clone() }) }
+        out.push(ClusterChain { id, premises, conclusion, provenance: cprov })
+    }
+    out
+}
+
+pub fn graph_snapshot(
+    graph: DerivedGraph,
+    chats: Vec<ChatRecord>,
+    sources: Vec<NotesSource>,
+    positions: std.Map<str, Position>,
+    source_names: std.Map<str, str>,
+) -> GraphSnapshot {
+    let view = derive_view(graph)
+    let node_chat_ids: Vec<str> = Vec.new()
+    let node_chat_index: std.Map<str, u64> = std.Map.new()
+    let node_chats: Vec<Vec<str>> = Vec.new()
+    let node_chat_seen: Vec<std.Set<str>> = Vec.new()
+    for node in view.nodes {
+        let node_id = graph_obj_str(node.raw, "id") ?? ""
+        let prov = graph_provenance_list(obj_get(node.raw, "provenance"))
+        if prov.len() == 0u64 { continue }
+        let idx = match node_chat_index.lookup(node_id.clone()) {
+            .Some { value: i } => i,
+            .None => {
+                let i = node_chat_ids.len()
+                node_chat_ids.push(node_id.clone())
+                node_chats.push(Vec.new<str>())
+                node_chat_seen.push(std.Set.new<str>())
+                node_chat_index.insert(node_id.clone(), i)
+                i
+            },
+        }
+        for pt in prov {
+            if !node_chat_seen[idx].contains(pt.chat_id.clone()) {
+                node_chat_seen[idx].insert(pt.chat_id.clone())
+                node_chats[idx].push(pt.chat_id.clone())
+            }
+        }
+    }
+    let source_ids: Vec<str> = Vec.new()
+    let source_seen: std.Set<str> = std.Set.new<str>()
+    for i in 0..node_chats.len() {
+        for cid in node_chats[i].clone() {
+            if !source_seen.contains(cid.clone()) {
+                source_seen.insert(cid.clone())
+                source_ids.push(cid.clone())
+            }
+        }
+    }
+    let chat_titles: std.Map<str, Option<str>> = std.Map.new()
+    for chat in chats {
+        let cid = graph_obj_str(chat.raw, "id") ?? ""
+        let title = graph_obj_str(chat.raw, "title")
+        chat_titles.insert(cid, title)
+    }
+    let source_paths: std.Map<str, str> = std.Map.new()
+    for source in sources {
+        let sid = graph_obj_str(source.raw, "id") ?? ""
+        let fp = graph_obj_str(source.raw, "filePath") ?? ""
+        source_paths.insert(sid, fp)
+    }
+    let sessions: std.Map<str, str> = std.Map.new()
+    let file_sources: std.Map<str, str> = std.Map.new()
+    for sid in source_ids {
+        match chat_titles.lookup(sid.clone()) {
+            .Some { value: title_opt } => {
+                match title_opt {
+                    .Some { value: title } => { sessions.insert(sid.clone(), title) },
+                    .None => {},
+                }
+            },
+            .None => {
+                match source_paths.lookup(sid.clone()) {
+                    .Some { value: fp } => { file_sources.insert(sid.clone(), fp) },
+                    .None => {},
+                }
+            },
+        }
+    }
+    let node_sessions: std.Map<str, Vec<str>> = std.Map.new()
+    for i in 0..node_chat_ids.len() {
+        let ids: Vec<str> = Vec.new()
+        for cid in node_chats[i].clone() {
+            if sessions.contains(cid.clone()) || file_sources.contains(cid.clone()) {
+                ids.push(cid.clone())
+            }
+        }
+        if ids.len() > 0u64 {
+            node_sessions.insert(node_chat_ids[i].clone(), ids)
+        }
+    }
+    let props = graph_cluster_nodes(graph.nodes)
+    let communities = birth_session_partition(props)
+    let clusters: Vec<GraphCluster> = Vec.new()
+    let labels: Vec<Option<str>> = Vec.new()
+    for community in communities {
+        if community.members.len() < MIN_CLUSTER_SIZE { continue }
+        let label: Option<str> = match sessions.lookup(community.id.clone()) {
+            .Some { value: title } => Option.Some(title),
+            .None => match file_sources.lookup(community.id.clone()) {
+                .Some { value: file } => Option.Some(match source_names.lookup(community.id.clone()) {
+                    .Some { value: n } => n,
+                    .None => graph_source_file_label(file),
+                }),
+                .None => Option.None,
+            },
+        }
+        clusters.push(GraphCluster { id: community.id.clone(), label: label.clone(), members: community.members.clone() })
+        labels.push(label)
+    }
+    let mut_communities: Vec<BirthSessionCluster> = Vec.new()
+    for c in clusters {
+        mut_communities.push(BirthSessionCluster { id: c.id.clone(), members: c.members.clone() })
+    }
+    let cluster_chains = graph_cluster_chains(graph.chains)
+    attach_imp_to_communities(mut mut_communities, props, cluster_chains)
+    let final_clusters: Vec<GraphCluster> = Vec.new()
+    for i in 0..mut_communities.len() {
+        final_clusters.push(GraphCluster {
+            id: mut_communities[i].id.clone(),
+            label: labels[i].clone(),
+            members: mut_communities[i].members.clone(),
+        })
+    }
+    let positions_opt: Option<std.Map<str, Position>> = if positions.len() > 0u64 { Option.Some(positions.clone()) } else { Option.None }
+    GraphSnapshot {
+        nodes: view.nodes.clone(),
+        propositions: graph.nodes.clone(),
+        edges: view.edges.clone(),
+        logical_edges: view.logical_edges.clone(),
+        imp_links: view.imp_links.clone(),
+        chains: graph.chains.clone(),
+        sessions,
+        file_sources,
+        node_sessions,
+        clusters: final_clusters,
+        positions: positions_opt,
+    }
+}

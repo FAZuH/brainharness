@@ -46,7 +46,7 @@ pub fn birth_session_partition(nodes: Vec<ClusterNode>) -> Vec<BirthSessionClust
     let keys = members.keys_view()
     for id in keys {
         let list = members.lookup(id) ?? Vec.new()
-        list.sort()
+        list.sort_by { a, b => utf16_cmp(a, b) }
         out.push(BirthSessionCluster { id: id.clone(), members: list })
     }
     out.sort_by { a, b =>
@@ -55,7 +55,7 @@ pub fn birth_session_partition(nodes: Vec<ClusterNode>) -> Vec<BirthSessionClust
         } else if a.members.len() < b.members.len() {
             Ordering.Greater
         } else {
-            std.text.cmp(a.id, b.id)
+            utf16_cmp(a.id, b.id)
         }
     }
     out
@@ -93,7 +93,7 @@ pub fn imp_cluster_key(chain: ClusterChain, births: std.Map<str, str>) -> Option
     match own {
         .Some { value } => Option.Some(value),
         .None => {
-            winners.sort()
+            winners.sort_by { a, b => utf16_cmp(a, b) }
             Option.Some(winners[0].clone())
         },
     }
@@ -135,6 +135,6 @@ pub fn attach_imp_to_communities(
         communities[found.to_u64()].members.push(chain.id.clone())
     }
     for ci in 0..communities.len() {
-        communities[ci].members.sort()
+        communities[ci].members.sort_by { a, b => utf16_cmp(a, b) }
     }
 }

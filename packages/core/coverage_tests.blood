@@ -1,0 +1,242 @@
+namespace core
+
+fn ct_parse(text: str) -> std.json.Value {
+    match parse_json(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+fn ct_chat(text: str) -> ChatRecord {
+    match parse_chat(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            ChatRecord { raw: std.json.Value.Null }
+        },
+    }
+}
+
+fn ct_coverage(text: str) -> Vec<CoverageEntry> {
+    let out: Vec<CoverageEntry> = Vec.new()
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.len() > 0u64 {
+            match parse_coverage_entry(ct_parse(t)) {
+                .Some { value } => out.push(value),
+                .None => assert false,
+            }
+        }
+    }
+    out
+}
+
+test "golden teach coverage matches old numbers" {
+    provide { std.sys.SystemFs } {
+        let chat = ct_chat(std.sys.Fs.read_text("tests/fixtures/golden-data/chats/chat_mv27rrra_feff23b6.json")?)
+        let entries = ct_coverage(std.sys.Fs.read_text("tests/fixtures/golden-data/graph/coverage.jsonl")?)
+        let messages = chat.messages()
+        let cov = coverage_of(messages.clone(), entries.clone(), "chat_mv27rrra_feff23b6")
+        assert cov.slots.len() == 95u64
+        assert cov.covered_count == 0u64
+        assert cov.uncovered_count == 32u64
+        assert cov.covered_tokens == 0u64
+        assert cov.uncovered_tokens == 6257u64
+        assert cov.uncovered.len() == 32u64
+        let runs = batch_runs(cov.slots.clone(), cov.uncovered.clone(), 2000u64)
+        assert runs.len() == 4u64
+        assert runs[0].len() == 9u64
+        assert runs[1].len() == 8u64
+        assert runs[2].len() == 9u64
+        assert runs[3].len() == 6u64
+        std.test.assert_eq_str("tag", batch_tag_of(runs[0].clone()), "bd0e48243550")
+        let raw = raw_coverage_of(messages, entries, "chat_mv27rrra_feff23b6")
+        assert raw.covered_count == 0u64
+        assert raw.uncovered_count == 95u64
+        assert raw.covered_tokens == 0u64
+        assert raw.uncovered_tokens == 64370u64
+    }
+}
+
+test "golden second chat coverage matches old numbers" {
+    provide { std.sys.SystemFs } {
+        let chat = ct_chat(std.sys.Fs.read_text("tests/fixtures/golden-data/chats/chat_mv293wv5_10656952.json")?)
+        let entries = ct_coverage(std.sys.Fs.read_text("tests/fixtures/golden-data/graph/coverage.jsonl")?)
+        let messages = chat.messages()
+        let cov = coverage_of(messages.clone(), entries.clone(), "chat_mv293wv5_10656952")
+        assert cov.slots.len() == 18u64
+        assert cov.covered_count == 0u64
+        assert cov.uncovered_count == 5u64
+        assert cov.covered_tokens == 0u64
+        assert cov.uncovered_tokens == 758u64
+        let runs = batch_runs(cov.slots.clone(), cov.uncovered.clone(), 2000u64)
+        assert runs.len() == 1u64
+        assert runs[0].len() == 5u64
+        std.test.assert_eq_str("tag", batch_tag_of(runs[0].clone()), "fe45dfea0466")
+        let raw = raw_coverage_of(messages, entries, "chat_mv293wv5_10656952")
+        assert raw.covered_count == 0u64
+        assert raw.uncovered_count == 18u64
+        assert raw.covered_tokens == 0u64
+        assert raw.uncovered_tokens == 10927u64
+    }
+}
+
+fn ct_msg(text: str) -> ChatMessage {
+    match parse_chat_message(ct_parse(text)) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            ChatMessage { raw: std.json.Value.Null }
+        },
+    }
+}
+
+fn ct_synth_messages() -> Vec<ChatMessage> {
+    let msgs: Vec<ChatMessage> = Vec.new()
+    msgs.push(ct_msg("{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"  Hello  \"},{\"type\":\"thinking\",\"thinking\":\"x\"},{\"type\":\"toolCall\",\"id\":\"t1\",\"name\":\"send_to_user\",\"arguments\":{\"message\":\"  World  \"}}]}"))
+    msgs.push(ct_msg("{\"id\":\"m2\",\"role\":\"assistant\",\"stopReason\":\"error\",\"content\":[{\"type\":\"toolCall\",\"id\":\"t2\",\"name\":\"send_to_user\",\"arguments\":{\"message\":\"Failed\"}}]}"))
+    msgs.push(ct_msg("{\"id\":\"m3\",\"role\":\"toolResult\",\"toolName\":\"send_to_user\",\"toolCallId\":\"t3\",\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"err\"}]}"))
+    msgs.push(ct_msg("{\"id\":\"m4\",\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"t3\",\"name\":\"send_to_user\",\"arguments\":{\"message\":\"Also failed\"}},{\"type\":\"text\",\"text\":\"Kept\"}]}"))
+    msgs.push(ct_msg("{\"id\":\"m5\",\"role\":\"user\",\"content\":\"hi\"}"))
+    msgs
+}
+
+test "failed output calls and user facing text match old selection" {
+    let msgs = ct_synth_messages()
+    let failed = failed_output_call_ids(msgs.clone())
+    assert failed.len() == 2u64
+    assert failed.contains("t2")
+    assert failed.contains("t3")
+    let lines1 = message_view_lines(msgs[0].clone(), "m1", failed.clone())
+    assert lines1.len() == 2u64
+    std.test.assert_eq_str("l0", lines1[0], "TEACHER [m1] Hello")
+    std.test.assert_eq_str("l1", lines1[1], "TEACHER [m1] World")
+    let lines4 = message_view_lines(msgs[3].clone(), "m4", failed.clone())
+    assert lines4.len() == 1u64
+    std.test.assert_eq_str("l4", lines4[0], "TEACHER [m4] Kept")
+    let prose = teacher_prose_blocks(msgs.clone())
+    assert prose.len() == 3u64
+    std.test.assert_eq_str("p0", prose[0], "Hello")
+    std.test.assert_eq_str("p1", prose[1], "World")
+    std.test.assert_eq_str("p2", prose[2], "Kept")
+    std.test.assert_eq_str("fp", message_fingerprint_of(msgs[0].clone(), failed), "0a6fed933365143caa8ffd2151203f99ef5e06244866295453db1f2b2ac8d4f4")
+}
+
+test "synthetic coverage slots and batching match old" {
+    let msgs = ct_synth_messages()
+    let slots = coverage_slots(msgs.clone())
+    assert slots.len() == 5u64
+    std.test.assert_eq_str("fp0", slots[0].fp, "0a6fed933365143caa8ffd2151203f99ef5e06244866295453db1f2b2ac8d4f4")
+    assert slots[0].tokens == 10u64
+    assert slots[1].tokens == 0u64
+    assert slots[2].tokens == 0u64
+    std.test.assert_eq_str("fp3", slots[3].fp, "b379f00ce88ef37faf9a4ddd3ca47c439ea9fcaa74e7b5febc656a41716b1255")
+    assert slots[3].tokens == 5u64
+    assert slots[4].tokens == 0u64
+    let entries: Vec<CoverageEntry> = Vec.new()
+    let entry_fields: Vec<(str, std.json.Value)> = Vec.new()
+    entry_fields.push(("chatId", json_str("c")))
+    entry_fields.push(("fp", json_str(slots[0].fp.clone())))
+    entries.push(CoverageEntry { raw: json_object(entry_fields) })
+    let cov = coverage_of_slots(slots.clone(), entries.clone(), "c")
+    assert cov.covered_count == 1u64
+    assert cov.uncovered_count == 1u64
+    assert cov.covered_tokens == 10u64
+    assert cov.uncovered_tokens == 5u64
+    assert cov.uncovered.len() == 1u64
+    assert cov.uncovered[0] == 3u64
+    let runs = batch_runs(slots.clone(), cov.uncovered.clone(), 1u64)
+    assert runs.len() == 1u64
+    assert runs[0].len() == 1u64
+    std.test.assert_eq_str("tag", batch_tag_of(runs[0].clone()), "3de186211f06")
+    let none = batch_runs(slots.clone(), cov.uncovered.clone(), 0u64)
+    assert none.len() == 0u64
+    let raw = raw_coverage_slots(msgs)
+    assert raw.len() == 5u64
+    std.test.assert_eq_str("raw0", raw[0].fp, "454adea1a68efac4cd383597421344abc1dcc66d260b7ba735e8d69f7896e58c")
+    assert raw[0].tokens == 40u64
+    assert raw[4].tokens == 1u64
+}
+
+test "null and number message ids behave as old raw values" {
+    let msgs: Vec<ChatMessage> = Vec.new()
+    msgs.push(ct_msg("{\"id\":null,\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}"))
+    msgs.push(ct_msg("{\"id\":123,\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Yo\"}]}"))
+    msgs.push(ct_msg("{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hey\"}]}"))
+    msgs.push(ct_msg("{\"id\":true,\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Bool\"}]}"))
+    msgs.push(ct_msg("{\"id\":\"m_rn\",\"role\":7,\"content\":[{\"type\":\"text\",\"text\":\"RoleNum\"}]}"))
+    let failed = failed_output_call_ids(msgs.clone())
+    let l0 = message_view_lines(msgs[0].clone(), "null", failed.clone())
+    std.test.assert_eq_str("l0", l0[0], "TEACHER [null] Hi")
+    let l1 = message_view_lines(msgs[1].clone(), "123", failed.clone())
+    std.test.assert_eq_str("l1", l1[0], "TEACHER [123] Yo")
+    let l3 = message_view_lines(msgs[3].clone(), "true", failed.clone())
+    std.test.assert_eq_str("l3", l3[0], "TEACHER [true] Bool")
+    std.test.assert_eq_str("fp0", message_fingerprint_of(msgs[0].clone(), failed.clone()), "fe34b676a918d720c07de0703475f247bef3f81d8124886fd4508879429f43f0")
+    std.test.assert_eq_str("fp1", message_fingerprint_of(msgs[1].clone(), failed.clone()), "55f1408ecacdab3ca755222fe6fdc05b9fd34bc4249dde891bd6abb62fee6233")
+    std.test.assert_eq_str("fp2", message_fingerprint_of(msgs[2].clone(), failed.clone()), "52e9a21358ef30ac607927f70f2bd6075b1ed8b94840a0455206cace1799e94d")
+    std.test.assert_eq_str("fp3", message_fingerprint_of(msgs[3].clone(), failed.clone()), "edce77e33a134d0919f45cc2a2ab050f5a5895cb7010de158ab8c1ee83f31485")
+    std.test.assert_eq_str("fp4", message_fingerprint_of(msgs[4].clone(), failed.clone()), "26adff748e20935a56200490b8367f17ffc1f30ce73397ea28ef03bece9fa836")
+    let slots = coverage_slots(msgs.clone())
+    std.test.assert_eq_str("s0", slots[0].fp, "fe34b676a918d720c07de0703475f247bef3f81d8124886fd4508879429f43f0")
+    assert slots[0].tokens == 5u64
+    std.test.assert_eq_str("s1", slots[1].fp, "55f1408ecacdab3ca755222fe6fdc05b9fd34bc4249dde891bd6abb62fee6233")
+    assert slots[1].tokens == 4u64
+    std.test.assert_eq_str("s2", slots[2].fp, "52e9a21358ef30ac607927f70f2bd6075b1ed8b94840a0455206cace1799e94d")
+    assert slots[2].tokens == 6u64
+    std.test.assert_eq_str("s3", slots[3].fp, "edce77e33a134d0919f45cc2a2ab050f5a5895cb7010de158ab8c1ee83f31485")
+    assert slots[3].tokens == 5u64
+    std.test.assert_eq_str("s4", slots[4].fp, "26adff748e20935a56200490b8367f17ffc1f30ce73397ea28ef03bece9fa836")
+    assert slots[4].tokens == 0u64
+    let raw = raw_coverage_slots(msgs)
+    std.test.assert_eq_str("r0", raw[0].fp, "86858d21472e951829827842d80dea73fe9f69626114dff6a94148d6a32ed6a8")
+    std.test.assert_eq_str("r1", raw[1].fp, "60dc88a4941599a1e2972998ab1b628459e7cf7ac47065490fbc98818d6639a4")
+    std.test.assert_eq_str("r2", raw[2].fp, "dd2f2823f1710f2394254b5503505ee46a173ed88dbb2bb25311e4da4192da2a")
+    std.test.assert_eq_str("r3", raw[3].fp, "ed74c1a1b003d7b9651b4ba54dc953b02e2badcc8e7164347b5943f3132afa45")
+    std.test.assert_eq_str("r4", raw[4].fp, "019264f771916c921c374d40a7f5f8a8d36125d199903a2ecf58a0bdd591bdf0")
+}
+
+test "lone surrogate and literal e000 ids keep old bytes" {
+    let msgs: Vec<ChatMessage> = Vec.new()
+    msgs.push(ct_msg("{\"id\":\"\\uD800\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi \\uD800 \\uE000\"}]}"))
+    msgs.push(ct_msg("{\"id\":\"\\uE000\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Lo \\uE000\"}]}"))
+    let failed = failed_output_call_ids(msgs.clone())
+    let id0 = msgs[0].id() ?? ""
+    let id1 = msgs[1].id() ?? ""
+    let lines0 = message_view_lines(msgs[0].clone(), id0.clone(), failed.clone())
+    assert lines0.len() == 1u64
+    std.test.assert_eq_str("l0", lines0[0], "TEACHER [\u{E000}\u{E001}] Hi \u{E000}\u{E001} \u{E000}\u{E000}")
+    let lines1 = message_view_lines(msgs[1].clone(), id1.clone(), failed.clone())
+    assert lines1.len() == 1u64
+    std.test.assert_eq_str("l1", lines1[0], "TEACHER [\u{E000}\u{E000}] Lo \u{E000}\u{E000}")
+    std.test.assert_eq_str("fp0", message_fingerprint_of(msgs[0].clone(), failed.clone()), "d44804dea2b1a8f13ed6474a3946892b735bfc97eeef69a16279d84e13736802")
+    std.test.assert_eq_str("fp1", message_fingerprint_of(msgs[1].clone(), failed.clone()), "c30b3fe1a49a6c74f8dfca71e45db1a6223bd0a8c185f24e8a255c2e2f8fb909")
+    let slots = coverage_slots(msgs.clone())
+    std.test.assert_eq_str("s0", slots[0].fp, "d44804dea2b1a8f13ed6474a3946892b735bfc97eeef69a16279d84e13736802")
+    assert slots[0].tokens == 5u64
+    std.test.assert_eq_str("s1", slots[1].fp, "c30b3fe1a49a6c74f8dfca71e45db1a6223bd0a8c185f24e8a255c2e2f8fb909")
+    assert slots[1].tokens == 4u64
+    let raw = raw_coverage_slots(msgs.clone())
+    std.test.assert_eq_str("r0", raw[0].fp, "006adeeb355bb4ac5322002eade9ec674c9c6f1f6456e6aba3238261fd40fa52")
+    assert raw[0].tokens == 10u64
+    std.test.assert_eq_str("r1", raw[1].fp, "b403c211a59b30765c6a27dd602c0beb68fe25516b7250d7dd3d5ca0035bea82")
+    assert raw[1].tokens == 8u64
+    let entries: Vec<CoverageEntry> = Vec.new()
+    let ef: Vec<(str, std.json.Value)> = Vec.new()
+    ef.push(("chatId", json_str(id0.clone())))
+    ef.push(("fp", json_str(slots[0].fp.clone())))
+    ef.push(("foldedAt", json_str("t")))
+    ef.push(("tokens", json_u64(slots[0].tokens)))
+    entries.push(CoverageEntry { raw: json_object(ef) })
+    let cov = coverage_of_slots(slots.clone(), entries.clone(), id0)
+    assert cov.covered_count == 1u64
+    assert cov.uncovered_count == 1u64
+    assert cov.covered_tokens == 5u64
+    assert cov.uncovered_tokens == 4u64
+    let cov2 = coverage_of_slots(slots, entries, id1)
+    assert cov2.covered_count == 0u64
+    assert cov2.uncovered_count == 2u64
+}

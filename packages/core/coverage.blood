@@ -1,0 +1,350 @@
+namespace core
+
+pub struct CoverageSlot {
+    pub message: ChatMessage,
+    pub fp: str,
+    pub tokens: u64,
+}
+
+pub struct CoverageView {
+    pub slots: Vec<CoverageSlot>,
+    pub uncovered: Vec<u64>,
+    pub covered_tokens: u64,
+    pub uncovered_tokens: u64,
+    pub covered_count: u64,
+    pub uncovered_count: u64,
+}
+
+fn cov_value_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+fn cov_obj_str(v: std.json.Value, key: str) -> Option<str> {
+    match obj_get(v, key) {
+        .Some { value } => cov_value_str(value),
+        .None => Option.None,
+    }
+}
+
+fn cov_opt_eq(opt: Option<str>, s: str) -> bool {
+    match opt {
+        .Some { value: v } => v == s,
+        .None => false,
+    }
+}
+
+fn cov_message_role(message: ChatMessage) -> Option<str> {
+    cov_obj_str(message.raw, "role")
+}
+
+fn cov_message_id(message: ChatMessage) -> Option<str> {
+    cov_obj_str(message.raw, "id")
+}
+
+fn cov_message_role_raw(message: ChatMessage) -> Option<std.json.Value> {
+    obj_get(message.raw, "role")
+}
+
+fn cov_message_id_raw(message: ChatMessage) -> Option<std.json.Value> {
+    obj_get(message.raw, "id")
+}
+
+fn cov_message_id_text(message: ChatMessage) -> str {
+    match cov_message_id_raw(message) {
+        .Some { value } => match value {
+            .Str { .. } => match cov_message_id(message) {
+                .Some { value: s } => s,
+                .None => "undefined",
+            },
+            .Number { value: n } => js_number_text(n.text),
+            .Bool { value: b } => if b { "true" } else { "false" },
+            .Null => "null",
+            _ => "undefined",
+        },
+        .None => "undefined",
+    }
+}
+
+fn cov_raw_json_value(raw: Option<std.json.Value>, decoded: Option<str>) -> std.json.Value {
+    match raw {
+        .Some { value } => match value {
+            .Str { .. } => match decoded {
+                .Some { value: s } => json_str(s),
+                .None => json_null(),
+            },
+            .Number { .. } => value.clone(),
+            .Bool { .. } => value.clone(),
+            .Null => json_null(),
+            _ => value.clone(),
+        },
+        .None => json_null(),
+    }
+}
+
+fn cov_message_content(message: ChatMessage) -> std.json.Value {
+    match obj_get(message.raw, "content") {
+        .Some { value } => value,
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn failed_output_call_ids(messages: Vec<ChatMessage>) -> std.Set<str> {
+    let failed: std.Set<str> = std.Set.new<str>()
+    for message in messages {
+        let role = cov_message_role(message)
+        match role {
+            .Some { value: r } => {
+                if r == "toolResult" {
+                    let is_err = match obj_get_bool(message.raw, "isError") {
+                        .Some { value: b } => b,
+                        .None => false,
+                    }
+                    if is_err && cov_opt_eq(cov_obj_str(message.raw, "toolName"), "send_to_user") {
+                        match cov_obj_str(message.raw, "toolCallId") {
+                            .Some { value: id } => { failed.insert(id) },
+                            .None => {},
+                        }
+                    }
+                } else if r == "assistant" {
+                    let sr = cov_obj_str(message.raw, "stopReason")
+                    if cov_opt_eq(sr, "error") || cov_opt_eq(sr, "aborted") {
+                        match cov_message_content(message) {
+                            .List { items } => {
+                                for i in 0..items.len() {
+                                    let block = items.get(i)
+                                    if !block.is_object() { continue }
+                                    if cov_opt_eq(cov_obj_str(block, "type"), "toolCall") && cov_opt_eq(cov_obj_str(block, "name"), "send_to_user") {
+                                        match cov_obj_str(block, "id") {
+                                            .Some { value: id } => { failed.insert(id) },
+                                            .None => {},
+                                        }
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    failed
+}
+
+pub fn send_to_user_text(block: std.json.Value) -> Option<str> {
+    if !block.is_object() { return Option.None }
+    if !cov_opt_eq(cov_obj_str(block, "type"), "toolCall") { return Option.None }
+    if !cov_opt_eq(cov_obj_str(block, "name"), "send_to_user") { return Option.None }
+    let args = match obj_get(block, "arguments") {
+        .Some { value } => value,
+        .None => return Option.None,
+    }
+    if !args.is_object() { return Option.None }
+    match cov_obj_str(args, "message") {
+        .Some { value: m } => if !js_trim(m).is_empty() { Option.Some(m) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+pub fn user_facing_text_of(content: std.json.Value, failed: std.Set<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match content {
+        .Str { value } => {
+            if !js_trim(value).is_empty() { out.push(value.clone()) }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let block = items.get(i)
+                if !block.is_object() { continue }
+                let btype = cov_obj_str(block, "type")
+                if cov_opt_eq(btype, "toolCall") {
+                    match cov_obj_str(block, "id") {
+                        .Some { value: id } => if failed.contains(id) { continue },
+                        .None => {},
+                    }
+                }
+                let text: Option<str> = if cov_opt_eq(btype, "text") {
+                    cov_obj_str(block, "text")
+                } else {
+                    send_to_user_text(block)
+                }
+                match text {
+                    .Some { value: t } => if !js_trim(t).is_empty() { out.push(t) },
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn message_view_lines(message: ChatMessage, mid: str, failed: std.Set<str>) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    if !cov_opt_eq(cov_message_role(message), "assistant") { return lines }
+    let content = cov_message_content(message)
+    let texts = user_facing_text_of(content, failed)
+    for text in texts {
+        lines.push("TEACHER [${mid}] ${js_trim(text)}")
+    }
+    lines
+}
+
+fn cov_fingerprint_from_lines(role_raw: Option<std.json.Value>, role: Option<str>, lines: Vec<str>) -> str {
+    match role {
+        .Some { value: r } => message_fingerprint(r, lines),
+        .None => {
+            let line_vals: Vec<std.json.Value> = Vec.new()
+            for line in lines { line_vals.push(json_str(line)) }
+            let arr: Vec<std.json.Value> = Vec.new()
+            arr.push(cov_raw_json_value(role_raw, role))
+            arr.push(json_list(line_vals))
+            sha256_hex_str(write_json_compact(json_list(arr)))
+        },
+    }
+}
+
+pub fn message_fingerprint_of(message: ChatMessage, failed: std.Set<str>) -> str {
+    let role_raw = cov_message_role_raw(message)
+    let role = cov_message_role(message)
+    let mid = cov_message_id_text(message)
+    let lines = message_view_lines(message, mid, failed)
+    cov_fingerprint_from_lines(role_raw, role, lines)
+}
+
+pub fn coverage_slots(messages: Vec<ChatMessage>) -> Vec<CoverageSlot> {
+    let failed = failed_output_call_ids(messages)
+    let out: Vec<CoverageSlot> = Vec.new()
+    for message in messages {
+        let role_raw = cov_message_role_raw(message)
+        let role = cov_message_role(message)
+        let mid = cov_message_id_text(message)
+        let lines = message_view_lines(message, mid, failed)
+        let fp = cov_fingerprint_from_lines(role_raw, role, lines.clone())
+        let tokens = view_tokens(lines)
+        out.push(CoverageSlot { message: message.clone(), fp, tokens })
+    }
+    out
+}
+
+fn cov_raw_fingerprint(
+    id_raw: Option<std.json.Value>,
+    id_str: Option<str>,
+    role_raw: Option<std.json.Value>,
+    role_str: Option<str>,
+    content_json: str,
+) -> str {
+    let vals: Vec<std.json.Value> = Vec.new()
+    vals.push(cov_raw_json_value(id_raw, id_str))
+    vals.push(cov_raw_json_value(role_raw, role_str))
+    vals.push(json_str(content_json))
+    sha256_hex_str(write_json_compact(json_list(vals)))
+}
+
+pub fn raw_coverage_slots(messages: Vec<ChatMessage>) -> Vec<CoverageSlot> {
+    let out: Vec<CoverageSlot> = Vec.new()
+    for message in messages {
+        let id_raw = cov_message_id_raw(message)
+        let id_str = cov_message_id(message)
+        let role_raw = cov_message_role_raw(message)
+        let role_str = cov_message_role(message)
+        let content = cov_message_content(message)
+        let content_json = write_json_compact(content)
+        let fp = cov_raw_fingerprint(id_raw, id_str, role_raw, role_str, content_json)
+        let tokens = raw_tokens(content_json)
+        out.push(CoverageSlot { message: message.clone(), fp, tokens })
+    }
+    out
+}
+
+pub fn covered_set(entries: Vec<CoverageEntry>, chat_id: str) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new<str>()
+    for entry in entries {
+        if cov_opt_eq(cov_obj_str(entry.raw, "chatId"), chat_id) {
+            match cov_obj_str(entry.raw, "fp") {
+                .Some { value: fp } => { out.insert(fp) },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+pub fn coverage_of_slots(slots: Vec<CoverageSlot>, entries: Vec<CoverageEntry>, chat_id: str) -> CoverageView {
+    let covered = covered_set(entries, chat_id)
+    let uncovered: Vec<u64> = Vec.new()
+    let covered_tokens: u64 = 0u64
+    let uncovered_tokens: u64 = 0u64
+    let visible_count: u64 = 0u64
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        if slot.tokens == 0u64 { continue }
+        visible_count += 1u64
+        if covered.contains(slot.fp) {
+            covered_tokens += slot.tokens
+        } else {
+            uncovered.push(i)
+            uncovered_tokens += slot.tokens
+        }
+    }
+    let uncovered_count = uncovered.len()
+    CoverageView {
+        slots: slots.clone(),
+        uncovered,
+        covered_tokens,
+        uncovered_tokens,
+        covered_count: visible_count - uncovered_count,
+        uncovered_count,
+    }
+}
+
+pub fn coverage_of(messages: Vec<ChatMessage>, entries: Vec<CoverageEntry>, chat_id: str) -> CoverageView {
+    let slots = coverage_slots(messages)
+    coverage_of_slots(slots, entries, chat_id)
+}
+
+pub fn raw_coverage_of(messages: Vec<ChatMessage>, entries: Vec<CoverageEntry>, chat_id: str) -> CoverageView {
+    let slots = raw_coverage_slots(messages)
+    coverage_of_slots(slots, entries, chat_id)
+}
+
+pub fn batch_runs(slots: Vec<CoverageSlot>, uncovered: Vec<u64>, budget: u64) -> Vec<Vec<CoverageSlot>> {
+    let runs: Vec<Vec<CoverageSlot>> = Vec.new()
+    if budget == 0u64 || uncovered.len() == 0u64 { return runs }
+    let current: Vec<CoverageSlot> = Vec.new()
+    let current_tokens: u64 = 0u64
+    for i in uncovered {
+        let slot = slots[i]
+        if current.len() > 0u64 && current_tokens + slot.tokens > budget {
+            runs.push(std.mem.take(mut current))
+            current_tokens = 0u64
+        }
+        current.push(slot.clone())
+        current_tokens += slot.tokens
+    }
+    if current.len() > 0u64 { runs.push(current) }
+    runs
+}
+
+pub fn batch_tag_of(batch: Vec<CoverageSlot>) -> str {
+    let fps: Vec<str> = Vec.new()
+    for slot in batch { fps.push(slot.fp.clone()) }
+    batch_tag(fps)
+}
+
+pub fn teacher_prose_blocks(messages: Vec<ChatMessage>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let failed = failed_output_call_ids(messages.clone())
+    for message in messages {
+        if !cov_opt_eq(cov_message_role(message), "assistant") { continue }
+        let content = cov_message_content(message)
+        for text in user_facing_text_of(content, failed) {
+            out.push(js_trim(text).clone())
+        }
+    }
+    out
+}
