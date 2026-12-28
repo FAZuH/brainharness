@@ -153,8 +153,8 @@ pub fn parse_file_access_settings(raw: std.json.Value) -> FileAccessResult {
             let n = list_len(value)
             for i in 0..n {
                 let item = match list_at(value, i) { .Some { value } => value, .None => return FileAccessResult { ok: false, settings: fail.settings, error: "fileAccess.folders entries must be absolute paths (or start with ~/), without NUL characters" } }
-                let entry = match value_as_str(item) { .Some { value } => value, .None => return FileAccessResult { ok: false, settings: fail.settings, error: "fileAccess.folders entries must be absolute paths (or start with ~/), without NUL characters" } }
-                let trimmed = entry.trim()
+                let entry = match item.as_str() { .Some { value } => value, .None => return FileAccessResult { ok: false, settings: fail.settings, error: "fileAccess.folders entries must be absolute paths (or start with ~/), without NUL characters" } }
+                let trimmed = settings_js_trim(entry)
                 if !is_file_access_folder(trimmed) {
                     return FileAccessResult { ok: false, settings: fail.settings, error: "fileAccess.folders entries must be absolute paths (or start with ~/), without NUL characters" }
                 }
@@ -401,8 +401,16 @@ pub fn read_settings_snapshot(paths: Paths, dictation: DictationData) -> Setting
     if !parsed.is_object() {
         return SettingsSnapshot { settings: .None, dictation_routing_valid: false }
     }
+    let record = match sanitize_user_settings(parsed, dictation) {
+        .Some { value } => value,
+        .None => return SettingsSnapshot { settings: .None, dictation_routing_valid: false },
+    }
+    let record = if !file_access_from_record(parsed).ok {
+        settings_inject_file_access_placeholder(record)
+    } else {
+        record
+    }
     let routing = dictation_routing_valid(parsed, dictation)
-    let record = sanitize_settings_minimal(parsed, dictation)
     SettingsSnapshot { settings: .Some(record), dictation_routing_valid: routing }
 }
 
@@ -425,4 +433,1248 @@ pub fn slots_configured(models: Option<std.json.Value>) -> bool {
         }
     }
     true
+}
+
+fn settings_js_ws_len_at(bytes: [u8], at: u64) -> u64 {
+    if at >= bytes.len { return 0u64 }
+    let b0: u8 = bytes[at]
+    if b0 == 0x20u8 || b0 == 0x09u8 || b0 == 0x0au8 || b0 == 0x0bu8 || b0 == 0x0cu8 || b0 == 0x0du8 { return 1u64 }
+    if b0 == 0xc2u8 && at + 1u64 < bytes.len && bytes[at + 1u64] == 0xa0u8 { return 2u64 }
+    if b0 == 0xe1u8 && at + 2u64 < bytes.len && bytes[at + 1u64] == 0x9au8 && bytes[at + 2u64] == 0x80u8 { return 3u64 }
+    if b0 == 0xe2u8 && at + 2u64 < bytes.len {
+        let b1: u8 = bytes[at + 1u64]
+        let b2: u8 = bytes[at + 2u64]
+        if b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8au8) || b2 == 0xa8u8 || b2 == 0xa9u8 || b2 == 0xafu8) { return 3u64 }
+        if b1 == 0x81u8 && b2 == 0x9fu8 { return 3u64 }
+    }
+    if b0 == 0xe3u8 && at + 2u64 < bytes.len && bytes[at + 1u64] == 0x80u8 && bytes[at + 2u64] == 0x80u8 { return 3u64 }
+    if b0 == 0xefu8 && at + 2u64 < bytes.len && bytes[at + 1u64] == 0xbbu8 && bytes[at + 2u64] == 0xbfu8 { return 3u64 }
+    0u64
+}
+
+fn settings_js_ws_len_before(bytes: [u8], hi: u64) -> u64 {
+    if hi == 0u64 { return 0u64 }
+    let last: u8 = bytes[hi - 1u64]
+    if last < 0x80u8 {
+        if last == 0x20u8 || last == 0x09u8 || last == 0x0au8 || last == 0x0bu8 || last == 0x0cu8 || last == 0x0du8 { return 1u64 }
+        return 0u64
+    }
+    if hi >= 2u64 && bytes[hi - 2u64] == 0xc2u8 && last == 0xa0u8 { return 2u64 }
+    if hi >= 3u64 {
+        let b0: u8 = bytes[hi - 3u64]
+        let b1: u8 = bytes[hi - 2u64]
+        let b2: u8 = last
+        if b0 == 0xe1u8 && b1 == 0x9au8 && b2 == 0x80u8 { return 3u64 }
+        if b0 == 0xe2u8 && b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8au8) || b2 == 0xa8u8 || b2 == 0xa9u8 || b2 == 0xafu8) { return 3u64 }
+        if b0 == 0xe2u8 && b1 == 0x81u8 && b2 == 0x9fu8 { return 3u64 }
+        if b0 == 0xe3u8 && b1 == 0x80u8 && b2 == 0x80u8 { return 3u64 }
+        if b0 == 0xefu8 && b1 == 0xbbu8 && b2 == 0xbfu8 { return 3u64 }
+    }
+    0u64
+}
+
+fn settings_js_trim(s: str) -> str {
+    let bytes: [u8] = s
+    let lo: u64 = 0u64
+    let hi: u64 = bytes.len
+    while lo < hi {
+        let n: u64 = settings_js_ws_len_at(bytes, lo)
+        if n == 0u64 || lo + n > hi { break }
+        lo += n
+    }
+    while hi > lo {
+        let n: u64 = settings_js_ws_len_before(bytes, hi)
+        if n == 0u64 || hi - n < lo { break }
+        hi -= n
+    }
+    if lo >= hi { return "" }
+    s[lo..hi].clone()
+}
+
+fn settings_utf8_seq_len(b: u8) -> u64 {
+    if b < 0x80u8 {
+        1u64
+    } else if b >= 0xc2u8 && b <= 0xdfu8 {
+        2u64
+    } else if b >= 0xe0u8 && b <= 0xefu8 {
+        3u64
+    } else if b >= 0xf0u8 && b <= 0xf4u8 {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+fn settings_decode_utf8_at(bytes: [u8], at: u64) -> (u32, u64, bool) {
+    let b0: u8 = bytes[at]
+    let n: u64 = settings_utf8_seq_len(b0)
+    if n == 0u64 || at + n > bytes.len {
+        return (0xfffdu32, 1u64, false)
+    }
+    if n == 1u64 {
+        return (b0.to_u32(), 1u64, true)
+    }
+    let b1: u8 = bytes[at + 1u64]
+    if (b1 & 0xc0u8) != 0x80u8 {
+        return (0xfffdu32, 1u64, false)
+    }
+    if n == 2u64 {
+        let cp: u32 = ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+        return (cp, 2u64, true)
+    }
+    let b2: u8 = bytes[at + 2u64]
+    if (b2 & 0xc0u8) != 0x80u8 {
+        return (0xfffdu32, 1u64, false)
+    }
+    if n == 3u64 {
+        if b0 == 0xe0u8 && b1 < 0xa0u8 {
+            return (0xfffdu32, 1u64, false)
+        }
+        let cp: u32 = ((b0 & 0x0fu8).to_u32() << 12u32) | ((b1 & 0x3fu8).to_u32() << 6u32) | (b2 & 0x3fu8).to_u32()
+        if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+            return (cp, 3u64, false)
+        }
+        return (cp, 3u64, true)
+    }
+    let b3: u8 = bytes[at + 3u64]
+    if (b3 & 0xc0u8) != 0x80u8 {
+        return (0xfffdu32, 1u64, false)
+    }
+    if (b0 == 0xf0u8 && b1 < 0x90u8) || (b0 == 0xf4u8 && b1 > 0x8fu8) {
+        return (0xfffdu32, 1u64, false)
+    }
+    let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3fu8).to_u32() << 12u32) | ((b2 & 0x3fu8).to_u32() << 6u32) | (b3 & 0x3fu8).to_u32()
+    if cp > 0x10ffffu32 {
+        return (0xfffdu32, 1u64, false)
+    }
+    (cp, 4u64, true)
+}
+
+fn settings_js_str_len(s: str) -> u64 {
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    let units: u64 = 0u64
+    while i < bytes.len {
+        let (cp, n, valid) = settings_decode_utf8_at(bytes, i)
+        if valid && cp == 0xe000u32 {
+            if i + n < bytes.len {
+                let (cp2, n2, valid2) = settings_decode_utf8_at(bytes, i + n)
+                if valid2 && cp2 == 0xe000u32 {
+                    units += 1u64
+                    i += n + n2
+                    continue
+                }
+                if valid2 && cp2 >= 0xe001u32 && cp2 <= 0xe800u32 {
+                    units += 1u64
+                    i += n + n2
+                    continue
+                }
+            }
+            units += 1u64
+            i += n
+        } else if valid && cp > 0xffffu32 {
+            units += 2u64
+            i += n
+        } else {
+            units += 1u64
+            i += n
+        }
+    }
+    units
+}
+
+fn settings_utf16_units(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let (cp, n, valid) = settings_decode_utf8_at(bytes, i)
+        if valid && cp == 0xe000u32 {
+            if i + n < bytes.len {
+                let (cp2, n2, valid2) = settings_decode_utf8_at(bytes, i + n)
+                if valid2 && cp2 == 0xe000u32 {
+                    let u = ""
+                    std.text.push_scalar(mut u, 0xe000u32)
+                    std.text.push_scalar(mut u, 0xe000u32)
+                    out.push(u)
+                    i += n + n2
+                    continue
+                }
+                if valid2 && cp2 >= 0xe001u32 && cp2 <= 0xe800u32 {
+                    let u = ""
+                    std.text.push_scalar(mut u, 0xe000u32)
+                    std.text.push_scalar(mut u, cp2)
+                    out.push(u)
+                    i += n + n2
+                    continue
+                }
+            }
+            let u = ""
+            std.text.push_scalar(mut u, 0xe000u32)
+            std.text.push_scalar(mut u, 0xe000u32)
+            out.push(u)
+            i += n
+        } else if valid && cp > 0xffffu32 {
+            let v: u32 = cp - 0x10000u32
+            let hi: u32 = 0xd800u32 + (v >> 10u32)
+            let lo: u32 = 0xdc00u32 + (v & 0x3ffu32)
+            let u1 = ""
+            std.text.push_scalar(mut u1, 0xe000u32)
+            std.text.push_scalar(mut u1, 0xe001u32 + (hi - 0xd800u32))
+            out.push(u1)
+            let u2 = ""
+            std.text.push_scalar(mut u2, 0xe000u32)
+            std.text.push_scalar(mut u2, 0xe001u32 + (lo - 0xd800u32))
+            out.push(u2)
+            i += n
+        } else {
+            let u = ""
+            std.text.push_scalar(mut u, cp)
+            out.push(u)
+            i += n
+        }
+    }
+    out
+}
+
+fn settings_json_integer(f: f64) -> std.json.Value {
+    if f >= 0.0f64 && f <= 9007199254740991.0f64 {
+        json_u64(f.to_u64())
+    } else {
+        std.json.Value.from_f64(f)
+    }
+}
+
+fn settings_positive_int(v: std.json.Value) -> Option<f64> {
+    let f = match v.as_f64() {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !std.f64.is_finite(f) || std.f64.floor(f) != f || f <= 0.0f64 { return .None }
+    .Some { value: f }
+}
+
+fn settings_safe_positive_int(v: std.json.Value) -> Option<u64> {
+    let f = match settings_positive_int(v) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if f > 9007199254740991.0f64 { return .None }
+    .Some { value: f.to_u64() }
+}
+
+fn settings_version_value(v: std.json.Value) -> std.json.Value {
+    match v.as_f64() {
+        .Some { value: f } => {
+            if std.f64.is_finite(f) && std.f64.floor(f) == f && f >= 1.0f64 {
+                settings_json_integer(f)
+            } else {
+                json_u64(1u64)
+            }
+        },
+        .None => json_u64(1u64),
+    }
+}
+
+fn settings_normalize_base_url(raw: str) -> str {
+    let value = settings_js_trim(raw)
+    if value.len == 0u64 { return "" }
+    let b: [u8] = value
+    for i in 0..b.len {
+        if b[i] == 63u8 || b[i] == 35u8 { return "" }
+    }
+    let u = try { std.url.parse(value)? } catch { std.Malformed { .. } => return "" }
+    let href = u.href()
+    if !(href.starts_with("http://") || href.starts_with("https://")) { return "" }
+    if u.username().len > 0u64 || u.password().len > 0u64 { return "" }
+    let out: str = href
+    loop {
+        if out.ends_with("/") && out.len > 1u64 {
+            out = out[0u64..out.len - 1u64].clone()
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn settings_is_hex32(s: str) -> bool {
+    let b: [u8] = s
+    if b.len != 32u64 { return false }
+    for i in 0..32u64 {
+        let c: u8 = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+fn settings_is_slug(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0u64 { return false }
+    let prev_dash = true
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        let alnum = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8)
+        if alnum {
+            prev_dash = false
+        } else if c == 45u8 {
+            if prev_dash { return false }
+            prev_dash = true
+        } else {
+            return false
+        }
+    }
+    !prev_dash
+}
+
+fn settings_is_plugin_kind_id(s: str) -> bool {
+    let b: [u8] = s
+    let colon: u64 = 0u64
+    let count: u64 = 0u64
+    for i in 0..b.len {
+        if b[i] == 58u8 {
+            colon = i
+            count += 1u64
+        }
+    }
+    if count != 1u64 { return false }
+    let left = s[0u64..colon].clone()
+    let right = s[colon + 1u64..].clone()
+    settings_is_slug(left) && settings_is_slug(right)
+}
+
+fn settings_is_background_role(role: str) -> bool {
+    match role {
+        "researcher" | "demoBuilder" | "visualMaker" | "extractor" | "auditor" | "sideQuestion" => true,
+        _ => false,
+    }
+}
+
+fn settings_is_search_engine_id(value: str) -> bool {
+    match value {
+        "tavily" | "brave" | "exa" | "firecrawl" | "ollama" | "deepseek-search" => true,
+        _ => false,
+    }
+}
+
+fn settings_is_prototype_key(key: str) -> bool {
+    match key {
+        "constructor" | "__defineGetter__" | "__defineSetter__" | "hasOwnProperty" | "__lookupGetter__" | "__lookupSetter__" | "isPrototypeOf" | "propertyIsEnumerable" | "toString" | "valueOf" | "__proto__" | "toLocaleString" => true,
+        _ => false,
+    }
+}
+
+fn settings_split_model_ids(raw: str) -> Vec<str> {
+    let bytes: [u8] = raw
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let sep_len: u64 = if bytes[i] == 0x2cu8 { 1u64 } else { settings_js_ws_len_at(bytes, i) }
+        if sep_len > 0u64 {
+            if i > start {
+                let seg = settings_js_trim(raw[start..i].clone())
+                if seg.len > 0u64 { out.push(seg) }
+            }
+            i += sep_len
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if bytes.len > start {
+        let seg = settings_js_trim(raw[start..bytes.len].clone())
+        if seg.len > 0u64 { out.push(seg) }
+    }
+    out
+}
+
+fn settings_parse_model_ids(raw: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let seen: std.Map<str, bool> = std.Map.new<str, bool>()
+    if raw.is_str() {
+        let s = match raw.as_str() {
+            .Some { value } => value,
+            .None => "",
+        }
+        let parts = settings_split_model_ids(s)
+        for item in parts {
+            if !seen.contains(item) {
+                seen.insert(item.clone(), true)
+                out.push(item.clone())
+            }
+        }
+    } else if raw.is_array() {
+        let n = list_len(raw)
+        for i in 0..n {
+            let item = match list_at(raw, i) { .Some { value } => value, .None => continue }
+            match item.as_str() {
+                .Some { value: s } => {
+                    let trimmed = settings_js_trim(s)
+                    if trimmed.len > 0u64 && !seen.contains(trimmed) {
+                        seen.insert(trimmed.clone(), true)
+                        out.push(trimmed)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+fn settings_sanitize_hex_or_null(v: std.json.Value) -> std.json.Value {
+    if v.is_null() { return json_null() }
+    match value_as_str(v) {
+        .Some { value: s } => if is_hex_color(s) { v.clone() } else { json_null() },
+        .None => json_null(),
+    }
+}
+
+fn settings_sanitize_general(raw: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    match obj_get(raw, "autoUpdate") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => entries.push(("autoUpdate", json_bool(b))),
+            .None => {},
+        },
+        .None => {},
+    }
+    json_object_internal(entries)
+}
+
+fn settings_sanitize_dictation(raw: std.json.Value, dictation: DictationData) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    match obj_get(raw, "engine") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: s } => if is_dictation_engine_id(dictation, s) { entries.push(("engine", value)) },
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "language") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: s } => if is_dictation_language(dictation, s) { entries.push(("language", value)) },
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "customBaseUrl") {
+        .Some { value } => match value.as_str() {
+            .Some { value: s } => {
+                if settings_js_str_len(s) <= 2048u64 {
+                    let decoded = value_as_str(value) ?? ""
+                    let normalized = settings_normalize_base_url(decoded)
+                    entries.push(("customBaseUrl", json_str(normalized)))
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "customModel") {
+        .Some { value } => match value.as_str() {
+            .Some { value: s } => {
+                if settings_js_str_len(s) <= 256u64 {
+                    let trimmed = settings_js_trim(s)
+                    entries.push(("customModel", std.json.Value.Str { value: trimmed }))
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "groqModel") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: s } => if is_groq_dictation_model(dictation, s) { entries.push(("groqModel", value)) },
+            .None => {},
+        },
+        .None => {},
+    }
+    json_object_internal(entries)
+}
+
+fn settings_sanitize_role_override(raw: std.json.Value) -> Option<std.json.Value> {
+    if !raw.is_object() { return .None }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    match obj_get(raw, "model") {
+        .Some { value } => {
+            if value.is_object() {
+                match (obj_get(value, "provider"), obj_get(value, "id")) {
+                    (.Some { value: p }, .Some { value: i }) => {
+                        match (p.as_str(), i.as_str()) {
+                            (.Some { value: ps }, .Some { value: id_s }) => {
+                                let model_entries: Vec<(str, std.json.Value)> = Vec.new()
+                                model_entries.push(("provider", std.json.Value.Str { value: ps }))
+                                model_entries.push(("id", std.json.Value.Str { value: id_s }))
+                                entries.push(("model", json_object_internal(model_entries)))
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    match obj_get(raw, "thinkingLevel") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: s } => if is_thinking_level(s) { entries.push(("thinkingLevel", value)) },
+            .None => {},
+        },
+        .None => {},
+    }
+    if entries.len() == 0u64 { return .None }
+    .Some(json_object_internal(entries))
+}
+
+fn settings_sanitize_models(raw: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    let slots: [str; 3] = ["strong", "cheap", "vision"]
+    for slot in slots {
+        match obj_get(raw, slot) {
+            .Some { value } => {
+                let cleaned_entries: Vec<(str, std.json.Value)> = Vec.new()
+                match settings_sanitize_role_override(value) {
+                    .Some { value: cleaned } => {
+                        let cleaned_list = object_entries_internal(cleaned)
+                        for e in cleaned_list {
+                            cleaned_entries.push((e.0.clone(), e.1.clone()))
+                        }
+                    },
+                    .None => {},
+                }
+                if value.is_object() {
+                    match obj_get(value, "cacheRetention") {
+                        .Some { value: rv } => match value_as_str(rv) {
+                            .Some { value: rs } => {
+                                if rs == "none" || rs == "short" || rs == "long" {
+                                    cleaned_entries.push(("cacheRetention", rv))
+                                }
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+                if cleaned_entries.len() > 0u64 {
+                    entries.push((slot.clone(), json_object_internal(cleaned_entries)))
+                }
+            },
+            .None => {},
+        }
+    }
+    json_object_internal(entries)
+}
+
+fn settings_sanitize_custom_model_override(raw: std.json.Value) -> Option<std.json.Value> {
+    if !raw.is_object() { return .None }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    match obj_get(raw, "context") {
+        .Some { value } => match settings_positive_int(value) {
+            .Some { value: n } => entries.push(("context", settings_json_integer(n))),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "maxTokens") {
+        .Some { value } => match settings_positive_int(value) {
+            .Some { value: n } => entries.push(("maxTokens", settings_json_integer(n))),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "reasoning") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => entries.push(("reasoning", json_bool(b))),
+            .None => {},
+        },
+        .None => {},
+    }
+    if entries.len() == 0u64 { return .None }
+    .Some(json_object_internal(entries))
+}
+
+fn settings_sanitize_custom_model_overrides(raw: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    if !raw.is_object() { return json_object_internal(entries) }
+    let raw_entries = object_entries_internal(raw)
+    for entry in raw_entries {
+        let id = settings_js_trim(entry.0)
+        if id.len == 0u64 { continue }
+        match settings_sanitize_custom_model_override(entry.1) {
+            .Some { value } => entries.push((id, value)),
+            .None => {},
+        }
+    }
+    json_object_internal(entries)
+}
+
+fn settings_sanitize_custom_provider(raw: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    match obj_get(raw, "credentialBindingId") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: s } => if settings_is_hex32(s) { entries.push(("credentialBindingId", value)) },
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "authMode") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: s } => if s == "keyless" || s == "apiKey" { entries.push(("authMode", value)) },
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "baseUrl") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: s } => {
+                let base = settings_normalize_base_url(s)
+                if base.len > 0u64 {
+                    entries.push(("baseUrl", json_str(base)))
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "models") {
+        .Some { value } => {
+            if value.is_array() {
+                let model_order: Vec<str> = Vec.new()
+                let model_by_id: std.Map<str, std.json.Value> = std.Map.new<str, std.json.Value>()
+                let n = list_len(value)
+                for i in 0..n {
+                    let item = match list_at(value, i) { .Some { value } => value, .None => continue }
+                    if !item.is_object() { continue }
+                    let id_val = match obj_get(item, "id") { .Some { value } => value, .None => continue }
+                    let id_internal = match id_val.as_str() { .Some { value } => value, .None => continue }
+                    let id = settings_js_trim(id_internal)
+                    if id.len == 0u64 { continue }
+                    let model_entries: Vec<(str, std.json.Value)> = Vec.new()
+                    model_entries.push(("id", std.json.Value.Str { value: id.clone() }))
+                    match obj_get(item, "image") {
+                        .Some { value: iv } => if iv.as_bool() == .Some(true) { model_entries.push(("image", json_bool(true))) },
+                        .None => {},
+                    }
+                    match obj_get(item, "reasoning") {
+                        .Some { value: rv } => if rv.as_bool() == .Some(true) { model_entries.push(("reasoning", json_bool(true))) },
+                        .None => {},
+                    }
+                    match obj_get(item, "context") {
+                        .Some { value: cv } => match settings_positive_int(cv) {
+                            .Some { value: c } => model_entries.push(("context", settings_json_integer(c))),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    match obj_get(item, "maxTokens") {
+                        .Some { value: mv } => match settings_positive_int(mv) {
+                            .Some { value: m } => model_entries.push(("maxTokens", settings_json_integer(m))),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    let model = json_object_internal(model_entries)
+                    match model_by_id.lookup(id.clone()) {
+                        .Some { .. } => {},
+                        .None => model_order.push(id.clone()),
+                    }
+                    model_by_id.insert(id, model)
+                }
+                let models: Vec<std.json.Value> = Vec.new()
+                for id in model_order {
+                    match model_by_id.lookup(id.clone()) {
+                        .Some { value: model } => models.push(model),
+                        .None => {},
+                    }
+                }
+                entries.push(("models", json_list(models)))
+            }
+        },
+        .None => {},
+    }
+    let overrides = settings_sanitize_custom_model_overrides(match obj_get(raw, "overrides") { .Some { value } => value, .None => std.json.Value.Null })
+    if object_entries_internal(overrides).len() > 0u64 {
+        entries.push(("overrides", overrides))
+    }
+    let manual = settings_parse_model_ids(match obj_get(raw, "manualModels") { .Some { value } => value, .None => std.json.Value.Null })
+    if manual.len() > 0u64 {
+        let items: Vec<std.json.Value> = Vec.new()
+        for item in manual {
+            items.push(std.json.Value.Str { value: item.clone() })
+        }
+        entries.push(("manualModels", json_list(items)))
+    }
+    json_object_internal(entries)
+}
+
+fn settings_sanitize_boolean_map(raw: std.json.Value) -> Option<std.json.Value> {
+    if !raw.is_object() { return .None }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    let raw_entries = object_entries_internal(raw)
+    for entry in raw_entries {
+        if entry.0 == "__proto__" { continue }
+        match entry.1.as_bool() {
+            .Some { value: b } => entries.push((entry.0.clone(), json_bool(b))),
+            .None => {},
+        }
+    }
+    if entries.len() == 0u64 { return .None }
+    .Some(json_object_internal(entries))
+}
+
+fn settings_sanitize_agent(raw: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    match obj_get(raw, "workerRequestConcurrency") {
+        .Some { value } => match settings_safe_positive_int(value) {
+            .Some { value: n } => entries.push(("workerRequestConcurrency", json_u64(n))),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "models") {
+        .Some { value } => {
+            if value.is_object() {
+                let model_entries: Vec<(str, std.json.Value)> = Vec.new()
+                let raw_models = object_entries_internal(value)
+                for entry in raw_models {
+                    if settings_is_background_role(entry.0) {
+                        match settings_sanitize_role_override(entry.1) {
+                            .Some { value: cleaned } => model_entries.push((entry.0.clone(), cleaned)),
+                            .None => {},
+                        }
+                    }
+                }
+                if model_entries.len() > 0u64 {
+                    entries.push(("models", json_object_internal(model_entries)))
+                }
+            }
+        },
+        .None => {},
+    }
+    match obj_get(raw, "tools") {
+        .Some { value } => match settings_sanitize_boolean_map(value) {
+            .Some { value: m } => entries.push(("tools", m)),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "prompts") {
+        .Some { value } => match settings_sanitize_boolean_map(value) {
+            .Some { value: m } => entries.push(("prompts", m)),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "search") {
+        .Some { value } => {
+            if value.is_object() {
+                match obj_get(value, "engine") {
+                    .Some { value: ev } => match value_as_str(ev) {
+                        .Some { value: s } => {
+                            if settings_is_search_engine_id(s) {
+                                let search_entries: Vec<(str, std.json.Value)> = Vec.new()
+                                search_entries.push(("engine", ev))
+                                entries.push(("search", json_object_internal(search_entries)))
+                            }
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    match obj_get(raw, "graphTools") {
+        .Some { value } => {
+            if value.is_object() {
+                match obj_get(value, "enabled") {
+                    .Some { value: ev } => match ev.as_bool() {
+                        .Some { value: b } => {
+                            let gt_entries: Vec<(str, std.json.Value)> = Vec.new()
+                            gt_entries.push(("enabled", json_bool(b)))
+                            entries.push(("graphTools", json_object_internal(gt_entries)))
+                        },
+                        .None => {},
+                    },
+                    .None => {
+                        entries.push(("graphTools", json_object_internal(Vec.new<(str, std.json.Value)>())))
+                    },
+                }
+            }
+        },
+        .None => {},
+    }
+    match obj_get(raw, "fileAccess") {
+        .Some { value } => {
+            let parsed = parse_file_access_settings(value)
+            let fa = if parsed.ok {
+                settings_file_access_json(parsed.settings)
+            } else {
+                settings_file_access_placeholder()
+            }
+            entries.push(("fileAccess", fa))
+        },
+        .None => {},
+    }
+    json_object_internal(entries)
+}
+
+fn settings_sanitize_md_rendering(raw: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    if !raw.is_object() { return json_object_internal(entries) }
+    match obj_get(raw, "headingWeight") {
+        .Some { value } => match value.as_f64() {
+            .Some { value: f } => {
+                if std.f64.is_finite(f) {
+                    let rounded = std.f64.floor(f + 0.5f64)
+                    let clamped = std.f64.min(std.f64.max(rounded, 100.0f64), 900.0f64)
+                    entries.push(("headingWeight", settings_json_integer(clamped)))
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "boldColor") {
+        .Some { value } => entries.push(("boldColor", settings_sanitize_hex_or_null(value))),
+        .None => {},
+    }
+    match obj_get(raw, "italicColor") {
+        .Some { value } => entries.push(("italicColor", settings_sanitize_hex_or_null(value))),
+        .None => {},
+    }
+    json_object_internal(entries)
+}
+
+fn settings_sanitize_appearance(raw: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    match obj_get(raw, "theme") {
+        .Some { value } => match value_as_str(value) {
+            .Some { value: s } => if is_theme_id(s) { entries.push(("theme", value)) },
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "background") {
+        .Some { value } => entries.push(("background", settings_sanitize_hex_or_null(value))),
+        .None => {},
+    }
+    match obj_get(raw, "colors") {
+        .Some { value } => {
+            if value.is_object() {
+                let color_entries: Vec<(str, std.json.Value)> = Vec.new()
+                let keys: [str; 9] = ["surface", "border", "text", "textMuted", "accent", "code", "error", "success", "warning"]
+                for key in keys {
+                    match obj_get(value, key) {
+                        .Some { value: cv } => color_entries.push((key.clone(), settings_sanitize_hex_or_null(cv))),
+                        .None => {},
+                    }
+                }
+                entries.push(("colors", json_object_internal(color_entries)))
+            }
+        },
+        .None => {},
+    }
+    match obj_get(raw, "fontFamily") {
+        .Some { value } => {
+            let out_val: std.json.Value = match value.as_str() {
+                .Some { value: s } => {
+                    if settings_js_trim(s).len > 0u64 {
+                        value.clone()
+                    } else {
+                        json_null()
+                    }
+                },
+                .None => json_null(),
+            }
+            entries.push(("fontFamily", out_val))
+        },
+        .None => {},
+    }
+    match obj_get(raw, "proseFontSize") {
+        .Some { value } => match value.as_f64() {
+            .Some { value: f } => {
+                if std.f64.is_finite(f) {
+                    let rounded = std.f64.floor(f + 0.5f64)
+                    let clamped = std.f64.min(std.f64.max(rounded, 12.0f64), 24.0f64)
+                    entries.push(("proseFontSize", settings_json_integer(clamped)))
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "codeLigatures") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => entries.push(("codeLigatures", json_bool(b))),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "sessionNameSerif") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => entries.push(("sessionNameSerif", json_bool(b))),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "compactSessionList") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => entries.push(("compactSessionList", json_bool(b))),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "transcriptMaxWidth") {
+        .Some { value } => match value.as_f64() {
+            .Some { value: f } => {
+                if std.f64.is_finite(f) && std.f64.floor(f) == f && f >= 46.0f64 && f <= 120.0f64 {
+                    let n = f.to_u64()
+                    if (n - 46u64) % 2u64 == 0u64 {
+                        entries.push(("transcriptMaxWidth", json_u64(n)))
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "adaptiveQuestions") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => entries.push(("adaptiveQuestions", json_bool(b))),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "mdRendering") {
+        .Some { value } => entries.push(("mdRendering", settings_sanitize_md_rendering(value))),
+        .None => {},
+    }
+    match obj_get(raw, "expandByDefault") {
+        .Some { value } => {
+            if value.is_object() {
+                let exp_entries: Vec<(str, std.json.Value)> = Vec.new()
+                let kinds: [str; 3] = ["userThinking", "why", "agentThinking"]
+                for kind in kinds {
+                    match obj_get(value, kind) {
+                        .Some { value: kv } => match kv.as_bool() {
+                            .Some { value: b } => exp_entries.push((kind.clone(), json_bool(b))),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+                entries.push(("expandByDefault", json_object_internal(exp_entries)))
+            }
+        },
+        .None => {},
+    }
+    json_object_internal(entries)
+}
+
+fn settings_sanitize_graph(raw: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    match obj_get(raw, "enabled") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => entries.push(("enabled", json_bool(b))),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "rendering") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => entries.push(("rendering", json_bool(b))),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "extractionChunkTokens") {
+        .Some { value } => match value.as_f64() {
+            .Some { value: f } => {
+                if std.f64.is_finite(f) && f > 0.0f64 {
+                    let floored = std.f64.floor(f)
+                    let clamped = std.f64.max(500.0f64, floored)
+                    entries.push(("extractionChunkTokens", settings_json_integer(clamped)))
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    json_object_internal(entries)
+}
+
+fn settings_sanitize_records(raw: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    let raw_entries = object_entries_internal(raw)
+    for entry in raw_entries {
+        let decoded = value_as_str(std.json.Value.Str { value: entry.0.clone() }) ?? ""
+        if !settings_is_plugin_kind_id(decoded) { continue }
+        if !entry.1.is_object() { continue }
+        let rec_entries: Vec<(str, std.json.Value)> = Vec.new()
+        match obj_get(entry.1, "extraction") {
+            .Some { value: ev } => match ev.as_bool() {
+                .Some { value: b } => rec_entries.push(("extraction", json_bool(b))),
+                .None => {},
+            },
+            .None => {},
+        }
+        entries.push((entry.0.clone(), json_object_internal(rec_entries)))
+    }
+    json_object_internal(entries)
+}
+
+fn settings_sanitize_compaction(raw: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    match obj_get(raw, "includeReasoning") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => entries.push(("includeReasoning", json_bool(b))),
+            .None => {},
+        },
+        .None => {},
+    }
+    match obj_get(raw, "thresholdTokens") {
+        .Some { value } => match value.as_f64() {
+            .Some { value: f } => {
+                if std.f64.is_finite(f) && f > 0.0f64 {
+                    let floored = std.f64.floor(f)
+                    let clamped = std.f64.max(32000.0f64, floored)
+                    entries.push(("thresholdTokens", settings_json_integer(clamped)))
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    json_object_internal(entries)
+}
+
+fn settings_file_access_json(s: FileAccessSettings) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("restricted", json_bool(s.restricted)))
+    let items: Vec<std.json.Value> = Vec.new()
+    for folder in s.folders {
+        items.push(std.json.Value.Str { value: folder.clone() })
+    }
+    entries.push(("folders", json_list(items)))
+    json_object_internal(entries)
+}
+
+fn settings_file_access_placeholder() -> std.json.Value {
+    settings_file_access_json(FileAccessSettings { restricted: true, folders: Vec.new<str>() })
+}
+
+fn settings_agent_has_file_access(settings: std.json.Value) -> bool {
+    match obj_get(settings, "agent") {
+        .Some { value } => {
+            if value.is_object() {
+                obj_get(value, "fileAccess").is_some()
+            } else {
+                false
+            }
+        },
+        .None => false,
+    }
+}
+
+fn settings_u64_key(i: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, i)
+    s
+}
+
+fn settings_inject_file_access_placeholder(record: std.json.Value) -> std.json.Value {
+    let placeholder = settings_file_access_placeholder()
+    let agent_val = match obj_get(record, "agent") {
+        .Some { value } => value,
+        .None => std.json.Value.Null,
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    match agent_val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                entries.push((keys.get(i).clone(), values.get(i).clone()))
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                entries.push((settings_u64_key(i), items.get(i).clone()))
+            }
+        },
+        .Str { value } => {
+            let units = settings_utf16_units(value)
+            let idx: u64 = 0u64
+            for unit in units {
+                entries.push((settings_u64_key(idx), std.json.Value.Str { value: unit.clone() }))
+                idx += 1u64
+            }
+        },
+        _ => {},
+    }
+    entries.push(("fileAccess", placeholder))
+    let new_agent = json_object_internal(entries)
+    object_set(record, "agent", new_agent)
+}
+
+pub fn sanitize_user_settings(parsed: std.json.Value, dictation: DictationData) -> Option<std.json.Value> {
+    if !parsed.is_object() { return .None }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    let version = match obj_get(parsed, "version") {
+        .Some { value } => settings_version_value(value),
+        .None => json_u64(1u64),
+    }
+    entries.push(("version", version))
+    match obj_get(parsed, "general") {
+        .Some { value } => if value.is_object() { entries.push(("general", settings_sanitize_general(value))) },
+        .None => {},
+    }
+    match obj_get(parsed, "dictation") {
+        .Some { value } => {
+            let d = if value.is_object() {
+                settings_sanitize_dictation(value, dictation)
+            } else {
+                json_object_internal(Vec.new<(str, std.json.Value)>())
+            }
+            entries.push(("dictation", d))
+        },
+        .None => {},
+    }
+    match obj_get(parsed, "claudeCode") {
+        .Some { value } => {
+            let ce: Vec<(str, std.json.Value)> = Vec.new()
+            if value.is_object() {
+                match obj_get(value, "enabled") {
+                    .Some { value: ev } => match ev.as_bool() {
+                        .Some { value: b } => ce.push(("enabled", json_bool(b))),
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+            entries.push(("claudeCode", json_object_internal(ce)))
+        },
+        .None => {},
+    }
+    match obj_get(parsed, "antigravity") {
+        .Some { value } => {
+            let ae: Vec<(str, std.json.Value)> = Vec.new()
+            if value.is_object() {
+                match obj_get(value, "enabled") {
+                    .Some { value: ev } => match ev.as_bool() {
+                        .Some { value: b } => ae.push(("enabled", json_bool(b))),
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+            entries.push(("antigravity", json_object_internal(ae)))
+        },
+        .None => {},
+    }
+    match obj_get(parsed, "agent") {
+        .Some { value } => if value.is_object() { entries.push(("agent", settings_sanitize_agent(value))) },
+        .None => {},
+    }
+    match obj_get(parsed, "appearance") {
+        .Some { value } => if value.is_object() { entries.push(("appearance", settings_sanitize_appearance(value))) },
+        .None => {},
+    }
+    match obj_get(parsed, "models") {
+        .Some { value } => {
+            if value.is_object() {
+                let models = settings_sanitize_models(value)
+                if object_entries_internal(models).len() > 0u64 {
+                    entries.push(("models", models))
+                }
+            }
+        },
+        .None => {},
+    }
+    match obj_get(parsed, "customProvider") {
+        .Some { value } => if value.is_object() { entries.push(("customProvider", settings_sanitize_custom_provider(value))) },
+        .None => {},
+    }
+    match obj_get(parsed, "graph") {
+        .Some { value } => if value.is_object() { entries.push(("graph", settings_sanitize_graph(value))) },
+        .None => {},
+    }
+    match obj_get(parsed, "records") {
+        .Some { value } => if value.is_object() { entries.push(("records", settings_sanitize_records(value))) },
+        .None => {},
+    }
+    match obj_get(parsed, "compaction") {
+        .Some { value } => {
+            if value.is_object() || value.is_array() {
+                entries.push(("compaction", settings_sanitize_compaction(value)))
+            }
+        },
+        .None => {},
+    }
+    let seen: std.Map<str, bool> = std.Map.new<str, bool>()
+    for entry in entries {
+        seen.insert(entry.0.clone(), true)
+    }
+    let raw_entries = object_entries_internal(parsed)
+    for entry in raw_entries {
+        if entry.0 == "chat" { continue }
+        if settings_is_prototype_key(entry.0) { continue }
+        if seen.contains(entry.0) { continue }
+        seen.insert(entry.0.clone(), true)
+        entries.push((entry.0.clone(), entry.1.clone()))
+    }
+    .Some(json_object_internal(entries))
+}
+
+pub fn read_file_access_settings(paths: Paths) -> FileAccessResult needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(paths.settings_file)? } catch {
+        std.sys.IoError { kind } => {
+            if kind is std.sys.IoKind.NotFound && settings_are_absent(paths.settings_file) {
+                return FileAccessResult {
+                    ok: true,
+                    settings: FileAccessSettings { restricted: false, folders: Vec.new<str>() },
+                    error: "",
+                }
+            }
+            return FileAccessResult {
+                ok: false,
+                settings: FileAccessSettings { restricted: false, folders: Vec.new<str>() },
+                error: FILE_ACCESS_ERROR,
+            }
+        },
+    }
+    let text: str = std.text.from_utf8_lossy(bytes.view_of())
+    let parsed = match parse_json(text) {
+        .Some { value } => value,
+        .None => return FileAccessResult {
+            ok: false,
+            settings: FileAccessSettings { restricted: false, folders: Vec.new<str>() },
+            error: FILE_ACCESS_ERROR,
+        },
+    }
+    file_access_from_record(parsed)
+}
+
+pub fn write_settings(paths: Paths, raw: std.json.Value, dictation: DictationData) -> Result<std.json.Value, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let settings = match sanitize_user_settings(raw, dictation) {
+        .Some { value } => value,
+        .None => return .Err("settings record must be a JSON object"),
+    }
+    let fa = read_file_access_settings(paths)
+    if !fa.ok && !settings_agent_has_file_access(settings) {
+        settings = settings_inject_file_access_placeholder(settings)
+    }
+    let parent = match std.path.parent_view(paths.settings_file) {
+        .Some { value } => if value.len == 0u64 { "." } else { value.to_owned() },
+        .None => ".",
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    let text = write_json_pretty(settings)
+    write_file_atomic(paths.settings_file, text)?
+    .Ok(settings)
 }

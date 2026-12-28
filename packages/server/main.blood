@@ -816,12 +816,12 @@ test "settings route preserves lone surrogate and literal U+E000" {
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
         provide { std.sys.Process.Test, std.sys.MemFs } {
             std.sys.Fs.make_dir_all("/data")?
-            std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"general\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}}"))?
+            std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"unknown\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}}"))?
             let static_config = resolve_config("/")
             provide { ServerExchange(static_config) } {
                 let res = http.call_exchange(http.TestReq.get("/api/settings"))
                 let body = res.body_text()?
-                std.test.assert_eq_str("body", body, "{\"settings\":{\"version\":1,\"general\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}},\"dictationEngine\":null}")
+                std.test.assert_eq_str("body", body, "{\"settings\":{\"version\":1,\"unknown\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}},\"dictationEngine\":null}")
             }
         }
     }

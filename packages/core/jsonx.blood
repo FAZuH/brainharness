@@ -76,7 +76,7 @@ fn normalize_object_parts(keys: buf<str>, values: buf<std.json.Value>) -> std.js
     let plan: Vec<(u64, u64)> = js_object_plan(keys, values)
     let o = std.json.object()
     for p in plan {
-        o.push(keys.get(p.0).clone(), values.get(p.1).clone())
+        o.push(keys.get(p.0).clone(), normalize_value(values.get(p.1).clone()))
     }
     o.finish()
 }

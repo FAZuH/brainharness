@@ -274,3 +274,262 @@ test "slots_configured requires all three slots with models" {
     assert !slots_configured(.Some(bad_model))
     assert !slots_configured(.None)
 }
+
+test "sanitize_user_settings matches the full record shape" {
+    let dictation = test_dictation()
+    let raw = "{\"version\":2,\"general\":{\"autoUpdate\":true,\"x\":1},\"dictation\":{\"engine\":\"deepgram\",\"language\":\"en\",\"customBaseUrl\":\" https://example.com/api/// \",\"customModel\":\"  m  \",\"groqModel\":\"whisper-large-v3\",\"x\":1},\"claudeCode\":{\"enabled\":true,\"x\":1},\"antigravity\":{\"enabled\":false},\"agent\":{\"workerRequestConcurrency\":4,\"models\":{\"researcher\":{\"model\":{\"provider\":\"p\",\"id\":\"i\"},\"thinkingLevel\":\"low\"},\"bogus\":{\"model\":{\"provider\":\"p\",\"id\":\"i\"}}},\"tools\":{\"a\":true,\"b\":false,\"c\":\"x\",\"__proto__\":true,\"constructor\":true,\"2\":true,\"1\":false},\"prompts\":{\"p\":true},\"search\":{\"engine\":\"tavily\"},\"graphTools\":{\"enabled\":true},\"fileAccess\":{\"restricted\":true,\"folders\":[\" /a \",\"/a\",\"~/b\"]}},\"appearance\":{\"theme\":\"default\",\"background\":\"#fff\",\"colors\":{\"surface\":\"#111\",\"border\":null,\"text\":\"bad\",\"extra\":\"#fff\"},\"fontFamily\":\"  Inter  \",\"proseFontSize\":12.5,\"codeLigatures\":true,\"sessionNameSerif\":false,\"compactSessionList\":true,\"transcriptMaxWidth\":46,\"adaptiveQuestions\":false,\"mdRendering\":{\"headingWeight\":99.5,\"boldColor\":\"#fff\",\"italicColor\":\"bad\"},\"expandByDefault\":{\"userThinking\":true,\"why\":false,\"agentThinking\":\"x\"}},\"models\":{\"strong\":{\"model\":{\"provider\":\"p\",\"id\":\"i\"},\"thinkingLevel\":\"low\",\"cacheRetention\":\"short\"},\"cheap\":{\"cacheRetention\":\"long\"}},\"customProvider\":{\"credentialBindingId\":\"0123456789abcdef0123456789abcdef\",\"authMode\":\"keyless\",\"baseUrl\":\"https://example.com/\",\"models\":[{\"id\":\" a \",\"image\":true,\"reasoning\":false,\"context\":100,\"maxTokens\":200},{\"id\":\"a\",\"image\":false,\"reasoning\":true,\"context\":0,\"maxTokens\":1.5},{\"id\":\"b\"}],\"overrides\":{\" a \":{\"context\":5,\"maxTokens\":10,\"reasoning\":true},\"__proto__\":{\"context\":7},\"constructor\":{\"reasoning\":false},\"\":{\"context\":1},\"b\":{\"context\":0}},\"manualModels\":\" a, b  c,,a \"},\"graph\":{\"enabled\":true,\"rendering\":false,\"extractionChunkTokens\":499.9},\"records\":{\"a:b\":{\"extraction\":true},\"bad\":{\"extraction\":true},\"c:d\":null},\"compaction\":{\"includeReasoning\":true,\"thresholdTokens\":31999.9},\"unknown\":{\"n\":1.50},\"chat\":{\"x\":1},\"2\":\"two\",\"1\":\"one\",\"toString\":\"x\",\"constructor\":\"y\",\"__proto__\":{\"z\":1}}"
+    let parsed = std.json.Value.parse(raw)?
+    let out = match sanitize_user_settings(parsed, dictation) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+    let expected = "{\"1\":\"one\",\"2\":\"two\",\"version\":2,\"general\":{\"autoUpdate\":true},\"dictation\":{\"engine\":\"deepgram\",\"language\":\"en\",\"customBaseUrl\":\"https://example.com/api\",\"customModel\":\"m\",\"groqModel\":\"whisper-large-v3\"},\"claudeCode\":{\"enabled\":true},\"antigravity\":{\"enabled\":false},\"agent\":{\"workerRequestConcurrency\":4,\"models\":{\"researcher\":{\"model\":{\"provider\":\"p\",\"id\":\"i\"},\"thinkingLevel\":\"low\"}},\"tools\":{\"1\":false,\"2\":true,\"a\":true,\"b\":false,\"constructor\":true},\"prompts\":{\"p\":true},\"search\":{\"engine\":\"tavily\"},\"graphTools\":{\"enabled\":true},\"fileAccess\":{\"restricted\":true,\"folders\":[\"/a\",\"~/b\"]}},\"appearance\":{\"theme\":\"default\",\"background\":\"#fff\",\"colors\":{\"surface\":\"#111\",\"border\":null,\"text\":null},\"fontFamily\":\"  Inter  \",\"proseFontSize\":13,\"codeLigatures\":true,\"sessionNameSerif\":false,\"compactSessionList\":true,\"transcriptMaxWidth\":46,\"adaptiveQuestions\":false,\"mdRendering\":{\"headingWeight\":100,\"boldColor\":\"#fff\",\"italicColor\":null},\"expandByDefault\":{\"userThinking\":true,\"why\":false}},\"models\":{\"strong\":{\"model\":{\"provider\":\"p\",\"id\":\"i\"},\"thinkingLevel\":\"low\",\"cacheRetention\":\"short\"},\"cheap\":{\"cacheRetention\":\"long\"}},\"customProvider\":{\"credentialBindingId\":\"0123456789abcdef0123456789abcdef\",\"authMode\":\"keyless\",\"baseUrl\":\"https://example.com\",\"models\":[{\"id\":\"a\",\"reasoning\":true},{\"id\":\"b\"}],\"overrides\":{\"a\":{\"context\":5,\"maxTokens\":10,\"reasoning\":true},\"__proto__\":{\"context\":7},\"constructor\":{\"reasoning\":false}},\"manualModels\":[\"a\",\"b\",\"c\"]},\"graph\":{\"enabled\":true,\"rendering\":false,\"extractionChunkTokens\":500},\"records\":{\"a:b\":{\"extraction\":true}},\"compaction\":{\"includeReasoning\":true,\"thresholdTokens\":32000},\"unknown\":{\"n\":1.5}}"
+    std.test.assert_eq_str("full sanitize", write_json_compact(out), expected)
+}
+
+test "sanitize_user_settings rejects non-objects and defaults version" {
+    let dictation = test_dictation()
+    for raw in ["null", "[]", "\"x\"", "1", "true"] {
+        let parsed = std.json.Value.parse(raw)?
+        assert sanitize_user_settings(parsed, dictation) == .None
+    }
+    let cases: Vec<(str, str)> = [
+        ("{}", "{\"version\":1}"),
+        ("{\"version\":0}", "{\"version\":1}"),
+        ("{\"version\":-1}", "{\"version\":1}"),
+        ("{\"version\":1.5}", "{\"version\":1}"),
+        ("{\"version\":\"2\"}", "{\"version\":1}"),
+        ("{\"version\":2}", "{\"version\":2}"),
+        ("{\"version\":1.0}", "{\"version\":1}"),
+        ("{\"version\":1e21}", "{\"version\":1e+21}"),
+        ("{\"version\":9007199254740991}", "{\"version\":9007199254740991}"),
+        ("{\"version\":9007199254740992}", "{\"version\":9007199254740992}"),
+    ]
+    for c in cases {
+        let parsed = std.json.Value.parse(c.0)?
+        let out = match sanitize_user_settings(parsed, dictation) {
+            .Some { value } => value,
+            .None => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        std.test.assert_eq_str("version", write_json_compact(out), c.1)
+    }
+}
+
+test "sanitize_user_settings preserves invalid known sections and unknown keys" {
+    let dictation = test_dictation()
+    let raw = "{\"general\":\"bad\",\"dictation\":\"bad\",\"claudeCode\":\"bad\",\"antigravity\":\"bad\",\"agent\":\"bad\",\"appearance\":\"bad\",\"models\":{\"strong\":{}},\"customProvider\":\"bad\",\"graph\":\"bad\",\"records\":\"bad\",\"compaction\":\"bad\",\"chat\":{\"x\":1},\"toString\":\"x\",\"constructor\":\"y\",\"__proto__\":{\"z\":1}}"
+    let parsed = std.json.Value.parse(raw)?
+    let out = match sanitize_user_settings(parsed, dictation) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+    let expected = "{\"version\":1,\"dictation\":{},\"claudeCode\":{},\"antigravity\":{},\"general\":\"bad\",\"agent\":\"bad\",\"appearance\":\"bad\",\"models\":{\"strong\":{}},\"customProvider\":\"bad\",\"graph\":\"bad\",\"records\":\"bad\",\"compaction\":\"bad\"}"
+    std.test.assert_eq_str("invalid sections", write_json_compact(out), expected)
+}
+
+test "sanitize_user_settings preserves lone surrogates" {
+    let dictation = test_dictation()
+    let raw = "{\"dictation\":{\"customModel\":\"\\ud800\"},\"appearance\":{\"fontFamily\":\"\\ud800\"},\"unknown\":\"\\ud800\"}"
+    let parsed = parse_json(raw) ?? std.json.Value.Null
+    let out = match sanitize_user_settings(parsed, dictation) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+    let expected = "{\"version\":1,\"dictation\":{\"customModel\":\"\\ud800\"},\"appearance\":{\"fontFamily\":\"\\ud800\"},\"unknown\":\"\\ud800\"}"
+    std.test.assert_eq_str("surrogates", write_json_compact(out), expected)
+}
+
+test "write_settings writes pretty JSON and creates parent dirs" {
+    provide { std.sys.MemFs } {
+        let dictation = test_dictation()
+        let paths = test_paths("/data/nested/settings.json")
+        let raw = std.json.Value.parse("{\"version\":1,\"general\":{\"autoUpdate\":true},\"unknown\":{\"n\":1.50}}")?
+        let res = write_settings(paths, raw, dictation)?
+        let written = match res {
+            .Ok { value } => value,
+            .Err { error } => {
+                std.test.assert_eq_str("unexpected error", error, "")
+                std.json.Value.Null
+            },
+        }
+        std.test.assert_eq_str("returned", write_json_compact(written), "{\"version\":1,\"general\":{\"autoUpdate\":true},\"unknown\":{\"n\":1.5}}")
+        let text = read_text_file("/data/nested/settings.json") ?? ""
+        let expected = "{\n\t\"version\": 1,\n\t\"general\": {\n\t\t\"autoUpdate\": true\n\t},\n\t\"unknown\": {\n\t\t\"n\": 1.5\n\t}\n}"
+        std.test.assert_eq_str("file bytes", text, expected)
+    }
+}
+
+test "write_settings rejects non-object records" {
+    provide { std.sys.MemFs } {
+        let dictation = test_dictation()
+        let paths = test_paths("/data/settings.json")
+        let raw = std.json.Value.parse("[]")?
+        let res = write_settings(paths, raw, dictation)?
+        match res {
+            .Ok { .. } => assert false,
+            .Err { error } => std.test.assert_eq_str("error", error, "settings record must be a JSON object"),
+        }
+    }
+}
+
+test "write_settings injects the file-access placeholder on corrupt settings" {
+    provide { std.sys.MemFs } {
+        let dictation = test_dictation()
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{bad"))?
+        let paths = test_paths("/data/settings.json")
+        let raw = std.json.Value.parse("{\"version\":1}")?
+        let res = write_settings(paths, raw, dictation)?
+        let written = match res {
+            .Ok { value } => value,
+            .Err { .. } => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        std.test.assert_eq_str("placeholder", write_json_compact(written), "{\"version\":1,\"agent\":{\"fileAccess\":{\"restricted\":true,\"folders\":[]}}}")
+        let text = read_text_file("/data/settings.json") ?? ""
+        let expected = "{\n\t\"version\": 1,\n\t\"agent\": {\n\t\t\"fileAccess\": {\n\t\t\t\"restricted\": true,\n\t\t\t\"folders\": []\n\t\t}\n\t}\n}"
+        std.test.assert_eq_str("written placeholder", text, expected)
+    }
+}
+
+test "write_settings keeps an explicit fileAccess and skips placeholder when readable" {
+    provide { std.sys.MemFs } {
+        let dictation = test_dictation()
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{bad"))?
+        let paths = test_paths("/data/settings.json")
+        let raw = std.json.Value.parse("{\"version\":1,\"agent\":{\"fileAccess\":{\"restricted\":false,\"folders\":[\"/a\"]}}}")?
+        let res = write_settings(paths, raw, dictation)?
+        let written = match res {
+            .Ok { value } => value,
+            .Err { .. } => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        std.test.assert_eq_str("explicit", write_json_compact(written), "{\"version\":1,\"agent\":{\"fileAccess\":{\"restricted\":false,\"folders\":[\"/a\"]}}}")
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"agent\":{\"fileAccess\":{\"restricted\":true,\"folders\":[\"/b\"]}}}"))?
+        let raw2 = std.json.Value.parse("{\"version\":1}")?
+        let res2 = write_settings(paths, raw2, dictation)?
+        let written2 = match res2 {
+            .Ok { value } => value,
+            .Err { .. } => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        std.test.assert_eq_str("readable", write_json_compact(written2), "{\"version\":1}")
+    }
+}
+
+test "read_file_access_settings reports missing, corrupt, and valid files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let paths = test_paths("/data/settings.json")
+        let missing = read_file_access_settings(paths)
+        assert missing.ok
+        assert !missing.settings.restricted
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{bad"))?
+        let corrupt = read_file_access_settings(paths)
+        assert !corrupt.ok
+        std.test.assert_eq_str("corrupt error", corrupt.error, FILE_ACCESS_ERROR)
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"agent\":{\"fileAccess\":{\"restricted\":true,\"folders\":[\"/a\"]}}}"))?
+        let valid = read_file_access_settings(paths)
+        assert valid.ok
+        assert valid.settings.restricted
+        assert valid.settings.folders.len() == 1u64
+        std.test.assert_eq_str("folder", valid.settings.folders.get(0u64)?, "/a")
+    }
+}
+
+priv layer SettingsExpectMode438Fs: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if mode != 438u32 {
+            fail std.sys.io(std.sys.IoKind.Invalid, path.display_safe())
+        }
+        return std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+test "write_settings creates files with mode 0666" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("settings_mode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let paths = test_paths(std.path.join(dir, "nested/settings.json"))
+        let raw = std.json.Value.parse("{\"version\":1}")?
+        provide { SettingsExpectMode438Fs } {
+            let res = write_settings(paths, raw, test_dictation())?
+            match res {
+                .Ok { .. } => {},
+                .Err { .. } => assert false,
+            }
+        }
+    }
+}
+
+test "write_settings collapses duplicate keys like JS" {
+    provide { std.sys.MemFs } {
+        let paths = test_paths("/data/settings.json")
+        let raw = parse_json("{\"version\":1,\"unknown\":{\"a\":1,\"a\":2}}") ?? std.json.Value.Null
+        let res = write_settings(paths, raw, test_dictation())?
+        match res {
+            .Ok { value } => std.test.assert_eq_str("returned", write_json_compact(value), "{\"version\":1,\"unknown\":{\"a\":2}}"),
+            .Err { .. } => assert false,
+        }
+        let text = read_text_file("/data/settings.json") ?? ""
+        std.test.assert_eq_str("file bytes", text, "{\n\t\"version\": 1,\n\t\"unknown\": {\n\t\t\"a\": 2\n\t}\n}")
+    }
+}
+
+test "write_settings orders integer keys first like JS" {
+    provide { std.sys.MemFs } {
+        let paths = test_paths("/data/settings.json")
+        let raw = parse_json("{\"version\":1,\"unknown\":{\"1\":\"a\",\"b\":\"c\",\"0\":\"d\"}}") ?? std.json.Value.Null
+        let res = write_settings(paths, raw, test_dictation())?
+        match res {
+            .Ok { value } => std.test.assert_eq_str("returned", write_json_compact(value), "{\"version\":1,\"unknown\":{\"0\":\"d\",\"1\":\"a\",\"b\":\"c\"}}"),
+            .Err { .. } => assert false,
+        }
+        let text = read_text_file("/data/settings.json") ?? ""
+        std.test.assert_eq_str("file bytes", text, "{\n\t\"version\": 1,\n\t\"unknown\": {\n\t\t\"0\": \"d\",\n\t\t\"1\": \"a\",\n\t\t\"b\": \"c\"\n\t}\n}")
+    }
+}
+
+
+test "sanitize_user_settings handles 100k unknown keys in linear time" {
+    provide { std.sys.Clock.Live } {
+        let text: str = "{\"version\":1"
+        for i in 0..100000u64 {
+            text.push(",\"k${i}\":${i}")
+        }
+        text.push("}")
+        let parsed = parse_json(text) ?? std.json.Value.Null
+        let timer = std.time.Timer.start()
+        let out = match sanitize_user_settings(parsed, test_dictation()) {
+            .Some { value } => value,
+            .None => {
+                assert false
+                std.json.Value.Null
+            },
+        }
+        let elapsed = timer.elapsed_ms()
+        std.test.assert_msg(elapsed < 5000u64, "sanitize linear")
+        assert object_entries_internal(out).len() == 100001u64
+    }
+}
