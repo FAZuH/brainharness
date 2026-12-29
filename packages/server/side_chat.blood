@@ -1,0 +1,939 @@
+namespace server
+
+// Side-chat runtime & routes matching old-ts runtime/side-chat.ts,
+// util/side-chat.ts, and handlers/routes/chats/[id]/side-chats/**.
+//
+// Seams left for unported subsystems:
+// - seam_side_chat_await_compaction: compaction does not run in Blood yet.
+// - seam_side_chat_answering / seam_side_chat_active_run / seam_side_chat_stop:
+//   no live side-chat model answers run in Blood yet.
+// - seam_side_chat_provider_key_check: another worker is adding the key store.
+// - seam_side_chat_model_metadata_check: model catalog / context-window check.
+// - seam_side_chat_start_answer: starting and streaming a model answer.
+// - Note on deletion reservations: DeletionReservations in chat_deletion.blood
+//   is currently created per delete call, not shared process-wide;
+//   side_chat_ask_with_reservations accepts one so the 409 path is testable.
+
+pub const SIDE_QUESTION_MAX_CHARS: u64 = 8_000u64
+pub const SIDE_QUOTES_MAX: u64 = 5u64
+pub const SIDE_QUOTE_MAX_CHARS: u64 = 4_000u64
+pub const SIDE_CITATION_MAX_CHARS: u64 = 128_000u64
+
+pub struct SideChatAnchor {
+    pub message_id: str,
+    pub part_id: str,
+    pub block_index: u64,
+    pub block_text: str,
+}
+
+pub struct SideAskInput {
+    pub thread_id: Option<str>,
+    pub anchor: Option<SideChatAnchor>,
+    pub text: str,
+    pub quotes: Vec<str>,
+    pub quote_citations: Option<Vec<str>>,
+    pub retry: bool,
+    pub request_id: Option<str>,
+    pub working: Option<str>,
+}
+
+pub struct SideChatActiveRun {
+    pub operation_id: Option<str>,
+    pub text: str,
+}
+
+// ─── String / ID helpers (internal string form) ──────────────────────────────
+
+priv fn sc_is_id_byte(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) ||
+    (b >= 0x61u8 && b <= 0x7Au8) ||
+    (b >= 0x30u8 && b <= 0x39u8) ||
+    b == 0x5Fu8 ||
+    b == 0x2Du8
+}
+
+// Matches /^[A-Za-z0-9_-]{1,128}$/ in JS.
+priv fn sc_is_valid_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 128u64 { return false }
+    let bytes: [u8] = s
+    for i in 0..n {
+        if !sc_is_id_byte(bytes[i]) { return false }
+    }
+    true
+}
+
+priv fn sc_utf16_width(cp: u32) -> u64 {
+    if cp > 0xFFFFu32 { 2u64 } else { 1u64 }
+}
+
+priv fn sc_internal_atom_end(s: str, at: u64) -> (u64, u64) {
+    let dec = std.text.decode_char(s, at)
+    let next = at + dec.len
+    if dec.c == 0xE000u32 && next < s.len() {
+        let dec2 = std.text.decode_char(s, next)
+        if dec2.c == 0xE000u32 || (dec2.c >= 0xE001u32 && dec2.c <= 0xE800u32) {
+            return (next + dec2.len, 1u64)
+        }
+    }
+    (next, sc_utf16_width(dec.c))
+}
+
+priv fn sc_utf16_len(s: str) -> u64 {
+    let acc: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let (next, w) = sc_internal_atom_end(s, pos)
+        acc += w
+        pos = next
+    }
+    acc
+}
+
+// Matches JS `text.length > max ? `${text.slice(0, max)}…` : text`.
+// Note: when slicing splits a UTF-16 surrogate pair, JS keeps the lone high
+// surrogate; we encode that as U+E000 + (0xE001 + (hi - 0xD800)).
+priv fn sc_clip(s: str, max_u16: u64) -> str {
+    let units: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let (next, w) = sc_internal_atom_end(s, pos)
+        if units + w > max_u16 {
+            let out = s[0u64..pos].clone()
+            if w == 2u64 && units + 1u64 == max_u16 {
+                let dec = std.text.decode_char(s, pos)
+                let hi = 0xD800u32 + ((dec.c - 0x10000u32) >> 10u32)
+                std.text.push_scalar(mut out, 0xE000u32)
+                std.text.push_scalar(mut out, 0xE001u32 + (hi - 0xD800u32))
+            }
+            out.push("…")
+            return out
+        }
+        units += w
+        pos = next
+    }
+    s.clone()
+}
+
+priv fn sc_is_js_obj(v: std.json.Value) -> bool {
+    v.is_object() || v.is_array()
+}
+
+priv fn sc_is_safe_nonneg_int(v: std.json.Value) -> Option<u64> {
+    let f = match core.json_number_f64(v) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !std.f64.is_finite(f) || f < 0.0f64 || f > 9007199254740991.0f64 { return .None }
+    if std.f64.floor(f) != f { return .None }
+    .Some(f.to_u64())
+}
+
+// ─── Input validation (util/side-chat.ts) ────────────────────────────────────
+
+pub fn parse_side_anchor(raw: std.json.Value) -> Result<SideChatAnchor, str> {
+    if !sc_is_js_obj(raw) {
+        return .Err("anchor must be an object")
+    }
+    let message_id = match core.obj_get_str(raw, "messageId") {
+        .Some { value } => value,
+        .None => return .Err("anchor.messageId is invalid"),
+    }
+    if !sc_is_valid_id(message_id) {
+        return .Err("anchor.messageId is invalid")
+    }
+    let part_prefix = "${message_id}-t"
+    let part_id = match core.obj_get_str(raw, "partId") {
+        .Some { value } => value,
+        .None => return .Err("anchor.partId must belong to anchor.messageId"),
+    }
+    if !part_id.starts_with(part_prefix) {
+        return .Err("anchor.partId must belong to anchor.messageId")
+    }
+    let block_index_val = match core.obj_get(raw, "blockIndex") {
+        .Some { value } => value,
+        .None => return .Err("anchor.blockIndex must be a non-negative integer"),
+    }
+    let block_index = match sc_is_safe_nonneg_int(block_index_val) {
+        .Some { value } => value,
+        .None => return .Err("anchor.blockIndex must be a non-negative integer"),
+    }
+    let block_text = match core.obj_get_str(raw, "blockText") {
+        .Some { value } => value,
+        .None => return .Err("anchor.blockText must be non-empty"),
+    }
+    if core.js_trim(block_text).is_empty() {
+        return .Err("anchor.blockText must be non-empty")
+    }
+    .Ok(SideChatAnchor {
+        message_id,
+        part_id,
+        block_index,
+        block_text: sc_clip(block_text, SIDE_QUOTE_MAX_CHARS),
+    })
+}
+
+pub fn parse_side_ask_input(raw: std.json.Value) -> Result<SideAskInput, str> {
+    if !sc_is_js_obj(raw) {
+        return .Err("body must be an object")
+    }
+    let request_id: Option<str> = match core.obj_get(raw, "requestId") {
+        .None => .None,
+        .Some { value } => match core.value_as_str(value) {
+            .Some { value: s } => {
+                if !sc_is_valid_id(s) { return .Err("requestId is invalid") }
+                .Some(s)
+            },
+            .None => return .Err("requestId is invalid"),
+        },
+    }
+    let working: Option<str> = match core.obj_get(raw, "working") {
+        .None => .None,
+        .Some { value } => match core.value_as_str(value) {
+            .Some { value: s } => {
+                if sc_utf16_len(s) > SIDE_QUESTION_MAX_CHARS {
+                    return .Err("working is invalid or too long")
+                }
+                .Some(s)
+            },
+            .None => return .Err("working is invalid or too long"),
+        },
+    }
+    let is_retry = match core.obj_get(raw, "retry") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => b,
+            .None => false,
+        },
+        .None => false,
+    }
+    if is_retry {
+        let tid = match core.obj_get_str(raw, "threadId") {
+            .Some { value } => value,
+            .None => return .Err("retry needs a valid threadId"),
+        }
+        if !sc_is_valid_id(tid) {
+            return .Err("retry needs a valid threadId")
+        }
+        return .Ok(SideAskInput {
+            thread_id: .Some(tid),
+            anchor: .None,
+            text: "",
+            quotes: Vec.new<str>(),
+            quote_citations: .None,
+            retry: true,
+            request_id,
+            working,
+        })
+    }
+    let raw_text: str = match core.obj_get_str(raw, "text") {
+        .Some { value } => core.js_trim(value).clone(),
+        .None => "",
+    }
+    if raw_text.is_empty() {
+        return .Err("text must be a non-empty string")
+    }
+    if sc_utf16_len(raw_text) > SIDE_QUESTION_MAX_CHARS {
+        return .Err("text exceeds ${SIDE_QUESTION_MAX_CHARS} characters")
+    }
+    let quotes_raw_val: std.json.Value = match core.obj_get(raw, "quotes") {
+        .None => core.json_list(Vec.new<std.json.Value>()),
+        .Some { value } => if value.is_null() { core.json_list(Vec.new<std.json.Value>()) } else { value },
+    }
+    if !quotes_raw_val.is_array() {
+        return .Err("quotes must be an array of strings")
+    }
+    let quotes_items = core.json_items(quotes_raw_val)
+    let quotes_trimmed: Vec<str> = Vec.new()
+    for item in quotes_items {
+        let q = match core.value_as_str(item) {
+            .Some { value } => value,
+            .None => return .Err("quotes must be an array of strings"),
+        }
+        let t: str = core.js_trim(q).clone()
+        if !t.is_empty() {
+            quotes_trimmed.push(t)
+        }
+    }
+    if quotes_trimmed.len() > SIDE_QUOTES_MAX {
+        return .Err("at most ${SIDE_QUOTES_MAX} quotes per question")
+    }
+    let quote_citations: Option<Vec<str>> = match core.obj_get(raw, "quoteCitations") {
+        .None => .None,
+        .Some { value: qc_val } => {
+            if !qc_val.is_array() {
+                return .Err("quoteCitations must match the quotes")
+            }
+            let qc_items = core.json_items(qc_val)
+            if qc_items.len() != quotes_trimmed.len() || quotes_trimmed.len() != quotes_items.len() {
+                return .Err("quoteCitations must match the quotes")
+            }
+            let parsed_links: Vec<str> = Vec.new()
+            for i in 0..qc_items.len() {
+                let link = match core.value_as_str(qc_items[i]) {
+                    .Some { value } => value,
+                    .None => return .Err("quote citation is invalid or does not match its passage"),
+                }
+                if sc_utf16_len(link) > SIDE_CITATION_MAX_CHARS {
+                    return .Err("quote citation is invalid or does not match its passage")
+                }
+                let plain_link = core.decode_internal_str(link)
+                let found = core.collect_citations(plain_link)
+                if found.len() != 1u64 {
+                    return .Err("quote citation is invalid or does not match its passage")
+                }
+                let occ = found[0]
+                let expected_text = sc_clip(quotes_trimmed[i], SIDE_QUOTE_MAX_CHARS)
+                if core.encode_plain_str(occ.source) != link ||
+                   core.encode_plain_str(core.js_trim(occ.citation.text)) != expected_text {
+                    return .Err("quote citation is invalid or does not match its passage")
+                }
+                parsed_links.push(link)
+            }
+            .Some(parsed_links)
+        },
+    }
+    let clipped_quotes: Vec<str> = Vec.with_capacity(quotes_trimmed.len())
+    for q in quotes_trimmed {
+        clipped_quotes.push(sc_clip(q, SIDE_QUOTE_MAX_CHARS))
+    }
+    match core.obj_get(raw, "threadId") {
+        .Some { value: tid_val } => {
+            let tid = match core.value_as_str(tid_val) {
+                .Some { value } => value,
+                .None => return .Err("threadId is invalid"),
+            }
+            if !sc_is_valid_id(tid) {
+                return .Err("threadId is invalid")
+            }
+            return .Ok(SideAskInput {
+                thread_id: .Some(tid),
+                anchor: .None,
+                text: raw_text,
+                quotes: clipped_quotes,
+                quote_citations,
+                retry: false,
+                request_id,
+                working,
+            })
+        },
+        .None => {},
+    }
+    let anchor_val = match core.obj_get(raw, "anchor") {
+        .Some { value } => value,
+        .None => return .Err("either threadId or anchor is required"),
+    }
+    let anchor = parse_side_anchor(anchor_val)?
+    .Ok(SideAskInput {
+        thread_id: .None,
+        anchor: .Some(anchor),
+        text: raw_text,
+        quotes: clipped_quotes,
+        quote_citations,
+        retry: false,
+        request_id,
+        working,
+    })
+}
+
+pub fn parse_side_open_input(raw: std.json.Value) -> Result<bool, str> {
+    if !sc_is_js_obj(raw) {
+        return .Err("open must be a boolean")
+    }
+    match core.obj_get_bool(raw, "open") {
+        .Some { value } => .Ok(value),
+        .None => .Err("open must be a boolean"),
+    }
+}
+
+// ─── Native teaching-segment lookup & thread builders ────────────────────────
+
+pub fn side_segment_id(messages: [std.json.Value], source_message_id: Option<str>) -> Option<str> {
+    let segment: Option<str> = .None
+    let by_message: std.Map<str, Option<str>> = std.Map.new<str, Option<str>>()
+    for i in 0..messages.len {
+        let msg = messages[i]
+        let role = core.obj_get_str(msg, "role") ?? ""
+        let is_reset = false
+        if role == "user" {
+            is_reset = true
+        } else if role == "toolResult" {
+            let tool_name = core.obj_get_str(msg, "toolName") ?? ""
+            let is_err = core.obj_get_bool(msg, "isError") == .Some(true)
+            if core.is_question_tool(tool_name) && !is_err {
+                is_reset = true
+            }
+        } else if role == "custom" {
+            let ct = core.obj_get_str(msg, "customType") ?? ""
+            if ct == "practice-thinking" || ct == "practice-next" {
+                is_reset = true
+            }
+        }
+        if is_reset {
+            segment = .None
+        } else if role == "assistant" {
+            if segment.is_none() {
+                segment = core.obj_get_str(msg, "id")
+            }
+        }
+        match core.obj_get_str(msg, "id") {
+            .Some { value: mid } => by_message.insert(mid, segment.clone()),
+            .None => {},
+        }
+    }
+    match source_message_id {
+        .Some { value: src } => {
+            if src.is_empty() { return segment }
+            match by_message.lookup(src) {
+                .Some { value } => value,
+                .None => .None,
+            }
+        },
+        .None => segment,
+    }
+}
+
+priv fn sc_block_text_for_segment(messages: [std.json.Value], segment: str) -> str {
+    let chat_msgs: Vec<core.ChatMessage> = Vec.with_capacity(messages.len)
+    let content: std.json.Value = core.json_list(Vec.new<std.json.Value>())
+    let found = false
+    for i in 0..messages.len {
+        let msg = messages[i]
+        chat_msgs.push(core.ChatMessage { raw: msg.clone() })
+        if !found && core.obj_get_str(msg, "id") == .Some(segment.clone()) && core.obj_get_str(msg, "role") == .Some("assistant") {
+            content = core.obj_get(msg, "content") ?? core.json_list(Vec.new<std.json.Value>())
+            found = true
+        }
+    }
+    let failed = core.failed_output_call_ids(chat_msgs)
+    let parts = core.user_facing_text_of(content, failed)
+    let joined: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 { joined.push("\n\n") }
+        joined.push(parts[i])
+    }
+    // Match old-ts `.join("\n\n").slice(0, 4_000) || "This teaching segment and its associated question."`
+    let sliced = sc_slice_u16(joined, SIDE_QUOTE_MAX_CHARS)
+    if sliced.is_empty() {
+        "This teaching segment and its associated question."
+    } else {
+        sliced
+    }
+}
+
+priv fn sc_slice_u16(s: str, max_u16: u64) -> str {
+    let units: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let (next, w) = sc_internal_atom_end(s, pos)
+        if units + w > max_u16 {
+            let out = s[0u64..pos].clone()
+            if w == 2u64 && units + 1u64 == max_u16 {
+                let dec = std.text.decode_char(s, pos)
+                let hi = 0xD800u32 + ((dec.c - 0x10000u32) >> 10u32)
+                std.text.push_scalar(mut out, 0xE000u32)
+                std.text.push_scalar(mut out, 0xE001u32 + (hi - 0xD800u32))
+            }
+            return out
+        }
+        units += w
+        pos = next
+    }
+    s.clone()
+}
+
+pub fn new_side_thread(anchor: SideChatAnchor, at_plain: str) -> std.json.Value {
+    let anc = std.json.object()
+    anc.push("messageId", core.json_str(anchor.message_id))
+    anc.push("partId", core.json_str(anchor.part_id))
+    anc.push("blockIndex", core.json_u64(anchor.block_index))
+    anc.push("blockText", core.json_str(anchor.block_text))
+    let o = std.json.object()
+    o.push("id", core.json_str("side_${anchor.message_id}"))
+    o.push("anchor", anc.finish())
+    o.push("open", core.json_bool(true))
+    o.push("createdAt", core.json_str(core.encode_plain_str(at_plain)))
+    o.push("messages", core.json_list(Vec.new<std.json.Value>()))
+    o.finish()
+}
+
+pub fn side_thread_awaits_answer(thread: std.json.Value) -> bool {
+    let msgs = core.json_items(core.obj_get(thread, "messages") ?? core.json_list(Vec.new<std.json.Value>()))
+    if msgs.len() == 0u64 { return false }
+    core.obj_get_str(msgs[msgs.len() - 1u64], "role") == .Some("user")
+}
+
+// Exact port of old-ts resolveSideQuestionSpec (schema/src/settings-resolution.ts).
+pub fn resolve_side_question_spec(chat_settings: Option<std.json.Value>, user_settings: Option<std.json.Value>) -> Option<core.EffectiveModelSpec> {
+    let cs: std.json.Value = chat_settings ?? std.json.Value.Null
+    let us: std.json.Value = user_settings ?? std.json.Value.Null
+    let models = core.obj_get_obj(us, "models") ?? std.json.Value.Null
+    let strong = core.obj_get_obj(models, "strong") ?? std.json.Value.Null
+    let agent = core.obj_get_obj(us, "agent") ?? std.json.Value.Null
+    let agent_models = core.obj_get_obj(agent, "models") ?? std.json.Value.Null
+    let override_obj = core.obj_get_obj(agent_models, "sideQuestion") ?? std.json.Value.Null
+
+    let chat_model = sc_valid_model_pair(core.obj_get(cs, "model"))
+    let strong_model = sc_valid_model_pair(core.obj_get(strong, "model"))
+    let conv_model: Option<(str, str)> = match chat_model {
+        .Some { value } => Option<(str, str)>.Some(value),
+        .None => strong_model,
+    }
+    let override_model = sc_valid_model_pair(core.obj_get(override_obj, "model"))
+    let model: Option<(str, str)> = match override_model {
+        .Some { value } => Option<(str, str)>.Some(value),
+        .None => conv_model,
+    }
+    let (provider, id) = match model {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let conv_level: Option<str> = match sc_valid_thinking(core.obj_get_str(cs, "thinkingLevel")) {
+        .Some { value } => Option<str>.Some(value),
+        .None => sc_valid_thinking(core.obj_get_str(strong, "thinkingLevel")),
+    }
+    let level: Option<str> = match sc_valid_thinking(core.obj_get_str(override_obj, "thinkingLevel")) {
+        .Some { value } => Option<str>.Some(value),
+        .None => conv_level,
+    }
+    .Some(core.EffectiveModelSpec { provider, id, thinking_level: level })
+}
+
+priv fn sc_valid_model_pair(v: Option<std.json.Value>) -> Option<(str, str)> {
+    let m = match v {
+        .Some { value } => if value.is_object() { value } else { return .None },
+        .None => return .None,
+    }
+    let provider = match core.obj_get_str(m, "provider") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let id = match core.obj_get_str(m, "id") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    .Some((provider, id))
+}
+
+priv fn sc_valid_thinking(v: Option<str>) -> Option<str> {
+    match v {
+        .Some { value } => if core.is_thinking_level(value) { .Some(value.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+// ─── Seams for unported subsystems ───────────────────────────────────────────
+
+pub fn seam_side_chat_await_compaction(_chat_id: str) {}
+
+pub fn seam_side_chat_answering(_chat_id: str) -> std.json.Value {
+    std.json.object().finish()
+}
+
+pub fn seam_side_chat_active_run(_chat_id: str, _thread_id: str) -> Option<SideChatActiveRun> {
+    .None
+}
+
+pub fn seam_side_chat_stop(_chat_id: str, _thread_id: str) -> bool {
+    false
+}
+
+pub fn seam_side_chat_session_kind_check(record: core.ChatRecord) -> Option<http.Response> {
+    let kind_opt = record.kind_raw()
+    if is_native_session_kind_raw(kind_opt) {
+        return .None
+    }
+    let kind_id = match kind_opt {
+        .Some { value } => core.value_as_str(value) ?? "",
+        .None => "",
+    }
+    let plugin_id = match parse_plugin_kind_id(kind_id) {
+        .Some { value } => value.0,
+        .None => "",
+    }
+    let plugin_name = if plugin_id.is_empty() { kind_id.clone() } else { plugin_id.clone() }
+    let has_binding = saved_session_kind_binding(record).is_some()
+    let reason = if has_binding {
+        "The session kind from the “${plugin_name}” plugin is unavailable."
+    } else {
+        "This older plugin session has no saved binding."
+    }
+    let o = std.json.object()
+    o.push("error", core.json_str(reason))
+    o.push("code", core.json_str("session-kind-unavailable"))
+    o.push("sessionKindId", core.json_str(kind_id))
+    o.push("pluginId", core.json_str(core.encode_plain_str(plugin_id)))
+    o.push("pluginName", core.json_str(plugin_name))
+    .Some(json_response(409u16, o.finish()))
+}
+
+// Seam: another worker is adding the provider key store. Return .None here so
+// target/anchor/quote/retry validation remains reachable until the key store lands.
+pub fn seam_side_chat_provider_key_check(_paths: core.Paths, _settings: Option<std.json.Value>, _provider: str) -> Option<http.Response> {
+    .None
+}
+
+// Seam: model catalog metadata / context-window validation is part of the LLM step.
+pub fn seam_side_chat_model_metadata_check(_spec: core.EffectiveModelSpec) -> Option<http.Response> {
+    .None
+}
+
+// Seam: starting and streaming a model answer is part of the LLM step.
+pub fn seam_side_chat_start_answer(_chat_id: str, _thread: std.json.Value, _input: SideAskInput) -> http.Response {
+    error_response(501u16, "Side-chat model answers are not implemented.")
+}
+
+// ─── Wire helpers ────────────────────────────────────────────────────────────
+
+priv fn ndjson_response(move body: str) -> http.Response {
+    http.Response.text(200u16, move body)
+        .with_content_type("application/x-ndjson; charset=utf-8")
+        .with_header("Cache-Control", "no-cache, no-transform")
+}
+
+priv fn side_chat_event_line(event_type: str, thread: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("type", core.json_str(event_type))
+    o.push("thread", thread)
+    "${core.write_json_compact(o.finish())}\n"
+}
+
+priv fn side_chat_idle_ndjson(thread: std.json.Value) -> http.Response {
+    let body = "${side_chat_event_line("thread", thread.clone())}${side_chat_event_line("done", thread)}"
+    ndjson_response(body)
+}
+
+priv fn models_not_configured_strong_response() -> http.Response {
+    let missing: Vec<std.json.Value> = Vec.new()
+    missing.push(core.json_str("strong"))
+    let o = std.json.object()
+    o.push("error", core.json_str("No model configured — set up your models first"))
+    o.push("code", core.json_str("models_not_configured"))
+    o.push("missing", core.json_list(missing))
+    json_response(503u16, o.finish())
+}
+
+priv fn sc_deletion_pending_response() -> http.Response {
+    let o = std.json.object()
+    o.push("error", core.json_str(core.encode_plain_str(DELETION_PENDING_ERROR)))
+    o.push("code", core.json_str(core.encode_plain_str(DELETION_PENDING_CODE)))
+    json_response(409u16, o.finish())
+}
+
+priv fn sc_find_thread_by_internal_id(threads: [std.json.Value], internal_id: str) -> Option<std.json.Value> {
+    for i in 0..threads.len {
+        let t = threads[i]
+        if core.obj_get_str(t, "id") == .Some(internal_id.clone()) {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn sc_find_thread_by_anchor_msg(threads: [std.json.Value], anchor_msg_id: str) -> Option<std.json.Value> {
+    for i in 0..threads.len {
+        let t = threads[i]
+        match core.obj_get_obj(t, "anchor") {
+            .Some { value: anc } => {
+                if core.obj_get_str(anc, "messageId") == .Some(anchor_msg_id.clone()) {
+                    return .Some(t.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+priv fn sc_thread_has_request_id(thread: std.json.Value, request_id: str) -> bool {
+    let msgs = core.json_items(core.obj_get(thread, "messages") ?? core.json_list(Vec.new<std.json.Value>()))
+    for m in msgs {
+        if core.obj_get_str(m, "id") == .Some(request_id.clone()) ||
+           core.obj_get_str(m, "requestId") == .Some(request_id.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sc_thread_last_has_error(thread: std.json.Value) -> bool {
+    let msgs = core.json_items(core.obj_get(thread, "messages") ?? core.json_list(Vec.new<std.json.Value>()))
+    if msgs.len() == 0u64 { return false }
+    let last = msgs[msgs.len() - 1u64]
+    if core.obj_get_str(last, "role") != .Some("assistant") { return false }
+    core.obj_get(last, "error").is_some()
+}
+
+// ─── HTTP handlers ───────────────────────────────────────────────────────────
+
+pub fn side_chats_list_response(paths: core.Paths, id: str) -> http.Response needs { std.sys.Fs } {
+    let chat = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    let threads = match core.obj_get(chat.raw, "sideChats") {
+        .Some { value } => value,
+        .None => core.json_list(Vec.new<std.json.Value>()),
+    }
+    let o = std.json.object()
+    o.push("threads", threads)
+    o.push("answering", seam_side_chat_answering(id))
+    json_response(200u16, o.finish())
+}
+
+pub fn side_chat_watch_response(paths: core.Paths, id: str, thread_id: str) -> http.Response needs { std.sys.Fs } {
+    let chat = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    let threads = core.json_items(core.obj_get(chat.raw, "sideChats") ?? core.json_list(Vec.new<std.json.Value>()))
+    let target_id = core.encode_plain_str(thread_id)
+    let thread = match sc_find_thread_by_internal_id(threads.view_of(), target_id) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown side conversation"),
+    }
+    match seam_side_chat_active_run(id, thread_id) {
+        .Some { .. } => error_response(501u16, "Live side-chat streaming is not implemented."),
+        .None => side_chat_idle_ndjson(thread),
+    }
+}
+
+priv fn sc_patch_locked(paths: core.Paths, id: str, thread_id: str, open: bool) -> (http.Response, bool) needs { std.sys.Fs } {
+    let target_id = core.encode_plain_str(thread_id)
+    let found: Option<std.json.Value> = .None
+    let res = core.update_side_chats(paths.data, id, |threads: Vec<core.SideChatThread>| -> Vec<core.SideChatThread> {
+        let out: Vec<core.SideChatThread> = Vec.with_capacity(threads.len())
+        for t in threads {
+            if core.obj_get_str(t.raw, "id") == .Some(target_id.clone()) {
+                let updated = core.object_set(t.raw, "open", core.json_bool(open))
+                found = .Some(updated.clone())
+                out.push(core.SideChatThread { raw: updated })
+            } else {
+                out.push(t.clone())
+            }
+        }
+        out
+    }, false)
+    match res {
+        .Err { error } => (error_response(500u16, error), false),
+        .Ok { value: .None } => (error_response(404u16, "Unknown chat"), false),
+        .Ok { value: .Some { .. } } => match found {
+            .None => (error_response(404u16, "Unknown side thread"), false),
+            .Some { value: thread } => {
+                let o = std.json.object()
+                o.push("thread", thread)
+                (json_response(200u16, o.finish()), true)
+            },
+        },
+    }
+}
+
+pub fn side_chat_patch_response(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    id: str,
+    thread_id: str,
+    body: str,
+) -> http.Response needs { std.sys.Fs } {
+    let parsed = core.parse_json(body) ?? std.json.Value.Null
+    let open = match parse_side_open_input(parsed) {
+        .Ok { value } => value,
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+    let (res, changed): (http.Response, bool) = std.sync.Mutex.with<(), (http.Response, bool)>(data_lock, |mut _u: ()| -> (http.Response, bool) {
+        sc_patch_locked(paths, id, thread_id, open)
+    })
+    if changed {
+        let ev = std.json.object()
+        ev.push("chatId", core.json_str(core.encode_plain_str(id)))
+        let _ = core.emit(bus, core.EVENT_SIDE_CHATS_CHANGED, core.write_json_compact(ev.finish()))
+    }
+    res
+}
+
+pub fn side_chat_stop_response(id: str, thread_id: str) -> http.Response {
+    if !seam_side_chat_stop(id, thread_id) {
+        return error_response(409u16, "No side answer is running")
+    }
+    let o = std.json.object()
+    o.push("ok", core.json_bool(true))
+    json_response(200u16, o.finish())
+}
+
+pub fn side_chat_ask_response(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    id: str,
+    body: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    side_chat_ask_core(paths, data_lock, bus, .None, id, body)
+}
+
+pub fn side_chat_ask_with_reservations(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    reservations: view DeletionReservations,
+    id: str,
+    body: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    side_chat_ask_core(paths, data_lock, bus, .Some(reservations), id, body)
+}
+
+priv fn sc_is_deletion_reserved(reservations: Option<view DeletionReservations>, id: str) -> bool {
+    match reservations {
+        .Some { value } => chat_deletion_reserved(value, id),
+        .None => false,
+    }
+}
+
+priv fn side_chat_ask_core(
+    paths: core.Paths,
+    _data_lock: view std.sync.Mutex<()>,
+    _bus: core.EventBus,
+    reservations: Option<view DeletionReservations>,
+    id: str,
+    body: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let parsed = core.parse_json(body) ?? std.json.Value.Null
+    let input = match parse_side_ask_input(parsed) {
+        .Ok { value } => value,
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+    if sc_is_deletion_reserved(reservations, id) {
+        return sc_deletion_pending_response()
+    }
+    seam_side_chat_await_compaction(id)
+    if sc_is_deletion_reserved(reservations, id) {
+        return sc_deletion_pending_response()
+    }
+    let record = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    match seam_side_chat_session_kind_check(record) {
+        .Some { value } => return value,
+        .None => {},
+    }
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let user_settings = core.read_settings(paths, dictation)
+    let spec = match resolve_side_question_spec(record.settings(), user_settings) {
+        .Some { value } => value,
+        .None => return models_not_configured_strong_response(),
+    }
+    match seam_side_chat_provider_key_check(paths, user_settings, spec.provider) {
+        .Some { value } => return value,
+        .None => {},
+    }
+    match seam_side_chat_model_metadata_check(spec) {
+        .Some { value } => return value,
+        .None => {},
+    }
+    if sc_is_deletion_reserved(reservations, id) {
+        return sc_deletion_pending_response()
+    }
+    let msgs = core.json_items(record.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
+    let threads = core.json_items(core.obj_get(record.raw, "sideChats") ?? core.json_list(Vec.new<std.json.Value>()))
+    let target_opt: Option<std.json.Value> = .None
+    match input.thread_id {
+        .Some { value: tid } => {
+            target_opt = sc_find_thread_by_internal_id(threads.view_of(), tid)
+            if target_opt.is_none() {
+                return error_response(404u16, "Unknown side conversation")
+            }
+        },
+        .None => {},
+    }
+    if target_opt.is_none() {
+        match input.anchor {
+            .Some { value: anc } => {
+                let seg = match side_segment_id(msgs.view_of(), .Some(anc.message_id.clone())) {
+                    .Some { value } => value,
+                    .None => return error_response(400u16, "The source is not a teaching segment in this session"),
+                }
+                target_opt = match sc_find_thread_by_anchor_msg(threads.view_of(), seg) {
+                    .Some { value } => .Some(value),
+                    .None => {
+                        let bt = sc_block_text_for_segment(msgs.view_of(), seg)
+                        let normalized_anchor = SideChatAnchor {
+                            message_id: seg.clone(),
+                            part_id: "${seg}-t0",
+                            block_index: 0u64,
+                            block_text: bt,
+                        }
+                        .Some(new_side_thread(normalized_anchor, core.iso_now()))
+                    },
+                }
+            },
+            .None => {},
+        }
+    }
+    let target = match target_opt {
+        .Some { value } => value,
+        .None => return error_response(400u16, "A teaching segment or threadId is required"),
+    }
+    let target_anchor_msg = match core.obj_get_obj(target, "anchor") {
+        .Some { value: anc } => core.obj_get_str(anc, "messageId") ?? "",
+        .None => "",
+    }
+    match input.quote_citations {
+        .Some { value: links } => {
+            if links.len() != input.quotes.len() {
+                return error_response(400u16, "Quote sources do not match the passages")
+            }
+            for i in 0..links.len() {
+                let link = links[i]
+                let found = core.collect_citations(core.decode_internal_str(link))
+                if found.len() != 1u64 {
+                    return error_response(400u16, "The quoted source is not in this teaching segment")
+                }
+                let occ = found[0]
+                if core.encode_plain_str(occ.source) != link ||
+                   occ.citation.chat_id != id ||
+                   core.encode_plain_str(core.js_trim(occ.citation.text)) != input.quotes[i] {
+                    return error_response(400u16, "The quoted source is not in this teaching segment")
+                }
+                let src_internal_id = core.encode_plain_str(occ.citation.message_id)
+                let src_found = false
+                for m in msgs {
+                    if core.obj_get_str(m, "id") == .Some(src_internal_id.clone()) &&
+                       core.obj_get_str(m, "role") == .Some("assistant") {
+                        src_found = true
+                        break
+                    }
+                }
+                if !src_found || side_segment_id(msgs.view_of(), .Some(src_internal_id)) != .Some(target_anchor_msg.clone()) {
+                    return error_response(400u16, "The quoted source is not in this teaching segment")
+                }
+            }
+        },
+        .None => {},
+    }
+    let target_id_plain = core.decode_internal_str(core.obj_get_str(target, "id") ?? "")
+    let active = seam_side_chat_active_run(id, target_id_plain)
+    match input.request_id {
+        .Some { value: req_id } => {
+            let active_matches = match active {
+                .Some { value: run } => run.operation_id == .Some(req_id.clone()),
+                .None => false,
+            }
+            if active_matches || sc_thread_has_request_id(target, req_id) {
+                return match active {
+                    .Some { .. } => error_response(501u16, "Live side-chat streaming is not implemented."),
+                    .None => side_chat_idle_ndjson(target),
+                }
+            }
+        },
+        .None => {},
+    }
+    if active.is_some() {
+        return error_response(409u16, "This side conversation is still being answered")
+    }
+    if input.retry {
+        if !sc_thread_last_has_error(target) && !side_thread_awaits_answer(target) {
+            return error_response(409u16, "Nothing to retry")
+        }
+    }
+    seam_side_chat_start_answer(id, target, input)
+}

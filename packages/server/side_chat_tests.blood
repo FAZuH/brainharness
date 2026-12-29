@@ -1,0 +1,279 @@
+namespace server
+
+priv fn sc_test_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+    std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+    std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+    std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+}
+
+priv fn sc_patch_req(path: str, body: str) -> http.TestReq {
+    http.TestReq.patch(path)
+        .header("Content-Type", "application/json")
+        .body_text(body)
+}
+
+priv fn sc_repeat(ch: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(ch)
+    }
+    out
+}
+
+priv fn sc_json_val(text: str) -> std.json.Value {
+    core.parse_json(text) ?? std.json.Value.Null
+}
+
+priv fn sc_assert_err(res: Result<SideAskInput, str>, expected: str) needs { std.test.Asserts } {
+    match res {
+        .Ok { .. } => assert false,
+        .Err { error } => std.test.assert_eq_str("ask error", error, expected),
+    }
+}
+
+priv fn sc_assert_anchor_err(res: Result<SideChatAnchor, str>, expected: str) needs { std.test.Asserts } {
+    match res {
+        .Ok { .. } => assert false,
+        .Err { error } => std.test.assert_eq_str("anchor error", error, expected),
+    }
+}
+
+test "parse_side_anchor validates strict JS shapes and clips blockText at 4000 UTF-16 units" {
+    sc_assert_anchor_err(parse_side_anchor(sc_json_val("null")), "anchor must be an object")
+    sc_assert_anchor_err(parse_side_anchor(sc_json_val("[]")), "anchor.messageId is invalid")
+    sc_assert_anchor_err(parse_side_anchor(sc_json_val("{\"messageId\":\"bad id\"}")), "anchor.messageId is invalid")
+    sc_assert_anchor_err(parse_side_anchor(sc_json_val("{\"messageId\":\"m1\",\"partId\":\"m2-t0\"}")), "anchor.partId must belong to anchor.messageId")
+    sc_assert_anchor_err(parse_side_anchor(sc_json_val("{\"messageId\":\"m1\",\"partId\":\"m1-t0\",\"blockIndex\":-1}")), "anchor.blockIndex must be a non-negative integer")
+    sc_assert_anchor_err(parse_side_anchor(sc_json_val("{\"messageId\":\"m1\",\"partId\":\"m1-t0\",\"blockIndex\":1.5}")), "anchor.blockIndex must be a non-negative integer")
+    sc_assert_anchor_err(parse_side_anchor(sc_json_val("{\"messageId\":\"m1\",\"partId\":\"m1-t0\",\"blockIndex\":\"0\"}")), "anchor.blockIndex must be a non-negative integer")
+    sc_assert_anchor_err(parse_side_anchor(sc_json_val("{\"messageId\":\"m1\",\"partId\":\"m1-t0\",\"blockIndex\":0,\"blockText\":\"   \"}")), "anchor.blockText must be non-empty")
+
+    let long_text = sc_repeat("a", 4005u64)
+    let ok = match parse_side_anchor(sc_json_val("{\"messageId\":\"m1\",\"partId\":\"m1-t0\",\"blockIndex\":0,\"blockText\":\"${long_text}\"}")) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert sc_utf16_len(ok.block_text) == 4001u64
+    assert ok.block_text.ends_with("…")
+}
+
+test "parse_side_ask_input validates body, retry, quotes, citations, null vs absent, and limits" {
+    sc_assert_err(parse_side_ask_input(sc_json_val("null")), "body must be an object")
+    sc_assert_err(parse_side_ask_input(sc_json_val("\"str\"")), "body must be an object")
+    sc_assert_err(parse_side_ask_input(sc_json_val("[]")), "text must be a non-empty string")
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"requestId\":null,\"text\":\"hi\",\"threadId\":\"t1\"}")), "requestId is invalid")
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"requestId\":\"bad!\",\"text\":\"hi\",\"threadId\":\"t1\"}")), "requestId is invalid")
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"working\":null,\"text\":\"hi\",\"threadId\":\"t1\"}")), "working is invalid or too long")
+    let too_long_working = sc_repeat("w", 8001u64)
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"working\":\"${too_long_working}\",\"text\":\"hi\",\"threadId\":\"t1\"}")), "working is invalid or too long")
+
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"retry\":true}")), "retry needs a valid threadId")
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"retry\":true,\"threadId\":\"bad/id\"}")), "retry needs a valid threadId")
+    let ok_retry = match parse_side_ask_input(sc_json_val("{\"retry\":true,\"threadId\":\"side_1\"}")) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert ok_retry.retry
+    assert ok_retry.thread_id == .Some("side_1")
+
+    // retry: "true" is NOT strict boolean true.
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"retry\":\"true\",\"threadId\":\"side_1\"}")), "text must be a non-empty string")
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"text\":\"   \",\"threadId\":\"side_1\"}")), "text must be a non-empty string")
+    let too_long_text = sc_repeat("x", 8001u64)
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"text\":\"${too_long_text}\",\"threadId\":\"side_1\"}")), "text exceeds 8000 characters")
+
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"text\":\"hi\",\"quotes\":\"bad\",\"threadId\":\"t1\"}")), "quotes must be an array of strings")
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"text\":\"hi\",\"quotes\":[1],\"threadId\":\"t1\"}")), "quotes must be an array of strings")
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"text\":\"hi\",\"quotes\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\"],\"threadId\":\"t1\"}")), "at most 5 quotes per question")
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"text\":\"hi\",\"quotes\":[\"a\",\"   \"],\"quoteCitations\":[\"x\",\"y\"],\"threadId\":\"t1\"}")), "quoteCitations must match the quotes")
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"text\":\"hi\",\"quotes\":[\"a\"],\"quoteCitations\":null,\"threadId\":\"t1\"}")), "quoteCitations must match the quotes")
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"text\":\"hi\",\"quotes\":[\"a\"],\"quoteCitations\":[\"not-a-citation\"],\"threadId\":\"t1\"}")), "quote citation is invalid or does not match its passage")
+
+    // quotes: null defaults to [] (JS `?? []`).
+    let ok_null_quotes = match parse_side_ask_input(sc_json_val("{\"text\":\"hi\",\"quotes\":null,\"threadId\":\"t1\"}")) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert ok_null_quotes.quotes.len() == 0u64
+
+    // threadId: null is !== undefined, so fails threadId validation.
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"text\":\"hi\",\"threadId\":null}")), "threadId is invalid")
+    // anchor: null is !== undefined, so fails anchor validation.
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"text\":\"hi\",\"anchor\":null}")), "anchor must be an object")
+    sc_assert_err(parse_side_ask_input(sc_json_val("{\"text\":\"hi\"}")), "either threadId or anchor is required")
+
+    // Valid quoteCitation matching its quote.
+    let link = "[Tutor quote](lh-citation://v1/c1/m1?text=hello&start=0&end=5&prefix=&suffix=)"
+    let ok_cit = match parse_side_ask_input(sc_json_val("{\"text\":\"why?\",\"quotes\":[\"hello\"],\"quoteCitations\":[\"${link}\"],\"threadId\":\"t1\"}")) {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    assert ok_cit.quotes.len() == 1u64
+    std.test.assert_eq_str("quote", ok_cit.quotes[0], "hello")
+}
+
+test "parse_side_open_input enforces strict boolean open" {
+    assert parse_side_open_input(sc_json_val("{\"open\":true}")) == .Ok(true)
+    assert parse_side_open_input(sc_json_val("{\"open\":false}")) == .Ok(false)
+    assert parse_side_open_input(sc_json_val("{\"open\":\"yes\"}")) == .Err("open must be a boolean")
+    assert parse_side_open_input(sc_json_val("{\"open\":1}")) == .Err("open must be a boolean")
+    assert parse_side_open_input(sc_json_val("{\"open\":null}")) == .Err("open must be a boolean")
+    assert parse_side_open_input(sc_json_val("{}")) == .Err("open must be a boolean")
+    assert parse_side_open_input(sc_json_val("null")) == .Err("open must be a boolean")
+    assert parse_side_open_input(sc_json_val("[]")) == .Err("open must be a boolean")
+}
+
+test "side_segment_id groups assistant steps and splits on user, clean question result, and practice markers" {
+    let msgs_val = sc_json_val("[{\"id\":\"u1\",\"role\":\"user\",\"content\":\"hi\"},{\"id\":\"a1\",\"role\":\"assistant\",\"content\":[]},{\"id\":\"tr_err\",\"role\":\"toolResult\",\"toolName\":\"quiz\",\"isError\":true},{\"id\":\"a2\",\"role\":\"assistant\",\"content\":[]},{\"id\":\"tr_ok\",\"role\":\"toolResult\",\"toolName\":\"quiz\",\"isError\":false},{\"id\":\"a3\",\"role\":\"assistant\",\"content\":[]},{\"id\":\"pm\",\"role\":\"custom\",\"customType\":\"practice-thinking\"},{\"id\":\"a4\",\"role\":\"assistant\",\"content\":[]}]")
+    let msgs = core.json_items(msgs_val)
+    assert side_segment_id(msgs.view_of(), .Some("u1")) is .None
+    assert side_segment_id(msgs.view_of(), .Some("a1")) == .Some("a1")
+    assert side_segment_id(msgs.view_of(), .Some("a2")) == .Some("a1")
+    assert side_segment_id(msgs.view_of(), .Some("tr_ok")) is .None
+    assert side_segment_id(msgs.view_of(), .Some("a3")) == .Some("a3")
+    assert side_segment_id(msgs.view_of(), .Some("pm")) is .None
+    assert side_segment_id(msgs.view_of(), .Some("a4")) == .Some("a4")
+    assert side_segment_id(msgs.view_of(), .Some("missing")) is .None
+}
+
+test "side-chat watch, patch, stop and ask validation via ServerExchange" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        sc_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let hex64 = sc_repeat("a", 64u64)
+            let chat_no_model = "{\"version\":2,\"id\":\"chat_sc_nomodel\",\"title\":\"No Model\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"Hello lesson\"}]}],\"sideChats\":[{\"id\":\"side_a1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"Hello lesson\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}],\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":1,\"fingerprint\":\"${hex64}\"}}]}"
+            std.sys.Fs.write("/data/chats/chat_sc_nomodel.json", std.bytes.of_str(chat_no_model))?
+
+            let chat_plugin = "{\"version\":2,\"id\":\"chat_sc_plugin\",\"title\":\"Plugin\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"acme:tutor\",\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_sc_plugin.json", std.bytes.of_str(chat_plugin))?
+
+            let chat_with_model = "{\"version\":2,\"id\":\"chat_sc_ok\",\"title\":\"OK\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"settings\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"test/model\"}},\"messages\":[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"Teaching text\"}]},{\"id\":\"u1\",\"role\":\"user\",\"content\":\"next\"},{\"id\":\"a2\",\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"Second segment\"}]}],\"sideChats\":[{\"id\":\"side_a1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"Teaching text\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"},{\"id\":\"r1\",\"role\":\"assistant\",\"text\":\"A1\"}]}]}"
+            std.sys.Fs.write("/data/chats/chat_sc_ok.json", std.bytes.of_str(chat_with_model))?
+
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                // Watch
+                let w_no_chat = http.call_exchange(http.TestReq.get("/api/chats/nope/side-chats/side_nope"))
+                assert w_no_chat.status == 404u16
+                std.test.assert_eq_str("watch no chat", w_no_chat.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let w_no_thread = http.call_exchange(http.TestReq.get("/api/chats/chat_sc_ok/side-chats/side_nope"))
+                assert w_no_thread.status == 404u16
+                std.test.assert_eq_str("watch no thread", w_no_thread.body_text()?, "{\"error\":\"Unknown side conversation\"}")
+
+                let w_ok = http.call_exchange(http.TestReq.get("/api/chats/chat_sc_nomodel/side-chats/side_a1"))
+                assert w_ok.status == 200u16
+                std.test.assert_eq_str("watch ct", w_ok.header("content-type") ?? "", "application/x-ndjson; charset=utf-8")
+                std.test.assert_eq_str("watch cc", w_ok.header("cache-control") ?? "", "no-cache, no-transform")
+                let expected_t = "{\"id\":\"side_a1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"Hello lesson\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}]}"
+                std.test.assert_eq_str("watch body", w_ok.body_text()?, "{\"type\":\"thread\",\"thread\":${expected_t}}\n{\"type\":\"done\",\"thread\":${expected_t}}\n")
+
+                // Patch
+                let p_bad = http.call_exchange(sc_patch_req("/api/chats/chat_sc_ok/side-chats/side_nope", "{\"open\":\"yes\"}"))
+                assert p_bad.status == 400u16
+                std.test.assert_eq_str("patch bad", p_bad.body_text()?, "{\"error\":\"open must be a boolean\"}")
+
+                let p_no_chat = http.call_exchange(sc_patch_req("/api/chats/nope/side-chats/side_nope", "{\"open\":false}"))
+                assert p_no_chat.status == 404u16
+                std.test.assert_eq_str("patch no chat", p_no_chat.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let p_no_thread = http.call_exchange(sc_patch_req("/api/chats/chat_sc_ok/side-chats/side_nope", "{\"open\":false}"))
+                assert p_no_thread.status == 404u16
+                std.test.assert_eq_str("patch no thread", p_no_thread.body_text()?, "{\"error\":\"Unknown side thread\"}")
+
+                let p_close = http.call_exchange(sc_patch_req("/api/chats/chat_sc_nomodel/side-chats/side_a1", "{\"open\":false}"))
+                assert p_close.status == 200u16
+                let expected_closed = "{\"id\":\"side_a1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"Hello lesson\"},\"open\":false,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}]}"
+                std.test.assert_eq_str("patch close", p_close.body_text()?, "{\"thread\":${expected_closed}}")
+
+                // antigravityResume stays stripped on wire and preserved on disk.
+                let paths = core.resolve_paths()
+                assert core.get_side_antigravity_resume(paths.data, "chat_sc_nomodel", "side_a1").is_some()
+
+                // Stop (always 409 when idle, even for unknown chat/thread).
+                let stop_unknown = http.call_exchange(ce_post_req("/api/chats/nope/side-chats/side_nope/stop", ""))
+                assert stop_unknown.status == 409u16
+                std.test.assert_eq_str("stop idle", stop_unknown.body_text()?, "{\"error\":\"No side answer is running\"}")
+
+                // Ask validation
+                let a_malformed = http.call_exchange(ce_post_req("/api/chats/chat_sc_ok/side-chats", "{bad"))
+                assert a_malformed.status == 400u16
+                std.test.assert_eq_str("malformed", a_malformed.body_text()?, "{\"error\":\"body must be an object\"}")
+
+                let a_no_chat = http.call_exchange(ce_post_req("/api/chats/nope/side-chats", "{\"anchor\":{\"messageId\":\"m1\",\"partId\":\"m1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"text\":\"hi\"}"))
+                assert a_no_chat.status == 404u16
+                std.test.assert_eq_str("ask no chat", a_no_chat.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let a_plugin = http.call_exchange(ce_post_req("/api/chats/chat_sc_plugin/side-chats", "{\"threadId\":\"t1\",\"text\":\"hi\"}"))
+                assert a_plugin.status == 409u16
+                std.test.assert_eq_str("ask plugin 409", a_plugin.body_text()?, "{\"error\":\"This older plugin session has no saved binding.\",\"code\":\"session-kind-unavailable\",\"sessionKindId\":\"acme:tutor\",\"pluginId\":\"acme\",\"pluginName\":\"acme\"}")
+
+                let a_no_model = http.call_exchange(ce_post_req("/api/chats/chat_sc_nomodel/side-chats", "{\"threadId\":\"side_a1\",\"text\":\"hi\"}"))
+                assert a_no_model.status == 503u16
+                std.test.assert_eq_str("ask no model", a_no_model.body_text()?, "{\"error\":\"No model configured — set up your models first\",\"code\":\"models_not_configured\",\"missing\":[\"strong\"]}")
+
+                let a_bad_anchor = http.call_exchange(ce_post_req("/api/chats/chat_sc_ok/side-chats", "{\"anchor\":{\"messageId\":\"msg_nope\",\"partId\":\"msg_nope-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"text\":\"hi\"}"))
+                assert a_bad_anchor.status == 400u16
+                std.test.assert_eq_str("ask bad anchor", a_bad_anchor.body_text()?, "{\"error\":\"The source is not a teaching segment in this session\"}")
+
+                let a_no_thread = http.call_exchange(ce_post_req("/api/chats/chat_sc_ok/side-chats", "{\"threadId\":\"side_nope\",\"text\":\"hi\"}"))
+                assert a_no_thread.status == 404u16
+                std.test.assert_eq_str("ask no thread", a_no_thread.body_text()?, "{\"error\":\"Unknown side conversation\"}")
+
+                let wrong_seg_link = "[Tutor quote](lh-citation://v1/chat_sc_ok/a2?text=Second&start=0&end=6&prefix=&suffix=)"
+                let a_bad_cit = http.call_exchange(ce_post_req("/api/chats/chat_sc_ok/side-chats", "{\"threadId\":\"side_a1\",\"text\":\"why\",\"quotes\":[\"Second\"],\"quoteCitations\":[\"${wrong_seg_link}\"]}"))
+                assert a_bad_cit.status == 400u16
+                std.test.assert_eq_str("ask bad cit", a_bad_cit.body_text()?, "{\"error\":\"The quoted source is not in this teaching segment\"}")
+
+                let a_nothing_retry = http.call_exchange(ce_post_req("/api/chats/chat_sc_ok/side-chats", "{\"threadId\":\"side_a1\",\"retry\":true}"))
+                assert a_nothing_retry.status == 409u16
+                std.test.assert_eq_str("ask retry 409", a_nothing_retry.body_text()?, "{\"error\":\"Nothing to retry\"}")
+
+                let a_seam = http.call_exchange(ce_post_req("/api/chats/chat_sc_ok/side-chats", "{\"threadId\":\"side_a1\",\"text\":\"follow up\"}"))
+                assert a_seam.status == 501u16
+
+                // Confirm seam did NOT persist an unanswered question.
+                let after = core.get_chat(paths.data, "chat_sc_ok") ?? core.ChatRecord { raw: core.json_null() }
+                assert after.side_chats()[0].messages().len() == 2u64
+            }
+        }
+    }
+}
+
+test "side_chat_patch_response emits side-chats-changed and side_chat_ask_with_reservations returns 409" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        sc_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat_json = "{\"version\":2,\"id\":\"chat_ev1\",\"title\":\"Ev\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[],\"sideChats\":[{\"id\":\"side_a1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[]}]}"
+            std.sys.Fs.write("/data/chats/chat_ev1.json", std.bytes.of_str(chat_json))?
+            let paths = core.resolve_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let bus = core.new(8u64)
+            defer core.close(move bus)
+            let sub = core.subscribe(bus)
+            let res = deletion_reservations_new()
+            defer deletion_reservations_close(move res)
+
+            let patched = side_chat_patch_response(paths, data_lock, bus, "chat_ev1", "side_a1", "{\"open\":false}")
+            assert patched.status == 200u16
+            let evs = core.poll(bus, sub)
+            assert evs.len() == 1u64
+            std.test.assert_eq_str("ev kind", evs[0].kind, core.EVENT_SIDE_CHATS_CHANGED)
+            std.test.assert_eq_str("ev data", evs[0].data, "{\"chatId\":\"chat_ev1\"}")
+
+            let ids: [str] = ["chat_ev1"]
+            let held = match reserve_chat_deletion(res, ids) {
+                .Some { value } => value,
+                .None => { assert false; let _ = std.sync.Mutex.into_inner<()>(move data_lock); return },
+            }
+            let pending = side_chat_ask_with_reservations(paths, data_lock, bus, res, "chat_ev1", "{\"threadId\":\"side_a1\",\"text\":\"hi\"}")
+            assert pending.status == 409u16
+            std.test.assert_eq_str("pending body", ce_resp_text(pending), "{\"error\":\"This session is being deleted — try again when deletion finishes.\",\"code\":\"chat_deletion_pending\"}")
+            release_chat_deletion(res, held)
+            let _ = std.sync.Mutex.into_inner<()>(move data_lock)
+        }
+    }
+}

@@ -320,21 +320,6 @@ priv fn steer_chat_response(paths: core.Paths, id: str, body: str) -> http.Respo
     error_response(409u16, "no live turn to steer")
 }
 
-priv fn side_chats_response(paths: core.Paths, id: str) -> http.Response needs { std.sys.Fs } {
-    let chat = match core.get_chat(paths.data, id) {
-        .Some { value } => value,
-        .None => return error_response(404u16, "Unknown chat"),
-    }
-    let threads = match core.obj_get(chat.raw, "sideChats") {
-        .Some { value } => value,
-        .None => core.json_list([]),
-    }
-    let o = std.json.object()
-    o.push("threads", threads)
-    o.push("answering", std.json.object().finish())
-    json_response(200u16, o.finish())
-}
-
 priv enum ChatExtraTarget {
     Dismiss { id: str },
     ArtifactUi { id: str },
@@ -342,6 +327,9 @@ priv enum ChatExtraTarget {
     Markdown { id: str },
     Steer { id: str },
     SideChats { id: str },
+    SideChatThread { id: str, thread_id: str },
+    SideChatStop { id: str, thread_id: str },
+    Stream { id: str },
 }
 
 priv fn parse_chat_extra_target(collapsed: str) -> Option<ChatExtraTarget> {
@@ -368,8 +356,36 @@ priv fn parse_chat_extra_target(collapsed: str) -> Option<ChatExtraTarget> {
     if rest == "steer" {
         return .Some(ChatExtraTarget.Steer { id })
     }
+    if rest == "stream" {
+        return .Some(ChatExtraTarget.Stream { id })
+    }
     if rest == "side-chats" {
         return .Some(ChatExtraTarget.SideChats { id })
+    }
+    let sc_prefix = "side-chats/"
+    if rest.starts_with(sc_prefix) {
+        let sub = rest[sc_prefix.len()..rest.len()]
+        if sub.is_empty() { return .None }
+        let slash2: Option<u64> = try { .Some(sub.find("/")?) } catch { NotFound { .. } => .None }
+        match slash2 {
+            .None => {
+                let thread_id = match decode_strict(sub) {
+                    .Some { value } => value,
+                    .None => return .None,
+                }
+                return .Some(ChatExtraTarget.SideChatThread { id, thread_id })
+            },
+            .Some { value: s2 } => {
+                let raw_tid = sub[0u64..s2]
+                let after = sub[s2 + 1u64..sub.len()]
+                if raw_tid.is_empty() || after != "stop" { return .None }
+                let thread_id = match decode_strict(raw_tid) {
+                    .Some { value } => value,
+                    .None => return .None,
+                }
+                return .Some(ChatExtraTarget.SideChatStop { id, thread_id })
+            },
+        }
     }
     let img_prefix = "images/"
     if rest.starts_with(img_prefix) {
@@ -436,7 +452,32 @@ priv fn chat_extra_route_response(
         },
         ChatExtraTarget.SideChats { id } => {
             if is_get {
-                .Some(side_chats_response(paths, id))
+                .Some(side_chats_list_response(paths, id))
+            } else if method is http.Method.Post {
+                .Some(side_chat_ask_response(paths, data_lock, bus, id, body))
+            } else {
+                .None
+            }
+        },
+        ChatExtraTarget.SideChatThread { id, thread_id } => {
+            if is_get {
+                .Some(side_chat_watch_response(paths, id, thread_id))
+            } else if method is http.Method.Patch {
+                .Some(side_chat_patch_response(paths, data_lock, bus, id, thread_id, body))
+            } else {
+                .None
+            }
+        },
+        ChatExtraTarget.SideChatStop { id, thread_id } => {
+            if method is http.Method.Post {
+                .Some(side_chat_stop_response(id, thread_id))
+            } else {
+                .None
+            }
+        },
+        ChatExtraTarget.Stream { id } => {
+            if is_get {
+                .Some(chat_stream_response(paths, id))
             } else {
                 .None
             }
@@ -845,8 +886,8 @@ test "GET /api/chats/:id/side-chats returns threads and handles missing, invalid
                 std.test.assert_eq_str("future version", v4_res.body_text()?, "{\"error\":\"Unknown chat\"}")
 
                 let post_res = http.call_exchange(ce_post_req("/api/chats/chat_sc1/side-chats", "{}"))
-                assert post_res.status == 404u16
-                std.test.assert_eq_str("get only", post_res.body_text()?, "")
+                assert post_res.status == 400u16
+                std.test.assert_eq_str("empty ask body", post_res.body_text()?, "{\"error\":\"text must be a non-empty string\"}")
             }
         }
     }

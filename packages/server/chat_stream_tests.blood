@@ -1,0 +1,51 @@
+namespace server
+
+test "GET /api/chats/:id/stream returns 404 for unknown chat and idle SSE terminal for existing chat" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat_json = "{\"version\":2,\"id\":\"chat_st1\",\"title\":\"Stream Idle\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_st1.json", std.bytes.of_str(chat_json))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let missing = http.call_exchange(http.TestReq.get("/api/chats/nope/stream"))
+                assert missing.status == 404u16
+                std.test.assert_eq_str("missing ct", missing.header("content-type") ?? "", "application/json")
+                std.test.assert_eq_str("missing body", missing.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let idle = http.call_exchange(http.TestReq.get("/api/chats/chat_st1/stream"))
+                assert idle.status == 200u16
+                std.test.assert_eq_str("ct", idle.header("content-type") ?? "", "text/event-stream")
+                std.test.assert_eq_str("cc", idle.header("cache-control") ?? "", "no-cache, no-transform")
+                std.test.assert_eq_str("xab", idle.header("x-accel-buffering") ?? "", "no")
+                let body = idle.body_text()?
+                std.test.assert_eq_str("body", body, "data: {\"type\":\"turn-settled\"}\n\ndata: [DONE]\n\n")
+                assert !body.contains("event:")
+            }
+        }
+    }
+}
+
+test "HEAD /api/chats/:id/stream returns 200 SSE headers with empty body" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat_json = "{\"version\":2,\"id\":\"chat_st2\",\"title\":\"Stream Head\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_st2.json", std.bytes.of_str(chat_json))?
+            let paths = core.resolve_paths()
+            let res = chat_stream_response(paths, "chat_st2")
+            assert res.status == 200u16
+            let settled = settled_turn_response(.None)
+            assert settled.status == 200u16
+            std.test.assert_eq_str("settled body", ce_resp_text(settled), "data: {\"type\":\"turn-settled\"}\n\ndata: [DONE]\n\n")
+        }
+    }
+}

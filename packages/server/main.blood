@@ -886,6 +886,7 @@ priv fn register_server_routes(mut b: http.RouterBuilder) fails { http.RouteConf
     b.add(http.Method.Post, "/api/chats/{id}/dismiss", 14u32, chat_extra_policy)?
     b.add(http.Method.Post, "/api/chats/{id}/artifact-ui", 15u32, chat_extra_policy)?
     b.add(http.Method.Post, "/api/chats/{id}/steer", 16u32, chat_extra_policy)?
+    b.add(http.Method.Post, "/api/chats/{id}/side-chats", 18u32, chat_extra_policy)?
 }
 
 priv fn load_server_paths() -> core.Paths needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -988,11 +989,13 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         b.add(http.Method.Post, "/api/*rest", 2u32)?
         b.add(http.Method.Put, "/api/*rest", 3u32)?
         b.add(http.Method.Delete, "/api/*rest", 4u32)?
+        b.add(http.Method.Patch, "/api/*rest", 6u32)?
         b.add(http.Method.Get, "/openapi.json", 5u32)?
         let chat_extra_policy = http.RoutePolicy { max_body: .Some(IMPORT_MAX_BODY_BYTES) }
         b.add(http.Method.Post, "/api/chats/{id}/dismiss", 14u32, chat_extra_policy)?
         b.add(http.Method.Post, "/api/chats/{id}/artifact-ui", 15u32, chat_extra_policy)?
         b.add(http.Method.Post, "/api/chats/{id}/steer", 16u32, chat_extra_policy)?
+        b.add(http.Method.Post, "/api/chats/{id}/side-chats", 18u32, chat_extra_policy)?
         b.add(http.Method.Put, "/api/graph/positions", 17u32, chat_extra_policy)?
     }
 
