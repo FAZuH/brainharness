@@ -314,14 +314,14 @@ pub fn first_composer_model(models: Option<std.json.Value>, session: Option<std.
     }
 }
 
-pub fn model_display(paths: core.Paths, session: Option<std.json.Value>) -> core.ModelDisplay needs { std.sys.Fs } {
+priv fn model_display(paths: core.Paths, key_store: core.KeyStore, session: Option<std.json.Value>) -> core.ModelDisplay needs { std.sys.Fs, std.sys.Env } {
     let dictation = load_dictation_or_empty(paths.shared_data_dir)
     let record = core.read_settings(paths, dictation)
     let models: Option<std.json.Value> = match record {
         .Some { value } => core.obj_get_obj(value, "models"),
         .None => .None,
     }
-    let levels = core.load_model_levels(paths.shared_data_dir)
+    let levels = connection_model_levels(paths, key_store, record)
     first_composer_model(models, session, levels)
 }
 
@@ -716,7 +716,7 @@ priv fn create_chat_response(paths: core.Paths, data_lock: view std.sync.Mutex<(
     }
 }
 
-priv fn get_chat_response(paths: core.Paths, price_catalog: core.PriceCatalog, id: str, raw_path: str) -> http.Response needs { std.sys.Fs } {
+priv fn get_chat_response(paths: core.Paths, key_store: core.KeyStore, price_catalog: core.PriceCatalog, id: str, raw_path: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let views = cr_query_values(raw_path, "view")
     if views.len() > 1u64 {
         return http.Response.empty(400u16)
@@ -749,7 +749,7 @@ priv fn get_chat_response(paths: core.Paths, price_catalog: core.PriceCatalog, i
     projected = core.object_set(projected, "hasRecord", core.json_bool(cr_has_record(chat)))
     projected = core.object_set(projected, "pluginRecordBoundPractice", core.json_bool(cr_plugin_record_bound_practice(chat)))
     projected = core.object_set(projected, "jobs", cr_dispatch_jobs_json(paths.data, id))
-    projected = core.object_set(projected, "modelDisplay", model_display_json(model_display(paths, chat.settings())))
+    projected = core.object_set(projected, "modelDisplay", model_display_json(model_display(paths, key_store, chat.settings())))
     json_response(200u16, projected)
 }
 
@@ -789,7 +789,7 @@ priv fn rename_chat_response(paths: core.Paths, data_lock: view std.sync.Mutex<(
     })
 }
 
-priv fn cr_put_chat_settings_locked(paths: core.Paths, id: str, body: str) -> http.Response needs { std.sys.Fs } {
+priv fn cr_put_chat_settings_locked(paths: core.Paths, key_store: core.KeyStore, id: str, body: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     if core.get_chat(paths.data, id).is_none() {
         return error_response(404u16, "Not found")
     }
@@ -801,13 +801,14 @@ priv fn cr_put_chat_settings_locked(paths: core.Paths, id: str, body: str) -> ht
         .Ok { value } => value,
         .Err { error } => return error_response_raw(400u16, error),
     }
-    let levels = core.load_model_levels(paths.shared_data_dir)
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let record = core.read_settings(paths, dictation)
+    let levels = connection_model_levels(paths, key_store, record.clone())
     match validate_chat_settings(levels, settings) {
         .Ok { .. } => {},
         .Err { error } => return error_response_raw(400u16, error),
     }
-    let dictation = load_dictation_or_empty(paths.shared_data_dir)
-    let strong: Option<std.json.Value> = match core.read_settings(paths, dictation) {
+    let strong: Option<std.json.Value> = match record {
         .Some { value: sr } => match core.obj_get_obj(sr, "models") {
             .Some { value: models } => core.obj_get_obj(models, "strong"),
             .None => .None,
@@ -825,9 +826,9 @@ priv fn cr_put_chat_settings_locked(paths: core.Paths, id: str, body: str) -> ht
     }
 }
 
-priv fn put_chat_settings_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, id: str, body: str) -> http.Response needs { std.sys.Fs } {
+priv fn put_chat_settings_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, id: str, body: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
-        cr_put_chat_settings_locked(paths, id, body)
+        cr_put_chat_settings_locked(paths, key_store, id, body)
     })
 }
 
@@ -866,6 +867,7 @@ priv fn parse_chat_route_target(collapsed: str) -> Option<ChatRouteTarget> {
 priv fn chat_route_response(
     paths: core.Paths,
     data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
     bus: core.EventBus,
     price_catalog: core.PriceCatalog,
     job_runtime: JobRuntime,
@@ -873,7 +875,7 @@ priv fn chat_route_response(
     raw_path: str,
     normalized_path: str,
     body: str,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let collapsed = collapse_slashes(normalized_path)
     let target = match parse_chat_route_target(collapsed) {
         .Some { value } => value,
@@ -892,7 +894,7 @@ priv fn chat_route_response(
         },
         ChatRouteTarget.Item { id } => {
             if is_get {
-                .Some(get_chat_response(paths, price_catalog, id, raw_path))
+                .Some(get_chat_response(paths, key_store, price_catalog, id, raw_path))
             } else if method is http.Method.Put {
                 .Some(rename_chat_response(paths, data_lock, bus, id, body))
             } else if method is http.Method.Delete {
@@ -903,7 +905,7 @@ priv fn chat_route_response(
         },
         ChatRouteTarget.Settings { id } => {
             if method is http.Method.Put {
-                .Some(put_chat_settings_response(paths, data_lock, id, body))
+                .Some(put_chat_settings_response(paths, data_lock, key_store, id, body))
             } else {
                 .None
             }

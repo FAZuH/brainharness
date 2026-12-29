@@ -1137,9 +1137,11 @@ priv fn ss_parse_dictation(body: std.json.Value, dictation: core.DictationData) 
 priv fn ss_connection_provider_ids(levels: core.ModelLevels) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     for p in levels.providers.keys_view() {
-        out.push(p.clone())
+        if p != core.CUSTOM_PROVIDER_ID { out.push(p.clone()) }
     }
-    for extra in ["claude-code", "antigravity", "chatgpt", "github-copilot-subscription", "xai-subscription"] {
+    if !vec_has_str(out, "claude-code") { out.push("claude-code") }
+    if levels.providers.contains(core.CUSTOM_PROVIDER_ID) { out.push(core.CUSTOM_PROVIDER_ID.clone()) }
+    for extra in ["antigravity", "chatgpt", "github-copilot-subscription", "xai-subscription"] {
         if !vec_has_str(out, extra) {
             out.push(extra.clone())
         }
@@ -1245,7 +1247,7 @@ priv fn clear_custom_stt_key(paths: core.Paths) -> Result<(), str> needs { std.s
     }
 }
 
-priv fn put_settings_section_response(paths: core.Paths, section: str, body: str) -> http.Response needs { std.sys.Fs } {
+priv fn put_settings_section_response(paths: core.Paths, key_store: core.KeyStore, section: str, body: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let parsed_body: std.json.Value = match core.parse_json(body) {
         .Some { value } => value,
         .None => std.json.Value.Null,
@@ -1281,7 +1283,7 @@ priv fn put_settings_section_response(paths: core.Paths, section: str, body: str
     }
     let section_out = section_val.clone()
     if section == "chat" {
-        let levels = core.load_model_levels(paths.shared_data_dir)
+        let levels = connection_model_levels(paths, key_store, .Some(base_record.clone()))
         let providers = ss_connection_provider_ids(levels)
         match core.obj_get_obj(section_val, "model") {
             .Some { value: mv } => {
@@ -1295,7 +1297,7 @@ priv fn put_settings_section_response(paths: core.Paths, section: str, body: str
             .None => {},
         }
     } else if section == "models" {
-        let levels = core.load_model_levels(paths.shared_data_dir)
+        let levels = connection_model_levels(paths, key_store, .Some(base_record.clone()))
         let providers = ss_connection_provider_ids(levels)
         let prev_models: Option<std.json.Value> = core.obj_get_obj(base_record, "models")
         for name in defaults.model_slots {

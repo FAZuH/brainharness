@@ -177,6 +177,22 @@ priv fn custom_provider_ready(paths: core.Paths, key_store: core.KeyStore, recor
     cp_auth_mode == "keyless" || core.custom_key_authorized(cp_opt, auth_state)
 }
 
+// The old server registers `custom` with its models only while the endpoint is ready.
+priv fn connection_model_levels(paths: core.Paths, key_store: core.KeyStore, record: Option<std.json.Value>) -> core.ModelLevels needs { std.sys.Fs, std.sys.Env } {
+    let levels = core.load_model_levels(paths.shared_data_dir)
+    if !custom_provider_ready(paths, key_store, record, true) { return levels }
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let defaults = load_defaults_or_empty(paths.shared_data_dir)
+    let eff = core.resolve_settings(record, defaults, dictation)
+    let models: std.Map<str, Vec<str>> = std.Map.new<str, Vec<str>>()
+    for entry in custom_model_entries(eff.custom_provider) {
+        if !models.contains(entry.id) { models.insert(entry.id.clone(), entry.supported_levels.clone()) }
+    }
+    let providers = levels.providers.clone()
+    providers.insert(core.CUSTOM_PROVIDER_ID.clone(), models)
+    core.ModelLevels { providers }
+}
+
 priv fn has_refreshable_configured_provider(paths: core.Paths, key_store: core.KeyStore) -> bool needs { std.sys.Fs, std.sys.Env } {
     for info in core.auth_provider_keys() {
         if !is_refreshable_builtin_provider(info.id) { continue }

@@ -137,7 +137,7 @@ priv fn model_display_json(display: core.ModelDisplay) -> std.json.Value {
     o.finish()
 }
 
-priv fn boot_response(paths: core.Paths) -> std.json.Value needs { std.sys.Fs } {
+priv fn boot_response(paths: core.Paths, key_store: core.KeyStore) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
     let dictation = load_dictation_or_empty(paths.shared_data_dir)
     let defaults = load_defaults_or_empty(paths.shared_data_dir)
     let snap = core.read_settings_snapshot(paths, dictation)
@@ -168,7 +168,7 @@ priv fn boot_response(paths: core.Paths) -> std.json.Value needs { std.sys.Fs } 
         .None => .None,
     }
     let configured = core.slots_configured(models)
-    let levels = core.load_model_levels(paths.shared_data_dir)
+    let levels = connection_model_levels(paths, key_store, record)
     let display = core.first_composer_model(models, levels)
     let o = std.json.object()
     o.push("theme", theme_json(theme))
@@ -384,8 +384,8 @@ priv fn normalize_api_path(raw: str) -> str {
     out
 }
 
-priv fn boot_data(paths: core.Paths) -> BootData needs { std.sys.Fs } {
-    let boot = boot_response(paths)
+priv fn boot_data(paths: core.Paths, key_store: core.KeyStore) -> BootData needs { std.sys.Fs, std.sys.Env } {
+    let boot = boot_response(paths, key_store)
     let mode = match core.obj_get_obj(boot, "theme") {
         .Some { value } => core.decode_internal_str(core.obj_get_str(value, "mode") ?? "dark"),
         .None => "dark",
@@ -517,7 +517,7 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
         }
         return match handle_pre(sreq, static_config) {
             .Response { value } => static_to_http(value),
-            .Index => static_to_http(serve_index(sreq, static_config, boot_data(paths))),
+            .Index => static_to_http(serve_index(sreq, static_config, boot_data(paths, key_store))),
             .NotHandled => http.Response.empty(404u16),
         }
     }
@@ -563,7 +563,7 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
         .Some { value } => return value,
         .None => {},
     }
-    match chat_route_response(paths, data_lock, bus, price_catalog, job_runtime, method, raw_path, path, body) {
+    match chat_route_response(paths, data_lock, key_store, bus, price_catalog, job_runtime, method, raw_path, path, body) {
         .Some { value } => return value,
         .None => {},
     }
@@ -623,7 +623,7 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
                     return json_response(404u16, o.finish())
                 }
                 return std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
-                    put_settings_section_response(paths, section, body)
+                    put_settings_section_response(paths, key_store, section, body)
                 })
             },
             .None => return http.Response.empty(404u16),
@@ -652,7 +652,7 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
         return http.Response.empty(404u16)
     }
     if path == "/api/boot" {
-        json_response(200u16, boot_response(paths)).with_header("Cache-Control", "no-store")
+        json_response(200u16, boot_response(paths, key_store)).with_header("Cache-Control", "no-store")
     } else if path == "/api/settings" {
         json_response(200u16, settings_response(paths)).with_header("Cache-Control", "no-store")
     } else if path == "/api/themes" {
@@ -1235,7 +1235,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 test "boot response includes appearance when present" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"appearance\":{\"theme\":\"default\"}}"))?
         let paths = core.Paths {
@@ -1248,7 +1248,9 @@ test "boot response includes appearance when present" {
             prompts_dir: "/prompts",
             shared_data_dir: "/schema-data",
         }
-        let boot = boot_response(paths)
+        let key_store = core.key_store_new()
+        defer core.key_store_close(move key_store)
+        let boot = boot_response(paths, key_store)
         match core.obj_get_obj(boot, "appearance") {
             .Some { value } => match core.obj_get_str(value, "theme") {
                 .Some { value: theme } => std.test.assert_eq_str("theme", theme, "default"),
@@ -1260,7 +1262,7 @@ test "boot response includes appearance when present" {
 }
 
 test "boot response omits appearance when absent" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1}"))?
         let paths = core.Paths {
@@ -1273,7 +1275,9 @@ test "boot response omits appearance when absent" {
             prompts_dir: "/prompts",
             shared_data_dir: "/schema-data",
         }
-        let boot = boot_response(paths)
+        let key_store = core.key_store_new()
+        defer core.key_store_close(move key_store)
+        let boot = boot_response(paths, key_store)
         match core.obj_get_obj(boot, "appearance") {
             .None => {},
             .Some { .. } => assert false,
