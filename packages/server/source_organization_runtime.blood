@@ -10,6 +10,7 @@ pub struct SourceEntry {
     pub id: str,
     pub kind: str,
     pub chat_kind: Option<str>,
+    pub chat_kind_raw: Option<std.json.Value>,
     pub label: Option<str>,
     pub file_path: Option<str>,
     pub created_at: Option<str>,
@@ -64,9 +65,12 @@ pub fn source_entry_to_json(entry: SourceEntry) -> std.json.Value {
     let o = std.json.object()
     o.push("id", core.json_str(entry.id))
     o.push("kind", core.json_str(entry.kind))
-    match entry.chat_kind {
-        .Some { value } => o.push("chatKind", core.json_str(value)),
-        .None => {},
+    match entry.chat_kind_raw {
+        .Some { value } => o.push("chatKind", value),
+        .None => match entry.chat_kind {
+            .Some { value } => o.push("chatKind", core.json_str(value)),
+            .None => {},
+        },
     }
     match entry.label {
         .Some { value } => o.push("label", core.json_str(value)),
@@ -131,7 +135,11 @@ pub fn source_directory_read(data_dir: str) -> Result<SourceDirectory, str> need
             .Some { value } => value,
             .None => continue,
         }
-        let chat_kind = c.kind() ?? "teach"
+        let chat_kind_raw = core.obj_get(c.raw, "kind")
+        let chat_kind: Option<str> = match chat_kind_raw {
+            .Some { value } => core.value_as_str(value),
+            .None => .Some("teach"),
+        }
         let has_rec: Option<bool> = match core.obj_get_bool(c.raw, "hasRecord") {
             .Some { value } => if !value { .Some(false) } else { .None },
             .None => .None,
@@ -139,7 +147,11 @@ pub fn source_directory_read(data_dir: str) -> Result<SourceDirectory, str> need
         let entry = SourceEntry {
             id,
             kind: "chat",
-            chat_kind: .Some(chat_kind),
+            chat_kind,
+            chat_kind_raw: match chat_kind_raw {
+                .Some { value } => .Some(value),
+                .None => .Some(core.json_str("teach")),
+            },
             label: c.title(),
             file_path: .None,
             created_at: c.created_at(),
@@ -167,6 +179,7 @@ pub fn source_directory_read(data_dir: str) -> Result<SourceDirectory, str> need
             id,
             kind: "notes",
             chat_kind: .None,
+            chat_kind_raw: .None,
             label: .Some(label),
             file_path: .Some(file_path),
             created_at: core.obj_get_str(s.raw, "importedAt"),
@@ -188,6 +201,7 @@ pub fn source_directory_read(data_dir: str) -> Result<SourceDirectory, str> need
                     id: p.chat_id.clone(),
                     kind: "missing",
                     chat_kind: .None,
+                    chat_kind_raw: .None,
                     label: .None,
                     file_path: .None,
                     created_at: .None,
@@ -372,6 +386,7 @@ pub fn source_directory_register_import(
         id: id_internal.clone(),
         kind: "notes",
         chat_kind: .None,
+        chat_kind_raw: .None,
         label: .Some(source_file_label(core.encode_plain_str(file_path))),
         file_path: .Some(core.encode_plain_str(file_path)),
         created_at: .None,

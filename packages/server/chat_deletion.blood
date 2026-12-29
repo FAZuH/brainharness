@@ -426,6 +426,42 @@ pub struct DeletePlan {
     pub entry_index: u64,
 }
 
+priv fn del_same_js_value(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match a {
+        .None => b.is_none(),
+        .Some { value: av } => match b {
+            .None => false,
+            .Some { value: bv } => match av {
+                .Null => bv.is_null(),
+                .Bool { value: ab } => match bv {
+                    .Bool { value: bb } => ab == bb,
+                    _ => false,
+                },
+                .Str { value: as_ } => match bv {
+                    .Str { value: bs } => as_ == bs,
+                    _ => false,
+                },
+                .Number { value: an } => match bv {
+                    .Number { value: bn } => {
+                        let ax: Option<f64> = try { .Some(std.num.parse_f64(an.text)?) } catch { std.Malformed { .. } => .None }
+                        let bx: Option<f64> = try { .Some(std.num.parse_f64(bn.text)?) } catch { std.Malformed { .. } => .None }
+                        match ax {
+                            .Some { value: xv } => match bx {
+                                .Some { value: yv } => xv == yv,
+                                .None => false,
+                            },
+                            .None => false,
+                        }
+                    },
+                    _ => false,
+                },
+                // Two separately parsed JSON objects/arrays are never === in JS.
+                _ => false,
+            },
+        },
+    }
+}
+
 priv fn del_require_current(
     data_dir: str,
     res: view DeletionReservations,
@@ -445,18 +481,18 @@ priv fn del_require_current(
             .None => return .Err(del_not_found_error(chat_id)),
         },
     }
-    if plan_chat.created_at() != current.created_at() || plan_chat.kind() != current.kind() {
+    if !del_same_js_value(plan_chat.created_at_raw(), current.created_at_raw()) || !del_same_js_value(plan_chat.kind_raw(), current.kind_raw()) {
         return .Err(del_binding_unavailable_error(chat_id))
     }
     match target {
         .Some { value: t } => match t {
             ChatRecordTarget.None { .. } => {
-                if !is_native_session_kind(current.kind()) && !has_no_bound_record(current) {
+                if !core.chat_is_native_kind(current) && !has_no_bound_record(current) {
                     return .Err(del_binding_unavailable_error(chat_id))
                 }
             },
             ChatRecordTarget.Graph { .. } => {
-                if !is_native_session_kind(current.kind()) {
+                if !core.chat_is_native_kind(current) {
                     return .Err(del_binding_unavailable_error(chat_id))
                 }
             },

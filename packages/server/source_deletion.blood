@@ -271,7 +271,7 @@ pub fn delete_sources(
             .Some { value } => value,
             .None => return .Err(sd_err("Session no longer exists.", 404u16, "not_found")),
         }
-        if !is_native_session_kind(chat.kind()) && !has_no_bound_record(chat) {
+        if !core.chat_is_native_kind(chat) && !has_no_bound_record(chat) {
             match chat_record_target(chat) {
                 ChatRecordTarget.Unavailable { .. } => {
                     return .Err(sd_err("A selected session's saved record binding is unavailable. Nothing was deleted.", 409u16, "record-kind-unavailable"))
@@ -528,7 +528,7 @@ priv fn sd_all_reviewed_chats_native(dir: SourceDirectory, expected: FolderDelet
     }
     for s in dir.sources {
         if s.kind == "chat" && chat_set.contains(s.id) {
-            if !is_native_session_kind(s.chat_kind) {
+            if !is_native_session_kind_raw(s.chat_kind_raw) {
                 return false
             }
         }

@@ -256,6 +256,10 @@ pub fn ChatRecord.created_at(r: ChatRecord) -> Option<str> {
     obj_get_str(r.raw, "createdAt")
 }
 
+pub fn ChatRecord.created_at_raw(r: ChatRecord) -> Option<std.json.Value> {
+    obj_get(r.raw, "createdAt")
+}
+
 pub fn ChatRecord.updated_at(r: ChatRecord) -> Option<str> {
     obj_get_str(r.raw, "updatedAt")
 }
@@ -267,8 +271,16 @@ pub fn ChatRecord.version(r: ChatRecord) -> Option<f64> {
     }
 }
 
+pub fn ChatRecord.version_raw(r: ChatRecord) -> Option<std.json.Value> {
+    obj_get(r.raw, "version")
+}
+
 pub fn ChatRecord.kind(r: ChatRecord) -> Option<str> {
     obj_get_str(r.raw, "kind")
+}
+
+pub fn ChatRecord.kind_raw(r: ChatRecord) -> Option<std.json.Value> {
+    obj_get(r.raw, "kind")
 }
 
 pub fn ChatRecord.messages_json(r: ChatRecord) -> Option<std.json.Value> {

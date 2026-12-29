@@ -235,7 +235,6 @@ pub fn list_chats(data_dir: str) -> Vec<ChatRecord> needs { std.sys.Fs } {
         match record.messages_json() {
             .Some { value } => match value {
                 .List { .. } => {},
-                .Str { .. } => {},
                 _ => continue,
             },
             .None => continue,

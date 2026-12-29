@@ -549,3 +549,131 @@ test "delete sources 500 error omits code field" {
         std.test.assert_eq_str("500 true body", dt_body(r_true), want)
     }
 }
+
+test "delete routes refuse null and non-string kind on purge and report skipped on preserve" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = dt_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus = core.new(8u64)
+        defer core.close(move bus)
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        let bad_kinds: [str] = ["null", "123", "true", "{}", "[]"]
+        for i in 0..bad_kinds.len {
+            let k = bad_kinds[i]
+            let cid = "chat_bk_${i}"
+            let chat_json = "{\"id\":\"${cid}\",\"title\":\"Bad\",\"kind\":${k},\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[],\"version\":2}"
+            let nodes_json = "{\"id\":\"n_bk\",\"name\":\"Keep\",\"statement\":\"s\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"${cid}\",\"messageId\":\"m1\"}]}\n"
+            let org_json = "{\"version\":1,\"folders\":[{\"id\":\"f_bk\",\"name\":\"BK\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"${cid}\":{\"folderId\":\"f_bk\"}}}"
+            dt_write_file("/data/chats/${cid}.json", chat_json)?
+            dt_write_file("/data/graph/format.json", "{\"version\":1}\n")?
+            dt_write_file("/data/graph/nodes.jsonl", nodes_json)?
+            dt_write_file("/data/graph/source-organization.json", org_json)?
+
+            // 1. DELETE /api/chats/:id?mode=purge
+            let c_purge = delete_chat_response(paths, lock, bus, cid, "/api/chats/${cid}?mode=purge")
+            std.test.assert_eq("chat purge ${k}", c_purge.status, 409u16)
+            assert dt_body(c_purge).contains("record-kind-unavailable")
+            assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
+            std.test.assert_eq_str("chat purge nodes ${k}", dt_read_file("/data/graph/nodes.jsonl"), nodes_json)
+
+            // 2. DELETE /api/graph/sources (deleteSessions: true)
+            let s_res = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"${cid}\"],\"folderIds\":[],\"deleteSessions\":true}")
+            std.test.assert_eq("sources ${k}", s_res.status, 409u16)
+            assert dt_body(s_res).contains("record-kind-unavailable")
+            assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
+            std.test.assert_eq_str("sources nodes ${k}", dt_read_file("/data/graph/nodes.jsonl"), nodes_json)
+
+            // 3. DELETE /api/graph/sources/folders/:id?mode=purge
+            let f_body = "{\"parentId\":null,\"folderIds\":[\"f_bk\"],\"chatIds\":[\"${cid}\"],\"noteIds\":[]}"
+            let f_purge = delete_folder_response(paths, lock, bus, "f_bk", "/api/graph/sources/folders/f_bk?mode=purge", f_body)
+            std.test.assert_eq("folder purge ${k}", f_purge.status, 409u16)
+            assert dt_body(f_purge).contains("record-kind-unavailable")
+            assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
+            std.test.assert_eq_str("folder purge nodes ${k}", dt_read_file("/data/graph/nodes.jsonl"), nodes_json)
+            std.test.assert_eq_str("folder purge org ${k}", dt_read_file("/data/graph/source-organization.json"), org_json)
+
+            // preserve: objects/arrays fail JS === recheck (409), primitives delete and report skipped saved-binding.
+            let is_ref = k == "{}" || k == "[]"
+            let c_pres = delete_chat_response(paths, lock, bus, cid, "/api/chats/${cid}?mode=preserve")
+            if is_ref {
+                std.test.assert_eq("chat preserve ref ${k}", c_pres.status, 409u16)
+                assert dt_body(c_pres).contains("record-kind-unavailable")
+                assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
+                let f_pres = delete_folder_response(paths, lock, bus, "f_bk", "/api/graph/sources/folders/f_bk?mode=preserve", f_body)
+                std.test.assert_eq("folder preserve ref ${k}", f_pres.status, 409u16)
+                assert dt_body(f_pres).contains("record-kind-unavailable")
+                assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
+            } else {
+                std.test.assert_eq("chat preserve ${k}", c_pres.status, 200u16)
+                let cbody = dt_body(c_pres)
+                assert cbody.contains("\"possibly_partial\"")
+                assert cbody.contains("\"saved-binding\"")
+                assert !(try std.sys.Fs.exists("/data/chats/${cid}.json"))?
+
+                // Re-seed for folder preserve test.
+                dt_write_file("/data/chats/${cid}.json", chat_json)?
+                let f_pres = delete_folder_response(paths, lock, bus, "f_bk", "/api/graph/sources/folders/f_bk?mode=preserve", f_body)
+                std.test.assert_eq("folder preserve ${k}", f_pres.status, 200u16)
+                let fbody = dt_body(f_pres)
+                assert fbody.contains("\"possibly_partial\"")
+                assert fbody.contains("\"saved-binding\"")
+                assert !(try std.sys.Fs.exists("/data/chats/${cid}.json"))?
+            }
+        }
+    }
+}
+
+test "delete audit edge cases: legacy plugin version, ref createdAt, string messages, non-string folder mismatch" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = dt_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus = core.new(8u64)
+        defer core.close(move bus)
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        dt_write_file("/data/graph/format.json", "{\"version\":1}\n")?
+
+        // Legacy plugin chat with null / wrong-typed version reports skipped saved-binding.
+        let bad_vers: [str] = ["null", "\"1\"", "true"]
+        for i in 0..bad_vers.len {
+            let cid = "chat_lv_${i}"
+            dt_write_file("/data/chats/${cid}.json", "{\"id\":\"${cid}\",\"title\":\"L\",\"kind\":\"acme:quiz\",\"version\":${bad_vers[i]},\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[]}")?
+            let res = delete_chat_response(paths, lock, bus, cid, "/api/chats/${cid}?mode=preserve")
+            std.test.assert_eq("legacy ver ${bad_vers[i]}", res.status, 200u16)
+            assert dt_body(res).contains("\"possibly_partial\"")
+            assert dt_body(res).contains("\"saved-binding\"")
+        }
+
+        // Non-primitive createdAt ({} or []) fails JS === recheck and preserves chat and folder.
+        let bad_dates: [str] = ["{}", "[]"]
+        for i in 0..bad_dates.len {
+            let cid = "chat_cd_${i}"
+            dt_write_file("/data/chats/${cid}.json", "{\"id\":\"${cid}\",\"title\":\"D\",\"createdAt\":${bad_dates[i]},\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[],\"version\":2}")?
+            dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[{\"id\":\"f_cd\",\"name\":\"CD\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"${cid}\":{\"folderId\":\"f_cd\"}}}")?
+            let c_res = delete_chat_response(paths, lock, bus, cid, "/api/chats/${cid}?mode=preserve")
+            std.test.assert_eq("chat createdAt ${bad_dates[i]}", c_res.status, 409u16)
+            assert dt_body(c_res).contains("record-kind-unavailable")
+            assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
+            let f_body = "{\"parentId\":null,\"folderIds\":[\"f_cd\"],\"chatIds\":[\"${cid}\"],\"noteIds\":[]}"
+            let f_res = delete_folder_response(paths, lock, bus, "f_cd", "/api/graph/sources/folders/f_cd?mode=preserve", f_body)
+            std.test.assert_eq("folder createdAt ${bad_dates[i]}", f_res.status, 409u16)
+            assert dt_body(f_res).contains("record-kind-unavailable")
+            assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
+        }
+
+        // String messages is skipped by list_chats so source deletion keeps the chat file.
+        dt_write_file("/data/chats/chat_sm.json", "{\"id\":\"chat_sm\",\"title\":\"S\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":\"hi\",\"version\":2}")?
+        dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[],\"placements\":{}}")?
+        let sm_res = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"chat_sm\"],\"folderIds\":[],\"deleteSessions\":true}")
+        std.test.assert_eq("string messages sources", sm_res.status, 200u16)
+        assert (try std.sys.Fs.exists("/data/chats/chat_sm.json"))?
+
+        // Non-string kind in folder purge when file id mismatches returns 404 not_found (not 409 purge-unsupported).
+        dt_write_file("/data/chats/wrong_name.json", "{\"id\":\"chat_mm\",\"title\":\"MM\",\"kind\":123,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[],\"version\":2}")?
+        dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[{\"id\":\"f_mm\",\"name\":\"MM\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"chat_mm\":{\"folderId\":\"f_mm\"}}}")?
+        let mm_res = delete_folder_response(paths, lock, bus, "f_mm", "/api/graph/sources/folders/f_mm?mode=purge", "{\"parentId\":null,\"folderIds\":[\"f_mm\"],\"chatIds\":[\"chat_mm\"],\"noteIds\":[]}")
+        std.test.assert_eq("folder kind int mismatch status", mm_res.status, 404u16)
+        assert dt_body(mm_res).contains("not_found")
+    }
+}

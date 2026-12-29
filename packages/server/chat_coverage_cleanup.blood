@@ -107,12 +107,14 @@ pub fn cleanup_chat_coverage(paths: core.Paths, chat: core.ChatRecord) -> Covera
         }
         return CoverageCleanup { removed_rows: 0u64, skipped }
     }
-    let kind_opt = chat.kind()
-    if !is_native_session_kind(kind_opt) {
-        let kind = kind_opt ?? ""
-        let ver_ok = match chat.version() {
+    if !core.chat_is_native_kind(chat) {
+        let kind = chat.kind() ?? ""
+        let ver_ok = match chat.version_raw() {
             .None => true,
-            .Some { value: v } => v == 1.0f64 || v == 2.0f64,
+            .Some { value } => match value.as_f64() {
+                .Some { value: v } => v == 1.0f64 || v == 2.0f64,
+                .None => false,
+            },
         }
         if !is_plugin_session_kind_id(kind) || !ver_ok {
             skipped.push("saved-binding")

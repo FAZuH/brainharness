@@ -67,6 +67,16 @@ pub fn is_native_session_kind(kind: Option<str>) -> bool {
     }
 }
 
+pub fn is_native_session_kind_raw(kind: Option<std.json.Value>) -> bool {
+    match kind {
+        .None => true,
+        .Some { value } => match core.value_as_str(value) {
+            .Some { value: k } => k == "teach" || k == "practice",
+            .None => false,
+        },
+    }
+}
+
 pub fn saved_session_kind_binding(chat: core.ChatRecord) -> Option<std.json.Value> {
     let version = match chat.version() {
         .Some { value } => value,
@@ -122,38 +132,43 @@ pub enum ChatRecordTarget {
 }
 
 pub fn chat_record_target(chat: core.ChatRecord) -> ChatRecordTarget {
-    let raw_kind = chat.kind()
-    match raw_kind {
+    match chat.kind_raw() {
         .None => ChatRecordTarget.Graph {
             session_kind_id: "teach",
             record_kind_id: NATIVE_GRAPH_RECORD_KIND,
             label: NATIVE_GRAPH_RECORD_LABEL,
         },
-        .Some { value: k } => {
-            if k == "teach" {
-                ChatRecordTarget.Graph {
-                    session_kind_id: "teach",
-                    record_kind_id: NATIVE_GRAPH_RECORD_KIND,
-                    label: NATIVE_GRAPH_RECORD_LABEL,
-                }
-            } else if k == "practice" {
-                ChatRecordTarget.None { session_kind_id: "practice" }
-            } else {
-                // Without a plugin host, only a valid v3 no-record binding resolves to None.
-                match saved_session_kind_binding(chat) {
-                    .Some { value: binding } => match core.obj_get_str(binding, "recordKindId") {
-                        .None => ChatRecordTarget.None { session_kind_id: k },
-                        .Some { value: rk } => ChatRecordTarget.Unavailable {
-                            session_kind_id: k,
-                            record_kind_id: .Some(rk),
+        .Some { value } => match core.value_as_str(value) {
+            .Some { value: k } => {
+                if k == "teach" {
+                    ChatRecordTarget.Graph {
+                        session_kind_id: "teach",
+                        record_kind_id: NATIVE_GRAPH_RECORD_KIND,
+                        label: NATIVE_GRAPH_RECORD_LABEL,
+                    }
+                } else if k == "practice" {
+                    ChatRecordTarget.None { session_kind_id: "practice" }
+                } else {
+                    // Without a plugin host, only a valid v3 no-record binding resolves to None.
+                    match saved_session_kind_binding(chat) {
+                        .Some { value: binding } => match core.obj_get(binding, "recordKindId") {
+                            .None => ChatRecordTarget.None { session_kind_id: k },
+                            .Some { value: rk } => ChatRecordTarget.Unavailable {
+                                session_kind_id: k,
+                                record_kind_id: core.value_as_str(rk),
+                            },
                         },
-                    },
-                    .None => ChatRecordTarget.Unavailable {
-                        session_kind_id: k,
-                        record_kind_id: .None,
-                    },
+                        .None => ChatRecordTarget.Unavailable {
+                            session_kind_id: k,
+                            record_kind_id: .None,
+                        },
+                    }
                 }
-            }
+            },
+            .None => ChatRecordTarget.Unavailable {
+                session_kind_id: "",
+                record_kind_id: .None,
+            },
         },
     }
 }
