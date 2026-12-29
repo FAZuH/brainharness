@@ -153,6 +153,28 @@ pub fn job_store_update(data_dir: str, bus: EventBus, id: str, patch: std.json.V
     .Some { value: next_record }
 }
 
+pub fn job_store_clear_delivery(data_dir: str, bus: EventBus, id: str) -> Option<JobRecord> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let record = match job_store_get(data_dir, id) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let next = object_without(record.raw, "delivery")
+    match obj_get(record.raw, "updatedAt") {
+        .Some { value } => {
+            if value.is_null() {
+                next = object_set(next, "updatedAt", json_str(iso_now()))
+            }
+        },
+        .None => {
+            next = object_set(next, "updatedAt", json_str(iso_now()))
+        },
+    }
+    let next_record = JobRecord { raw: next }
+    jobs_write(data_dir, next_record)?
+    jobs_emit_changed(bus, next_record.chat_id())
+    .Some { value: next_record }
+}
+
 // chat_id is plain text; stored ids are internal.
 pub fn job_store_list(data_dir: str, chat_id: str) -> Vec<JobRecord> needs { std.sys.Fs } {
     let out: Vec<JobRecord> = Vec.new()

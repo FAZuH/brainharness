@@ -240,3 +240,37 @@ test "job store list, find and delete match plain ids with literal sentinel" {
         }
     }
 }
+
+test "job store clear_delivery removes key, preserves updatedAt, and emits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("store_jobs_clear_delivery")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let bus = new(8u64)
+        defer close(move bus)
+        let sub = subscribe(bus)
+        let job = job_store_create(dir, bus, jobs_test_init("research", "chat_a", "tc_1"))?
+        let id = job.id() ?? ""
+        let d_entries: Vec<(str, std.json.Value)> = Vec.new()
+        d_entries.push(("kind", json_str("abort")))
+        d_entries.push(("status", json_str("pending")))
+        let p_entries: Vec<(str, std.json.Value)> = Vec.new()
+        p_entries.push(("delivery", json_object(d_entries)))
+        p_entries.push(("updatedAt", json_str("2026-02-03T04:05:06.789Z")))
+        let _ = job_store_update(dir, bus, id, json_object(p_entries))?
+        let _ = poll(bus, sub)
+        let cleared = match job_store_clear_delivery(dir, bus, id)? {
+            .Some { value } => value,
+            .None => {
+                assert false
+                job.clone()
+            },
+        }
+        assert obj_get(cleared.raw, "delivery").is_none()
+        std.test.assert_eq_str("updatedAt preserved", cleared.updated_at() ?? "", "2026-02-03T04:05:06.789Z")
+        let text = read_text_file(std.path.join(dir, "jobs/${id}.json")) ?? ""
+        assert !std.text.contains(text, "\"delivery\"")
+        assert poll(bus, sub).len() == 1u64
+        assert job_store_clear_delivery(dir, bus, "missing")?.is_none()
+    }
+}

@@ -125,10 +125,6 @@ priv fn rj_truthy(v: std.json.Value) -> bool {
     }
 }
 
-priv fn rj_is_native_session_kind(kind: str) -> bool {
-    kind == "teach" || kind == "practice"
-}
-
 priv fn rj_is_env_test() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("NODE_ENV") {
         .Some { value } => value == "test",
@@ -150,6 +146,13 @@ priv fn rj_job_id_of_steer(steer: std.json.Value) -> Option<str> {
         .None => return .None,
     }
     core.obj_get_str(details, "jobId")
+}
+
+priv fn rj_has_job_id(steer: std.json.Value) -> bool {
+    match rj_job_id_of_steer(steer) {
+        .Some { value } => !value.is_empty(),
+        .None => false,
+    }
 }
 
 priv fn rj_chat_id_of_steer(data_dir: str, steer: std.json.Value) -> str needs { std.sys.Fs } {
@@ -195,6 +198,13 @@ priv fn rj_chat_messages(chat: core.ChatRecord) -> Vec<std.json.Value> {
 
 priv fn rj_delivery_with_status(delivery: std.json.Value, status: str) -> std.json.Value {
     core.object_set(delivery, "status", core.json_str(status))
+}
+
+priv fn rj_job_has_delivery(job: core.JobRecord) -> bool {
+    match job.delivery() {
+        .Some { value } => rj_truthy(value),
+        .None => false,
+    }
 }
 
 priv fn rj_job_has_result(job: core.JobRecord) -> bool {
@@ -637,7 +647,7 @@ pub fn runtime_reset_sweep_throttle(rt: JobRuntime) {
 
 // ─── Queue & delivery bookkeeping (caller holds data_lock) ───────────────────
 
-priv fn rj_queue_steer(rt: JobRuntime, chat_id: str, steer: std.json.Value, first: bool) {
+priv fn rj_queue_steer(rt: JobRuntime, chat_id: str, steer: std.json.Value, first: bool) -> bool {
     let want_id = rj_steer_id(steer)
     rt.state.with { mut st =>
         let q: Vec<QueuedSteer> = match st.queues.lookup(chat_id) {
@@ -645,7 +655,7 @@ priv fn rj_queue_steer(rt: JobRuntime, chat_id: str, steer: std.json.Value, firs
             .None => Vec.new<QueuedSteer>(),
         }
         for existing in q {
-            if rj_steer_id(existing.steer) == want_id { return }
+            if rj_steer_id(existing.steer) == want_id { return false }
         }
         let entry = QueuedSteer {
             steer: steer.clone(),
@@ -663,6 +673,114 @@ priv fn rj_queue_steer(rt: JobRuntime, chat_id: str, steer: std.json.Value, firs
             next.push(entry)
         }
         st.queues.insert(chat_id.clone(), next)
+        true
+    }
+}
+
+priv fn rj_delivery_current(steer: std.json.Value, saved: Option<core.ChatRecord>) -> bool {
+    if !rj_has_job_id(steer) { return true }
+    match saved {
+        .Some { value } => core.chat_is_native_kind(value),
+        .None => false,
+    }
+}
+
+priv fn rj_abandon_revoked_delivery_locked(
+    data_dir: str,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    chat_id: str,
+    steer: std.json.Value,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let job_id = match rj_job_id_of_steer(steer) {
+        .Some { value } => value,
+        .None => return,
+    }
+    if job_id.is_empty() { return }
+    let sid = rj_steer_id(steer)
+    let queued = runtime_queued_steers(rt, chat_id)
+    let present = for entry in queued {
+        if rj_steer_id(entry.steer) == sid { break true }
+    } else { false }
+    if !present { return }
+    match core.get_chat(data_dir, core.decode_internal_str(chat_id)) {
+        .Some { value: record } => {
+            let msgs = rj_chat_messages(record)
+            if steer_delivered(msgs.view_of(), sid) {
+                rj_complete_entry_locked(data_dir, bus, rt, chat_id, steer)
+                return
+            }
+        },
+        .None => {},
+    }
+    match core.job_store_get(data_dir, job_id) {
+        .Some { value: job } => {
+            if rj_delivery_status(job) == .Some("pending") && (job.status() ?? "") != "running" {
+                let cleared = try {
+                    let _ = core.job_store_clear_delivery(data_dir, bus, job_id)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !cleared {
+                    rt.state.with { mut st =>
+                        let q: Vec<QueuedSteer> = match st.queues.lookup(chat_id) {
+                            .Some { value } => value,
+                            .None => return,
+                        }
+                        let next: Vec<QueuedSteer> = Vec.new()
+                        for item in q {
+                            if rj_steer_id(item.steer) == sid {
+                                next.push(QueuedSteer {
+                                    steer: item.steer.clone(),
+                                    waking: item.waking,
+                                    deferred: true,
+                                    handed_to: item.handed_to,
+                                    wake_agent: item.wake_agent,
+                                })
+                            } else {
+                                next.push(item.clone())
+                            }
+                        }
+                        st.queues.insert(chat_id.clone(), next)
+                    }
+                    return
+                }
+            }
+        },
+        .None => {},
+    }
+    rj_remove_entry_by_id(rt, chat_id, sid)
+}
+
+priv fn rj_prune_revoked_deliveries_locked(
+    data_dir: str,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    chat_id: str,
+    saved: Option<core.ChatRecord>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let snapshot = runtime_queued_steers(rt, chat_id)
+    for entry in snapshot {
+        if !rj_delivery_current(entry.steer, saved) {
+            rj_abandon_revoked_delivery_locked(data_dir, bus, rt, chat_id, entry.steer)
+        }
+    }
+}
+
+priv fn rj_queue_steer_checked_locked(
+    data_dir: str,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    chat_id: str,
+    steer: std.json.Value,
+    first: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if rj_queue_steer(rt, chat_id, steer, first) {
+        let saved = core.get_chat(data_dir, core.decode_internal_str(chat_id))
+        if saved.is_some() && !rj_delivery_current(steer, saved) {
+            rj_abandon_revoked_delivery_locked(data_dir, bus, rt, chat_id, steer)
+        }
     }
 }
 
@@ -687,7 +805,7 @@ priv fn rj_remove_entry_by_id(rt: JobRuntime, chat_id: str, steer_id: str) {
 }
 
 priv fn rj_normalize_legacy_result_locked(data_dir: str, bus: core.EventBus, job: core.JobRecord) -> core.JobRecord needs { std.sys.Fs, std.sys.Clock } {
-    if job.delivery().is_some() { return job.clone() }
+    if rj_job_has_delivery(job) { return job.clone() }
     if (job.status() ?? "") != "running" { return job.clone() }
     let result = match job.result() {
         .Some { value } => value,
@@ -719,7 +837,7 @@ priv fn rj_finalize_job_locked(data_dir: str, bus: core.EventBus, job_id: str) n
         .Some { value } => value,
         .None => return,
     }
-    let job = if initial.delivery().is_none() {
+    let job = if !rj_job_has_delivery(initial) {
         rj_normalize_legacy_result_locked(data_dir, bus, initial)
     } else {
         initial
@@ -806,7 +924,7 @@ priv fn rj_restore_pending_deliveries_locked(data_dir: str, bus: core.EventBus, 
     let messages = rj_chat_messages(record)
     let msgs_view = messages.view_of()
     rj_note_steers_durable_locked(data_dir, bus, rt, chat_id, msgs_view)
-    let native_chat = rj_is_native_session_kind(record.kind() ?? "teach")
+    let native_chat = core.chat_is_native_kind(record)
     let now_ms = rj_now_ms()
     for stored in core.job_store_list(data_dir, core.decode_internal_str(chat_id)) {
         let jid = stored.id() ?? ""
@@ -828,8 +946,8 @@ priv fn rj_restore_pending_deliveries_locked(data_dir: str, bus: core.EventBus, 
         }
         if steer_delivered(msgs_view, rj_steer_id(steer)) {
             rj_finalize_steer_locked(data_dir, bus, steer)
-        } else if native_chat && (job.kind() ?? "") != "plugin" {
-            rj_queue_steer(rt, chat_id, steer, false)
+        } else if !native_chat || (job.kind() ?? "") != "plugin" {
+            rj_queue_steer_checked_locked(data_dir, bus, rt, chat_id, steer, false)
         }
     }
 }
@@ -850,7 +968,7 @@ priv fn rj_restore_probe_handoff_locked(rt: JobRuntime, chat_id: str, messages: 
     for entry in runtime_queued_steers(rt, chat_id) {
         if rj_steer_id(entry.steer) == sid { return false }
     }
-    rj_queue_steer(rt, chat_id, steer, true)
+    let _ = rj_queue_steer(rt, chat_id, steer, true)
     true
 }
 
@@ -860,7 +978,7 @@ pub fn runtime_restore_probe_handoff(rt: JobRuntime, chat_id: str, messages: [st
 
 priv fn rj_defer_or_reject(rt: JobRuntime, chat_id: str, steer: std.json.Value) {
     let sid = rj_steer_id(steer)
-    if rj_job_id_of_steer(steer).is_some() {
+    if rj_has_job_id(steer) {
         rt.state.with { mut st =>
             let q: Vec<QueuedSteer> = match st.queues.lookup(chat_id) {
                 .Some { value } => value,
@@ -918,13 +1036,14 @@ priv fn rj_pump_locked(
     let messages = rj_chat_messages(record)
     let msgs_view = messages.view_of()
     rj_note_steers_durable_locked(data_dir, bus, rt, chat_id, msgs_view)
+    rj_prune_revoked_deliveries_locked(data_dir, bus, rt, chat_id, .Some(record.clone()))
     if runtime_is_turn_running(rt, chat_id) || has_unresolved_question(msgs_view) {
         return
     }
     if ends_in_dismissal(msgs_view) || ends_in_question_recovery(msgs_view) {
         return
     }
-    if !rj_is_native_session_kind(record.kind() ?? "teach") {
+    if !core.chat_is_native_kind(record) {
         return
     }
     let current = runtime_queued_steers(rt, chat_id)
@@ -978,6 +1097,7 @@ priv fn rj_pump_locked(
         }
         st.queues.insert(chat_id.clone(), next)
     }
+    // A real runner must be called outside data_lock.
     let outcome = run_turn(chat_id, fire_steers.clone())
     // Re-read persisted chat record: only canonical persistence acknowledges job delivery.
     match core.get_chat(data_dir, core.decode_internal_str(chat_id)) {
@@ -1016,7 +1136,7 @@ priv fn rj_pump_locked(
     for entry in still_queued {
         let sid = rj_steer_id(entry.steer)
         if !fire_ids.contains(sid) { continue }
-        let is_job = rj_job_id_of_steer(entry.steer).is_some()
+        let is_job = rj_has_job_id(entry.steer)
         if outcome.status == 200i64 && !is_job {
             rj_complete_entry_locked(data_dir, bus, rt, chat_id, entry.steer)
         } else if outcome.status != 200i64 || (!outcome.turn_running && !runtime_is_turn_running(rt, chat_id)) {
@@ -1036,6 +1156,8 @@ pub fn runtime_settle_steers(
     settled_agent: Option<u64>,
 ) needs { std.sys.Fs, std.sys.Clock } {
     std.sync.Mutex.with<(), ()>(data_lock, |mut _u: ()| -> () {
+        let saved = core.get_chat(data_dir, core.decode_internal_str(chat_id))
+        rj_prune_revoked_deliveries_locked(data_dir, bus, rt, chat_id, saved)
         let queue = runtime_queued_steers(rt, chat_id)
         if queue.len() == 0u64 { return }
         let remaining: Vec<QueuedSteer> = Vec.new()
@@ -1066,7 +1188,7 @@ pub fn runtime_settle_steers(
                 let next_handed = if handed_here { Option<u64>.None } else { entry.handed_to }
                 let next_waking = if wake_here { false } else { entry.waking }
                 let next_wake_agent = if wake_here { Option<u64>.None } else { entry.wake_agent }
-                let next_deferred = if failed && (handed_here || wake_here) && rj_job_id_of_steer(entry.steer).is_some() {
+                let next_deferred = if failed && (handed_here || wake_here) && rj_has_job_id(entry.steer) {
                     true
                 } else {
                     entry.deferred
@@ -1103,7 +1225,12 @@ pub fn runtime_deliver_job_result_with(
         let chat_id = rj_chat_id_of_steer(data_dir, steer)
         if chat_id.is_empty() { return false }
         match core.get_chat(data_dir, core.decode_internal_str(chat_id)) {
-            .Some { value: saved } => if !rj_is_native_session_kind(saved.kind() ?? "teach") { return false },
+            .Some { value: saved } => if !core.chat_is_native_kind(saved) {
+                if rj_has_job_id(steer) {
+                    rj_queue_steer_checked_locked(data_dir, bus, rt, chat_id, steer, false)
+                }
+                return false
+            },
             .None => {},
         }
         if rj_steer_custom_type(steer) == "probe-handoff" {
@@ -1111,7 +1238,7 @@ pub fn runtime_deliver_job_result_with(
                 let _ = st.failed_handoffs.remove(chat_id)
             }
         }
-        rj_queue_steer(rt, chat_id, steer, false)
+        rj_queue_steer_checked_locked(data_dir, bus, rt, chat_id, steer, false)
         rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
         true
     })
@@ -1173,7 +1300,7 @@ pub fn runtime_abort_job_with(
             std.sys.IoError { .. } => return AbortOutcome { ok: false, reason: .Some("not_running") },
         }
         let chat_id = job.chat_id() ?? ""
-        rj_queue_steer(rt, chat_id, build_abort_steer(job, rj_now_ms()), false)
+        rj_queue_steer_checked_locked(data_dir, bus, rt, chat_id, build_abort_steer(job, rj_now_ms()), false)
         let _ = runtime_fire_job_abort(rt, job_id)
         rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
         AbortOutcome { ok: true, reason: .None }
@@ -1243,7 +1370,7 @@ pub fn runtime_recover_stale_jobs_locked_with(
                 rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
             } else if (job.status() ?? "") == "running" && !rj_job_has_result(job) {
                 if (job.kind() ?? "") == "plugin" { continue }
-                if !rj_is_native_session_kind(saved.kind() ?? "teach") { continue }
+                if !core.chat_is_native_kind(saved) { continue }
                 if respawn_seam is RespawnSeam.Noop { continue }
                 let patch: Vec<(str, std.json.Value)> = Vec.new()
                 patch.push(("activity", core.json_str("recovering: re-running")))
@@ -1253,6 +1380,7 @@ pub fn runtime_recover_stale_jobs_locked_with(
                 } catch {
                     std.sys.IoError { .. } => false,
                 }
+                // A real runner must be called outside data_lock.
                 respawn(job_id)
             }
         }

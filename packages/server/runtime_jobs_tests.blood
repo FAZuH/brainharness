@@ -318,3 +318,151 @@ test "runtime_settle_steers and discard_chat_deliveries manage queued entries" {
         let _ = std.sync.Mutex.into_inner<()>(move lock)
     }
 }
+
+fn rjt_write_chat_raw_kind(id: str, kind_json: str, messages_json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/data/chats")?
+    let body = "{\"id\":\"${id}\",\"kind\":${kind_json},\"title\":\"Chat ${id}\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":${messages_json}}"
+    std.sys.Fs.write("/data/chats/${id}.json", std.bytes.of_str(body))?
+}
+
+fn rjt_write_chat_no_kind(id: str, messages_json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/data/chats")?
+    let body = "{\"id\":\"${id}\",\"title\":\"Chat ${id}\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":${messages_json}}"
+    std.sys.Fs.write("/data/chats/${id}.json", std.bytes.of_str(body))?
+}
+
+test "falsy delivery counts as absent in normalize and finalize, and empty jobId is non-job" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        rjt_write_chat("chat_f", "teach", "[{\"id\":\"steer_job_fin\",\"role\":\"custom\",\"customType\":\"subagent-steer\",\"details\":{\"jobId\":\"job_fin\"}}]")?
+        rjt_write_job("job_null", "{\"id\":\"job_null\",\"kind\":\"demo\",\"chatId\":\"chat_f\",\"toolCallId\":\"tc_1\",\"status\":\"running\",\"activity\":\"finishing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":null,\"result\":{\"title\":\"D\",\"html\":\"<p>ok</p>\"}}")?
+        rjt_write_job("job_false", "{\"id\":\"job_false\",\"kind\":\"demo\",\"chatId\":\"chat_f\",\"toolCallId\":\"tc_2\",\"status\":\"running\",\"activity\":\"finishing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":false,\"result\":{\"title\":\"D\",\"html\":\"<p>ok</p>\"}}")?
+        rjt_write_job("job_zero", "{\"id\":\"job_zero\",\"kind\":\"demo\",\"chatId\":\"chat_f\",\"toolCallId\":\"tc_3\",\"status\":\"running\",\"activity\":\"finishing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":0,\"result\":{\"title\":\"D\",\"html\":\"<p>ok</p>\"}}")?
+        rjt_write_job("job_empty", "{\"id\":\"job_empty\",\"kind\":\"demo\",\"chatId\":\"chat_f\",\"toolCallId\":\"tc_4\",\"status\":\"running\",\"activity\":\"finishing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":\"\",\"result\":{\"title\":\"D\",\"html\":\"<p>ok</p>\"}}")?
+        rjt_write_job("job_fin", "{\"id\":\"job_fin\",\"kind\":\"demo\",\"chatId\":\"chat_f\",\"toolCallId\":\"tc_5\",\"status\":\"running\",\"activity\":\"finishing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":null,\"result\":{\"title\":\"D\",\"html\":\"<p>ok</p>\"}}")?
+
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(8u64)
+        let rt: JobRuntime = job_runtime_new()
+        defer {
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+
+        // Canonical durable receipt with "delivery": null must normalize and finalize to delivered.
+        let persisted = core.json_items(core.parse_json("[{\"id\":\"steer_job_fin\",\"role\":\"custom\",\"customType\":\"subagent-steer\",\"details\":{\"jobId\":\"job_fin\"}}]") ?? core.json_null())
+        runtime_note_steers_durable(rjt_data_dir(), lock, bus, rt, "chat_f", persisted.view_of())
+        let jfin = core.job_store_get(rjt_data_dir(), "job_fin") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("fin status", jfin.status() ?? "", "done")
+        std.test.assert_eq_str("fin delivery", rjt_delivery_status(jfin), "delivered")
+
+        // Recovery must normalize every JS-falsy delivery value as absent.
+        runtime_recover_stale_jobs(rjt_data_dir(), lock, bus, rt)
+        for jid in ["job_null", "job_false", "job_zero", "job_empty"] {
+            let j = core.job_store_get(rjt_data_dir(), jid) ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("${jid} status", j.status() ?? "", "done")
+            std.test.assert_eq_str("${jid} activity", j.activity() ?? "", "finished")
+            std.test.assert_eq_str("${jid} delivery kind", rjt_delivery_kind(j), "result")
+            std.test.assert_eq_str("${jid} delivery status", rjt_delivery_status(j), "pending")
+        }
+
+        // Empty details.jobId is falsy in JS, so noop runner rejects/removes it instead of deferring.
+        rjt_write_chat("chat_ej", "teach", "[]")?
+        rjt_write_job("job_ej", "{\"id\":\"job_ej\",\"kind\":\"demo\",\"chatId\":\"chat_ej\",\"toolCallId\":\"tc_ej\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}")?
+        let empty_job_steer = core.parse_json("{\"id\":\"steer_probe_chat_ej\",\"role\":\"custom\",\"customType\":\"probe-handoff\",\"details\":{\"chatId\":\"chat_ej\",\"jobId\":\"\"}}") ?? core.json_null()
+        let _ = runtime_deliver_job_result(rjt_data_dir(), lock, bus, rt, empty_job_steer)
+        std.test.assert_eq("empty jobId removed", runtime_queued_steers(rt, "chat_ej").len(), 0u64)
+        assert runtime_has_failed_handoff(rt, "chat_ej")
+    }
+}
+
+test "revoked deliveries on non-native chats clear delivery on disk and drop queue entry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        rjt_write_chat("chat_nn", "acme:plugin", "[]")?
+        rjt_write_job("job_nn_abort", "{\"id\":\"job_nn_abort\",\"kind\":\"research\",\"chatId\":\"chat_nn\",\"toolCallId\":\"tc_1\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}")?
+        rjt_write_job("job_nn_res", "{\"id\":\"job_nn_res\",\"kind\":\"demo\",\"chatId\":\"chat_nn\",\"toolCallId\":\"tc_2\",\"status\":\"running\",\"activity\":\"finishing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"result\":{\"title\":\"D\",\"html\":\"<p>ok</p>\"}}")?
+        rjt_write_job("job_nn_pend", "{\"id\":\"job_nn_pend\",\"kind\":\"visual\",\"chatId\":\"chat_nn\",\"toolCallId\":\"tc_3\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"svg\":\"<svg/>\"}}")?
+        rjt_write_chat("chat_nn_win", "acme:plugin", "[{\"id\":\"steer_job_nn_win\",\"role\":\"custom\",\"customType\":\"subagent-steer\",\"details\":{\"jobId\":\"job_nn_win\"}}]")?
+        rjt_write_job("job_nn_win", "{\"id\":\"job_nn_win\",\"kind\":\"visual\",\"chatId\":\"chat_nn_win\",\"toolCallId\":\"tc_4\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"svg\":\"<svg/>\"}}")?
+
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(8u64)
+        let rt: JobRuntime = job_runtime_new()
+        defer {
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+
+        // Abort on non-native chat without live worker authority clears delivery and drops queue entry.
+        let aborted = runtime_abort_job(rjt_data_dir(), lock, bus, rt, "job_nn_abort")
+        assert aborted.ok
+        let j_aborted = core.job_store_get(rjt_data_dir(), "job_nn_abort") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("aborted status", j_aborted.status() ?? "", "error")
+        assert core.obj_get(j_aborted.raw, "delivery").is_none()
+        let raw_aborted = std.sys.Fs.read_text("/data/jobs/job_nn_abort.json")?
+        assert !raw_aborted.contains("\"delivery\"")
+        std.test.assert_eq("aborted queue empty", runtime_queued_steers(rt, "chat_nn").len(), 0u64)
+
+        // Recovery normalizes running+result, then abandons revoked delivery on non-native chat.
+        runtime_recover_stale_jobs(rjt_data_dir(), lock, bus, rt)
+        let j_res = core.job_store_get(rjt_data_dir(), "job_nn_res") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("res status", j_res.status() ?? "", "done")
+        std.test.assert_eq_str("res activity", j_res.activity() ?? "", "finished")
+        assert core.obj_get(j_res.raw, "delivery").is_none()
+        let j_pend = core.job_store_get(rjt_data_dir(), "job_nn_pend") ?? core.JobRecord { raw: core.json_null() }
+        assert core.obj_get(j_pend.raw, "delivery").is_none()
+        std.test.assert_eq("nn queue empty", runtime_queued_steers(rt, "chat_nn").len(), 0u64)
+
+        // Canonical receipt that won the race stays delivered.
+        let j_win = core.job_store_get(rjt_data_dir(), "job_nn_win") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("win delivered", rjt_delivery_status(j_win), "delivered")
+    }
+}
+
+test "null and non-string chat kind are treated as non-native while absent kind is native" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        rjt_write_chat_raw_kind("chat_knull", "null", "[]")?
+        rjt_write_chat_raw_kind("chat_knum", "123", "[]")?
+        rjt_write_chat_no_kind("chat_kabs", "[]")?
+        rjt_write_job("job_knull_run", "{\"id\":\"job_knull_run\",\"kind\":\"research\",\"chatId\":\"chat_knull\",\"toolCallId\":\"tc_1\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}")?
+        rjt_write_job("job_knum_run", "{\"id\":\"job_knum_run\",\"kind\":\"research\",\"chatId\":\"chat_knum\",\"toolCallId\":\"tc_2\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}")?
+        rjt_write_job("job_knull_res", "{\"id\":\"job_knull_res\",\"kind\":\"demo\",\"chatId\":\"chat_knull\",\"toolCallId\":\"tc_3\",\"status\":\"running\",\"activity\":\"finishing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"result\":{\"title\":\"D\",\"html\":\"<p>ok</p>\"}}")?
+        rjt_write_job("job_knum_pend", "{\"id\":\"job_knum_pend\",\"kind\":\"visual\",\"chatId\":\"chat_knum\",\"toolCallId\":\"tc_4\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"svg\":\"<svg/>\"}}")?
+        rjt_write_job("job_kabs_run", "{\"id\":\"job_kabs_run\",\"kind\":\"research\",\"chatId\":\"chat_kabs\",\"toolCallId\":\"tc_5\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}")?
+
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(8u64)
+        let rt: JobRuntime = job_runtime_new()
+        defer {
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+
+        // deliver_job_result rejects null and non-string kind chats and clears pending delivery.
+        let j_pend = core.job_store_get(rjt_data_dir(), "job_knum_pend") ?? core.JobRecord { raw: core.json_null() }
+        let steer = build_subagent_steer(j_pend, j_pend.result() ?? core.json_null(), 1000u64)
+        assert !runtime_deliver_job_result(rjt_data_dir(), lock, bus, rt, steer)
+        let j_pend_after = core.job_store_get(rjt_data_dir(), "job_knum_pend") ?? core.JobRecord { raw: core.json_null() }
+        assert core.obj_get(j_pend_after.raw, "delivery").is_none()
+
+        // Recovery must NOT respawn null/non-string kind orphans, must clear revoked normalized delivery,
+        // and MUST respawn absent-kind native orphan.
+        let respawned: Vec<str> = Vec.new()
+        runtime_recover_stale_jobs_with(
+            rjt_data_dir(), lock, bus, rt,
+            TurnRunnerSeam.Noop,
+            |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome { WakeOutcome { status: -1i64, turn_running: false } },
+            RespawnSeam.Wired,
+            |jid: str| -> () { respawned.push(jid.clone()) },
+        )
+        std.test.assert_eq("only absent-kind respawned", respawned.len(), 1u64)
+        std.test.assert_eq_str("respawned id", respawned[0], "job_kabs_run")
+
+        let j_null_res = core.job_store_get(rjt_data_dir(), "job_knull_res") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("knull res status", j_null_res.status() ?? "", "done")
+        assert core.obj_get(j_null_res.raw, "delivery").is_none()
+        std.test.assert_eq("knull queue empty", runtime_queued_steers(rt, "chat_knull").len(), 0u64)
+    }
+}
