@@ -224,6 +224,7 @@ priv fn sd_error_response(err: SourceDeletionError) -> http.Response {
 pub fn delete_sources(
     paths: core.Paths,
     bus: core.EventBus,
+    job_runtime: JobRuntime,
     res: view DeletionReservations,
     scopes: view FolderDeletionScopes,
     raw: std.json.Value,
@@ -362,7 +363,7 @@ pub fn delete_sources(
     }
     report.graph = "completed"
     for i in 0..saved.len() {
-        match delete_reserved_chat_record(paths, bus, res, reservation, saved[i], mut report, i) {
+        match delete_reserved_chat_record(paths, bus, job_runtime, res, reservation, saved[i], mut report, i) {
             .Ok { .. } => {},
             .Err { .. } => {
                 let err = deletion_io_failure(report)
@@ -539,6 +540,7 @@ priv fn sd_all_reviewed_chats_native(dir: SourceDirectory, expected: FolderDelet
 pub fn delete_folder_with_sessions(
     paths: core.Paths,
     bus: core.EventBus,
+    job_runtime: JobRuntime,
     res: view DeletionReservations,
     scopes: view FolderDeletionScopes,
     folder_id: str,
@@ -619,7 +621,7 @@ pub fn delete_folder_with_sessions(
     report.graph = "completed"
     for i in 0..plans.len() {
         let plan = plans[i]
-        match delete_reserved_chat_record(paths, bus, res, reservation, plan.chat, mut report, plan.entry_index) {
+        match delete_reserved_chat_record(paths, bus, job_runtime, res, reservation, plan.chat, mut report, plan.entry_index) {
             .Ok { .. } => {},
             .Err { .. } => {
                 let err = deletion_io_failure(report)
@@ -675,11 +677,12 @@ pub fn delete_folder_with_sessions(
 priv fn sd_run_delete_sources_locked(
     paths: core.Paths,
     bus: core.EventBus,
+    job_runtime: JobRuntime,
     raw: std.json.Value,
 ) -> Result<std.json.Value, SourceDeletionError> needs { std.sys.Fs, std.sys.Clock } {
     let res = deletion_reservations_new()
     let scopes = folder_deletion_scopes_new()
-    let out = delete_sources(paths, bus, res, scopes, raw)
+    let out = delete_sources(paths, bus, job_runtime, res, scopes, raw)
     folder_deletion_scopes_close(move scopes)
     deletion_reservations_close(move res)
     out
@@ -689,6 +692,7 @@ pub fn delete_sources_response(
     paths: core.Paths,
     data_lock: view std.sync.Mutex<()>,
     bus: core.EventBus,
+    job_runtime: JobRuntime,
     body: str,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let raw = match read_organization_action_body(body) {
@@ -699,7 +703,7 @@ pub fn delete_sources_response(
         },
     }
     let result = std.sync.Mutex.with<(), Result<std.json.Value, SourceDeletionError>>(data_lock, |mut _u: ()| -> Result<std.json.Value, SourceDeletionError> {
-        sd_run_delete_sources_locked(paths, bus, raw)
+        sd_run_delete_sources_locked(paths, bus, job_runtime, raw)
     })
     sd_emit_all(bus)
     match result {
@@ -711,13 +715,14 @@ pub fn delete_sources_response(
 priv fn sd_run_delete_folder_locked(
     paths: core.Paths,
     bus: core.EventBus,
+    job_runtime: JobRuntime,
     folder_id: str,
     mode: str,
     raw: std.json.Value,
 ) -> Result<std.json.Value, SourceDeletionError> needs { std.sys.Fs, std.sys.Clock } {
     let res = deletion_reservations_new()
     let scopes = folder_deletion_scopes_new()
-    let out = delete_folder_with_sessions(paths, bus, res, scopes, folder_id, mode, raw)
+    let out = delete_folder_with_sessions(paths, bus, job_runtime, res, scopes, folder_id, mode, raw)
     folder_deletion_scopes_close(move scopes)
     deletion_reservations_close(move res)
     out
@@ -727,6 +732,7 @@ pub fn delete_folder_response(
     paths: core.Paths,
     data_lock: view std.sync.Mutex<()>,
     bus: core.EventBus,
+    job_runtime: JobRuntime,
     folder_id: str,
     raw_path: str,
     body: str,
@@ -744,7 +750,7 @@ pub fn delete_folder_response(
         },
     }
     let result = std.sync.Mutex.with<(), Result<std.json.Value, SourceDeletionError>>(data_lock, |mut _u: ()| -> Result<std.json.Value, SourceDeletionError> {
-        sd_run_delete_folder_locked(paths, bus, folder_id, mode, raw)
+        sd_run_delete_folder_locked(paths, bus, job_runtime, folder_id, mode, raw)
     })
     sd_emit_all(bus)
     match result {

@@ -2,8 +2,11 @@ namespace server
 
 // Session deletion choreography matching old-ts chat-deletion.ts and
 // chat-deletion-reservation.ts. Turns, extractions, live jobs, ACP sessions,
-// delivery queues and side chats do not run in Blood yet; explicit seams
-// answer "none" and take running jobs from the job store.
+// delivery queues and side chats do not run in Blood yet (pending job
+// deliveries are discarded in JobRuntime); explicit seams answer "none" and
+// take running jobs from the job store.
+// Lock ordering: callers hold data_lock before calling into deletion helpers
+// that acquire JobRuntime.state (same order as runtime_jobs.blood).
 
 pub const DELETION_PENDING_CODE: str = "chat_deletion_pending"
 pub const DELETION_PENDING_ERROR: str = "This session is being deleted — try again when deletion finishes."
@@ -119,7 +122,11 @@ pub fn seam_abort_extraction(_chat_id: str) {}
 
 pub fn seam_abort_graph_chat_extraction(_chat_id: str) {}
 
-pub fn seam_discard_chat_deliveries(_chat_id: str) {}
+// Caller must hold data_lock before JobRuntime.state (same order as runtime_jobs.blood).
+// chat_id is in internal string form to match JobRuntimeState keys.
+pub fn seam_discard_chat_deliveries(rt: JobRuntime, chat_id: str) {
+    runtime_discard_chat_deliveries(rt, chat_id)
+}
 
 pub fn seam_clear_turn_failure(_chat_id: str) {}
 
@@ -487,13 +494,15 @@ priv fn del_require_current(
 pub fn delete_reserved_chat_record(
     paths: core.Paths,
     bus: core.EventBus,
+    job_runtime: JobRuntime,
     res: view DeletionReservations,
     reservation: ChatDeletionReservation,
     chat: core.ChatRecord,
     mut report: DeletionReport,
     entry_index: u64,
 ) -> Result<u64, str> needs { std.sys.Fs } {
-    let chat_id = core.decode_internal_str(chat.id() ?? "")
+    let chat_id_internal = chat.id() ?? ""
+    let chat_id = core.decode_internal_str(chat_id_internal)
     if !reservation_is_active(res, reservation, .Some(chat_id.clone())) {
         return .Err("Deletion is no longer reserved")
     }
@@ -519,7 +528,7 @@ pub fn delete_reserved_chat_record(
     let slice = report.chats.slice_mut(entry_index, entry_index + 1u64)
     slice[0].source = "deleted"
     seam_close_live_acp_session(chat_id)
-    seam_discard_chat_deliveries(chat_id)
+    seam_discard_chat_deliveries(job_runtime, chat_id_internal)
     seam_clear_turn_failure(chat_id)
     seam_clear_extraction_error(chat_id)
     seam_side_chats_stop_all(chat_id)
@@ -644,6 +653,7 @@ pub enum ChatDeleteOutcome {
 pub fn delete_chat_session(
     paths: core.Paths,
     bus: core.EventBus,
+    job_runtime: JobRuntime,
     res: view DeletionReservations,
     chat_id: str,
     mode: str,
@@ -668,7 +678,7 @@ pub fn delete_chat_session(
         .Err { .. } => return ChatDeleteOutcome.Err { error: deletion_io_failure(report) },
     }
     report.graph = "completed"
-    let jobs_removed = match delete_reserved_chat_record(paths, bus, res, reservation, plan.chat, mut report, plan.entry_index) {
+    let jobs_removed = match delete_reserved_chat_record(paths, bus, job_runtime, res, reservation, plan.chat, mut report, plan.entry_index) {
         .Ok { value } => value,
         .Err { .. } => return ChatDeleteOutcome.Err { error: deletion_io_failure(report) },
     }
@@ -722,6 +732,7 @@ pub fn delete_chat_response(
     paths: core.Paths,
     data_lock: view std.sync.Mutex<()>,
     bus: core.EventBus,
+    job_runtime: JobRuntime,
     id: str,
     raw_path: str,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
@@ -732,7 +743,7 @@ pub fn delete_chat_response(
     let mode = modes[0].clone()
     let outcome: ChatDeleteOutcome = std.sync.Mutex.with<(), ChatDeleteOutcome>(data_lock, |mut _u: ()| -> ChatDeleteOutcome {
         let res = deletion_reservations_new()
-        let out = delete_chat_session(paths, bus, res, id, mode)
+        let out = delete_chat_session(paths, bus, job_runtime, res, id, mode)
         deletion_reservations_close(move res)
         out
     })

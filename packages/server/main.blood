@@ -530,7 +530,7 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
         return post_graph_sources_bytes_response(paths, data_lock, bus, body_bytes)
     }
     let body: str = if body_bytes.len == 0u64 { "" } else { std.text.from_utf8_lossy(body_bytes) }
-    match chat_route_response(paths, data_lock, bus, price_catalog, method, raw_path, path, body) {
+    match chat_route_response(paths, data_lock, bus, price_catalog, job_runtime, method, raw_path, path, body) {
         .Some { value } => return value,
         .None => {},
     }
@@ -596,13 +596,13 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
         return put_render_settings_response(paths, data_lock, body)
     }
     if method is http.Method.Delete && collapsed == "/api/graph/sources" {
-        return delete_sources_response(paths, data_lock, bus, body)
+        return delete_sources_response(paths, data_lock, bus, job_runtime, body)
     }
     if method is http.Method.Delete && collapsed.starts_with("/api/graph/sources/folders/") {
         let raw_id = collapsed["/api/graph/sources/folders/".len()..collapsed.len()]
         if !raw_id.is_empty() && !raw_id.contains("/") {
             match decode_strict(raw_id) {
-                .Some { value: id } => return delete_folder_response(paths, data_lock, bus, id, raw_path, body),
+                .Some { value: id } => return delete_folder_response(paths, data_lock, bus, job_runtime, id, raw_path, body),
                 .None => return http.Response.empty(404u16),
             }
         }
@@ -888,8 +888,14 @@ priv fn register_server_routes(mut b: http.RouterBuilder) fails { http.RouteConf
     b.add(http.Method.Post, "/api/chats/{id}/steer", 16u32, chat_extra_policy)?
 }
 
+priv fn load_server_paths() -> core.Paths needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let paths = core.resolve_paths()
+    core.graph_store_purge_legacy(paths.data)
+    paths
+}
+
 priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig, streams: view EventStreams): http.StreamApp needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    let paths: core.Paths = core.resolve_paths()
+    let paths: core.Paths = load_server_paths()
     let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
     let price_catalog: core.PriceCatalog = core.load_price_catalog()
     let job_runtime: JobRuntime = job_runtime_new()
@@ -969,7 +975,7 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
 }
 
 priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let paths: core.Paths = core.resolve_paths()
+    let paths: core.Paths = load_server_paths()
     let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
     let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
     defer core.close(move bus)
@@ -1138,6 +1144,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         },
     }
     defer close_watch_quiet(move watcher)
+    let paths = load_server_paths()
     let bound = match bind_server() {
         .Ok { value } => value,
         .Err { error } => {
@@ -1149,7 +1156,6 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let _ = std.sys.Stdio.write_out_or_broken_pipe("[brainharness-server] Listening on http://${bound.url_host}\n") catch {
         std.sys.IoError { .. } => false,
     }
-    let paths = core.resolve_paths()
     let static_config = resolve_config(paths.root)
     let streams = event_streams_new(core.new(core.SUBSCRIBER_CAPACITY))
     defer event_streams_close(move streams)
@@ -1539,6 +1545,29 @@ test "HEAD /api/events answers 200 text/event-stream with no body" {
                 std.test.assert_eq_str("content-type", res.header("content-type") ?? "", "text/event-stream")
                 std.test.assert_eq_str("body", res.body_text()?, "")
             }
+        }
+    }
+}
+
+test "ServerExchange purges legacy graph ledgers on load" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/graph")?
+            std.sys.Fs.write("/data/graph/edges.jsonl", std.bytes.of_str("old-edge\n"))?
+            std.sys.Fs.write("/data/graph/events.jsonl", std.bytes.of_str("old-event\n"))?
+            std.sys.Fs.write("/data/graph/nodes.jsonl", std.bytes.of_str("keep\n"))?
+            let static_config = resolve_config("/")
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
+                let res = http.call_exchange(http.TestReq.get("/api/graph/status"))
+                assert res.status == 200u16
+            }
+            assert !(try std.sys.Fs.exists("/data/graph/edges.jsonl"))?
+            assert !(try std.sys.Fs.exists("/data/graph/events.jsonl"))?
+            assert (try std.sys.Fs.exists("/data/graph/nodes.jsonl"))?
         }
     }
 }

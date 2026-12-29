@@ -79,55 +79,57 @@ test "delete chat validates mode and missing chat" {
         let paths = dt_paths()
         let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         let bus = core.new(8u64)
+        let rt = job_runtime_new()
+        defer job_runtime_close(move rt)
         defer core.close(move bus)
         defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
 
         dt_seed_chat("chat_1", "Keep", "2026-01-01T00:00:00.000Z")?
 
-        let missing_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1")
+        let missing_mode = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1")
         std.test.assert_eq("missing mode status", missing_mode.status, 400u16)
         std.test.assert_eq_str("missing mode body", dt_body(missing_mode), "")
         assert !dt_has_header(missing_mode, "content-type")
 
-        let empty_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=")
+        let empty_mode = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=")
         std.test.assert_eq("empty mode status", empty_mode.status, 400u16)
         std.test.assert_eq_str("empty mode body", dt_body(empty_mode), "")
         assert !dt_has_header(empty_mode, "content-type")
 
-        let bare_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode")
+        let bare_mode = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode")
         std.test.assert_eq("bare mode status", bare_mode.status, 400u16)
         std.test.assert_eq_str("bare mode body", dt_body(bare_mode), "")
         assert !dt_has_header(bare_mode, "content-type")
 
-        let bad_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=nuke")
+        let bad_mode = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=nuke")
         std.test.assert_eq("bad mode status", bad_mode.status, 400u16)
         std.test.assert_eq_str("bad mode body", dt_body(bad_mode), "")
         assert !dt_has_header(bad_mode, "content-type")
 
-        let dup_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve&mode=purge")
+        let dup_mode = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=preserve&mode=purge")
         std.test.assert_eq("dup mode status", dup_mode.status, 400u16)
         std.test.assert_eq_str("dup mode body", dt_body(dup_mode), "")
         assert !dt_has_header(dup_mode, "content-type")
 
-        let dup_same = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve&mode=preserve")
+        let dup_same = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=preserve&mode=preserve")
         std.test.assert_eq("dup same status", dup_same.status, 400u16)
         std.test.assert_eq_str("dup same body", dt_body(dup_same), "")
 
-        let dup_enc = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve&%6dode=purge")
+        let dup_enc = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=preserve&%6dode=purge")
         std.test.assert_eq("dup encoded status", dup_enc.status, 400u16)
         std.test.assert_eq_str("dup encoded body", dt_body(dup_enc), "")
 
-        let upper_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?Mode=preserve")
+        let upper_mode = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?Mode=preserve")
         std.test.assert_eq("upper mode status", upper_mode.status, 400u16)
         std.test.assert_eq_str("upper mode body", dt_body(upper_mode), "")
 
-        let space_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve%20")
+        let space_mode = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=preserve%20")
         std.test.assert_eq("space mode status", space_mode.status, 400u16)
         std.test.assert_eq_str("space mode body", dt_body(space_mode), "")
 
         assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
 
-        let unknown = delete_chat_response(paths, lock, bus, "chat_missing", "/api/chats/chat_missing?mode=preserve")
+        let unknown = delete_chat_response(paths, lock, bus, rt, "chat_missing", "/api/chats/chat_missing?mode=preserve")
         std.test.assert_eq("unknown status", unknown.status, 404u16)
         std.test.assert_eq_str("unknown body", dt_body(unknown), "{\"error\":\"No such session\",\"code\":\"not_found\"}")
     }
@@ -139,6 +141,8 @@ test "delete chat preserve keeps graph nodes and removes bookkeeping and jobs" {
         let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         let bus = core.new(16u64)
         let sub = core.subscribe(bus)
+        let rt = job_runtime_new()
+        defer job_runtime_close(move rt)
         defer core.close(move bus)
         defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
 
@@ -152,7 +156,7 @@ test "delete chat preserve keeps graph nodes and removes bookkeeping and jobs" {
         let chains_before = dt_read_file("/data/graph/chains.jsonl")
         let pos_before = dt_read_file("/data/graph/positions.json")
 
-        let res = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve")
+        let res = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=preserve")
         std.test.assert_eq("status", res.status, 200u16)
         let parsed = core.parse_json(dt_body(res)) ?? core.json_null()
         assert core.obj_get_bool(parsed, "ok") == .Some(true)
@@ -187,6 +191,8 @@ test "delete chat purge removes orphan traces and preserves shared identity and 
         let paths = dt_paths()
         let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         let bus = core.new(8u64)
+        let rt = job_runtime_new()
+        defer job_runtime_close(move rt)
         defer core.close(move bus)
         defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
 
@@ -194,7 +200,7 @@ test "delete chat purge removes orphan traces and preserves shared identity and 
         dt_seed_chat("chat_2", "Second", "2026-01-02T00:00:00.000Z")?
         dt_seed_graph()?
 
-        let res = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=purge")
+        let res = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=purge")
         std.test.assert_eq("status", res.status, 200u16)
         let parsed = core.parse_json(dt_body(res)) ?? core.json_null()
         let stats = core.obj_get_obj(parsed, "stats") ?? core.json_null()
@@ -226,15 +232,17 @@ test "delete chat blocks running jobs, allows terminal running-status job, and e
         let paths = dt_paths()
         let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         let bus = core.new(8u64)
+        let rt = job_runtime_new()
         let resv = deletion_reservations_new()
         defer deletion_reservations_close(move resv)
+        defer job_runtime_close(move rt)
         defer core.close(move bus)
         defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
 
         dt_seed_chat("chat_1", "Busy", "2026-01-01T00:00:00.000Z")?
         dt_write_file("/data/jobs/job_live.json", "{\"id\":\"job_live\",\"kind\":\"builtin\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc1\",\"status\":\"running\",\"activity\":\"work\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")?
 
-        let blocked = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve")
+        let blocked = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=preserve")
         std.test.assert_eq("blocked status", blocked.status, 409u16)
         let bjson = core.parse_json(dt_body(blocked)) ?? core.json_null()
         assert core.obj_get_str(bjson, "code") == .Some("jobs_running")
@@ -248,13 +256,13 @@ test "delete chat blocks running jobs, allows terminal running-status job, and e
         for i in 0..falsy_results.len {
             let r = falsy_results[i]
             dt_write_file("/data/jobs/job_live.json", "{\"id\":\"job_live\",\"kind\":\"builtin\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc1\",\"status\":\"running\",\"result\":${r},\"activity\":\"work\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")?
-            let c_res = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve")
+            let c_res = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=preserve")
             std.test.assert_eq("falsy chat status ${r}", c_res.status, 409u16)
             assert dt_body(c_res).contains("\"jobs_running\"")
-            let s_res = delete_sources_response(paths, lock, bus, src_body)
+            let s_res = delete_sources_response(paths, lock, bus, rt, src_body)
             std.test.assert_eq("falsy sources status ${r}", s_res.status, 409u16)
             assert dt_body(s_res).contains("\"jobs_running\"")
-            let f_res = delete_folder_response(paths, lock, bus, "f_busy", "/api/graph/sources/folders/f_busy?mode=preserve", folder_body)
+            let f_res = delete_folder_response(paths, lock, bus, rt, "f_busy", "/api/graph/sources/folders/f_busy?mode=preserve", folder_body)
             std.test.assert_eq("falsy folder status ${r}", f_res.status, 409u16)
             assert dt_body(f_res).contains("\"jobs_running\"")
             assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
@@ -267,7 +275,7 @@ test "delete chat blocks running jobs, allows terminal running-status job, and e
             let cid = "chat_tr_${i}"
             dt_seed_chat(cid, "Truthy", "2026-01-01T00:00:00.000Z")?
             dt_write_file("/data/jobs/job_tr_${i}.json", "{\"id\":\"job_tr_${i}\",\"kind\":\"builtin\",\"chatId\":\"${cid}\",\"toolCallId\":\"tc1\",\"status\":\"running\",\"result\":${r},\"activity\":\"done\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")?
-            let tr_res = delete_chat_response(paths, lock, bus, cid, "/api/chats/${cid}?mode=preserve")
+            let tr_res = delete_chat_response(paths, lock, bus, rt, cid, "/api/chats/${cid}?mode=preserve")
             std.test.assert_eq("truthy chat status ${r}", tr_res.status, 200u16)
             assert !(try std.sys.Fs.exists("/data/chats/${cid}.json"))?
         }
@@ -279,7 +287,7 @@ test "delete chat blocks running jobs, allows terminal running-status job, and e
         let held_ids: [str] = ["chat_1"]
         let held = reserve_chat_deletion(resv, held_ids)
         assert held.is_some()
-        match delete_chat_session(paths, bus, resv, "chat_1", "preserve") {
+        match delete_chat_session(paths, bus, rt, resv, "chat_1", "preserve") {
             ChatDeleteOutcome.Err { error } => {
                 std.test.assert_eq("pending status", error.status, 409u16)
                 std.test.assert_eq_str("pending code", error.code, "chat_deletion_pending")
@@ -291,7 +299,7 @@ test "delete chat blocks running jobs, allows terminal running-status job, and e
             .None => {},
         }
 
-        let ok = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve")
+        let ok = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=preserve")
         std.test.assert_eq("ok status", ok.status, 200u16)
         assert !(try std.sys.Fs.exists("/data/chats/chat_1.json"))?
     }
@@ -302,16 +310,18 @@ test "delete chat handles plugin record bindings properly" {
         let paths = dt_paths()
         let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         let bus = core.new(8u64)
+        let rt = job_runtime_new()
+        defer job_runtime_close(move rt)
         defer core.close(move bus)
         defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
 
         dt_write_file("/data/chats/chat_p.json", "{\"id\":\"chat_p\",\"title\":\"Plugin\",\"kind\":\"acme:quiz\",\"version\":3,\"sessionKindBinding\":{\"shape\":\"teaching\",\"recordKindId\":\"acme:deck\"},\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[]}")?
-        let refused = delete_chat_response(paths, lock, bus, "chat_p", "/api/chats/chat_p?mode=purge")
+        let refused = delete_chat_response(paths, lock, bus, rt, "chat_p", "/api/chats/chat_p?mode=purge")
         std.test.assert_eq("plugin purge refused", refused.status, 409u16)
         assert dt_body(refused).contains("record-kind-unavailable")
         assert (try std.sys.Fs.exists("/data/chats/chat_p.json"))?
 
-        let preserved = delete_chat_response(paths, lock, bus, "chat_p", "/api/chats/chat_p?mode=preserve")
+        let preserved = delete_chat_response(paths, lock, bus, rt, "chat_p", "/api/chats/chat_p?mode=preserve")
         std.test.assert_eq("plugin preserve ok", preserved.status, 200u16)
         let pbody = dt_body(preserved)
         assert pbody.contains("\"possibly_partial\"")
@@ -319,7 +329,7 @@ test "delete chat handles plugin record bindings properly" {
 
         dt_write_file("/data/chats/chat_nr.json", "{\"id\":\"chat_nr\",\"title\":\"NoRec\",\"kind\":\"acme:free\",\"version\":3,\"sessionKindBinding\":{\"shape\":\"free\"},\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[]}")?
         dt_write_file("/data/graph/nodes.jsonl", "{\"id\":\"n_nr\",\"name\":\"Keep\",\"statement\":\"s\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"chat_nr\",\"messageId\":\"m1\"}]}\n")?
-        let nr = delete_chat_response(paths, lock, bus, "chat_nr", "/api/chats/chat_nr?mode=purge")
+        let nr = delete_chat_response(paths, lock, bus, rt, "chat_nr", "/api/chats/chat_nr?mode=purge")
         std.test.assert_eq("no-record purge ok", nr.status, 200u16)
         assert dt_read_file("/data/graph/nodes.jsonl").contains("n_nr")
     }
@@ -331,18 +341,20 @@ test "delete sources validates input and removes selected sources and empty fold
         let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         let bus = core.new(16u64)
         let sub = core.subscribe(bus)
+        let rt = job_runtime_new()
+        defer job_runtime_close(move rt)
         defer core.close(move bus)
         defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
 
-        let bad_json = delete_sources_response(paths, lock, bus, "{")
+        let bad_json = delete_sources_response(paths, lock, bus, rt, "{")
         std.test.assert_eq("bad json", bad_json.status, 400u16)
         assert !dt_body(bad_json).contains("\"code\"")
 
-        let missing_flag = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"src_1\"],\"folderIds\":[]}")
+        let missing_flag = delete_sources_response(paths, lock, bus, rt, "{\"sourceIds\":[\"src_1\"],\"folderIds\":[]}")
         std.test.assert_eq("missing deleteSessions", missing_flag.status, 400u16)
         std.test.assert_eq_str("missing flag body", dt_body(missing_flag), "{\"error\":\"Session deletion must be explicitly selected or declined.\",\"code\":\"invalid_source_deletion\"}")
 
-        let empty_sel = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[],\"folderIds\":[],\"deleteSessions\":false}")
+        let empty_sel = delete_sources_response(paths, lock, bus, rt, "{\"sourceIds\":[],\"folderIds\":[],\"deleteSessions\":false}")
         std.test.assert_eq("empty selection", empty_sel.status, 400u16)
         assert dt_body(empty_sel).contains("Select at least one source or folder.")
 
@@ -353,14 +365,14 @@ test "delete sources validates input and removes selected sources and empty fold
         dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[{\"id\":\"f_empty\",\"name\":\"EmptyAfter\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"},{\"id\":\"f_keep\",\"name\":\"KeepMe\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"chat_1\":{\"folderId\":\"f_empty\"},\"chat_2\":{\"folderId\":\"f_keep\"},\"src_1\":{\"folderId\":\"f_empty\"},\"src_2\":{\"folderId\":\"f_keep\"}}}")?
 
         // Delete chat_1 traces only (deleteSessions: false) -> chat record remains, no report field.
-        let traces_only = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"chat_1\"],\"folderIds\":[],\"deleteSessions\":false}")
+        let traces_only = delete_sources_response(paths, lock, bus, rt, "{\"sourceIds\":[\"chat_1\"],\"folderIds\":[],\"deleteSessions\":false}")
         std.test.assert_eq("traces only", traces_only.status, 200u16)
         assert !dt_body(traces_only).contains("\"report\"")
         assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
         assert !dt_read_file("/data/graph/nodes.jsonl").contains("n_only_c1")
 
         // Delete chat_1 session + src_1 + f_empty (and request f_keep which still has entries).
-        let del = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"chat_1\",\"src_1\"],\"folderIds\":[\"f_empty\",\"f_keep\"],\"deleteSessions\":true}")
+        let del = delete_sources_response(paths, lock, bus, rt, "{\"sourceIds\":[\"chat_1\",\"src_1\"],\"folderIds\":[\"f_empty\",\"f_keep\"],\"deleteSessions\":true}")
         std.test.assert_eq("del sources ok", del.status, 200u16)
         assert dt_body(del).contains("\"report\"")
         assert !(try std.sys.Fs.exists("/data/chats/chat_1.json"))?
@@ -381,6 +393,8 @@ test "delete folder validates scope and preserves or purges within reviewed tree
         let paths = dt_paths()
         let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         let bus = core.new(16u64)
+        let rt = job_runtime_new()
+        defer job_runtime_close(move rt)
         defer core.close(move bus)
         defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
 
@@ -390,7 +404,7 @@ test "delete folder validates scope and preserves or purges within reviewed tree
         dt_write_file("/data/graph/sources.json", "{\"src_in\":{\"id\":\"src_in\",\"filePath\":\"/notes/in.md\",\"importedAt\":\"2026-01-01T00:00:00.000Z\"}}")?
         dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[{\"id\":\"f_parent\",\"name\":\"Parent\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"},{\"id\":\"f_root\",\"name\":\"Root\",\"parentId\":\"f_parent\",\"createdAt\":\"2026-01-01T00:00:00.000Z\"},{\"id\":\"f_child\",\"name\":\"Child\",\"parentId\":\"f_root\",\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"chat_1\":{\"folderId\":\"f_child\"},\"src_in\":{\"folderId\":\"f_child\"},\"chat_2\":{\"folderId\":\"f_parent\"}}}")?
 
-        let bad_scope = delete_folder_response(paths, lock, bus, "f_root", "/api/graph/sources/folders/f_root?mode=purge", "{}")
+        let bad_scope = delete_folder_response(paths, lock, bus, rt, "f_root", "/api/graph/sources/folders/f_root?mode=purge", "{}")
         std.test.assert_eq("bad scope", bad_scope.status, 400u16)
         std.test.assert_eq_str("bad scope body", dt_body(bad_scope), "{\"error\":\"A folder deletion must include the reviewed scope.\",\"code\":\"bad_folder_scope\"}")
 
@@ -406,7 +420,7 @@ test "delete folder validates scope and preserves or purges within reviewed tree
         ]
         for i in 0..bad_folder_paths.len {
             let p = bad_folder_paths[i]
-            let bad_mode = delete_folder_response(paths, lock, bus, "f_root", p, "{\"parentId\":\"f_parent\",\"folderIds\":[\"f_root\",\"f_child\"],\"chatIds\":[\"chat_1\"],\"noteIds\":[\"src_in\"]}")
+            let bad_mode = delete_folder_response(paths, lock, bus, rt, "f_root", p, "{\"parentId\":\"f_parent\",\"folderIds\":[\"f_root\",\"f_child\"],\"chatIds\":[\"chat_1\"],\"noteIds\":[\"src_in\"]}")
             std.test.assert_eq("bad mode ${p}", bad_mode.status, 400u16)
             std.test.assert_eq_str("bad mode body ${p}", dt_body(bad_mode), "")
             assert !dt_has_header(bad_mode, "content-type")
@@ -414,16 +428,16 @@ test "delete folder validates scope and preserves or purges within reviewed tree
         assert core.poll(bus, sub).len() == 0u64
         assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
 
-        let missing = delete_folder_response(paths, lock, bus, "f_nope", "/api/graph/sources/folders/f_nope?mode=purge", "{\"parentId\":null,\"folderIds\":[\"f_nope\"],\"chatIds\":[],\"noteIds\":[]}")
+        let missing = delete_folder_response(paths, lock, bus, rt, "f_nope", "/api/graph/sources/folders/f_nope?mode=purge", "{\"parentId\":null,\"folderIds\":[\"f_nope\"],\"chatIds\":[],\"noteIds\":[]}")
         std.test.assert_eq("missing folder", missing.status, 404u16)
         std.test.assert_eq_str("missing folder body", dt_body(missing), "{\"error\":\"This folder no longer exists.\",\"code\":\"not_found\"}")
 
-        let stale = delete_folder_response(paths, lock, bus, "f_root", "/api/graph/sources/folders/f_root?mode=purge", "{\"parentId\":\"f_parent\",\"folderIds\":[\"f_root\"],\"chatIds\":[],\"noteIds\":[]}")
+        let stale = delete_folder_response(paths, lock, bus, rt, "f_root", "/api/graph/sources/folders/f_root?mode=purge", "{\"parentId\":\"f_parent\",\"folderIds\":[\"f_root\"],\"chatIds\":[],\"noteIds\":[]}")
         std.test.assert_eq("stale scope", stale.status, 409u16)
         assert dt_body(stale).contains("folder_scope_changed")
         assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
 
-        let ok = delete_folder_response(paths, lock, bus, "f_root", "/api/graph/sources/folders/f_root?mode=purge", "{\"parentId\":\"f_parent\",\"folderIds\":[\"f_root\",\"f_child\"],\"chatIds\":[\"chat_1\"],\"noteIds\":[\"src_in\"]}")
+        let ok = delete_folder_response(paths, lock, bus, rt, "f_root", "/api/graph/sources/folders/f_root?mode=purge", "{\"parentId\":\"f_parent\",\"folderIds\":[\"f_root\",\"f_child\"],\"chatIds\":[\"chat_1\"],\"noteIds\":[\"src_in\"]}")
         std.test.assert_eq("folder purge ok", ok.status, 200u16)
         let body = dt_body(ok)
         assert body.starts_with("{\"ok\":true,")
@@ -533,6 +547,8 @@ test "delete sources 500 error omits code field" {
         let paths = dt_paths()
         let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         let bus = core.new(8u64)
+        let rt = job_runtime_new()
+        defer job_runtime_close(move rt)
         defer core.close(move bus)
         defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
 
@@ -540,11 +556,11 @@ test "delete sources 500 error omits code field" {
         dt_write_file("/data/graph/source-organization.json", "{corrupt")?
 
         let want = "{\"error\":\"Could not finish source deletion. Some entries may already have been removed; refresh or retry.\"}"
-        let r_false = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"x\"],\"folderIds\":[],\"deleteSessions\":false}")
+        let r_false = delete_sources_response(paths, lock, bus, rt, "{\"sourceIds\":[\"x\"],\"folderIds\":[],\"deleteSessions\":false}")
         std.test.assert_eq("500 false status", r_false.status, 500u16)
         std.test.assert_eq_str("500 false body", dt_body(r_false), want)
 
-        let r_true = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"x\"],\"folderIds\":[],\"deleteSessions\":true}")
+        let r_true = delete_sources_response(paths, lock, bus, rt, "{\"sourceIds\":[\"x\"],\"folderIds\":[],\"deleteSessions\":true}")
         std.test.assert_eq("500 true status", r_true.status, 500u16)
         std.test.assert_eq_str("500 true body", dt_body(r_true), want)
     }
@@ -555,6 +571,8 @@ test "delete routes refuse null and non-string kind on purge and report skipped 
         let paths = dt_paths()
         let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         let bus = core.new(8u64)
+        let rt = job_runtime_new()
+        defer job_runtime_close(move rt)
         defer core.close(move bus)
         defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
 
@@ -571,14 +589,14 @@ test "delete routes refuse null and non-string kind on purge and report skipped 
             dt_write_file("/data/graph/source-organization.json", org_json)?
 
             // 1. DELETE /api/chats/:id?mode=purge
-            let c_purge = delete_chat_response(paths, lock, bus, cid, "/api/chats/${cid}?mode=purge")
+            let c_purge = delete_chat_response(paths, lock, bus, rt, cid, "/api/chats/${cid}?mode=purge")
             std.test.assert_eq("chat purge ${k}", c_purge.status, 409u16)
             assert dt_body(c_purge).contains("record-kind-unavailable")
             assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
             std.test.assert_eq_str("chat purge nodes ${k}", dt_read_file("/data/graph/nodes.jsonl"), nodes_json)
 
             // 2. DELETE /api/graph/sources (deleteSessions: true)
-            let s_res = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"${cid}\"],\"folderIds\":[],\"deleteSessions\":true}")
+            let s_res = delete_sources_response(paths, lock, bus, rt, "{\"sourceIds\":[\"${cid}\"],\"folderIds\":[],\"deleteSessions\":true}")
             std.test.assert_eq("sources ${k}", s_res.status, 409u16)
             assert dt_body(s_res).contains("record-kind-unavailable")
             assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
@@ -586,7 +604,7 @@ test "delete routes refuse null and non-string kind on purge and report skipped 
 
             // 3. DELETE /api/graph/sources/folders/:id?mode=purge
             let f_body = "{\"parentId\":null,\"folderIds\":[\"f_bk\"],\"chatIds\":[\"${cid}\"],\"noteIds\":[]}"
-            let f_purge = delete_folder_response(paths, lock, bus, "f_bk", "/api/graph/sources/folders/f_bk?mode=purge", f_body)
+            let f_purge = delete_folder_response(paths, lock, bus, rt, "f_bk", "/api/graph/sources/folders/f_bk?mode=purge", f_body)
             std.test.assert_eq("folder purge ${k}", f_purge.status, 409u16)
             assert dt_body(f_purge).contains("record-kind-unavailable")
             assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
@@ -595,12 +613,12 @@ test "delete routes refuse null and non-string kind on purge and report skipped 
 
             // preserve: objects/arrays fail JS === recheck (409), primitives delete and report skipped saved-binding.
             let is_ref = k == "{}" || k == "[]"
-            let c_pres = delete_chat_response(paths, lock, bus, cid, "/api/chats/${cid}?mode=preserve")
+            let c_pres = delete_chat_response(paths, lock, bus, rt, cid, "/api/chats/${cid}?mode=preserve")
             if is_ref {
                 std.test.assert_eq("chat preserve ref ${k}", c_pres.status, 409u16)
                 assert dt_body(c_pres).contains("record-kind-unavailable")
                 assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
-                let f_pres = delete_folder_response(paths, lock, bus, "f_bk", "/api/graph/sources/folders/f_bk?mode=preserve", f_body)
+                let f_pres = delete_folder_response(paths, lock, bus, rt, "f_bk", "/api/graph/sources/folders/f_bk?mode=preserve", f_body)
                 std.test.assert_eq("folder preserve ref ${k}", f_pres.status, 409u16)
                 assert dt_body(f_pres).contains("record-kind-unavailable")
                 assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
@@ -613,7 +631,7 @@ test "delete routes refuse null and non-string kind on purge and report skipped 
 
                 // Re-seed for folder preserve test.
                 dt_write_file("/data/chats/${cid}.json", chat_json)?
-                let f_pres = delete_folder_response(paths, lock, bus, "f_bk", "/api/graph/sources/folders/f_bk?mode=preserve", f_body)
+                let f_pres = delete_folder_response(paths, lock, bus, rt, "f_bk", "/api/graph/sources/folders/f_bk?mode=preserve", f_body)
                 std.test.assert_eq("folder preserve ${k}", f_pres.status, 200u16)
                 let fbody = dt_body(f_pres)
                 assert fbody.contains("\"possibly_partial\"")
@@ -629,6 +647,8 @@ test "delete audit edge cases: legacy plugin version, ref createdAt, string mess
         let paths = dt_paths()
         let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
         let bus = core.new(8u64)
+        let rt = job_runtime_new()
+        defer job_runtime_close(move rt)
         defer core.close(move bus)
         defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
 
@@ -639,7 +659,7 @@ test "delete audit edge cases: legacy plugin version, ref createdAt, string mess
         for i in 0..bad_vers.len {
             let cid = "chat_lv_${i}"
             dt_write_file("/data/chats/${cid}.json", "{\"id\":\"${cid}\",\"title\":\"L\",\"kind\":\"acme:quiz\",\"version\":${bad_vers[i]},\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[]}")?
-            let res = delete_chat_response(paths, lock, bus, cid, "/api/chats/${cid}?mode=preserve")
+            let res = delete_chat_response(paths, lock, bus, rt, cid, "/api/chats/${cid}?mode=preserve")
             std.test.assert_eq("legacy ver ${bad_vers[i]}", res.status, 200u16)
             assert dt_body(res).contains("\"possibly_partial\"")
             assert dt_body(res).contains("\"saved-binding\"")
@@ -651,12 +671,12 @@ test "delete audit edge cases: legacy plugin version, ref createdAt, string mess
             let cid = "chat_cd_${i}"
             dt_write_file("/data/chats/${cid}.json", "{\"id\":\"${cid}\",\"title\":\"D\",\"createdAt\":${bad_dates[i]},\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[],\"version\":2}")?
             dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[{\"id\":\"f_cd\",\"name\":\"CD\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"${cid}\":{\"folderId\":\"f_cd\"}}}")?
-            let c_res = delete_chat_response(paths, lock, bus, cid, "/api/chats/${cid}?mode=preserve")
+            let c_res = delete_chat_response(paths, lock, bus, rt, cid, "/api/chats/${cid}?mode=preserve")
             std.test.assert_eq("chat createdAt ${bad_dates[i]}", c_res.status, 409u16)
             assert dt_body(c_res).contains("record-kind-unavailable")
             assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
             let f_body = "{\"parentId\":null,\"folderIds\":[\"f_cd\"],\"chatIds\":[\"${cid}\"],\"noteIds\":[]}"
-            let f_res = delete_folder_response(paths, lock, bus, "f_cd", "/api/graph/sources/folders/f_cd?mode=preserve", f_body)
+            let f_res = delete_folder_response(paths, lock, bus, rt, "f_cd", "/api/graph/sources/folders/f_cd?mode=preserve", f_body)
             std.test.assert_eq("folder createdAt ${bad_dates[i]}", f_res.status, 409u16)
             assert dt_body(f_res).contains("record-kind-unavailable")
             assert (try std.sys.Fs.exists("/data/chats/${cid}.json"))?
@@ -665,15 +685,106 @@ test "delete audit edge cases: legacy plugin version, ref createdAt, string mess
         // String messages is skipped by list_chats so source deletion keeps the chat file.
         dt_write_file("/data/chats/chat_sm.json", "{\"id\":\"chat_sm\",\"title\":\"S\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":\"hi\",\"version\":2}")?
         dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[],\"placements\":{}}")?
-        let sm_res = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"chat_sm\"],\"folderIds\":[],\"deleteSessions\":true}")
+        let sm_res = delete_sources_response(paths, lock, bus, rt, "{\"sourceIds\":[\"chat_sm\"],\"folderIds\":[],\"deleteSessions\":true}")
         std.test.assert_eq("string messages sources", sm_res.status, 200u16)
         assert (try std.sys.Fs.exists("/data/chats/chat_sm.json"))?
 
         // Non-string kind in folder purge when file id mismatches returns 404 not_found (not 409 purge-unsupported).
         dt_write_file("/data/chats/wrong_name.json", "{\"id\":\"chat_mm\",\"title\":\"MM\",\"kind\":123,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[],\"version\":2}")?
         dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[{\"id\":\"f_mm\",\"name\":\"MM\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"chat_mm\":{\"folderId\":\"f_mm\"}}}")?
-        let mm_res = delete_folder_response(paths, lock, bus, "f_mm", "/api/graph/sources/folders/f_mm?mode=purge", "{\"parentId\":null,\"folderIds\":[\"f_mm\"],\"chatIds\":[\"chat_mm\"],\"noteIds\":[]}")
+        let mm_res = delete_folder_response(paths, lock, bus, rt, "f_mm", "/api/graph/sources/folders/f_mm?mode=purge", "{\"parentId\":null,\"folderIds\":[\"f_mm\"],\"chatIds\":[\"chat_mm\"],\"noteIds\":[]}")
         std.test.assert_eq("folder kind int mismatch status", mm_res.status, 404u16)
         assert dt_body(mm_res).contains("not_found")
+    }
+}
+
+test "deleting a chat discards its pending job deliveries without touching other chats" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = dt_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus = core.new(16u64)
+        let rt = job_runtime_new()
+        defer job_runtime_close(move rt)
+        defer core.close(move bus)
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        dt_seed_chat("chat_d1", "Del1", "2026-01-01T00:00:00.000Z")?
+        dt_seed_chat("chat_d2", "Del2", "2026-01-02T00:00:00.000Z")?
+        dt_seed_chat("chat_keep", "Keep", "2026-01-03T00:00:00.000Z")?
+        dt_seed_chat("chat_src", "Src", "2026-01-04T00:00:00.000Z")?
+        dt_seed_chat("chat_fld", "Fld", "2026-01-05T00:00:00.000Z")?
+
+        dt_write_file("/data/jobs/job_d1.json", "{\"id\":\"job_d1\",\"kind\":\"research\",\"chatId\":\"chat_d1\",\"toolCallId\":\"tc1\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"brief\":\"ok\",\"sources\":[]}}")?
+        dt_write_file("/data/jobs/job_keep.json", "{\"id\":\"job_keep\",\"kind\":\"research\",\"chatId\":\"chat_keep\",\"toolCallId\":\"tc2\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"brief\":\"ok\",\"sources\":[]}}")?
+        dt_write_file("/data/jobs/job_src.json", "{\"id\":\"job_src\",\"kind\":\"research\",\"chatId\":\"chat_src\",\"toolCallId\":\"tc3\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"brief\":\"ok\",\"sources\":[]}}")?
+        dt_write_file("/data/jobs/job_fld.json", "{\"id\":\"job_fld\",\"kind\":\"research\",\"chatId\":\"chat_fld\",\"toolCallId\":\"tc4\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"brief\":\"ok\",\"sources\":[]}}")?
+        dt_write_file("/data/jobs/job_d2_run.json", "{\"id\":\"job_d2_run\",\"kind\":\"builtin\",\"chatId\":\"chat_d2\",\"toolCallId\":\"tc6\",\"status\":\"running\",\"activity\":\"work\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}")?
+        dt_write_file("/data/jobs/job_d2_pend.json", "{\"id\":\"job_d2_pend\",\"kind\":\"research\",\"chatId\":\"chat_d2\",\"toolCallId\":\"tc7\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"brief\":\"ok\",\"sources\":[]}}")?
+        dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[{\"id\":\"f_del\",\"name\":\"Del\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"chat_fld\":{\"folderId\":\"f_del\"}}}")?
+
+        runtime_restore_pending_deliveries(paths.data, lock, bus, rt, "chat_d1")
+        runtime_restore_pending_deliveries(paths.data, lock, bus, rt, "chat_d2")
+        runtime_restore_pending_deliveries(paths.data, lock, bus, rt, "chat_keep")
+        runtime_restore_pending_deliveries(paths.data, lock, bus, rt, "chat_src")
+        runtime_restore_pending_deliveries(paths.data, lock, bus, rt, "chat_fld")
+
+        std.test.assert_eq("d1 queued", runtime_queued_steers(rt, "chat_d1").len(), 1u64)
+        std.test.assert_eq("d2 queued", runtime_queued_steers(rt, "chat_d2").len(), 1u64)
+        std.test.assert_eq("keep queued", runtime_queued_steers(rt, "chat_keep").len(), 1u64)
+        std.test.assert_eq("src queued", runtime_queued_steers(rt, "chat_src").len(), 1u64)
+        std.test.assert_eq("fld queued", runtime_queued_steers(rt, "chat_fld").len(), 1u64)
+
+        // Seed failed_handoffs for chat_d1 and chat_keep via the state mutex.
+        rt.state.with { mut st =>
+            let _ = st.failed_handoffs.insert("chat_d1")
+            let _ = st.failed_handoffs.insert("chat_keep")
+        }
+
+        // Refused deletes leave pending deliveries intact.
+        let bad = delete_chat_response(paths, lock, bus, rt, "chat_d1", "/api/chats/chat_d1?mode=bad")
+        std.test.assert_eq("bad mode", bad.status, 400u16)
+        std.test.assert_eq("d1 still queued after bad mode", runtime_queued_steers(rt, "chat_d1").len(), 1u64)
+
+        let blocked = delete_chat_response(paths, lock, bus, rt, "chat_d2", "/api/chats/chat_d2?mode=preserve")
+        std.test.assert_eq("d2 blocked", blocked.status, 409u16)
+        std.test.assert_eq("d2 still queued after 409", runtime_queued_steers(rt, "chat_d2").len(), 1u64)
+
+        let traces_only = delete_sources_response(paths, lock, bus, rt, "{\"sourceIds\":[\"chat_src\"],\"folderIds\":[],\"deleteSessions\":false}")
+        std.test.assert_eq("traces only", traces_only.status, 200u16)
+        std.test.assert_eq("src still queued after traces only", runtime_queued_steers(rt, "chat_src").len(), 1u64)
+
+        // Successful DELETE /api/chats/:id discards queues and failed_handoffs for that chat only.
+        let del1 = delete_chat_response(paths, lock, bus, rt, "chat_d1", "/api/chats/chat_d1?mode=preserve")
+        std.test.assert_eq("del d1", del1.status, 200u16)
+        std.test.assert_eq("d1 discarded", runtime_queued_steers(rt, "chat_d1").len(), 0u64)
+        assert !runtime_has_failed_handoff(rt, "chat_d1")
+        std.test.assert_eq("keep untouched", runtime_queued_steers(rt, "chat_keep").len(), 1u64)
+        assert runtime_has_failed_handoff(rt, "chat_keep")
+
+        // seam_discard_chat_deliveries keeps internal string form distinct (literal U+E000 vs lone surrogate).
+        let pua_internal = core.encode_plain_str("chat_\u{E000}")
+        let sur_internal = "chat_\u{E000}\u{E001}"
+        rt.state.with { mut st =>
+            let _ = st.failed_handoffs.insert(pua_internal.clone())
+            let _ = st.failed_handoffs.insert(sur_internal.clone())
+        }
+        seam_discard_chat_deliveries(rt, pua_internal)
+        assert !runtime_has_failed_handoff(rt, pua_internal)
+        assert runtime_has_failed_handoff(rt, sur_internal)
+        seam_discard_chat_deliveries(rt, sur_internal)
+        assert !runtime_has_failed_handoff(rt, sur_internal)
+
+        // Source deletion with deleteSessions: true discards deliveries.
+        let del_src = delete_sources_response(paths, lock, bus, rt, "{\"sourceIds\":[\"chat_src\"],\"folderIds\":[],\"deleteSessions\":true}")
+        std.test.assert_eq("del src", del_src.status, 200u16)
+        std.test.assert_eq("src discarded", runtime_queued_steers(rt, "chat_src").len(), 0u64)
+
+        // Folder deletion discards deliveries of deleted chats.
+        let del_fld = delete_folder_response(paths, lock, bus, rt, "f_del", "/api/graph/sources/folders/f_del?mode=preserve", "{\"parentId\":null,\"folderIds\":[\"f_del\"],\"chatIds\":[\"chat_fld\"],\"noteIds\":[]}")
+        std.test.assert_eq("del fld", del_fld.status, 200u16)
+        std.test.assert_eq("fld discarded", runtime_queued_steers(rt, "chat_fld").len(), 0u64)
+
+        std.test.assert_eq("keep still untouched", runtime_queued_steers(rt, "chat_keep").len(), 1u64)
+        assert runtime_has_failed_handoff(rt, "chat_keep")
     }
 }

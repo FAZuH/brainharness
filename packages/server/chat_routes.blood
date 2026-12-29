@@ -868,6 +868,7 @@ priv fn chat_route_response(
     data_lock: view std.sync.Mutex<()>,
     bus: core.EventBus,
     price_catalog: core.PriceCatalog,
+    job_runtime: JobRuntime,
     method: http.Method,
     raw_path: str,
     normalized_path: str,
@@ -895,7 +896,7 @@ priv fn chat_route_response(
             } else if method is http.Method.Put {
                 .Some(rename_chat_response(paths, data_lock, bus, id, body))
             } else if method is http.Method.Delete {
-                .Some(delete_chat_response(paths, data_lock, bus, id, raw_path))
+                .Some(delete_chat_response(paths, data_lock, bus, job_runtime, id, raw_path))
             } else {
                 .None
             }
