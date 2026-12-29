@@ -4,6 +4,22 @@ pub struct ModelLevels {
     pub providers: std.Map<str, std.Map<str, Vec<str>>>,
 }
 
+pub struct CatalogModelEntry {
+    pub id: str,
+    pub name: str,
+    pub provider: str,
+    pub reasoning: bool,
+    pub input: Vec<str>,
+    pub supported_levels: Vec<str>,
+    pub cost: Option<std.json.Value>,
+    pub context_window: std.json.Value,
+    pub max_tokens: std.json.Value,
+}
+
+pub struct ModelCatalog {
+    pub providers: std.Map<str, Vec<CatalogModelEntry>>,
+}
+
 @derive(std.Eq)
 pub struct ModelRef {
     pub provider: str,
@@ -78,4 +94,129 @@ pub fn first_composer_model(models: Option<std.json.Value>, levels: ModelLevels)
         thinking_level,
         levels: lv,
     }
+}
+
+pub fn empty_model_catalog() -> ModelCatalog {
+    ModelCatalog { providers: std.Map.new<str, Vec<CatalogModelEntry>>() }
+}
+
+fn parse_cost_object(raw: std.json.Value) -> Option<std.json.Value> {
+    if !raw.is_object() { return .None }
+    let input = match obj_get(raw, "input") { .Some { value } => value, .None => return .None }
+    let output = match obj_get(raw, "output") { .Some { value } => value, .None => return .None }
+    let cache_read = match obj_get(raw, "cacheRead") { .Some { value } => value, .None => return .None }
+    let cache_write = match obj_get(raw, "cacheWrite") { .Some { value } => value, .None => return .None }
+    if input.as_f64().is_none() || output.as_f64().is_none() || cache_read.as_f64().is_none() || cache_write.as_f64().is_none() {
+        return .None
+    }
+    let o = std.json.object()
+    o.push("input", input)
+    o.push("output", output)
+    o.push("cacheRead", cache_read)
+    o.push("cacheWrite", cache_write)
+    .Some(o.finish())
+}
+
+fn parse_catalog_entry(provider: str, raw: std.json.Value) -> Option<CatalogModelEntry> {
+    if !raw.is_object() { return .None }
+    let id = match obj_get_str(raw, "id") { .Some { value } => value, .None => return .None }
+    let name = match obj_get_str(raw, "name") { .Some { value } => value, .None => return .None }
+    let reasoning = match obj_get_bool(raw, "reasoning") { .Some { value } => value, .None => return .None }
+    let input = match obj_get(raw, "input") {
+        .Some { value } => match parse_str_list(value) { .Some { value } => value, .None => return .None },
+        .None => return .None,
+    }
+    let supported_levels = match obj_get(raw, "supportedLevels") {
+        .Some { value } => match parse_str_list(value) { .Some { value } => value, .None => return .None },
+        .None => return .None,
+    }
+    let cost: Option<std.json.Value> = match obj_get(raw, "cost") {
+        .Some { value } => {
+            if value.is_null() {
+                .None
+            } else {
+                match parse_cost_object(value) {
+                    .Some { value: c } => .Some(c),
+                    .None => return .None,
+                }
+            }
+        },
+        .None => return .None,
+    }
+    let context_window = match obj_get(raw, "contextWindow") {
+        .Some { value } => if value.is_null() || value.as_f64().is_some() { value } else { return .None },
+        .None => return .None,
+    }
+    let max_tokens = match obj_get(raw, "maxTokens") {
+        .Some { value } => if value.is_null() || value.as_f64().is_some() { value } else { return .None },
+        .None => return .None,
+    }
+    .Some(CatalogModelEntry {
+        id,
+        name,
+        provider: provider.clone(),
+        reasoning,
+        input,
+        supported_levels,
+        cost,
+        context_window,
+        max_tokens,
+    })
+}
+
+pub fn load_model_catalog(shared_data_dir: str) -> ModelCatalog needs { std.sys.Fs } {
+    let providers: std.Map<str, Vec<CatalogModelEntry>> = std.Map.new<str, Vec<CatalogModelEntry>>()
+    let root = match read_json_file(std.path.join(shared_data_dir, "model-catalog.json")) {
+        .Ok { value } => value,
+        _ => return ModelCatalog { providers },
+    }
+    for provider_entry in object_entries(root) {
+        if !provider_entry.1.is_array() { continue }
+        let models: Vec<CatalogModelEntry> = Vec.new()
+        let n = list_len(provider_entry.1)
+        for i in 0..n {
+            let item = match list_at(provider_entry.1, i) {
+                .Some { value } => value,
+                .None => continue,
+            }
+            match parse_catalog_entry(provider_entry.0, item) {
+                .Some { value } => models.push(value),
+                .None => {},
+            }
+        }
+        providers.insert(provider_entry.0.clone(), models)
+    }
+    ModelCatalog { providers }
+}
+
+pub fn catalog_models_for(catalog: ModelCatalog, provider: str) -> Vec<CatalogModelEntry> {
+    match catalog.providers.lookup(provider) {
+        .Some { value } => value,
+        .None => Vec.new<CatalogModelEntry>(),
+    }
+}
+
+pub fn catalog_model_entry_json(entry: CatalogModelEntry) -> std.json.Value {
+    let input_items: Vec<std.json.Value> = Vec.new()
+    for modality in entry.input {
+        input_items.push(std.json.Value.Str { value: modality.clone() })
+    }
+    let level_items: Vec<std.json.Value> = Vec.new()
+    for level in entry.supported_levels {
+        level_items.push(std.json.Value.Str { value: level.clone() })
+    }
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str { value: entry.id.clone() })
+    o.push("name", std.json.Value.Str { value: entry.name.clone() })
+    o.push("provider", std.json.Value.Str { value: entry.provider.clone() })
+    o.push("reasoning", json_bool(entry.reasoning))
+    o.push("input", json_list(input_items))
+    o.push("supportedLevels", json_list(level_items))
+    match entry.cost {
+        .Some { value } => o.push("cost", value.clone()),
+        .None => o.push("cost", json_null()),
+    }
+    o.push("contextWindow", entry.context_window.clone())
+    o.push("maxTokens", entry.max_tokens.clone())
+    o.finish()
 }

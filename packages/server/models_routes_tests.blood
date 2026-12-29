@@ -1,0 +1,347 @@
+namespace server
+
+priv fn models_test_paths() -> core.Paths {
+    core.Paths {
+        root: "/",
+        data: "/data",
+        settings_file: "/data/settings.json",
+        prompts_override_dir: "/data/prompts",
+        themes_dir: "/data/themes",
+        auth_file: "/auth.json",
+        prompts_dir: "/prompts",
+        shared_data_dir: "/packages/schema/data",
+    }
+}
+
+priv fn models_write_defaults() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/data")?
+    std.sys.Fs.make_dir_all("/packages/schema/data")?
+    std.sys.Fs.write(
+        "/packages/schema/data/settings-defaults.json",
+        std.bytes.of_str("{\"version\":1,\"factory\":{\"version\":1,\"agent\":{\"workerRequestConcurrency\":8},\"general\":{\"autoUpdate\":true},\"dictation\":{\"engine\":\"deepgram\",\"language\":\"en\",\"customBaseUrl\":\"\",\"customModel\":\"\",\"groqModel\":\"whisper-large-v3-turbo\"},\"appearance\":{\"theme\":\"default\",\"background\":null,\"colors\":{},\"fontFamily\":null,\"proseFontSize\":16,\"codeLigatures\":false,\"sessionNameSerif\":true,\"compactSessionList\":false,\"transcriptMaxWidth\":null,\"adaptiveQuestions\":true,\"mdRendering\":{\"headingWeight\":900,\"boldColor\":null,\"italicColor\":null},\"expandByDefault\":{\"userThinking\":true,\"why\":false,\"agentThinking\":false}},\"graph\":{\"enabled\":true,\"rendering\":true,\"extractionChunkTokens\":4096},\"compaction\":{\"thresholdTokens\":150000,\"includeReasoning\":false}},\"modelSlots\":[\"strong\",\"cheap\",\"vision\"],\"backgroundModelRoles\":[\"researcher\",\"demoBuilder\",\"visualMaker\",\"extractor\",\"auditor\",\"sideQuestion\"],\"roleSlot\":{\"prober\":\"strong\",\"teacher\":\"strong\",\"researcher\":\"cheap\",\"demoBuilder\":\"cheap\",\"extractor\":\"cheap\",\"auditor\":\"cheap\",\"visualMaker\":\"vision\",\"pdfReader\":\"vision\",\"sideQuestion\":\"strong\"},\"disclosures\":{\"userThinking\":{\"expandByDefault\":true,\"action\":\"toggle-user-thinking\",\"label\":\"Your thinking\"},\"why\":{\"expandByDefault\":false,\"action\":\"toggle-why\",\"label\":\"Why explanations\"},\"agentThinking\":{\"expandByDefault\":false,\"action\":\"toggle-agent-thinking\",\"label\":\"Agent thinking\"}},\"defaultThinkingOrder\":[\"medium\",\"low\",\"high\",\"minimal\",\"xhigh\",\"max\"],\"cacheRetentions\":[\"none\",\"short\",\"long\"],\"transcriptWidth\":{\"minRem\":46,\"maxRem\":120,\"stepRem\":2},\"extractionChunkTokensFloor\":500,\"compactionThresholdFloor\":32000}"),
+    )?
+}
+
+priv fn models_call(paths: core.Paths, catalog: core.ModelCatalog, method: http.Method, path: str) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let lock = std.sync.Mutex.new<()>(())
+    let ks = core.key_store_new()
+    defer core.key_store_close(move ks)
+    core.key_store_init_env(ks, paths)
+    let res = models_route_response(paths, lock, ks, catalog, method, path)
+    let _ = std.sync.Mutex.into_inner(move lock)
+    res
+}
+
+priv fn models_must_resp(move opt: Option<http.Response>) -> http.Response {
+    match move opt {
+        .Some { value } => move value,
+        .None => {
+            assert false
+            http.Response.empty(0u16)
+        },
+    }
+}
+
+priv fn models_must_val(opt: Option<std.json.Value>) -> std.json.Value {
+    match opt {
+        .Some { value } => value.clone(),
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn models_must_json(text: str) -> std.json.Value {
+    models_must_val(core.parse_json(text))
+}
+
+priv fn models_must_get(v: std.json.Value, key: str) -> std.json.Value {
+    models_must_val(core.obj_get(v, key))
+}
+
+priv fn models_must_obj(v: std.json.Value, key: str) -> std.json.Value {
+    models_must_val(core.obj_get_obj(v, key))
+}
+
+priv fn models_must_at(v: std.json.Value, idx: u64) -> std.json.Value {
+    models_must_val(core.list_at(v, idx))
+}
+
+priv fn models_resp_body(res: http.Response) -> str {
+    match res.body {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_lossy(v),
+        .SizedEmpty(_) => "",
+    }
+}
+
+test "GET /api/models returns empty catalog, defaults, rolePins, slots, and 41 sorted providers" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let paths = models_test_paths()
+            models_write_defaults()?
+            std.sys.Fs.write(
+                "/data/settings.json",
+                std.bytes.of_str("{\"version\":1,\"models\":{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"low\"},\"cheap\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"low\"},\"vision\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"qwen/qwen3.8-max-0902\"},\"thinkingLevel\":\"low\"}}}"),
+            )?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{}"))?
+            let res = models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Get, "/api/models"))
+            assert res.status == 200u16
+            std.test.assert_eq_str("content-type", res.header("content-type") ?? "", "application/json")
+            std.test.assert_eq_str("cache-control", res.header("cache-control") ?? "", "no-store")
+            let body = models_must_json(models_resp_body(res))
+            assert core.list_len(models_must_get(body, "models")) == 0u64
+            let providers = models_must_get(body, "providers")
+            assert core.list_len(providers) == 41u64
+            std.test.assert_eq_str("first provider", core.obj_get_str(models_must_at(providers, 0u64), "id") ?? "", "ant-ling")
+            std.test.assert_eq_str("last provider", core.obj_get_str(models_must_at(providers, 40u64), "id") ?? "", "zai-coding-cn")
+            let defaults = models_must_obj(body, "defaults")
+            std.test.assert_eq_str("defaults.model.id", core.obj_get_str(models_must_obj(defaults, "model"), "id") ?? "", "deepseek/deepseek-v4.1-flash")
+            std.test.assert_eq_str("defaults.thinkingLevel", core.obj_get_str(defaults, "thinkingLevel") ?? "", "low")
+            let role_pins = models_must_obj(body, "rolePins")
+            assert core.object_entries(role_pins).len() == 6u64
+            std.test.assert_eq_str("visualMaker", core.obj_get_str(models_must_obj(models_must_obj(role_pins, "visualMaker"), "model"), "id") ?? "", "qwen/qwen3.8-max-0902")
+        }
+    }
+}
+
+test "GET /api/models handles missing settings.json with null defaults, rolePins, and slots" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let paths = models_test_paths()
+            models_write_defaults()?
+            let res = models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Get, "/api/models"))
+            assert res.status == 200u16
+            let body = models_must_json(models_resp_body(res))
+            assert models_must_get(body, "defaults").is_null()
+            let rp = models_must_obj(body, "rolePins")
+            for role in ["researcher", "demoBuilder", "visualMaker", "extractor", "auditor", "sideQuestion"] {
+                assert models_must_get(rp, role).is_null()
+            }
+            let slots = models_must_obj(body, "slots")
+            for slot in ["strong", "cheap", "vision"] {
+                assert models_must_get(slots, slot).is_null()
+            }
+        }
+    }
+}
+
+test "GET /api/models federates keyed builtin providers, legacy keys, and empty string keys" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let paths = models_test_paths()
+            models_write_defaults()?
+            std.sys.Fs.write(
+                "/packages/schema/data/model-catalog.json",
+                std.bytes.of_str("{\"groq\":[{\"id\":\"m1\",\"name\":\"M1\",\"reasoning\":true,\"input\":[\"text\"],\"supportedLevels\":[\"off\",\"low\"],\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":8192,\"maxTokens\":4096}]}"),
+            )?
+            let catalog = core.load_model_catalog(paths.shared_data_dir)
+            std.sys.Fs.write(
+                "/auth.json",
+                std.bytes.of_str("{\"GROQ_API_KEY\":\"\",\"QWEN_TOKEN_PLAN_API_KEY\":\"legacy-qwen-key\"}"),
+            )?
+            let res = models_must_resp(models_call(paths, catalog, http.Method.Get, "/api/models"))
+            assert res.status == 200u16
+            let body = models_must_json(models_resp_body(res))
+            let models = models_must_get(body, "models")
+            assert core.list_len(models) == 1u64
+            std.test.assert_eq_str(
+                "model json",
+                core.write_json_compact(models_must_at(models, 0u64)),
+                "{\"id\":\"m1\",\"name\":\"M1\",\"provider\":\"groq\",\"reasoning\":true,\"input\":[\"text\"],\"supportedLevels\":[\"off\",\"low\"],\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":8192,\"maxTokens\":4096}",
+            )
+            let providers = models_must_get(body, "providers")
+            let groq_ok = false
+            let qwen_team_ok = false
+            let qwen_ind_ok = false
+            for i in 0..core.list_len(providers) {
+                let p = models_must_at(providers, i)
+                let id = core.obj_get_str(p, "id") ?? ""
+                let kp = core.obj_get_bool(p, "keyPresent") ?? false
+                if id == "groq" { groq_ok = kp }
+                if id == "qwen-token-plan" { qwen_team_ok = kp }
+                if id == "qwen-token-plan-individual" { qwen_ind_ok = kp }
+            }
+            assert groq_ok
+            assert qwen_team_ok
+            assert qwen_ind_ok
+        }
+    }
+}
+
+test "GET /api/models handles custom provider usability, binding, overrides, and manualModels" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let paths = models_test_paths()
+            models_write_defaults()?
+            // Unusable (invalid baseUrl) -> no custom provider row.
+            std.sys.Fs.write(
+                "/data/settings.json",
+                std.bytes.of_str("{\"version\":1,\"customProvider\":{\"baseUrl\":\"ftp://bad\"}}"),
+            )?
+            let unusable = models_must_json(models_resp_body(models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Get, "/api/models"))))
+            assert core.list_len(models_must_get(unusable, "providers")) == 41u64
+
+            // Usable keyless with valid binding -> keyPresent true, overrides applied, manualModels excluded.
+            std.sys.Fs.write(
+                "/data/settings.json",
+                std.bytes.of_str("{\"version\":1,\"models\":{\"strong\":{\"model\":{\"provider\":\"custom\",\"id\":\"A-model\"},\"cacheRetention\":\"short\"}},\"agent\":{\"models\":{\"sideQuestion\":{\"model\":{\"provider\":\"openai\",\"id\":\"gpt-4o\"}}}},\"customProvider\":{\"baseUrl\":\"http://127.0.0.1:11434/v1/\",\"authMode\":\"keyless\",\"credentialBindingId\":\"0123456789abcdef0123456789abcdef\",\"models\":[{\"id\":\"b-model\",\"reasoning\":true,\"image\":true,\"context\":32000,\"maxTokens\":8192},{\"id\":\"a-model\"},{\"id\":\"A-model\"}],\"overrides\":{\"a-model\":{\"reasoning\":true,\"context\":16384},\"b-model\":{\"reasoning\":false,\"maxTokens\":2048}},\"manualModels\":[\"c-model\"]}}"),
+            )?
+            std.sys.Fs.write(
+                "/auth.json",
+                std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"{\\\"version\\\":1,\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"baseUrl\\\":\\\"http://127.0.0.1:11434/v1\\\",\\\"authMode\\\":\\\"keyless\\\"}\"}"),
+            )?
+            let ok = models_must_json(models_resp_body(models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Get, "/api/models"))))
+            assert core.list_len(models_must_get(ok, "providers")) == 42u64
+            let models = models_must_get(ok, "models")
+            assert core.list_len(models) == 3u64
+            std.test.assert_eq_str("0", core.obj_get_str(models_must_at(models, 0u64), "id") ?? "", "a-model")
+            std.test.assert_eq_str("1", core.obj_get_str(models_must_at(models, 1u64), "id") ?? "", "A-model")
+            std.test.assert_eq_str("2", core.obj_get_str(models_must_at(models, 2u64), "id") ?? "", "b-model")
+            std.test.assert_eq_str(
+                "a-model dto",
+                core.write_json_compact(models_must_at(models, 0u64)),
+                "{\"id\":\"a-model\",\"name\":\"a-model\",\"provider\":\"custom\",\"reasoning\":true,\"input\":[\"text\"],\"supportedLevels\":[\"off\",\"minimal\",\"low\",\"medium\",\"high\"],\"cost\":null,\"contextWindow\":16384,\"maxTokens\":4096}",
+            )
+            std.test.assert_eq_str(
+                "b-model dto",
+                core.write_json_compact(models_must_at(models, 2u64)),
+                "{\"id\":\"b-model\",\"name\":\"b-model\",\"provider\":\"custom\",\"reasoning\":false,\"input\":[\"text\",\"image\"],\"supportedLevels\":[\"off\"],\"cost\":null,\"contextWindow\":32000,\"maxTokens\":2048}",
+            )
+            let strong = models_must_obj(models_must_obj(ok, "slots"), "strong")
+            std.test.assert_eq_str("strong.cacheRetention", core.obj_get_str(strong, "cacheRetention") ?? "", "short")
+            let side = models_must_obj(models_must_obj(ok, "rolePins"), "sideQuestion")
+            std.test.assert_eq_str("sideQuestion", core.obj_get_str(models_must_obj(side, "model"), "id") ?? "", "gpt-4o")
+
+            // Usable apiKey without binding -> row present with keyPresent false, no models.
+            std.sys.Fs.write(
+                "/data/settings.json",
+                std.bytes.of_str("{\"version\":1,\"customProvider\":{\"baseUrl\":\"http://127.0.0.1:11434/v1\",\"authMode\":\"apiKey\",\"credentialBindingId\":\"0123456789abcdef0123456789abcdef\",\"models\":[{\"id\":\"m1\"}]}}"),
+            )?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"CUSTOM_OPENAI_API_KEY\":\"fake-custom-key-12345\"}"))?
+            let unbound = models_must_json(models_resp_body(models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Get, "/api/models"))))
+            assert core.list_len(models_must_get(unbound, "providers")) == 42u64
+            assert core.list_len(models_must_get(unbound, "models")) == 0u64
+
+            // apiKey with binding matching fileKeyBaseUrl -> keyPresent true.
+            std.sys.Fs.write(
+                "/auth.json",
+                std.bytes.of_str("{\"CUSTOM_OPENAI_API_KEY\":\"fake-custom-key-12345\",\"__learnharness_custom_provider_binding\":\"{\\\"version\\\":1,\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"baseUrl\\\":\\\"http://127.0.0.1:11434/v1\\\",\\\"fileKeyBaseUrl\\\":\\\"http://127.0.0.1:11434/v1\\\",\\\"authMode\\\":\\\"apiKey\\\"}\"}"),
+            )?
+            let bound = models_must_json(models_resp_body(models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Get, "/api/models"))))
+            assert core.list_len(models_must_get(bound, "models")) == 1u64
+
+            // apiKey with mismatched fileKeyBaseUrl -> keyPresent false.
+            std.sys.Fs.write(
+                "/auth.json",
+                std.bytes.of_str("{\"CUSTOM_OPENAI_API_KEY\":\"fake-custom-key-12345\",\"__learnharness_custom_provider_binding\":\"{\\\"version\\\":1,\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"baseUrl\\\":\\\"http://127.0.0.1:11434/v1\\\",\\\"fileKeyBaseUrl\\\":\\\"http://other.example/v1\\\",\\\"authMode\\\":\\\"apiKey\\\"}\"}"),
+            )?
+            let mismatch = models_must_json(models_resp_body(models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Get, "/api/models"))))
+            assert core.list_len(models_must_get(mismatch, "models")) == 0u64
+        }
+    }
+}
+
+test "GET /api/models preserves lone surrogates and literal U+E000" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let paths = models_test_paths()
+            models_write_defaults()?
+            std.sys.Fs.write(
+                "/data/settings.json",
+                std.bytes.of_str("{\"version\":1,\"models\":{\"strong\":{\"model\":{\"provider\":\"custom\",\"id\":\"M\\ud800\u{E000}\"}}},\"customProvider\":{\"baseUrl\":\"http://127.0.0.1:11434/v1\",\"authMode\":\"keyless\",\"credentialBindingId\":\"0123456789abcdef0123456789abcdef\",\"models\":[{\"id\":\"M\\ud800\u{E000}\"}]}}"),
+            )?
+            std.sys.Fs.write(
+                "/auth.json",
+                std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"{\\\"version\\\":1,\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"baseUrl\\\":\\\"http://127.0.0.1:11434/v1\\\",\\\"authMode\\\":\\\"keyless\\\"}\"}"),
+            )?
+            let body = models_resp_body(models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Get, "/api/models")))
+            assert body.contains("\"id\":\"M\\ud800\u{E000}\"")
+            assert body.contains("\"name\":\"M\\ud800\u{E000}\"")
+            assert !body.contains("\u{E000}\u{E000}")
+        }
+    }
+}
+
+test "POST /api/models returns no-providers when unconfigured or only radius/typesafe keyed, and 502 seam otherwise" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let paths = models_test_paths()
+            models_write_defaults()?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"RADIUS_API_KEY\":\"fake-radius-12345\",\"TYPESAFE_API_KEY\":\"fake-typesafe-12345\"}"))?
+            let res = models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Post, "/api/models"))
+            assert res.status == 200u16
+            std.test.assert_eq_str("cache-control", res.header("cache-control") ?? "", "no-store")
+            let body = models_must_json(models_resp_body(res))
+            std.test.assert_eq_str("outcome", core.obj_get_str(body, "outcome") ?? "", "no-providers")
+            assert core.obj_get_obj(body, "catalog").is_some()
+
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"GROQ_API_KEY\":\"fake-groq-12345678\"}"))?
+            let seam = models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Post, "/api/models/"))
+            assert seam.status == 502u16
+            std.test.assert_eq_str("cache-control", seam.header("cache-control") ?? "", "no-store")
+            std.test.assert_eq_str("body", models_resp_body(seam), "{\"error\":\"Model catalog refresh failed\"}")
+        }
+    }
+}
+
+test "api/models handles HEAD, trailing slashes, unsupported methods, and subpaths" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let paths = models_test_paths()
+            models_write_defaults()?
+            let head = models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Head, "/api/models/"))
+            assert head.status == 200u16
+            std.test.assert_eq_str("cache-control", head.header("cache-control") ?? "", "no-store")
+            let slash = models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Get, "/api/models//"))
+            assert slash.status == 200u16
+            assert models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Put, "/api/models")).status == 404u16
+            assert models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Delete, "/api/models")).status == 404u16
+            assert models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Patch, "/api/models")).status == 404u16
+            assert models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Options, "/api/models")).status == 404u16
+            assert models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Get, "/api/models/unknown")).status == 404u16
+            assert models_must_resp(models_call(paths, core.empty_model_catalog(), http.Method.Post, "/api/models/unknown")).status == 404u16
+            assert models_call(paths, core.empty_model_catalog(), http.Method.Get, "/api/other").is_none()
+        }
+    }
+}
+
+test "models route is wired through respond and ServerExchange with cache" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            models_write_defaults()?
+            std.sys.Fs.write(
+                "/packages/schema/data/model-catalog.json",
+                std.bytes.of_str("{\"groq\":[{\"id\":\"m1\",\"name\":\"M1\",\"reasoning\":false,\"input\":[\"text\"],\"supportedLevels\":[\"off\"],\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":8192,\"maxTokens\":4096}]}"),
+            )?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"GROQ_API_KEY\":\"fake-groq-key-12345\"}"))?
+            let static_config = resolve_config("/")
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
+                let get_res = http.call_exchange(http.TestReq.get("/api/models"))
+                assert get_res.status == 200u16
+                std.test.assert_eq_str("cc", get_res.header("cache-control") ?? "", "no-store")
+                let body = models_must_json(get_res.body_text()?)
+                assert core.list_len(models_must_get(body, "models")) == 1u64
+                let head_res = http.call_exchange(http.TestReq.head("/api/models"))
+                assert head_res.status == 200u16
+                std.test.assert_eq_str("head body", head_res.body_text()?, "")
+                let post_res = http.call_exchange(http.TestReq.post("/api/models"))
+                assert post_res.status == 502u16
+                std.test.assert_eq_str("post body", post_res.body_text()?, "{\"error\":\"Model catalog refresh failed\"}")
+            }
+        }
+    }
+}

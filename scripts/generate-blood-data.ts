@@ -1,14 +1,20 @@
 /**
  * Regenerates the Blood-shared data tables that are derived from external
- * sources: the per-model thinking-level table (from the pi-ai catalog) and
- * the reduced NFD slug map used by Blood's themeIdFromName.
+ * sources: the per-model thinking-level table and static client-safe model
+ * catalog snapshot (from pi-ai's builtinProviders(), matching the old server's
+ * piModels() collection — excludes google-ai-ultra), and the reduced NFD slug
+ * map used by Blood's themeIdFromName.
+ *
+ * The embedded catalog data is derived from @earendil-works/pi-ai 1.10.0
+ * (MIT License, Copyright (c) Mario Zechner). Full license text:
+ * docs/licenses/pi-ai.txt
  *
  * Run: npm run generate:blood-data
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
+import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const OUT = path.join(ROOT, "packages", "schema", "data");
@@ -19,14 +25,40 @@ const write = (name: string, value: unknown) => {
 };
 
 const levels: Record<string, Record<string, string[]>> = {};
-for (const provider of getBuiltinProviders()) {
+for (const provider of builtinProviders()) {
 	const byId: Record<string, string[]> = {};
-	for (const model of getBuiltinModels(provider)) {
+	for (const model of provider.getModels()) {
 		byId[model.id] = getSupportedThinkingLevels(model);
 	}
-	levels[provider] = byId;
+	levels[provider.id] = byId;
+}
+
+const providers = [...builtinProviders()].sort((a, b) => a.id.localeCompare(b.id));
+const catalog: Record<string, unknown[]> = {};
+for (const provider of providers) {
+	const models = [...provider.getModels()].sort((a, b) => a.id.localeCompare(b.id));
+	const rows: unknown[] = [];
+	for (const model of models) {
+		rows.push({
+			id: model.id,
+			name: model.name,
+			reasoning: model.reasoning,
+			input: [...model.input],
+			supportedLevels: getSupportedThinkingLevels(model),
+			cost: {
+				input: model.cost.input,
+				output: model.cost.output,
+				cacheRead: model.cost.cacheRead,
+				cacheWrite: model.cost.cacheWrite,
+			},
+			contextWindow: model.contextWindow,
+			maxTokens: model.maxTokens,
+		});
+	}
+	catalog[provider.id] = rows;
 }
 write("model-levels.json", levels);
+write("model-catalog.json", catalog);
 
 const slugMap: Record<string, string> = {};
 for (let cp = 128; cp <= 0x10ffff; cp++) {
@@ -38,4 +70,4 @@ for (let cp = 128; cp <= 0x10ffff; cp++) {
 }
 write("theme-slug-map.json", slugMap);
 
-console.log("wrote model-levels.json and theme-slug-map.json");
+console.log("wrote model-levels.json, model-catalog.json, and theme-slug-map.json");

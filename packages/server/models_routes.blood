@@ -1,0 +1,486 @@
+namespace server
+
+const CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW: u64 = 8192u64
+const CUSTOM_MODEL_DEFAULT_MAX_TOKENS: u64 = 4096u64
+const MODEL_CATALOG_REFRESH_FAILED_MSG: str = "Model catalog refresh failed"
+
+const CHATGPT_PROVIDER_ID: str = "chatgpt"
+const CLAUDE_CODE_PROVIDER_ID: str = "claude-code"
+const ANTIGRAVITY_PROVIDER_ID: str = "antigravity"
+const GITHUB_COPILOT_SUBSCRIPTION_ID: str = "github-copilot-subscription"
+const XAI_SUBSCRIPTION_ID: str = "xai-subscription"
+
+priv struct CatalogProviderRow {
+    id: str,
+    env_var: str,
+    key_present: bool,
+}
+
+pub struct ModelCatalogCache {
+    inner: std.sync.Mutex<Option<core.ModelCatalog>>,
+}
+
+pub fn model_catalog_cache_new() -> ModelCatalogCache {
+    ModelCatalogCache { inner: std.sync.Mutex.new<Option<core.ModelCatalog>>(.None) }
+}
+
+pub fn model_catalog_cache_close(move cache: ModelCatalogCache) {
+    let ModelCatalogCache { inner } = move cache
+    let _ = std.sync.Mutex.into_inner(move inner)
+}
+
+priv fn model_catalog_cache_get(cache: ModelCatalogCache, shared_data_dir: str) -> core.ModelCatalog needs { std.sys.Fs } {
+    let cached: Option<core.ModelCatalog> = std.sync.Mutex.with<Option<core.ModelCatalog>, Option<core.ModelCatalog>>(cache.inner, |mut slot: Option<core.ModelCatalog>| -> Option<core.ModelCatalog> {
+        slot.clone()
+    })
+    match cached {
+        .Some { value } => return value,
+        .None => {},
+    }
+    let loaded = core.load_model_catalog(shared_data_dir)
+    std.sync.Mutex.with<Option<core.ModelCatalog>, core.ModelCatalog>(cache.inner, |mut slot: Option<core.ModelCatalog>| -> core.ModelCatalog {
+        match slot {
+            .Some { value } => value.clone(),
+            .None => {
+                slot = .Some(loaded.clone())
+                loaded
+            },
+        }
+    })
+}
+
+// ─── Unimplemented network / CLI / OAuth seams ───────────────────────────────
+// These match the old server's gates and return disconnected/unavailable until
+// the corresponding subsystems are approved and implemented.
+
+priv fn chatgpt_connected_seam() -> bool {
+    false
+}
+
+priv fn claude_code_available_seam() -> bool {
+    false
+}
+
+priv fn antigravity_available_seam() -> bool {
+    false
+}
+
+priv fn native_subscription_connected_seam(_provider_id: str) -> bool {
+    false
+}
+
+priv fn refresh_model_catalog_seam() -> Result<str, str> {
+    .Err("Remote model catalog refresh over the network is not implemented")
+}
+
+// ─── Sorting helpers ─────────────────────────────────────────────────────────
+
+priv fn models_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+// Approximate JS en-US localeCompare rank for ASCII model-ID characters:
+// whitespace < punctuation (_ - : . @ / + ~) < digits < letters (case-insensitive).
+priv fn locale_char_rank(b: u8) -> u32 {
+    if b == 32u8 { return 10u32 }
+    if b == 95u8 { return 20u32 }
+    if b == 45u8 { return 21u32 }
+    if b == 58u8 { return 22u32 }
+    if b == 46u8 { return 23u32 }
+    if b == 64u8 { return 24u32 }
+    if b == 47u8 { return 25u32 }
+    if b == 43u8 { return 26u32 }
+    if b == 126u8 { return 27u32 }
+    if b >= 48u8 && b <= 57u8 { return 100u32 + b.to_u32() }
+    if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+        return 200u32 + models_ascii_lower(b).to_u32()
+    }
+    if b < 128u8 { return 50u32 + b.to_u32() }
+    300u32 + b.to_u32()
+}
+
+priv fn locale_compare_str(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    let case_tie: Option<Ordering> = .None
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab == bb { continue }
+        let ar = locale_char_rank(ab)
+        let br = locale_char_rank(bb)
+        if ar < br { return .Less }
+        if ar > br { return .Greater }
+        if case_tie.is_none() {
+            // In JS en-US localeCompare, lowercase sorts before uppercase on tie.
+            let a_lower = ab >= 97u8 && ab <= 122u8
+            let b_lower = bb >= 97u8 && bb <= 122u8
+            if a_lower && !b_lower { case_tie = .Some(.Less) }
+            else if !a_lower && b_lower { case_tie = .Some(.Greater) }
+            else if ab < bb { case_tie = .Some(.Less) }
+            else { case_tie = .Some(.Greater) }
+        }
+    }
+    if al < bl { return .Less }
+    if al > bl { return .Greater }
+    case_tie ?? .Equal
+}
+
+priv fn byte_compare_str(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if al < bl { return .Less }
+    if al > bl { return .Greater }
+    .Equal
+}
+
+// ─── Catalog helpers ─────────────────────────────────────────────────────────
+
+priv fn is_refreshable_builtin_provider(id: str) -> bool {
+    // Matches old TS remote-model-catalog.ts: radius has refreshModels and
+    // typesafe has an empty builtin model list.
+    id != "radius" && id != "typesafe"
+}
+
+priv fn provider_env_key_present(paths: core.Paths, key_store: core.KeyStore, info: core.AuthProviderInfo) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if core.key_store_key_value(key_store, paths, info.env_var).is_some() {
+        return true
+    }
+    match info.legacy_env_var {
+        .Some { value: legacy } => core.key_store_key_value(key_store, paths, legacy).is_some(),
+        .None => false,
+    }
+}
+
+priv fn custom_provider_ready(paths: core.Paths, key_store: core.KeyStore, record: Option<std.json.Value>, cp_usable: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !cp_usable { return false }
+    let cp_opt: Option<std.json.Value> = match record {
+        .Some { value } => core.obj_get_obj(value, "customProvider"),
+        .None => .None,
+    }
+    let cp_auth_mode = match cp_opt {
+        .Some { value } => core.obj_get_str(value, "authMode") ?? "",
+        .None => "",
+    }
+    if cp_auth_mode != "keyless" && cp_auth_mode != "apiKey" { return false }
+    let auth_state = core.key_store_custom_auth_state(key_store, paths, cp_auth_mode == "apiKey", cp_opt.clone())
+    if !auth_state.readable { return false }
+    if !core.custom_binding_matches(cp_opt.clone(), auth_state.binding.clone()) { return false }
+    cp_auth_mode == "keyless" || core.custom_key_authorized(cp_opt, auth_state)
+}
+
+priv fn has_refreshable_configured_provider(paths: core.Paths, key_store: core.KeyStore) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for info in core.auth_provider_keys() {
+        if !is_refreshable_builtin_provider(info.id) { continue }
+        if provider_env_key_present(paths, key_store, info) { return true }
+    }
+    false
+}
+
+priv fn custom_model_entries(cp: core.EffectiveCustomProvider) -> Vec<core.CatalogModelEntry> {
+    let out: Vec<core.CatalogModelEntry> = Vec.new()
+    for model in cp.models {
+        let id = match core.obj_get_str(model, "id") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let pin = core.obj_get_obj(cp.overrides, id)
+        let reasoning = match pin {
+            .Some { value: p } => match core.obj_get_bool(p, "reasoning") {
+                .Some { value } => value,
+                .None => core.obj_get_bool(model, "reasoning") == .Some(true),
+            },
+            .None => core.obj_get_bool(model, "reasoning") == .Some(true),
+        }
+        let image = core.obj_get_bool(model, "image") == .Some(true)
+        let input: Vec<str> = Vec.new()
+        input.push("text")
+        if image { input.push("image") }
+        let supported_levels: Vec<str> = Vec.new()
+        if reasoning {
+            supported_levels.push("off")
+            supported_levels.push("minimal")
+            supported_levels.push("low")
+            supported_levels.push("medium")
+            supported_levels.push("high")
+        } else {
+            supported_levels.push("off")
+        }
+        let context_window: std.json.Value = match pin {
+            .Some { value: p } => match core.obj_get(p, "context") {
+                .Some { value } => value,
+                .None => match core.obj_get(model, "context") {
+                    .Some { value } => value,
+                    .None => core.json_u64(CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW),
+                },
+            },
+            .None => match core.obj_get(model, "context") {
+                .Some { value } => value,
+                .None => core.json_u64(CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW),
+            },
+        }
+        let max_tokens: std.json.Value = match pin {
+            .Some { value: p } => match core.obj_get(p, "maxTokens") {
+                .Some { value } => value,
+                .None => match core.obj_get(model, "maxTokens") {
+                    .Some { value } => value,
+                    .None => core.json_u64(CUSTOM_MODEL_DEFAULT_MAX_TOKENS),
+                },
+            },
+            .None => match core.obj_get(model, "maxTokens") {
+                .Some { value } => value,
+                .None => core.json_u64(CUSTOM_MODEL_DEFAULT_MAX_TOKENS),
+            },
+        }
+        out.push(core.CatalogModelEntry {
+            id: id.clone(),
+            name: id,
+            provider: core.CUSTOM_PROVIDER_ID,
+            reasoning,
+            input,
+            supported_levels,
+            cost: .None,
+            context_window,
+            max_tokens,
+        })
+    }
+    out.sort_by { a, b => locale_compare_str(a.id, b.id) }
+    out
+}
+
+priv fn model_ref_json(provider: str, id: str) -> std.json.Value {
+    let m = std.json.object()
+    m.push("provider", std.json.Value.Str { value: provider.clone() })
+    m.push("id", std.json.Value.Str { value: id.clone() })
+    m.finish()
+}
+
+priv fn catalog_defaults_json(strong: Option<core.EffectiveSlot>) -> std.json.Value {
+    let s = match strong {
+        .Some { value } => value,
+        .None => return core.json_null(),
+    }
+    let o = std.json.object()
+    o.push("model", model_ref_json(s.provider, s.id))
+    match s.thinking_level {
+        .Some { value } => o.push("thinkingLevel", std.json.Value.Str { value: value.clone() }),
+        .None => {},
+    }
+    o.finish()
+}
+
+priv fn catalog_role_pins_json(defaults: core.SettingsDefaults, role_models: std.Map<str, Option<core.EffectiveModelSpec>>) -> std.json.Value {
+    let o = std.json.object()
+    for role in defaults.background_model_roles {
+        let entry: Option<core.EffectiveModelSpec> = match role_models.lookup(role) {
+            .Some { value } => value,
+            .None => .None,
+        }
+        match entry {
+            .Some { value: spec } => {
+                let p = std.json.object()
+                p.push("model", model_ref_json(spec.provider, spec.id))
+                match spec.thinking_level {
+                    .Some { value } => p.push("thinkingLevel", std.json.Value.Str { value }),
+                    .None => {},
+                }
+                o.push(role.clone(), p.finish())
+            },
+            .None => o.push(role.clone(), core.json_null()),
+        }
+    }
+    o.finish()
+}
+
+priv fn catalog_slot_json(slot: Option<core.EffectiveSlot>) -> std.json.Value {
+    let s = match slot {
+        .Some { value } => value,
+        .None => return core.json_null(),
+    }
+    let o = std.json.object()
+    o.push("model", model_ref_json(s.provider, s.id))
+    match s.thinking_level {
+        .Some { value } => o.push("thinkingLevel", std.json.Value.Str { value: value.clone() }),
+        .None => {},
+    }
+    match s.cache_retention {
+        .Some { value } => o.push("cacheRetention", std.json.Value.Str { value: value.clone() }),
+        .None => {},
+    }
+    o.finish()
+}
+
+priv fn catalog_slots_json(models: core.EffectiveModels) -> std.json.Value {
+    let o = std.json.object()
+    o.push("strong", catalog_slot_json(models.strong))
+    o.push("cheap", catalog_slot_json(models.cheap))
+    o.push("vision", catalog_slot_json(models.vision))
+    o.finish()
+}
+
+priv fn build_model_catalog_http_json(paths: core.Paths, key_store: core.KeyStore, model_catalog: core.ModelCatalog) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let defaults = load_defaults_or_empty(paths.shared_data_dir)
+    let record = core.read_settings(paths, dictation)
+    let eff = core.resolve_settings(record.clone(), defaults.clone(), dictation)
+
+    let providers: Vec<CatalogProviderRow> = Vec.new()
+    for info in core.auth_provider_keys() {
+        let kp = provider_env_key_present(paths, key_store, info)
+        providers.push(CatalogProviderRow {
+            id: info.id.clone(),
+            env_var: info.env_var.clone(),
+            key_present: kp,
+        })
+    }
+    providers.push(CatalogProviderRow {
+        id: CHATGPT_PROVIDER_ID,
+        env_var: "",
+        key_present: chatgpt_connected_seam(),
+    })
+    providers.push(CatalogProviderRow {
+        id: CLAUDE_CODE_PROVIDER_ID,
+        env_var: "",
+        key_present: claude_code_available_seam(),
+    })
+    providers.push(CatalogProviderRow {
+        id: ANTIGRAVITY_PROVIDER_ID,
+        env_var: "",
+        key_present: antigravity_available_seam(),
+    })
+    providers.push(CatalogProviderRow {
+        id: GITHUB_COPILOT_SUBSCRIPTION_ID,
+        env_var: "",
+        key_present: native_subscription_connected_seam("github-copilot"),
+    })
+    providers.push(CatalogProviderRow {
+        id: XAI_SUBSCRIPTION_ID,
+        env_var: "",
+        key_present: native_subscription_connected_seam("xai"),
+    })
+    let cp_usable = eff.custom_provider.base_url.len > 0u64
+    if cp_usable {
+        let cp_ready = custom_provider_ready(paths, key_store, record, cp_usable)
+        providers.push(CatalogProviderRow {
+            id: core.CUSTOM_PROVIDER_ID,
+            env_var: core.CUSTOM_PROVIDER_ENV_VAR,
+            key_present: cp_ready,
+        })
+    }
+    providers.sort_by { a, b => byte_compare_str(a.id, b.id) }
+
+    let models_items: Vec<std.json.Value> = Vec.new()
+    let provider_items: Vec<std.json.Value> = Vec.new()
+    for p in providers {
+        let po = std.json.object()
+        po.push("id", core.json_str(p.id))
+        po.push("envVar", core.json_str(p.env_var))
+        po.push("keyPresent", core.json_bool(p.key_present))
+        provider_items.push(po.finish())
+
+        if !p.key_present { continue }
+        if p.id == core.CUSTOM_PROVIDER_ID {
+            for entry in custom_model_entries(eff.custom_provider) {
+                models_items.push(core.catalog_model_entry_json(entry))
+            }
+        } else {
+            for entry in core.catalog_models_for(model_catalog, p.id) {
+                models_items.push(core.catalog_model_entry_json(entry))
+            }
+        }
+    }
+
+    let o = std.json.object()
+    o.push("models", core.json_list(models_items))
+    o.push("defaults", catalog_defaults_json(eff.models.strong))
+    o.push("rolePins", catalog_role_pins_json(defaults, eff.agent.models))
+    o.push("slots", catalog_slots_json(eff.models))
+    o.push("providers", core.json_list(provider_items))
+    o.finish()
+}
+
+priv fn models_json_response(status: u16, value: std.json.Value) -> http.Response {
+    json_response(status, value).with_header("Cache-Control", "no-store")
+}
+
+priv fn get_models_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, model_catalog: core.ModelCatalog) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let payload = std.sync.Mutex.with<(), std.json.Value>(data_lock, |mut _u: ()| -> std.json.Value {
+        build_model_catalog_http_json(paths, key_store, model_catalog)
+    })
+    models_json_response(200u16, payload)
+}
+
+priv fn post_models_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, model_catalog: core.ModelCatalog) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let configured = std.sync.Mutex.with<(), bool>(data_lock, |mut _u: ()| -> bool {
+        has_refreshable_configured_provider(paths, key_store)
+    })
+    if !configured {
+        let catalog = std.sync.Mutex.with<(), std.json.Value>(data_lock, |mut _u: ()| -> std.json.Value {
+            build_model_catalog_http_json(paths, key_store, model_catalog)
+        })
+        let o = std.json.object()
+        o.push("outcome", core.json_str("no-providers"))
+        o.push("catalog", catalog)
+        return models_json_response(200u16, o.finish())
+    }
+    match refresh_model_catalog_seam() {
+        .Ok { value: outcome } => {
+            let catalog = std.sync.Mutex.with<(), std.json.Value>(data_lock, |mut _u: ()| -> std.json.Value {
+                build_model_catalog_http_json(paths, key_store, model_catalog)
+            })
+            let o = std.json.object()
+            o.push("outcome", core.json_str(outcome))
+            o.push("catalog", catalog)
+            models_json_response(200u16, o.finish())
+        },
+        .Err { .. } => {
+            let o = std.json.object()
+            o.push("error", core.json_str(MODEL_CATALOG_REFRESH_FAILED_MSG))
+            models_json_response(502u16, o.finish())
+        },
+    }
+}
+
+pub fn models_route_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, model_catalog: core.ModelCatalog, method: http.Method, path: str) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env } {
+    let collapsed = collapse_slashes(path)
+    if collapsed == "/api/models" {
+        if method is http.Method.Get || method is http.Method.Head {
+            return .Some(get_models_response(paths, data_lock, key_store, model_catalog))
+        }
+        if method is http.Method.Post {
+            return .Some(post_models_response(paths, data_lock, key_store, model_catalog))
+        }
+        return .Some(http.Response.empty(404u16))
+    }
+    if collapsed.starts_with("/api/models/") {
+        return .Some(http.Response.empty(404u16))
+    }
+    .None
+}
+
+pub fn models_route_response_cached(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, catalog_cache: ModelCatalogCache, method: http.Method, path: str) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env } {
+    let collapsed = collapse_slashes(path)
+    if collapsed == "/api/models" {
+        if method is http.Method.Get || method is http.Method.Head {
+            let model_catalog = model_catalog_cache_get(catalog_cache, paths.shared_data_dir)
+            return .Some(get_models_response(paths, data_lock, key_store, model_catalog))
+        }
+        if method is http.Method.Post {
+            let model_catalog = model_catalog_cache_get(catalog_cache, paths.shared_data_dir)
+            return .Some(post_models_response(paths, data_lock, key_store, model_catalog))
+        }
+        return .Some(http.Response.empty(404u16))
+    }
+    if collapsed.starts_with("/api/models/") {
+        return .Some(http.Response.empty(404u16))
+    }
+    .None
+}

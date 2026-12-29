@@ -3,7 +3,8 @@ namespace core
 test "load_model_levels reads the generated table" {
     provide { std.sys.SystemFs } {
         let levels = load_model_levels("packages/schema/data")
-        assert levels.providers.len() == 44u64
+        assert levels.providers.len() == 43u64
+        assert supported_levels(levels, "google-ai-ultra", "gemini-4-neon") == .None
         let flash = supported_levels(levels, "openrouter", "deepseek/deepseek-v4.1-flash")
         match flash {
             .Some { value } => {
@@ -96,5 +97,47 @@ test "first_composer_model handles absent and malformed models" {
             .Some { .. } => {},
             .None => assert false,
         }
+    }
+}
+
+test "load_model_catalog reads the generated snapshot" {
+    provide { std.sys.SystemFs } {
+        let catalog = load_model_catalog("packages/schema/data")
+        assert catalog.providers.len() == 43u64
+        assert catalog_models_for(catalog, "google-ai-ultra").len() == 0u64
+        assert catalog_models_for(catalog, "typesafe").len() == 0u64
+        let groq = catalog_models_for(catalog, "groq")
+        assert groq.len() == 4u64
+        let first = groq.get(0u64)?
+        std.test.assert_eq_str("groq[0].id", first.id, "openai/gpt-oss-120b")
+        std.test.assert_eq_str("groq[0].provider", first.provider, "groq")
+        assert first.cost.is_some()
+        let openrouter = catalog_models_for(catalog, "openrouter")
+        assert openrouter.len() > 0u64
+        let or_first = openrouter.get(0u64)?
+        std.test.assert_eq_str("openrouter localeCompare first", or_first.id, "~anthropic/claude-fable-latest")
+    }
+}
+
+test "load_model_catalog handles missing, corrupt, and partial files" {
+    provide { std.sys.MemFs } {
+        assert load_model_catalog("/missing").providers.len() == 0u64
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/model-catalog.json", std.bytes.of_str("{bad"))?
+        assert load_model_catalog("/data").providers.len() == 0u64
+        std.sys.Fs.write(
+            "/data/model-catalog.json",
+            std.bytes.of_str("{\"p\":[{\"id\":\"m1\",\"name\":\"M1\",\"reasoning\":false,\"input\":[\"text\"],\"supportedLevels\":[\"off\"],\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":8192,\"maxTokens\":4096},{\"bad\":true}],\"skip\":1}"),
+        )?
+        let partial = load_model_catalog("/data")
+        assert partial.providers.len() == 1u64
+        let rows = catalog_models_for(partial, "p")
+        assert rows.len() == 1u64
+        let json = write_json_compact(catalog_model_entry_json(rows.get(0u64)?))
+        std.test.assert_eq_str(
+            "entry json",
+            json,
+            "{\"id\":\"m1\",\"name\":\"M1\",\"provider\":\"p\",\"reasoning\":false,\"input\":[\"text\"],\"supportedLevels\":[\"off\"],\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":8192,\"maxTokens\":4096}",
+        )
     }
 }
