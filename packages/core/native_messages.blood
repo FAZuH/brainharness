@@ -345,20 +345,32 @@ pub fn problem_input_for_conclude(messages: [std.json.Value], conclude_call_id: 
     .None
 }
 
+fn nm_expand_citations_istr(s: str) -> str {
+    if collect_citations(s).len() == 0u64 {
+        return s.clone()
+    }
+    encode_plain_str(expand_citations_for_model(decode_internal_str(s)))
+}
+
 pub fn compact_answer_for_model(ad: std.json.Value) -> std.json.Value {
     let dismissed = match obj_get(ad, "dismissed") {
         .Some { value: v } => nm_is_truthy(v),
         .None => false,
     }
-    let kind_val = obj_get(ad, "kind") ?? std.json.Value.Null
     if dismissed {
         let entries: Vec<(str, std.json.Value)> = Vec.new()
-        entries.push(("kind", kind_val))
+        match obj_get(ad, "kind") {
+            .Some { value: kv } => entries.push(("kind", kv)),
+            .None => {},
+        }
         entries.push(("dismissed", json_bool(true)))
         return json_object(entries)
     }
     let out: Vec<(str, std.json.Value)> = Vec.new()
-    out.push(("kind", kind_val))
+    match obj_get(ad, "kind") {
+        .Some { value: kv } => out.push(("kind", kv)),
+        .None => {},
+    }
     let dont_know = match obj_get(ad, "dontKnow") {
         .Some { value: v } => nm_is_truthy(v),
         .None => false,
@@ -377,11 +389,17 @@ pub fn compact_answer_for_model(ad: std.json.Value) -> std.json.Value {
                     let mapped: Vec<std.json.Value> = Vec.new()
                     for a in items {
                         let e: Vec<(str, std.json.Value)> = Vec.new()
-                        let idx_v = obj_get(a, "index") ?? std.json.Value.Null
-                        e.push(("index", idx_v.clone()))
-                        e.push(("label", obj_get(a, "label") ?? std.json.Value.Null))
-                        match opt_order {
-                            .Some { value: oo } => match json_safe_int(idx_v) {
+                        let idx_opt = obj_get(a, "index")
+                        match idx_opt.clone() {
+                            .Some { value: idx_v } => e.push(("index", idx_v)),
+                            .None => {},
+                        }
+                        match obj_get(a, "label") {
+                            .Some { value: lbl_v } => e.push(("label", lbl_v)),
+                            .None => {},
+                        }
+                        match (opt_order, idx_opt) {
+                            (.Some { value: oo }, .Some { value: idx_v }) => match json_safe_int(idx_v) {
                                 .Some { value: idx } => if idx > 0i64 {
                                     match displayed_option_letter(oo, idx.to_u64()) {
                                         .Some { value: l } => e.push(("letter", json_pstr(l))),
@@ -390,7 +408,7 @@ pub fn compact_answer_for_model(ad: std.json.Value) -> std.json.Value {
                                 },
                                 .None => {},
                             },
-                            .None => {},
+                            _ => {},
                         }
                         mapped.push(json_object(e))
                     }
@@ -400,12 +418,12 @@ pub fn compact_answer_for_model(ad: std.json.Value) -> std.json.Value {
         },
         .None => {},
     }
-    match json_get_plain(ad, "text") {
-        .Some { value: s } => if !s.is_empty() { out.push(("text", json_pstr(expand_citations_for_model(s)))) },
+    match json_get_istr(ad, "text") {
+        .Some { value: s } => if !s.is_empty() { out.push(("text", json_istr(nm_expand_citations_istr(s)))) },
         .None => {},
     }
-    match json_get_plain(ad, "other") {
-        .Some { value: s } => if !s.is_empty() { out.push(("other", json_pstr(expand_citations_for_model(s)))) },
+    match json_get_istr(ad, "other") {
+        .Some { value: s } => if !s.is_empty() { out.push(("other", json_istr(nm_expand_citations_istr(s)))) },
         .None => {},
     }
     if !dont_know {
@@ -418,16 +436,16 @@ pub fn compact_answer_for_model(ad: std.json.Value) -> std.json.Value {
         .Some { value: cv } => out.push(("confidence", cv)),
         .None => {},
     }
-    let thinking: Option<str> = match json_get_plain(ad, "thinking") {
+    let thinking: Option<str> = match json_get_istr(ad, "thinking") {
         .Some { value: s } => Option.Some { value: s },
-        .None => json_get_plain(ad, "note"),
+        .None => json_get_istr(ad, "note"),
     }
     match thinking {
-        .Some { value: s } => if !s.is_empty() { out.push(("thinking", json_pstr(expand_citations_for_model(s)))) },
+        .Some { value: s } => if !s.is_empty() { out.push(("thinking", json_istr(nm_expand_citations_istr(s)))) },
         .None => {},
     }
-    match json_get_plain(ad, "readingThinking") {
-        .Some { value: s } => if !s.is_empty() { out.push(("thinkingWhileReading", json_pstr(expand_citations_for_model(s)))) },
+    match json_get_istr(ad, "readingThinking") {
+        .Some { value: s } => if !s.is_empty() { out.push(("thinkingWhileReading", json_istr(nm_expand_citations_istr(s)))) },
         .None => {},
     }
     json_object(out)
@@ -447,10 +465,22 @@ pub fn new_answer_result_at(
     content.push(json_object(text_block))
     match obj_get(answer, "images") {
         .Some { value: imgs } => {
-            for ch in ["answer", "thinking", "readingThinking"] {
-                match obj_get(imgs, ch) {
+            let channels = [
+                ("answer", "Answer images:"),
+                ("thinking", "Question thinking images:"),
+                ("readingThinking", "Reading thinking images:"),
+            ]
+            for ch in channels {
+                match obj_get(imgs, ch.0) {
                     .Some { value: arr } => {
-                        for img in json_items(arr) { content.push(img.clone()) }
+                        let items = json_items(arr)
+                        if items.len() > 0u64 {
+                            let hdr: Vec<(str, std.json.Value)> = Vec.new()
+                            hdr.push(("type", json_pstr("text")))
+                            hdr.push(("text", json_pstr(ch.1)))
+                            content.push(json_object(hdr))
+                            for img in items { content.push(img.clone()) }
+                        }
                     },
                     .None => {},
                 }

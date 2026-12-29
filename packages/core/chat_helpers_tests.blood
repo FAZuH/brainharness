@@ -489,3 +489,126 @@ test "compact_answer_for_model and problem_input_for_conclude" {
         .None => assert false,
     }
 }
+
+test "question_parse accepts multiSelect 1/0 strings and null coerced to string" {
+    let q_m1 = ch_parse("{\"question\":\"Q\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}],\"multiSelect\":\"1\",\"explanation\":\"E\",\"correctAnswer\":[\"A\",\"B\"]}")
+    let p_m1 = parse_quiz_input(q_m1) ?? std.json.Value.Null
+    assert obj_get_bool(p_m1, "multiSelect") == .Some(true)
+
+    let q_m0 = ch_parse("{\"question\":\"Q\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}],\"multiSelect\":\"0\",\"explanation\":\"E\",\"correctAnswer\":\"A\"}")
+    let p_m0 = parse_quiz_input(q_m0) ?? std.json.Value.Null
+    assert obj_get_bool(p_m0, "multiSelect") == .Some(false)
+
+    let q_null_det = ch_parse("{\"question\":\"Q\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}],\"explanation\":\"E\",\"correctAnswer\":\"A\",\"details\":null}")
+    let p_nd = parse_quiz_input(q_null_det) ?? std.json.Value.Null
+    assert json_get_plain(p_nd, "details") == .Some("null")
+
+    let q_null_ca = ch_parse("{\"question\":\"Q\",\"options\":[{\"label\":\"null\"},{\"label\":\"other\"}],\"explanation\":\"E\",\"correctAnswer\":null}")
+    let p_nc = parse_quiz_input(q_null_ca) ?? std.json.Value.Null
+    assert json_get_plain(p_nc, "correctAnswer") == .Some("null")
+}
+
+test "dismiss and compact_answer_for_model parity fixes" {
+    assert parse_dismiss_input(ch_parse("[]")) is .Err { error: "unknown input type: undefined" }
+    assert parse_dismiss_input(ch_parse("{\"type\":\"dismiss\",\"toolCallId\":\"t1\",\"answer\":[]}")) is .Err { error: "dismiss input's answer must be a dismissal (dismissed: true)" }
+    match parse_dismiss_input(ch_parse("{\"type\":\"x\\ud800y\"}")) {
+        .Err { error: msg } => assert write_json_string(msg) == "\"unknown input type: x\\ud800y\"",
+        .Ok { .. } => assert false,
+    }
+
+    assert write_json_compact(compact_answer_for_model(ch_parse("{\"dismissed\":true}"))) == "{\"dismissed\":true}"
+    assert write_json_compact(compact_answer_for_model(ch_parse("{\"kind\":\"quiz\",\"answers\":[{}],\"dontKnow\":false}"))) == "{\"kind\":\"quiz\",\"answers\":[{}]}"
+    assert write_json_compact(compact_answer_for_model(ch_parse("{\"kind\":\"explain\",\"text\":\"a\\ud800b\",\"other\":\"c\\ud801d\",\"thinking\":\"e\\ud800f\",\"readingThinking\":\"g\\ud801h\"}"))) == "{\"kind\":\"explain\",\"text\":\"a\\ud800b\",\"other\":\"c\\ud801d\",\"thinking\":\"e\\ud800f\",\"thinkingWhileReading\":\"g\\ud801h\"}"
+
+    let img_ans = ch_parse("{\"kind\":\"explain\",\"text\":\"hi\",\"images\":{\"answer\":[{\"type\":\"image\",\"data\":\"x\",\"mimeType\":\"image/png\"}],\"thinking\":[{\"type\":\"image\",\"data\":\"y\",\"mimeType\":\"image/png\"}],\"readingThinking\":[{\"type\":\"image\",\"data\":\"z\",\"mimeType\":\"image/png\"}]}}")
+    let res = new_answer_result_at("m1", 10u64, "t1", "explain", img_ans)
+    let c = json_items(obj_get(res, "content") ?? std.json.Value.Null)
+    assert c.len() == 7u64
+    assert json_get_plain(c[1], "text") == .Some("Answer images:")
+    assert json_get_plain(c[3], "text") == .Some("Question thinking images:")
+    assert json_get_plain(c[5], "text") == .Some("Reading thinking images:")
+}
+
+test "citations normalize percent-encoded dots and count max href after prefix in utf16" {
+    let p1 = parse_citation_href("lh-citation://v1/%2e/a/b?text=hi&start=0&end=1&prefix=&suffix=")
+    match p1 {
+        .Some { value: c } => {
+            assert c.chat_id == "a"
+            assert c.message_id == "b"
+        },
+        .None => assert false,
+    }
+    let p2 = parse_citation_href("lh-citation://v1/x/%2e%2e/a/b?text=hi&start=0&end=1&prefix=&suffix=")
+    match p2 {
+        .Some { value: c } => {
+            assert c.chat_id == "a"
+            assert c.message_id == "b"
+        },
+        .None => assert false,
+    }
+    let p3 = parse_citation_href("lh-citation://v1/x/.%2E/a/b?text=hi&start=0&end=1&prefix=&suffix=")
+    assert p3.is_some()
+
+    let base = "lh-citation://v1/a/b?text=hi&start=0&end=1&prefix=&suffix="
+    let pad = "&".repeat(160017u64 - base.len())
+    let doc = "[Tutor quote](${base}${pad})"
+    assert collect_citations(doc).len() == 1u64
+    let doc_too_long = "[Tutor quote](${base}${pad}&)"
+    assert collect_citations(doc_too_long).len() == 0u64
+
+    // Multi-byte UTF-8 BMP char (é = 2 bytes, 1 UTF-16 unit) fits in 160000 UTF-16 units even when > 160000 bytes.
+    let base_u = "lh-citation://v1/a/b?start=0&end=1&prefix=&suffix=&text="
+    let pad_u_len = 160017u64 - base_u.len()
+    let pad_amps = "&".repeat(pad_u_len - 1u64)
+    let doc_bmp = "[Tutor quote](${base_u}é${pad_amps})"
+    assert collect_citations(doc_bmp).len() == 1u64
+}
+
+test "session_markdown parity fixes for details kind, indices, truthiness, timestamps, and outcome label" {
+    // details.kind: null does NOT project from the tool call.
+    let kn_msgs = ch_msgs("[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"q1\",\"name\":\"quiz\",\"arguments\":{\"question\":\"FromCall\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}],\"explanation\":\"Expl\",\"correctAnswer\":\"A\"}}],\"timestamp\":1},{\"id\":\"r1\",\"role\":\"toolResult\",\"toolCallId\":\"q1\",\"toolName\":\"quiz\",\"content\":[],\"details\":{\"kind\":null,\"questionText\":\"FromDetails\",\"correct\":true},\"isError\":false,\"timestamp\":2}]")
+    let kn_md = session_markdown(kn_msgs.view_of(), SessionMarkdownOptions { title: .None, anchors: false, learner_record: true, created_at: .None, tz_offset_secs: .Some(0i64) })
+    assert kn_md.contains("**Q:** FromDetails")
+    assert !kn_md.contains("FromCall")
+    assert !kn_md.contains("**Explanation:**")
+
+    // Negative and fractional option indices are marked *(chosen)*.
+    let nf_msgs = ch_msgs("[{\"id\":\"r1\",\"role\":\"toolResult\",\"toolCallId\":\"q1\",\"toolName\":\"quiz\",\"content\":[],\"isError\":false,\"timestamp\":1700000000000,\"details\":{\"kind\":\"quiz\",\"questionText\":\"Q?\",\"options\":[{\"index\":-1,\"label\":\"Neg\"},{\"index\":1.5,\"label\":\"Frac\"}],\"answers\":[{\"index\":-1,\"label\":\"Neg\"},{\"index\":1.5,\"label\":\"Frac\"}]}}]")
+    let nf_md = session_markdown(nf_msgs.view_of(), SessionMarkdownOptions { title: .None, anchors: false, learner_record: true, created_at: .None, tz_offset_secs: .Some(0i64) })
+    assert nf_md.contains("- *(chosen)* Neg")
+    assert nf_md.contains("- *(chosen)* Frac")
+    assert !nf_md.contains("**Chosen options (recorded text):**")
+
+    // isError: 1 omitted; lhPracticePose: null rendered.
+    let tr_msgs = ch_msgs("[{\"id\":\"r1\",\"role\":\"toolResult\",\"toolCallId\":\"t1\",\"toolName\":\"foo\",\"content\":[],\"details\":{},\"isError\":1,\"timestamp\":1},{\"id\":\"r2\",\"role\":\"toolResult\",\"toolCallId\":\"t2\",\"toolName\":\"bar\",\"content\":[],\"details\":{},\"isError\":false,\"lhPracticePose\":null,\"timestamp\":2}]")
+    let tr_md = session_markdown(tr_msgs.view_of(), SessionMarkdownOptions { title: .None, anchors: false, learner_record: false, created_at: .None, tz_offset_secs: .Some(0i64) })
+    assert !tr_md.contains("*foo result delivered*")
+    assert tr_md.contains("*bar result delivered*")
+
+    // Timestamp bounds, booleans, expanded/alternate ISO, and negative year padding.
+    let opts = SessionMarkdownOptions { title: .None, anchors: false, learner_record: true, created_at: .None, tz_offset_secs: .Some(0i64) }
+    let bad_ts = ch_msgs("[{\"id\":\"u1\",\"role\":\"user\",\"content\":\"hi\",\"timestamp\":-8640000000000000.9}]")
+    assert session_markdown(bad_ts.view_of(), opts) == "### Learner · time unavailable\n\n> hi"
+    let bool_ts = ch_msgs("[{\"id\":\"u1\",\"role\":\"user\",\"content\":\"hi\",\"timestamp\":true}]")
+    assert session_markdown(bool_ts.view_of(), opts) == "### Learner · 1970-01-01T00:00:00+00:00\n\n> hi"
+
+    let iso_cases = [
+        ("+010000-01-01T00:00:00.000Z", "**Created:** 10000-01-01T00:00:00+00:00"),
+        ("-000001-01-01T00:00:00.000Z", "**Created:** 00-1-01-01T00:00:00+00:00"),
+        ("2026-01", "**Created:** 2026-01-01T00:00:00+00:00"),
+        ("2026", "**Created:** 2026-01-01T00:00:00+00:00"),
+        ("2026-01-01T12:00:00+0530", "**Created:** 2026-01-01T06:30:00+00:00"),
+        ("2026-01-01T12:00:00", "**Created:** 2026-01-01T12:00:00+00:00"),
+        ("2026-02-29T00:00:00Z", "**Created:** 2026-03-01T00:00:00+00:00"),
+        ("2026-01-01T24:00:00Z", "**Created:** 2026-01-02T00:00:00+00:00"),
+    ]
+    for c in iso_cases {
+        let got = session_markdown(ch_msgs("[]").view_of(), SessionMarkdownOptions { title: .None, anchors: false, learner_record: true, created_at: .Some(c.0.clone()), tz_offset_secs: .Some(0i64) })
+        assert got == c.1
+    }
+
+    // Unicode leading uppercase in outcome label.
+    let oc_msgs = ch_msgs("[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"conclude\",\"arguments\":{\"outcome\":\"étudiantTest\"}}],\"timestamp\":1},{\"id\":\"r1\",\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"conclude\",\"content\":[],\"details\":{},\"isError\":false,\"timestamp\":2}]")
+    let oc_md = session_markdown(oc_msgs.view_of(), SessionMarkdownOptions { title: .None, anchors: false, learner_record: false, created_at: .None, tz_offset_secs: .Some(0i64) })
+    assert oc_md.contains("**Étudiant test.**")
+}

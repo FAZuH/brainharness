@@ -124,13 +124,16 @@ fn sm_question_body(question: Option<str>, learner_record: bool) -> Vec<BodyLine
     out
 }
 
-fn sm_pad_u64(v: u64, width: u64) -> str {
-    let s = "${v}"
-    if s.len() >= width { return s }
+fn sm_pad_str(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
     let out: str = ""
     for _ in 0..(width - s.len()) { out.push("0") }
     out.push(s)
     out
+}
+
+fn sm_pad_u64(v: u64, width: u64) -> str {
+    sm_pad_str("${v}", width)
 }
 
 fn sm_format_date_time_with_offset(date: std.time.Date, hour: u64, minute: u64, second: u64, offset_secs: i64) -> str {
@@ -139,8 +142,7 @@ fn sm_format_date_time_with_offset(date: std.time.Date, hour: u64, minute: u64, 
     let total_mins = (abs_secs / 60i64).to_u64()
     let oh = total_mins / 60u64
     let om = total_mins % 60u64
-    let y = date.year
-    let y_str = if y < 0i32 { "-${sm_pad_u64((-y).to_u64(), 4u64)}" } else { sm_pad_u64(y.to_u64(), 4u64) }
+    let y_str = sm_pad_str("${date.year}", 4u64)
     "${y_str}-${sm_pad_u64(date.month.to_u64(), 2u64)}-${sm_pad_u64(date.day.to_u64(), 2u64)}T${sm_pad_u64(hour, 2u64)}:${sm_pad_u64(minute, 2u64)}:${sm_pad_u64(second, 2u64)}${sign}${sm_pad_u64(oh, 2u64)}:${sm_pad_u64(om, 2u64)}"
 }
 
@@ -155,55 +157,89 @@ fn sm_valid_js_ms(ms: i64) -> bool {
 fn sm_parse_iso_with_offset_ms(s: str) -> Option<i64> {
     let b: [u8] = s
     let n = b.len
-    if n < 10u64 { return .None }
-    if n == 10u64 {
-        let d = try { std.time.parse_date(s)? } catch { std.Malformed { .. } => return .None }
-        let ms = std.time.days_from_civil(d) * 86400000i64
-        return if sm_valid_js_ms(ms) { .Some { value: ms } } else { .None }
-    }
-    if n < 20u64 { return .None }
-    if b[4] != 45u8 || b[7] != 45u8 || b[10] != 84u8 || b[13] != 58u8 || b[16] != 58u8 {
-        return .None
-    }
-    let year = try { parse_digits(b, 0u64, 4u64)? } catch { std.Malformed { .. } => return .None }
-    let month = try { parse_digits(b, 5u64, 2u64)? } catch { std.Malformed { .. } => return .None }
-    let day = try { parse_digits(b, 8u64, 2u64)? } catch { std.Malformed { .. } => return .None }
-    let hour = try { parse_digits(b, 11u64, 2u64)? } catch { std.Malformed { .. } => return .None }
-    let minute = try { parse_digits(b, 14u64, 2u64)? } catch { std.Malformed { .. } => return .None }
-    let second = try { parse_digits(b, 17u64, 2u64)? } catch { std.Malformed { .. } => return .None }
-    let ms: i64 = 0i64
-    let pos: u64 = 19u64
-    if pos < n && b[pos] == 46u8 {
-        pos += 1u64
-        let frac_start = pos
-        while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
-            pos += 1u64
-        }
-        let frac_len = pos - frac_start
-        if frac_len == 0u64 { return .None }
-        let d0 = (b[frac_start] - 48u8).to_i64()
-        let d1 = if frac_len > 1u64 { (b[frac_start + 1u64] - 48u8).to_i64() } else { 0i64 }
-        let d2 = if frac_len > 2u64 { (b[frac_start + 2u64] - 48u8).to_i64() } else { 0i64 }
-        ms = d0 * 100i64 + d1 * 10i64 + d2
-    }
-    let offset_ms: i64 = 0i64
-    if pos < n && b[pos] == 90u8 && pos + 1u64 == n {
-        offset_ms = 0i64
-    } else if pos + 6u64 == n && (b[pos] == 43u8 || b[pos] == 45u8) && b[pos + 3u64] == 58u8 {
-        let sign: i64 = if b[pos] == 45u8 { -1i64 } else { 1i64 }
-        let oh = try { parse_digits(b, pos + 1u64, 2u64)? } catch { std.Malformed { .. } => return .None }
-        let om = try { parse_digits(b, pos + 4u64, 2u64)? } catch { std.Malformed { .. } => return .None }
-        if oh > 23i64 || om > 59i64 { return .None }
-        offset_ms = sign * (oh * 3600i64 + om * 60i64) * 1000i64
+    if n < 4u64 { return .None }
+    let pos: u64 = 0u64
+    let year: i64 = 0i64
+    if b[0] == 43u8 || b[0] == 45u8 {
+        if n < 7u64 { return .None }
+        let neg = b[0] == 45u8
+        let y_abs = try { parse_digits(b, 1u64, 6u64)? } catch { std.Malformed { .. } => return .None }
+        if neg && y_abs == 0i64 { return .None }
+        year = if neg { -y_abs } else { y_abs }
+        pos = 7u64
     } else {
-        return .None
+        year = try { parse_digits(b, 0u64, 4u64)? } catch { std.Malformed { .. } => return .None }
+        pos = 4u64
+    }
+    let month: i64 = 1i64
+    let day: i64 = 1i64
+    let hour: i64 = 0i64
+    let minute: i64 = 0i64
+    let second: i64 = 0i64
+    let ms: i64 = 0i64
+    let offset_ms: i64 = 0i64
+    if pos < n && b[pos] == 45u8 {
+        if pos + 3u64 > n { return .None }
+        month = try { parse_digits(b, pos + 1u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+        pos += 3u64
+        if pos < n && b[pos] == 45u8 {
+            if pos + 3u64 > n { return .None }
+            day = try { parse_digits(b, pos + 1u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+            pos += 3u64
+        }
+    }
+    if pos < n {
+        if b[pos] != 84u8 { return .None }
+        pos += 1u64
+        if pos + 5u64 > n || b[pos + 2u64] != 58u8 { return .None }
+        hour = try { parse_digits(b, pos, 2u64)? } catch { std.Malformed { .. } => return .None }
+        minute = try { parse_digits(b, pos + 3u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+        pos += 5u64
+        if pos < n && b[pos] == 58u8 {
+            if pos + 3u64 > n { return .None }
+            second = try { parse_digits(b, pos + 1u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+            pos += 3u64
+            if pos < n && b[pos] == 46u8 {
+                pos += 1u64
+                let frac_start = pos
+                while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
+                    pos += 1u64
+                }
+                let frac_len = pos - frac_start
+                if frac_len == 0u64 { return .None }
+                let d0 = (b[frac_start] - 48u8).to_i64()
+                let d1 = if frac_len > 1u64 { (b[frac_start + 1u64] - 48u8).to_i64() } else { 0i64 }
+                let d2 = if frac_len > 2u64 { (b[frac_start + 2u64] - 48u8).to_i64() } else { 0i64 }
+                ms = d0 * 100i64 + d1 * 10i64 + d2
+            }
+        }
+        if pos < n {
+            if b[pos] == 90u8 && pos + 1u64 == n {
+                offset_ms = 0i64
+            } else if (b[pos] == 43u8 || b[pos] == 45u8) && pos + 6u64 == n && b[pos + 3u64] == 58u8 {
+                let sign: i64 = if b[pos] == 45u8 { -1i64 } else { 1i64 }
+                let oh = try { parse_digits(b, pos + 1u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+                let om = try { parse_digits(b, pos + 4u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+                if oh > 23i64 || om > 59i64 { return .None }
+                offset_ms = sign * (oh * 3600i64 + om * 60i64) * 1000i64
+            } else if (b[pos] == 43u8 || b[pos] == 45u8) && pos + 5u64 == n {
+                let sign: i64 = if b[pos] == 45u8 { -1i64 } else { 1i64 }
+                let oh = try { parse_digits(b, pos + 1u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+                let om = try { parse_digits(b, pos + 3u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+                if oh > 23i64 || om > 59i64 { return .None }
+                offset_ms = sign * (oh * 3600i64 + om * 60i64) * 1000i64
+            } else {
+                return .None
+            }
+        }
     }
     if month < 1i64 || month > 12i64 { return .None }
-    if day < 1i64 || day > days_in_month(year, month) { return .None }
-    if hour < 0i64 || hour > 23i64 || minute < 0i64 || minute > 59i64 || second < 0i64 || second > 59i64 {
+    if day < 1i64 || day > 31i64 { return .None }
+    let valid_24 = hour == 24i64 && minute == 0i64 && second == 0i64 && ms == 0i64
+    if !valid_24 && (hour < 0i64 || hour > 23i64 || minute < 0i64 || minute > 59i64 || second < 0i64 || second > 59i64) {
         return .None
     }
-    let days = days_from_civil(year, month, day)
+    let days = days_from_civil(year, month, 1i64) + (day - 1i64)
     let total = days * 86400000i64 + hour * 3600000i64 + minute * 60000i64 + second * 1000i64 + ms - offset_ms
     if sm_valid_js_ms(total) { .Some { value: total } } else { .None }
 }
@@ -211,12 +247,12 @@ fn sm_parse_iso_with_offset_ms(s: str) -> Option<i64> {
 fn sm_parse_timestamp_ms(val: Option<std.json.Value>) -> Option<i64> {
     match val {
         .Some { value: v } => match v {
+            .Bool { value: b } => .Some { value: if b { 1i64 } else { 0i64 } },
             .Number { value: n } => match json_number_f64(.Number { value: n.clone() }) {
                 .Some { value: x } => {
                     if std.f64.is_nan(x) || x == 1.0 / 0.0 || x == -1.0 / 0.0 { return .None }
-                    let t = x.trunc()
-                    if t < -8640000000000000.0 || t > 8640000000000000.0 { return .None }
-                    .Some { value: t.to_i64() }
+                    if x < -8640000000000000.0 || x > 8640000000000000.0 { return .None }
+                    .Some { value: x.trunc().to_i64() }
                 },
                 .None => .None,
             },
@@ -268,38 +304,59 @@ fn sm_format_time_local(val: Option<std.json.Value>) -> str needs { std.sys.Cloc
         .None => return "time unavailable",
     }
     // std.time.local takes i64 nanoseconds (~1677-2262). Outside that range,
-    // fall back to UTC rather than trapping on integer overflow.
-    if ms < -9223372036854i64 || ms > 9223372036854i64 {
-        return sm_format_time_offset_ms(ms, 0i64)
+    // probe the local offset at the Gregorian-equivalent instant (400-year cycle).
+    let probe_ms: i64 = if ms >= -9223372036854i64 && ms <= 9223372036854i64 {
+        ms
+    } else {
+        let cycle = 146097i64 * 86400000i64
+        let r = ((ms % cycle) + cycle) % cycle
+        if r > 9223372036854i64 { r - cycle } else { r }
     }
-    let ts = std.time.Timestamp { ns: ms * 1000000i64 }
+    let ts = std.time.Timestamp { ns: probe_ms * 1000000i64 }
     let dt_utc = std.time.utc(ts)
-    let dt_local = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => return sm_format_datetime_with_offset(dt_utc, 0i64) }
+    let dt_local = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => return sm_format_time_offset_ms(ms, 0i64) }
     let day_diff = std.time.days_from_civil(dt_local.date) - std.time.days_from_civil(dt_utc.date)
     let local_sec = dt_local.time.hour.to_i64() * 3600i64 + dt_local.time.minute.to_i64() * 60i64 + dt_local.time.second.to_i64()
     let utc_sec = dt_utc.time.hour.to_i64() * 3600i64 + dt_utc.time.minute.to_i64() * 60i64 + dt_utc.time.second.to_i64()
     let offset_secs = day_diff * 86400i64 + (local_sec - utc_sec)
-    sm_format_datetime_with_offset(dt_local, offset_secs)
+    if probe_ms == ms {
+        sm_format_datetime_with_offset(dt_local, offset_secs)
+    } else {
+        sm_format_time_offset_ms(ms, offset_secs)
+    }
 }
 
 fn sm_outcome_label(outcome: str) -> str {
     let bytes: [u8] = outcome
     if bytes.len == 0u64 { return "" }
-    let out: Vec<u8> = Vec.new()
+    let spaced_b: Vec<u8> = Vec.new()
     for i in 0..bytes.len {
         let b = bytes[i]
         let prev_lower = i > 0u64 && bytes[i - 1u64] >= 0x61u8 && bytes[i - 1u64] <= 0x7au8
         let cur_upper = b >= 0x41u8 && b <= 0x5au8
         if prev_lower && cur_upper {
-            out.push(0x20u8)
-            out.push(b + 32u8)
-        } else if i == 0u64 && b >= 0x61u8 && b <= 0x7au8 {
-            out.push(b - 32u8)
+            spaced_b.push(0x20u8)
+            spaced_b.push(b + 32u8)
         } else {
-            out.push(b)
+            spaced_b.push(b)
         }
     }
-    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => outcome.clone() }
+    let spaced = try { std.text.from_utf8(spaced_b)? } catch { std.Malformed { .. } => outcome.clone() }
+    let out: str = ""
+    let first = true
+    for c in std.text.chars(spaced) {
+        if first {
+            first = false
+            if c < 1114112u32 && (c < 55296u32 || c > 57343u32) {
+                std.text.push_char(mut out, std.text.upper_char(std.text.Char(c)))
+            } else {
+                std.text.push_scalar(mut out, c)
+            }
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
 }
 
 fn sm_answer_label(choice: std.json.Value) -> str {
@@ -640,44 +697,54 @@ fn sm_marked_option(label: str, annotation: str) -> str {
     }
 }
 
+fn sm_option_index_key(v: std.json.Value) -> Option<str> {
+    match json_number_f64(v) {
+        .Some { value: x } => {
+            if x != x { return .None }
+            .Some { value: js_number(if x == 0.0 { 0.0 } else { x }) }
+        },
+        .None => .None,
+    }
+}
+
 fn sm_option_body(out: std.json.Value, kind: str, input: Option<std.json.Value>, projected: Option<std.json.Value>) -> Vec<BodyLine> {
     let options = sm_saved_options(out)
-    let selected: std.Set<u64> = std.Set.new()
+    let selected: std.Set<str> = std.Set.new()
     let unbound: Vec<str> = Vec.new()
     match obj_get(out, "answers") {
         .Some { value: av } => {
             for choice in json_items(av) {
                 let lbl = sm_answer_label(choice)
-                let idx_opt: Option<i64> = if choice.is_object() {
+                let idx_opt: Option<str> = if choice.is_object() {
                     match obj_get(choice, "index") {
-                        .Some { value: iv } => json_safe_int(iv),
+                        .Some { value: iv } => sm_option_index_key(iv),
                         .None => .None,
                     }
                 } else {
                     .None
                 }
-                let matched_idx: Option<u64> = match idx_opt {
-                    .Some { value: ci } => for opt in options.view_of() {
-                        if json_safe_int(obj_get(opt, "index") ?? std.json.Value.Null) == .Some(ci) && ci >= 0i64 {
-                            break .Some { value: ci.to_u64() }
+                let matched_idx: Option<str> = match idx_opt {
+                    .Some { value: ck } => for opt in options.view_of() {
+                        if sm_option_index_key(obj_get(opt, "index") ?? std.json.Value.Null) == .Some(ck.clone()) {
+                            break .Some { value: ck }
                         }
                     } else { .None },
                     .None => .None,
                 }
                 match matched_idx {
-                    .Some { value: ui } => { selected.insert(ui) },
+                    .Some { value: mk } => { selected.insert(mk) },
                     .None => if !lbl.is_empty() {
-                        let hits: Vec<u64> = Vec.new()
+                        let hits: Vec<str> = Vec.new()
                         for opt in options.view_of() {
                             if json_get_plain(opt, "label") == .Some(lbl.clone()) {
-                                match json_safe_int(obj_get(opt, "index") ?? std.json.Value.Null) {
-                                    .Some { value: oi } => if oi >= 0i64 { hits.push(oi.to_u64()) },
+                                match sm_option_index_key(obj_get(opt, "index") ?? std.json.Value.Null) {
+                                    .Some { value: ok } => hits.push(ok),
                                     .None => {},
                                 }
                             }
                         }
                         if hits.len() == 1u64 {
-                            selected.insert(hits[0])
+                            selected.insert(hits[0].clone())
                         } else {
                             unbound.push(lbl)
                         }
@@ -693,14 +760,14 @@ fn sm_option_body(out: std.json.Value, kind: str, input: Option<std.json.Value>,
         .None => false,
     }
     let letters = answered_option_letters(out, kind, input)
-    let correct: std.Set<u64> = std.Set.new()
+    let correct: std.Set<str> = std.Set.new()
     if kind == "quiz" && !dismissed {
         match projected {
             .Some { value: p } => match obj_get(p, "correctIndices") {
                 .Some { value: cv } => {
                     for item in json_items(cv) {
-                        match json_safe_int(item) {
-                            .Some { value: ci } => if ci >= 0i64 { correct.insert(ci.to_u64()) },
+                        match sm_option_index_key(item) {
+                            .Some { value: ck } => { correct.insert(ck) },
                             .None => {},
                         }
                     }
@@ -724,19 +791,22 @@ fn sm_option_body(out: std.json.Value, kind: str, input: Option<std.json.Value>,
             if oi > 0u64 { lines_out.push("\n") }
             let opt = display_opts[oi]
             let lbl = json_get_plain(opt, "label") ?? ""
-            let idx_u: Option<u64> = match json_safe_int(obj_get(opt, "index") ?? std.json.Value.Null) {
-                .Some { value: ci } => if ci >= 0i64 { Option.Some(ci.to_u64()) } else { Option.None },
-                .None => Option.None,
-            }
+            let idx_val = obj_get(opt, "index") ?? std.json.Value.Null
+            let idx_key: Option<str> = sm_option_index_key(idx_val.clone())
             let ann_parts: Vec<str> = Vec.new()
-            match idx_u {
-                .Some { value: ui } => {
-                    match letters.lookup(ui) {
-                        .Some { value: l } => ann_parts.push("${l}."),
+            match idx_key {
+                .Some { value: ik } => {
+                    match json_safe_int(idx_val) {
+                        .Some { value: ci } => if ci >= 1i64 {
+                            match letters.lookup(ci.to_u64()) {
+                                .Some { value: l } => ann_parts.push("${l}."),
+                                .None => {},
+                            }
+                        },
                         .None => {},
                     }
-                    if selected.contains(ui) { ann_parts.push("*(chosen)*") }
-                    if correct.contains(ui) { ann_parts.push("*(correct)*") }
+                    if selected.contains(ik) { ann_parts.push("*(chosen)*") }
+                    if correct.contains(ik) { ann_parts.push("*(correct)*") }
                 },
                 .None => {},
             }
@@ -868,9 +938,12 @@ fn sm_tool_result_body(result: std.json.Value, msg_index: u64, ctx: SmContext) -
              json_is_string(obj_get(details, "explanation") ?? std.json.Value.Null) ||
              json_is_string(obj_get(details, "committed") ?? std.json.Value.Null))
         let dismissed = obj_get(details, "dismissed") == .Some(json_bool(true))
-        let out_kind_ok = match json_get_plain(details, "kind") {
+        let out_kind_ok = match obj_get(details, "kind") {
             .None => true,
-            .Some { value: ok } => ok == kind,
+            .Some { value: kv } => match kv {
+                .Str { value: s } => decode_internal_str(s) == kind,
+                _ => false,
+            },
         }
         let presented: Option<std.json.Value> = if lr && has_answer && !dismissed && out_kind_ok {
             let arg = object_set(details, "kind", json_pstr(kind))
@@ -1167,10 +1240,12 @@ fn sm_message_markdown_with_ctx(
             .None => {},
         }
     } else if role == "toolResult" {
-        let is_err = match obj_get(message, "isError") { .Some { value: v } => match v { .Bool { value: b } => b, _ => false }, .None => false }
+        let is_err = match obj_get(message, "isError") { .Some { value: v } => nm_is_truthy(v), .None => false }
         let tname = json_get_plain(message, "toolName") ?? ""
         if is_err || tname == send_to_user_tool() { return .None }
-        if json_has(message, "lhPracticePose") || json_has(message, "lhPracticeClose") {
+        let has_pose = match obj_get(message, "lhPracticePose") { .Some { value: v } => nm_is_truthy(v), .None => false }
+        let has_close = match obj_get(message, "lhPracticeClose") { .Some { value: v } => nm_is_truthy(v), .None => false }
+        if has_pose || has_close {
             return .None
         }
         match sm_tool_result_body(message, msg_index, ctx) {

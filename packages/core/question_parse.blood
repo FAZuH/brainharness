@@ -81,11 +81,12 @@ fn qp_coerce_str_value(v: std.json.Value) -> Option<str> {
         .Str { value: s } => .Some { value: s.clone() },
         .Bool { value: b } => .Some { value: if b { "true" } else { "false" } },
         .Number { value: n } => .Some { value: js_number_text(n.text) },
+        .Null => .Some { value: "null" },
         _ => .None,
     }
 }
 
-fn qp_js_string_istr(v: std.json.Value) -> str {
+pub fn qp_js_string_istr(v: std.json.Value) -> str {
     match v {
         .Null => "null",
         .Bool { value } => if value { "true" } else { "false" },
@@ -115,7 +116,7 @@ fn qp_coerce_bool_value(v: std.json.Value) -> Option<bool> {
         .Bool { value: b } => .Some { value: b },
         .Str { value: s } => {
             let p = decode_internal_str(s)
-            if p == "true" { .Some(true) } else if p == "false" { .Some(false) } else { .None }
+            if p == "true" || p == "1" { .Some(true) } else if p == "false" || p == "0" { .Some(false) } else { .None }
         },
         .Number { value: n } => match json_number_f64(.Number { value: n.clone() }) {
             .Some { value: x } => if x == 1.0 { .Some(true) } else if x == 0.0 { .Some(false) } else { .None },
@@ -315,6 +316,7 @@ pub fn parse_quiz_input(input: std.json.Value) -> Option<std.json.Value> {
             .Str { .. } => cv,
             .Bool { value: b } => json_pstr(if b { "true" } else { "false" }),
             .Number { value: n } => json_pstr(js_number_text(n.text)),
+            .Null => json_pstr("null"),
             .List { items } => {
                 let arr: Vec<std.json.Value> = Vec.new()
                 for i in 0..items.len() {

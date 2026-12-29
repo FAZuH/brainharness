@@ -68,6 +68,32 @@ priv fn cit_percent_decode(s: str, plus_as_space: bool, lossy: bool) -> Option<s
     try { .Some(std.text.from_utf8(out)?) } catch { std.Malformed { .. } => .None }
 }
 
+fn cit_is_dot_at(bytes: [u8], pos: u64) -> Option<u64> {
+    if pos >= bytes.len { return .None }
+    if bytes[pos] == 0x2eu8 { return .Some(1u64) }
+    if bytes[pos] == 0x25u8 && pos + 2u64 < bytes.len &&
+        bytes[pos + 1u64] == 0x32u8 &&
+        (bytes[pos + 2u64] == 0x45u8 || bytes[pos + 2u64] == 0x65u8) {
+        return .Some(3u64)
+    }
+    .None
+}
+
+fn cit_dot_kind(seg: str) -> u8 {
+    let bytes: [u8] = seg
+    let n1 = match cit_is_dot_at(bytes, 0u64) {
+        .Some { value } => value,
+        .None => return 0u8,
+    }
+    if n1 == bytes.len { return 1u8 }
+    let n2 = match cit_is_dot_at(bytes, n1) {
+        .Some { value } => value,
+        .None => return 0u8,
+    }
+    if n1 + n2 == bytes.len { return 2u8 }
+    0u8
+}
+
 fn cit_normalize_path(path: str) -> Vec<str> {
     let segs = std.text.split(path, "/")
     let stack: Vec<str> = Vec.new()
@@ -75,9 +101,10 @@ fn cit_normalize_path(path: str) -> Vec<str> {
     for i in 0..n {
         let seg = segs[i]
         let is_last = i + 1u64 == n
-        if seg == "." {
+        let dk = cit_dot_kind(seg)
+        if dk == 1u8 {
             if is_last { stack.push("") }
-        } else if seg == ".." {
+        } else if dk == 2u8 {
             if stack.len() > 0u64 {
                 stack = stack.slice(0u64, stack.len() - 1u64)
             }
@@ -224,13 +251,14 @@ pub fn parse_citation_href(href: str) -> Option<TutorCitation> {
 pub fn collect_citations(text: str) -> Vec<CitationOccurrence> {
     let out: Vec<CitationOccurrence> = Vec.new()
     let prefix = "[Tutor quote](lh-citation://v1/"
-    let max_href = 9u64 * (8000u64 + 8000u64) + 16000u64
+    let max_rest_u16 = 9u64 * (8000u64 + 8000u64) + 16000u64
     let bytes: [u8] = text
     let cursor: u64 = 0u64
     while cursor < bytes.len {
         let pos = try { text.find_from(prefix, cursor)? } catch { NotFound {} => break }
         let href_start = pos + 14u64 // len("[Tutor quote](")
         let i = href_start + 17u64   // len("lh-citation://v1/")
+        let rest_u16: u64 = 0u64
         let found_end = false
         while i < bytes.len {
             let b = bytes[i]
@@ -241,13 +269,20 @@ pub fn collect_citations(text: str) -> Vec<CitationOccurrence> {
             if js_ws_len_at(bytes, i) > 0u64 {
                 break
             }
-            if i - href_start > max_href {
+            let step: u64 = 1u64
+            let u16_step: u64 = 1u64
+            if b >= 0x80u8 {
+                let (cp, n, valid) = decode_utf8_at(bytes, i)
+                step = n
+                if valid && cp >= 0x10000u32 { u16_step = 2u64 }
+            }
+            if rest_u16 + u16_step > max_rest_u16 {
                 break
             }
-            i += 1u64
+            i += step
+            rest_u16 += u16_step
         }
-        let href_len = i - href_start
-        if found_end && href_len >= 18u64 && href_len <= max_href {
+        if found_end && rest_u16 >= 1u64 && rest_u16 <= max_rest_u16 {
             let href = text[href_start..i].clone()
             let end_pos = i + 1u64
             match parse_citation_href(href) {

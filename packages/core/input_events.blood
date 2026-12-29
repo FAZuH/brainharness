@@ -14,15 +14,19 @@ pub struct ArtifactUiInput {
     pub inverted: bool,
 }
 
+fn ie_is_js_object(v: std.json.Value) -> bool {
+    v.is_object() || v.is_array()
+}
+
 fn ie_type_string(obj: std.json.Value) -> str {
     match obj_get(obj, "type") {
-        .Some { value: tv } => json_js_string(tv),
+        .Some { value: tv } => qp_js_string_istr(tv),
         .None => json_undefined_string(),
     }
 }
 
 pub fn parse_dismiss_input(input: std.json.Value) -> Result<DismissInput, str> {
-    if !input.is_object() { return .Err("input must be an object") }
+    if !ie_is_js_object(input) { return .Err("input must be an object") }
     let t = ie_type_string(input)
     if t == "dismiss-problem" {
         let pcid = match json_get_istr(input, "problemCallId") {
@@ -42,7 +46,7 @@ pub fn parse_dismiss_input(input: std.json.Value) -> Result<DismissInput, str> {
         .None => return .Err("dismiss input requires toolCallId"),
     }
     let answer = match obj_get(input, "answer") {
-        .Some { value: a } => if !a.is_object() { return .Err("dismiss input requires the dismissal answer object") } else { a },
+        .Some { value: a } => if !ie_is_js_object(a) { return .Err("dismiss input requires the dismissal answer object") } else { a },
         .None => return .Err("dismiss input requires the dismissal answer object"),
     }
     let is_dismissed = match obj_get(answer, "dismissed") {
