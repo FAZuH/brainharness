@@ -490,7 +490,7 @@ fn read_stored_auth_map(paths: Paths) -> std.json.Value needs { std.sys.Fs } fai
 fn write_stored_auth_map(paths: Paths, map: std.json.Value) needs { std.sys.Fs } fails { AuthStorageError } {
     let text = write_json_pretty_line(map)
     try {
-        ensure_parent_dir(paths.auth_file)?
+        ensure_private_parent_dir(paths.auth_file)?
         write_file_atomic_strict(paths.auth_file, text)?
     } catch {
         std.sys.IoError { .. } => fail AuthStorageError.Unavailable,

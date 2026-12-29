@@ -198,3 +198,32 @@ test "base64url_encode matches RFC 4648 URL-safe unpadded vectors" {
     std.test.assert_eq_str("foo", base64url_encode(b"foo"), "Zm9v")
     std.test.assert_eq_str("urlsafe", base64url_encode([0xfbu8, 0xffu8, 0xfeu8]), "-__-")
 }
+
+test "write_stored_auth_map creates missing directories with 0700 and preserves existing mode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("auth_dir_mode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let existing: str = std.path.join(root, "existing")
+        std.sys.Fs.create_dir_mode(existing, 493u32)?
+        let before_mode: u16 = std.sys.Fs.stat(existing)?.mode & 4095u16
+        let mid: str = std.path.join(existing, "a")
+        let leaf: str = std.path.join(mid, "b")
+        let file: str = std.path.join(leaf, "auth.json")
+        let paths = Paths {
+            root: root.clone(),
+            data: root.clone(),
+            settings_file: std.path.join(root, "settings.json"),
+            prompts_override_dir: std.path.join(root, "prompts"),
+            themes_dir: std.path.join(root, "themes"),
+            auth_file: file.clone(),
+            prompts_dir: std.path.join(root, "prompts"),
+            shared_data_dir: std.path.join(root, "shared"),
+        }
+        write_stored_auth_map(paths, json_object(Vec.new()))?
+        assert (std.sys.Fs.stat(existing)?.mode & 4095u16) == before_mode
+        assert (std.sys.Fs.stat(mid)?.mode & 4095u16) == 448u16
+        assert (std.sys.Fs.stat(leaf)?.mode & 4095u16) == 448u16
+        assert (std.sys.Fs.stat(file)?.mode & 4095u16) == 384u16
+    }
+}

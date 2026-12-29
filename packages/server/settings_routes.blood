@@ -1233,7 +1233,7 @@ priv fn clear_custom_stt_key(paths: core.Paths) -> Result<(), str> needs { std.s
     }
     let next = core.object_without(current, core.CUSTOM_STT_AUTH)
     let res: Result<(), std.sys.IoError> = try {
-        core.ensure_parent_dir(paths.auth_file)?
+        core.ensure_private_parent_dir(paths.auth_file)?
         core.write_file_atomic_mode(paths.auth_file, core.write_json_pretty_line(next), 384u32)?
         .Ok(())
     } catch {
