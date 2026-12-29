@@ -47,10 +47,16 @@ fn jobs_find(s: str, needle: str) -> Option<u64> {
     try { .Some { value: std.text.find(s, needle)? } } catch { std.NotFound { .. } => .None }
 }
 
-fn jobs_query_param(raw_path: str, name: str) -> Option<str> {
+enum QueryParam {
+    Missing,
+    Duplicate,
+    One { value: str },
+}
+
+fn jobs_query_param(raw_path: str, name: str) -> QueryParam {
     let q = match jobs_find(raw_path, "?") {
         .Some { value } => value,
-        .None => return .None,
+        .None => return QueryParam.Missing,
     }
     let after_q = raw_path[q + 1u64..raw_path.len()]
     let q_end = match jobs_find(after_q, "#") {
@@ -58,6 +64,7 @@ fn jobs_query_param(raw_path: str, name: str) -> Option<str> {
         .None => after_q.len(),
     }
     let query = after_q[0u64..q_end]
+    let found: Option<str> = .None
     let start = 0u64
     let i = 0u64
     while i <= query.len() {
@@ -71,14 +78,22 @@ fn jobs_query_param(raw_path: str, name: str) -> Option<str> {
             }
             let key = jobs_decode_query(part[0u64..eq])
             if key == name {
-                let value = if eq < part.len() { jobs_decode_query(part[eq + 1u64..part.len()]) } else { "" }
-                return .Some { value: value }
+                match found {
+                    .Some { .. } => return QueryParam.Duplicate,
+                    .None => {
+                        let value = if eq < part.len() { jobs_decode_query(part[eq + 1u64..part.len()]) } else { "" }
+                        found = .Some { value }
+                    },
+                }
             }
             start = i + 1u64
         }
         i += 1u64
     }
-    .None
+    match found {
+        .Some { value } => QueryParam.One { value },
+        .None => QueryParam.Missing,
+    }
 }
 
 fn jobs_valid_chat_id(id: str) -> bool {
@@ -101,8 +116,9 @@ fn jobs_error(status: u16, message: str) -> http.Response {
 
 pub fn jobs_response(paths: core.Paths, raw_path: str) -> http.Response needs { std.sys.Fs } {
     let chat = match jobs_query_param(raw_path, "chatId") {
-        .None => return http.Response.empty(400u16),
-        .Some { value } => value,
+        QueryParam.Missing => return http.Response.empty(400u16),
+        QueryParam.Duplicate => return http.Response.empty(400u16),
+        QueryParam.One { value } => value,
     }
     if chat.is_empty() {
         return jobs_error(400u16, "chatId query parameter is required")

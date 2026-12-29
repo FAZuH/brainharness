@@ -166,12 +166,21 @@ test "job store skips corrupt files and refuses invalid ids" {
         std.sys.Fs.write(std.path.join(jobs, "good.json"), std.bytes.of_str("{\"id\":\"good\",\"chatId\":\"c\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}"))?
         assert job_store_get(dir, "bad").is_none()
         assert job_store_get(dir, "no_time").is_some()
-        assert job_store_list(dir, "c").len() == 0u64
+        let listed = job_store_list(dir, "c")
+        assert listed.len() == 2u64
+        match listed.get_view(0u64) {
+            .Some { value } => std.test.assert_eq_str("missing updatedAt first", value.id() ?? "", "no_time"),
+            .None => assert false,
+        }
+        match listed.get_view(1u64) {
+            .Some { value } => std.test.assert_eq_str("dated job second", value.id() ?? "", "good"),
+            .None => assert false,
+        }
         assert job_store_get(dir, "a/b").is_none()
         assert job_store_get(dir, "a.b").is_none()
         let bus = new(4u64)
         defer close(move bus)
-        assert job_store_delete_for_chat(dir, bus, "c") == 0u64
+        assert job_store_delete_for_chat(dir, bus, "c") == 2u64
     }
 }
 

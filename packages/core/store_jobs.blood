@@ -174,10 +174,8 @@ pub fn job_store_list(data_dir: str, chat_id: str) -> Vec<JobRecord> needs { std
             .None => continue,
         }
         if cid != want_chat { continue }
-        let updated = match job.updated_at() {
-            .Some { value } => value,
-            .None => return out,
-        }
+        // Match old server's localeCompare(undefined) order: missing updatedAt sorts as "undefined" (before ISO timestamps).
+        let updated = job.updated_at() ?? "undefined"
         pairs.push((updated, job))
     }
     // Old used localeCompare; ISO timestamps agree with byte order.

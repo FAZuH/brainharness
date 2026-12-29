@@ -184,3 +184,103 @@ test "events_pull escapes newlines in event kind and data" {
     std.test.assert_eq_str("escaped", std.text.from_utf8_lossy(out.view_of()), "event: ab\ndata: line1\ndata: line2\ndata: line3\n\n")
     events_state_close(move state)
 }
+
+test "events_pull bounds bytes per pull across many events and preserves order" {
+    let state = events_state_new(core.new(64u64))
+    let (_, flight) = events_expect_pull(events_handle(state, events_meta(31u64), 0u64))
+    let payload: str = ""
+    for _ in 0..4000u64 {
+        payload.push("abcdefghij")
+    }
+    let expected: str = ""
+    for i in 0..8u64 {
+        let data = "{\"i\":${i},\"p\":\"$payload\"}"
+        let _ = core.emit(state.bus, core.EVENT_PLUGIN_MESSAGE, data)
+        expected.push(core.sse_frame(core.EVENT_PLUGIN_MESSAGE, data))
+    }
+    let collected: str = ""
+    let out = std.bytes.Bytes.new()
+    let pulls = 0u64
+    let done = false
+    while !done && pulls < 32u64 {
+        out.clear()
+        let step = events_pull(state, events_meta(31u64), flight, 10u64, mut out)
+        assert out.len() <= 65_536u64
+        collected.push(std.text.from_utf8_lossy(out.view_of()))
+        pulls += 1u64
+        if step is http.PullStep.Wait {
+            done = true
+        } else {
+            assert step is http.PullStep.More
+        }
+    }
+    assert done
+    assert pulls > 1u64
+    std.test.assert_eq_str("reassembled", collected, expected)
+    events_state_close(move state)
+}
+
+test "events_pull splits a single oversized event without wedging the stream" {
+    let state = events_state_new(core.new(8u64))
+    let (_, flight) = events_expect_pull(events_handle(state, events_meta(32u64), 0u64))
+    let big: str = ""
+    for _ in 0..30_000u64 {
+        big.push("0123456789")
+    }
+    let data = "{\"p\":\"$big\"}"
+    let expected = core.sse_frame(core.EVENT_PLUGIN_MESSAGE, data)
+    assert expected.len() > 262_144u64
+    let _ = core.emit(state.bus, core.EVENT_PLUGIN_MESSAGE, data)
+    let _ = core.emit(state.bus, core.EVENT_CHATS_CHANGED, "{}")
+    expected.push("event: chats-changed\ndata: {}\n\n")
+
+    let collected: str = ""
+    let out = std.bytes.Bytes.new()
+    let pulls = 0u64
+    let done = false
+    while !done && pulls < 32u64 {
+        out.clear()
+        let step = events_pull(state, events_meta(32u64), flight, 10u64, mut out)
+        assert out.len() <= 65_536u64
+        collected.push(std.text.from_utf8_lossy(out.view_of()))
+        pulls += 1u64
+        if step is http.PullStep.Wait {
+            done = true
+        } else {
+            assert step is http.PullStep.More
+        }
+    }
+    assert done
+    assert pulls > 4u64
+    std.test.assert_eq_str("reassembled", collected, expected)
+    events_state_close(move state)
+}
+
+test "events_handle called twice with same request_id unsubscribes previous" {
+    let state = events_state_new(core.new(8u64))
+    let (_, f1) = events_expect_pull(events_handle(state, events_meta(55u64), 0u64))
+    std.test.assert_eq("one sub", core.subscriber_count(state.bus), 1u64)
+    let (_, f2) = events_expect_pull(events_handle(state, events_meta(55u64), 100u64))
+    std.test.assert_eq("still one sub", core.subscriber_count(state.bus), 1u64)
+    std.test.assert_eq("flight", f1.raw(), f2.raw())
+    events_on_close(state, events_meta(55u64))
+    std.test.assert_eq("zero subs", core.subscriber_count(state.bus), 0u64)
+    events_state_close(move state)
+}
+
+test "events_finish_poll closes subscriber lost between is_lost and poll without ping" {
+    let state = events_state_new(core.new(1u64))
+    let (_, _) = events_expect_pull(events_handle(state, events_meta(77u64), 0u64))
+    let sub_opt = state.maps.with { mut m => m.subs.get_cloned(77u64) }
+    let sub_id = sub_opt ?? 0u64
+    let _ = core.emit(state.bus, core.EVENT_ACTIVITY_CHANGED, "{\"n\":1}")
+    let _ = core.emit(state.bus, core.EVENT_ACTIVITY_CHANGED, "{\"n\":2}")
+    assert core.is_lost(state.bus, sub_id)
+
+    let out = std.bytes.Bytes.new()
+    let step = events_finish_poll(state, 77u64, sub_id, Vec.new(), 30_000u64, mut out)
+    assert step is http.PullStep.Done
+    std.test.assert_eq("no ping written", out.len(), 0u64)
+    std.test.assert_eq("sub removed", core.subscriber_count(state.bus), 0u64)
+    events_state_close(move state)
+}

@@ -1,10 +1,19 @@
 namespace server
 
 const EVENTS_HEARTBEAT_MS: u64 = 25_000u64
+// Keep each pull chunk well below http's EXCHANGE_PULL_MAX_QUEUE_BYTES (262_144)
+// so chunked framing overhead cannot trigger a silent overflow leak.
+const EVENTS_MAX_PULL_BYTES: u64 = 65_536u64
+
+priv struct EventsPending {
+    data: Vec<u8>,
+    off: u64,
+}
 
 priv struct EventsMaps {
     subs: std.Map<u64, u64>,
     pings: std.Map<u64, u64>,
+    pending: std.Map<u64, EventsPending>,
 }
 
 pub struct EventsState {
@@ -18,6 +27,7 @@ pub fn events_state_new(move bus: core.EventBus) -> EventsState {
         maps: std.sync.Mutex.new(EventsMaps {
             subs: std.Map.new<u64, u64>(),
             pings: std.Map.new<u64, u64>(),
+            pending: std.Map.new<u64, EventsPending>(),
         }),
     }
 }
@@ -45,9 +55,18 @@ fn events_head() -> http.ResponseHead {
 pub fn events_handle(state: EventsState, meta: http.RequestMeta, now_ms: u64) -> http.Outcome {
     let sub_id = core.subscribe(state.bus)
     let key = meta.request_id
-    state.maps.with { mut m =>
+    let prev = state.maps.with { mut m =>
+        let old = m.subs.remove(key)
         let _ = m.subs.put(key, sub_id)
         let _ = m.pings.put(key, now_ms)
+        let _ = m.pending.remove(key)
+        old
+    }
+    match prev {
+        .Some { value } => {
+            let _ = core.unsubscribe(state.bus, value)
+        },
+        .None => {},
     }
     http.Outcome.Pull { head: events_head(), flight: http.FlightId.new(key) }
 }
@@ -55,6 +74,7 @@ pub fn events_handle(state: EventsState, meta: http.RequestMeta, now_ms: u64) ->
 fn events_remove(state: EventsState, key: u64) {
     let sub = state.maps.with { mut m =>
         let _ = m.pings.remove(key)
+        let _ = m.pending.remove(key)
         m.subs.remove(key)
     }
     match sub {
@@ -63,6 +83,80 @@ fn events_remove(state: EventsState, key: u64) {
         },
         .None => {},
     }
+}
+
+fn events_split_end(bytes: [u8], start: u64, max_bytes: u64) -> u64 {
+    let n = bytes.len()
+    let avail = n - start
+    if avail <= max_bytes { return n }
+    let end = start + max_bytes
+    let safe = end
+    while safe > start && (bytes[safe] & 0xc0u8) == 0x80u8 {
+        safe -= 1u64
+    }
+    if safe > start { safe } else { end }
+}
+
+fn events_emit_chunk(state: EventsState, key: u64, sub_id: u64, move buf: Vec<u8>, start: u64, mut out: std.bytes.Bytes) -> bool {
+    let view = buf.view_of()
+    let end = events_split_end(view, start, EVENTS_MAX_PULL_BYTES)
+    out.push_bytes(view[start..end])
+    if end < view.len() {
+        state.maps.with { mut m =>
+            let same = match m.subs.get_cloned(key) {
+                .Some { value } => value == sub_id,
+                .None => false,
+            }
+            if same {
+                let _ = m.pending.put(key, EventsPending { data: move buf, off: end })
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn events_maybe_ping(state: EventsState, key: u64, sub_id: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    if core.is_lost(state.bus, sub_id) {
+        events_remove(state, key)
+        return http.PullStep.Done
+    }
+    let last = state.maps.with { mut m => m.pings.get_cloned(key) } ?? now_ms
+    if now_ms >= last && now_ms - last >= EVENTS_HEARTBEAT_MS {
+        let ping = core.ping_frame()
+        if out.len() + ping.len() > EVENTS_MAX_PULL_BYTES {
+            return http.PullStep.More
+        }
+        out.push_str(ping)
+        state.maps.with { mut m =>
+            let same = match m.subs.get_cloned(key) {
+                .Some { value } => value == sub_id,
+                .None => false,
+            }
+            if same {
+                let _ = m.pings.put(key, now_ms)
+            }
+        }
+    }
+    http.PullStep.Wait
+}
+
+fn events_finish_poll(state: EventsState, key: u64, sub_id: u64, events: Vec<core.Event>, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    if core.is_lost(state.bus, sub_id) {
+        events_remove(state, key)
+        return http.PullStep.Done
+    }
+    if events.len() > 0u64 {
+        let buf = std.bytes.Bytes.new()
+        for ev in events {
+            buf.push_str(core.event_sse_frame(ev))
+        }
+        let raw = std.bytes.Bytes.into_vec(move buf)
+        if events_emit_chunk(state, key, sub_id, move raw, 0u64, mut out) {
+            return http.PullStep.More
+        }
+    }
+    events_maybe_ping(state, key, sub_id, now_ms, mut out)
 }
 
 pub fn events_pull(state: EventsState, meta: http.RequestMeta, flight: http.FlightId, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -77,18 +171,18 @@ pub fn events_pull(state: EventsState, meta: http.RequestMeta, flight: http.Flig
         events_remove(state, key)
         return http.PullStep.Done
     }
+    let pending = state.maps.with { mut m => m.pending.remove(key) }
+    match pending {
+        .Some { value: p } => {
+            if events_emit_chunk(state, key, sub_id, move p.data, p.off, mut out) {
+                return http.PullStep.More
+            }
+            return events_maybe_ping(state, key, sub_id, now_ms, mut out)
+        },
+        .None => {},
+    }
     let events = core.poll(state.bus, sub_id)
-    for ev in events {
-        out.push_str(core.event_sse_frame(ev))
-    }
-    let last = state.maps.with { mut m => m.pings.get_cloned(key) } ?? now_ms
-    if now_ms >= last && now_ms - last >= EVENTS_HEARTBEAT_MS {
-        out.push_str(core.ping_frame())
-        state.maps.with { mut m =>
-            let _ = m.pings.put(key, now_ms)
-        }
-    }
-    http.PullStep.Wait
+    events_finish_poll(state, key, sub_id, events, now_ms, mut out)
 }
 
 pub fn events_on_close(state: EventsState, meta: http.RequestMeta) {
