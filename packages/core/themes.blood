@@ -422,7 +422,7 @@ pub fn parse_theme_file(raw: std.json.Value, slug_map: std.Map<str, str>) -> Res
         .Some { value } => value,
         .None => return .Err("name must be a non-empty string"),
     }
-    let trimmed = name.trim()
+    let trimmed = js_trim(name).clone()
     if trimmed.len == 0u64 { return .Err("name must be a non-empty string") }
     if theme_id_from_name(trimmed, slug_map).len == 0u64 {
         return .Err("name must contain a letter or digit")

@@ -1023,7 +1023,7 @@ priv fn ss_parse_compaction(body: std.json.Value, defaults: core.SettingsDefault
     match core.obj_get(body, "includeReasoning") {
         .Some { value } => match value.as_bool() {
             .Some { value: b } => o.push("includeReasoning", core.json_bool(b)),
-            .None => return .Err("includeReasoning must be a boolean"),
+            .None => return .Err("includeReasoning must be true or false"),
         },
         .None => {},
     }
@@ -1158,40 +1158,33 @@ priv fn ss_validate_model_pair(levels: core.ModelLevels, providers: Vec<str>, pr
     .Ok(())
 }
 
-priv fn ss_thinking_rank(level: str) -> Option<u64> {
-    match level {
-        "off" => .Some(0u64),
-        "minimal" => .Some(1u64),
-        "low" => .Some(2u64),
-        "medium" => .Some(3u64),
-        "high" => .Some(4u64),
-        "xhigh" => .Some(5u64),
-        "max" => .Some(6u64),
-        _ => .None,
-    }
-}
-
 priv fn ss_clamp_level(supported: Vec<str>, level: str) -> str {
-    if supported.len() == 0u64 { return level.clone() }
     if vec_has_str(supported, level) { return level.clone() }
-    let target = match ss_thinking_rank(level) {
+    let ladder: [str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    let requested: Option<u64> = .None
+    for i in 0..7u64 {
+        if ladder[i] == level {
+            requested = .Some(i)
+            break
+        }
+    }
+    let idx = match requested {
         .Some { value } => value,
-        .None => return supported.get_cloned(0u64) ?? level.clone(),
+        .None => return supported.get_cloned(0u64) ?? "off",
     }
-    let best: str = supported.get_cloned(0u64) ?? level.clone()
-    let best_dist: u64 = 100u64
-    for s in supported {
-        let r = match ss_thinking_rank(s) {
-            .Some { value } => value,
-            .None => continue,
-        }
-        let dist: u64 = if r >= target { r - target } else { target - r }
-        if dist < best_dist {
-            best_dist = dist
-            best = s.clone()
+    for i in idx..7u64 {
+        if vec_has_str(supported, ladder[i]) {
+            return ladder[i].clone()
         }
     }
-    best
+    let j = idx
+    while j > 0u64 {
+        j -= 1u64
+        if vec_has_str(supported, ladder[j]) {
+            return ladder[j].clone()
+        }
+    }
+    supported.get_cloned(0u64) ?? "off"
 }
 
 priv fn ss_clamp_models_levels(section: std.json.Value, defaults: core.SettingsDefaults, levels: core.ModelLevels) -> std.json.Value {

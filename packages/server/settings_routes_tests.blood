@@ -222,7 +222,7 @@ test "PUT /api/settings/:section validates sections, heals orphans/themes, clamp
                 let models = http.call_exchange(http.TestReq.put("/api/settings/models").body_json("{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"medium\",\"cacheRetention\":\"short\"}}"))
                 assert models.status == 200u16
                 let models_body = models.body_text()?
-                assert models_body.contains("\"thinkingLevel\":\"low\"")
+                assert models_body.contains("\"thinkingLevel\":\"high\"")
                 assert models_body.contains("\"cacheRetention\":\"short\"")
                 let bad_slot = http.call_exchange(http.TestReq.put("/api/settings/models").body_json("{\"strong\":{\"thinkingLevel\":\"low\"}}"))
                 assert bad_slot.status == 400u16
@@ -283,6 +283,67 @@ test "PUT /api/settings/:section validates sections, heals orphans/themes, clamp
                 assert parakeet.body_text()? == "{\"error\":\"Unsupported dictation engine\"}"
                 let unchanged_models = http.call_exchange(http.TestReq.put("/api/settings/models").body_json("{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"high\"}}"))
                 assert unchanged_models.status == 200u16
+            }
+        }
+    }
+}
+
+test "ss_clamp_level breaks equal-distance ties toward the higher level" {
+    let asc: Vec<str> = Vec.new()
+    asc.push("off")
+    asc.push("low")
+    asc.push("high")
+    asc.push("max")
+    std.test.assert_eq_str("minimal asc", ss_clamp_level(asc, "minimal"), "low")
+    std.test.assert_eq_str("medium asc", ss_clamp_level(asc, "medium"), "high")
+    std.test.assert_eq_str("xhigh asc", ss_clamp_level(asc, "xhigh"), "max")
+    let desc: Vec<str> = Vec.new()
+    desc.push("max")
+    desc.push("high")
+    desc.push("low")
+    desc.push("off")
+    std.test.assert_eq_str("minimal desc", ss_clamp_level(desc, "minimal"), "low")
+    std.test.assert_eq_str("medium desc", ss_clamp_level(desc, "medium"), "high")
+    std.test.assert_eq_str("xhigh desc", ss_clamp_level(desc, "xhigh"), "max")
+    let empty: Vec<str> = Vec.new()
+    std.test.assert_eq_str("empty", ss_clamp_level(empty, "high"), "off")
+    std.test.assert_eq_str("unknown", ss_clamp_level(asc, "bogus"), "off")
+    let no_off: Vec<str> = Vec.new()
+    no_off.push("low")
+    no_off.push("high")
+    std.test.assert_eq_str("unknown no off", ss_clamp_level(no_off, "bogus"), "low")
+    let gap: Vec<str> = Vec.new()
+    gap.push("off")
+    gap.push("max")
+    std.test.assert_eq_str("gap minimal", ss_clamp_level(gap, "minimal"), "max")
+    std.test.assert_eq_str("gap low", ss_clamp_level(gap, "low"), "max")
+    std.test.assert_eq_str("gap medium", ss_clamp_level(gap, "medium"), "max")
+    std.test.assert_eq_str("gap high", ss_clamp_level(gap, "high"), "max")
+    std.test.assert_eq_str("gap xhigh", ss_clamp_level(gap, "xhigh"), "max")
+    std.test.assert_eq_str("gap off", ss_clamp_level(gap, "off"), "off")
+    std.test.assert_eq_str("gap max", ss_clamp_level(gap, "max"), "max")
+    let low_only: Vec<str> = Vec.new()
+    low_only.push("off")
+    low_only.push("low")
+    std.test.assert_eq_str("downward fallback", ss_clamp_level(low_only, "max"), "low")
+    std.test.assert_eq_str("downward fallback high", ss_clamp_level(low_only, "high"), "low")
+}
+
+test "compaction includeReasoning rejects non-boolean with exact message" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.make_dir_all("/packages/schema/data")?
+            std.sys.Fs.write("/packages/schema/data/settings-defaults.json", std.bytes.of_str("{\"version\":1,\"factory\":{\"version\":1},\"modelSlots\":[\"strong\",\"cheap\",\"vision\"],\"backgroundModelRoles\":[\"researcher\",\"demoBuilder\",\"visualMaker\",\"extractor\",\"auditor\",\"sideQuestion\"],\"roleSlot\":{\"prober\":\"strong\"},\"disclosures\":{\"userThinking\":{\"expandByDefault\":true,\"action\":\"a\",\"label\":\"l\"}},\"defaultThinkingOrder\":[\"medium\"],\"cacheRetentions\":[\"none\",\"short\",\"long\"],\"transcriptWidth\":{\"minRem\":46,\"maxRem\":120,\"stepRem\":2},\"extractionChunkTokensFloor\":500,\"compactionThresholdFloor\":32000}"))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let res = http.call_exchange(http.TestReq.put("/api/settings/compaction").body_json("{\"includeReasoning\":\"yes\"}"))
+                assert res.status == 400u16
+                assert res.body_text()? == "{\"error\":\"includeReasoning must be true or false\"}"
             }
         }
     }
