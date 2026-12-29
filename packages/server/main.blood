@@ -497,10 +497,12 @@ priv fn respond_raw(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: 
     defer core.key_store_close(move key_store)
     let rt = job_runtime_new()
     defer job_runtime_close(move rt)
-    respond_raw_with_runtime(paths, data_lock, key_store, bus, price_catalog, rt, static_config, url_host, scheme, raw_path, method, headers, body_bytes, if_none_match)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        respond_raw_with_runtime(paths, data_lock, key_store, bus, price_catalog, rt, static_config, url_host, scheme, raw_path, method, headers, body_bytes, if_none_match)
+    }
 }
 
-priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, bus: core.EventBus, price_catalog: core.PriceCatalog, job_runtime: JobRuntime, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, bus: core.EventBus, price_catalog: core.PriceCatalog, job_runtime: JobRuntime, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
     let path = normalize_api_path(raw_path)
     let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
     if !is_api {
@@ -911,7 +913,7 @@ priv fn load_server_paths() -> core.Paths needs { std.sys.Fs, std.sys.Env, std.s
     paths
 }
 
-priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig, streams: view EventStreams): http.StreamApp needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig, streams: view EventStreams): http.StreamApp needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, http.Client } {
     let paths: core.Paths = load_server_paths()
     let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
     let key_store: core.KeyStore = core.key_store_new()
@@ -1031,7 +1033,9 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         let raw_path = cr_request_target(wire.head, rx)
         let headers = request_headers(wire, rx)
         let scheme = request_scheme(wire.head, rx)
-        let response = respond_raw_with_runtime(paths, data_lock, key_store, bus, price_catalog, job_runtime, static_config, "", scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
+        let response = provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            respond_raw_with_runtime(paths, data_lock, key_store, bus, price_catalog, job_runtime, static_config, "", scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
+        }
         http.Outcome.Reply(response)
     }
 }
@@ -1155,7 +1159,8 @@ priv fn run_server(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
     needs { std.sys.Host }
     fails { std.sys.IoError }
 {
-    provide { ServerStreamApp(move url_host, move static_config, streams) } {
+    let fetch_config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(fetch_config), ServerStreamApp(move url_host, move static_config, streams) } {
         serve_loop(listener, watcher, addr, streams)?
     }
 }
@@ -1481,7 +1486,7 @@ priv fn check_stream_head(url_host: str, static_config: StaticConfig, streams: v
     let head = http.parse_head(rx.view_of(), end)?
     let wire = http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: 0u32 }, trailers: std.bytes.Span { off: 0u32, len: 0u32 } }
     let req = http.Request.from_wire(wire, move rx)
-    provide { ServerStreamApp(url_host.clone(), static_config.clone(), streams) } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), ServerStreamApp(url_host.clone(), static_config.clone(), streams) } {
         http.StreamApp.check_head(req)
     }
 }
@@ -1549,7 +1554,7 @@ test "ServerStreamApp check_head fails closed on non-UTF-8 path" {
                 trailers: std.bytes.Span { off: 0u32, len: 0u32 },
             }
             let req = http.Request.from_wire(wire, move rx)
-            let denied = provide { ServerStreamApp("127.0.0.1:3001", static_config.clone(), streams) } {
+            let denied = provide { http.Client.Stub(http.ClientStubConfig.empty()), ServerStreamApp("127.0.0.1:3001", static_config.clone(), streams) } {
                 http.StreamApp.check_head(req)
             }
             match denied {

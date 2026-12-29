@@ -227,3 +227,364 @@ test "custom-provider covers GET, POST validation, manualModels fallback, PATCH,
         }
     }
 }
+
+test "discover_models_seam builds URL and sends Authorization only when key is non-empty" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, "{\"data\":[\"b-model\",\"a-model\"]}")
+        match discover_models_seam("http://127.0.0.1:4321/v1///", .None) {
+            .Ok { value } => {
+                std.test.assert_eq_str("models", core.write_json_compact(core.json_list(value)), "[{\"id\":\"a-model\"},{\"id\":\"b-model\"}]")
+            },
+            .Err { .. } => assert false,
+        }
+        match discover_models_seam("http://127.0.0.1:4321/v1", .Some("   ")) {
+            .Ok { value } => assert value.len() == 2u64,
+            .Err { .. } => assert false,
+        }
+        match discover_models_seam("http://127.0.0.1:4321/v1", .Some("  sk-test  ")) {
+            .Ok { value } => assert value.len() == 2u64,
+            .Err { .. } => assert false,
+        }
+        let reqs = http.ClientStubCtrl.requests()
+        std.test.assert_eq("req count", reqs.len(), 3u64)
+        std.test.assert_eq_str("url 0", reqs[0].url, "http://127.0.0.1:4321/v1/models")
+        assert reqs[0].headers.get("authorization").is_none()
+        assert reqs[1].headers.get("authorization").is_none()
+        std.test.assert_eq_str("auth 2", reqs[2].headers.get("authorization") ?? "", "Bearer sk-test")
+        assert reqs[0].timeout.total_ms == 15_000u64
+        assert reqs[0].timeout.connect_ms == 15_000u64
+        assert reqs[0].timeout.headers_ms == 15_000u64
+        assert reqs[0].timeout.idle_ms == 15_000u64
+        assert reqs[0].max_response_bytes == 8_388_608u64
+
+        // Invalid base URL fails before making a request.
+        match discover_models_seam("ftp://127.0.0.1:9/v1", .None) {
+            .Err { error } => {
+                std.test.assert_eq_str("bad url", error.error, "Base URL must be a valid http(s) URL")
+                assert error.status.is_none()
+                assert !error.fatal
+            },
+            .Ok { .. } => assert false,
+        }
+        // Control byte / non-ByteString key fails before making a request.
+        match discover_models_seam("http://127.0.0.1:4321/v1", .Some("sk-\nbad")) {
+            .Err { error } => {
+                std.test.assert_eq_str("bad hdr", error.error, "Discovery request failed")
+                assert error.status.is_none()
+                assert !error.fatal
+            },
+            .Ok { .. } => assert false,
+        }
+        match discover_models_seam("http://127.0.0.1:4321/v1", .Some("sk-\u{0100}")) {
+            .Err { error } => {
+                std.test.assert_eq_str("non bytestring", error.error, "Discovery request failed")
+                assert error.status.is_none()
+                assert !error.fatal
+            },
+            .Ok { .. } => assert false,
+        }
+        std.test.assert_eq("still 3 reqs", http.ClientStubCtrl.request_count(), 3u64)
+    }
+}
+
+test "discover_models_seam maps redirects, HTTP statuses, timeouts, size limits, and bad JSON" {
+    // 3xx redirects are fatal with no status.
+    let redir_codes: [u16; 5] = [301u16, 302u16, 303u16, 307u16, 308u16]
+    for code in redir_codes {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_get("/v1/models", code, "")
+            match discover_models_seam("http://127.0.0.1:4321/v1", .None) {
+                .Err { error } => {
+                    std.test.assert_eq_str("redir", error.error, "Discovery redirects are not allowed")
+                    assert error.status.is_none()
+                    assert error.fatal
+                },
+                .Ok { .. } => assert false,
+            }
+        }
+    }
+    // Non-2xx returns HTTP status and fatal=false.
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 401u16, "{}")
+        match discover_models_seam("http://127.0.0.1:4321/v1", .None) {
+            .Err { error } => {
+                std.test.assert_eq_str("401", error.error, "Endpoint returned HTTP 401")
+                assert error.status == .Some(401u16)
+                assert !error.fatal
+            },
+            .Ok { .. } => assert false,
+        }
+    }
+    // Timeout -> Endpoint timed out.
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/v1/models" }, http.RequestError.Timeout { phase: http.TimeoutPhase.Total })
+        match discover_models_seam("http://127.0.0.1:4321/v1", .None) {
+            .Err { error } => {
+                std.test.assert_eq_str("timeout", error.error, "Endpoint timed out")
+                assert error.status.is_none()
+                assert !error.fatal
+            },
+            .Ok { .. } => assert false,
+        }
+    }
+    // Transport error -> Discovery request failed.
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/v1/models" }, http.RequestError.Connect { detail: "refused" })
+        match discover_models_seam("http://127.0.0.1:4321/v1", .None) {
+            .Err { error } => {
+                std.test.assert_eq_str("connect", error.error, "Discovery request failed")
+                assert error.status.is_none()
+                assert !error.fatal
+            },
+            .Ok { .. } => assert false,
+        }
+    }
+    // Body exceeding 8 MiB is fatal.
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let too_big: Vec<u8> = Vec.with_capacity_u8(8_388_609u64)
+        for _i in 0u64..8_388_609u64 {
+            too_big.push(32u8)
+        }
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/v1/models" }, 200u16, move too_big)
+        match discover_models_seam("http://127.0.0.1:4321/v1", .None) {
+            .Err { error } => {
+                std.test.assert_eq_str("too big", error.error, "JSON body exceeds the allowed byte limit")
+                assert error.status.is_none()
+                assert error.fatal
+            },
+            .Ok { .. } => assert false,
+        }
+    }
+    // Malformed JSON -> Discovery request failed; non-list JSON -> not a model list.
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, "{not json")
+        match discover_models_seam("http://127.0.0.1:4321/v1", .None) {
+            .Err { error } => {
+                std.test.assert_eq_str("bad json", error.error, "Discovery request failed")
+                assert !error.fatal
+            },
+            .Ok { .. } => assert false,
+        }
+    }
+    let bad_shapes: [str; 4] = ["42", "\"hi\"", "{}", "{\"data\":\"nope\"}"]
+    for shape in bad_shapes {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_get("/v1/models", 200u16, shape)
+            match discover_models_seam("http://127.0.0.1:4321/v1", .None) {
+                .Err { error } => {
+                    std.test.assert_eq_str("shape", error.error, "Endpoint response was not a model list")
+                    assert error.status.is_none()
+                    assert !error.fatal
+                },
+                .Ok { .. } => assert false,
+            }
+        }
+    }
+    // > 10000 entries -> fatal limit error.
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte(91u8)
+        for i in 0u64..10_001u64 {
+            if i > 0u64 { buf.push_byte(44u8) }
+            buf.push_byte(34u8)
+            buf.push_str("m")
+            buf.push_u64(i)
+            buf.push_byte(34u8)
+        }
+        buf.push_byte(93u8)
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/v1/models" }, 200u16, std.bytes.Bytes.into_vec(move buf))
+        match discover_models_seam("http://127.0.0.1:4321/v1", .None) {
+            .Err { error } => {
+                std.test.assert_eq_str("too many", error.error, "Model list exceeds 10000 entries")
+                assert error.status.is_none()
+                assert error.fatal
+            },
+            .Ok { .. } => assert false,
+        }
+    }
+}
+
+test "discover_models_seam extracts image, reasoning, context, maxTokens, and JS quirks" {
+    let payload = "{\"data\":[{\"id\":\"m-full\",\"architecture\":{\"input_modalities\":[\"text\",\"IMAGE\"]},\"supported_parameters\":[\"temp\",\"Reasoning_Effort\"],\"max_input_tokens\":0,\"context_length\":16384,\"meta\":{\"n_ctx\":8192},\"max_output_tokens\":2048},{\"id\":\"m-meta\",\"capabilities\":[\"ThInKiNg\",\"vision-2\"],\"max_input_tokens\":-1,\"context_length\":1.5,\"context_window\":\"999\",\"meta\":{\"n_ctx\":4096},\"limit\":{\"context\":2048,\"output\":512}},{\"id\":\"m-limit\",\"reasoning\":\"true\",\"capabilities\":[\"thinking-fast\"],\"limit\":{\"context\":1024,\"output\":256}},{\"id\":\"m-bool\",\"supports_reasoning\":true},{\"id\":\"dup\",\"context_window\":100},{\"id\":\"dup\",\"context_window\":200},\"  raw-id  \",\"   \",{\"id\":\"   \"},{\"id\":\"x\\ud800y\"},123]}"
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Type", "text/plain") ?? ()
+        let route = http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/v1/models" }, 200u16, move headers, std.bytes.of_str(payload))
+        http.ClientStubCtrl.add_route(route)
+        match discover_models_seam("http://127.0.0.1:4321/v1", .None) {
+            .Ok { value } => {
+                let got = core.write_json_compact(core.json_list(value))
+                std.test.assert_eq_str(
+                    "extracted",
+                    got,
+                    "[{\"id\":\"  raw-id  \"},{\"id\":\"dup\",\"context\":200},{\"id\":\"m-bool\",\"reasoning\":true},{\"id\":\"m-full\",\"image\":true,\"reasoning\":true,\"context\":16384,\"maxTokens\":2048},{\"id\":\"m-limit\",\"context\":1024,\"maxTokens\":256},{\"id\":\"m-meta\",\"image\":true,\"reasoning\":true,\"context\":4096,\"maxTokens\":512},{\"id\":\"x\\ud800y\"}]",
+                )
+            },
+            .Err { .. } => assert false,
+        }
+    }
+    // { data: null, models: [...] } falls through to models; { data: [], models: [...] } does NOT.
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, "{\"data\":null,\"models\":[\"fallback\"]}")
+        match discover_models_seam("http://127.0.0.1:4321/v1", .None) {
+            .Ok { value } => std.test.assert_eq_str("null data", core.write_json_compact(core.json_list(value)), "[{\"id\":\"fallback\"}]"),
+            .Err { .. } => assert false,
+        }
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, "{\"data\":[],\"models\":[\"ignored\"]}")
+        match discover_models_seam("http://127.0.0.1:4321/v1", .None) {
+            .Ok { value } => std.test.assert_eq_str("empty data", core.write_json_compact(core.json_list(value)), "[]"),
+            .Err { .. } => assert false,
+        }
+    }
+}
+
+priv struct LockProbeState {
+    called: bool,
+    mutate_settings: bool,
+    settings_path: str,
+}
+
+priv layer LockProbeExecClient(move state: std.sync.Shared<std.sync.Mutex<LockProbeState>>): http.Client needs { std.sys.Fs } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let mut_path: Option<str> = .None
+        std.sync.Shared.with_mutex<LockProbeState, ()>(state, |mut st: LockProbeState| {
+            st.called = true
+            if st.mutate_settings { mut_path = .Some(st.settings_path.clone()) }
+        })
+        match mut_path {
+            .Some { value: p } => {
+                let _ = try { std.sys.Fs.write(p, std.bytes.of_str("{\"version\":1,\"customProvider\":{\"baseUrl\":\"http://127.0.0.1:8/v1\",\"authMode\":\"keyless\",\"credentialBindingId\":\"0123456789abcdef0123456789abcdef\",\"models\":[{\"id\":\"other\"}]}}"))? } catch { std.sys.IoError { .. } => {} }
+            },
+            .None => {},
+        }
+        fail http.ClientError.Request {
+            method: req.method,
+            url: req.url.clone(),
+            kind: http.RequestError.Transport { detail: "probe done" },
+        }
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let _ = handle
+        let _ = max_bytes
+        fail http.ClientError.Request { method: http.Method.Get, url: "", kind: http.RequestError.Transport { detail: "unused" } }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle)
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = reqs
+        let _ = max_in_flight
+        []
+    }
+}
+
+priv fn cp_res_body(res: http.Response) -> str {
+    match res.body {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_lossy(v),
+        .SizedEmpty(_) => "",
+    }
+}
+
+test "POST /api/custom-provider releases data_lock during discovery and detects concurrent 409" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            std.sys.Fs.make_dir_all("/data")?
+            let paths = core.resolve_paths()
+            let data_lock = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner(move data_lock) }
+            let key_store = core.key_store_new()
+            core.key_store_init_env(key_store, paths)
+            defer core.key_store_close(move key_store)
+
+            let init_res = provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                custom_provider_route_response(paths, data_lock, key_store, http.Method.Get, "/api/custom-provider", "/api/custom-provider", [Header { name: "Host", value: "localhost:3001" }], "localhost:3001", "http", b"")
+            }
+            let etag = match init_res {
+                .Some { value } => match value.header("etag") { .Some { value: e } => e.clone(), .None => "" },
+                .None => "",
+            }
+            let hdrs = [
+                Header { name: "Host", value: "localhost:3001" },
+                Header { name: "Origin", value: "http://localhost:3001" },
+                Header { name: "content-type", value: "application/json" },
+                Header { name: "if-match", value: etag },
+            ]
+            // custom_provider_mutation_locked asserts !Mutex.is_held_by_current_task(data_lock)
+            // before calling discover_models_seam; concurrent change causes 409 stale.
+            let probe_state = std.sync.Shared.new_mutex(LockProbeState {
+                called: false,
+                mutate_settings: true,
+                settings_path: "/data/settings.json",
+            })
+            let probe_copy = std.sync.Shared.share(probe_state)
+            let res = provide { LockProbeExecClient(move probe_copy) } {
+                custom_provider_route_response(
+                    paths,
+                    data_lock,
+                    key_store,
+                    http.Method.Post,
+                    "/api/custom-provider",
+                    "/api/custom-provider",
+                    hdrs,
+                    "localhost:3001",
+                    "http",
+                    std.bytes.of_str("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"authMode\":\"keyless\",\"manualModels\":[\"m1\"]}").view_of(),
+                )
+            }
+            let was_called = std.sync.Shared.with_mutex<LockProbeState, bool>(probe_state, |mut st: LockProbeState| -> bool { st.called })
+            std.sync.Shared.release_mutex(move probe_state)
+            assert was_called
+            match res {
+                .Some { value } => {
+                    assert value.status == 409u16
+                    std.test.assert_eq_str("stale", cp_res_body(value), "{\"error\":\"Custom configuration or credentials changed. Reload configuration and retry.\"}")
+                },
+                .None => assert false,
+            }
+
+            // 401/403 and redirects do NOT fall back to manualModels.
+            let etag_after = match (provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                custom_provider_route_response(paths, data_lock, key_store, http.Method.Get, "/api/custom-provider", "/api/custom-provider", [Header { name: "Host", value: "localhost:3001" }], "localhost:3001", "http", b"")
+            }) {
+                .Some { value } => match value.header("etag") { .Some { value: e } => e.clone(), .None => "" },
+                .None => "",
+            }
+            let hdrs2 = [
+                Header { name: "Host", value: "localhost:3001" },
+                Header { name: "Origin", value: "http://localhost:3001" },
+                Header { name: "content-type", value: "application/json" },
+                Header { name: "if-match", value: etag_after },
+            ]
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                http.ClientStubCtrl.on_get("/v1/models", 401u16, "")
+                let r401 = custom_provider_route_response(paths, data_lock, key_store, http.Method.Post, "/api/custom-provider", "/api/custom-provider", hdrs2, "localhost:3001", "http", std.bytes.of_str("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"authMode\":\"keyless\",\"manualModels\":[\"m1\"]}").view_of())
+                match r401 {
+                    .Some { value } => {
+                        assert value.status == 502u16
+                        std.test.assert_eq_str("401 no fallback", cp_res_body(value), "{\"error\":\"Endpoint returned HTTP 401\"}")
+                    },
+                    .None => assert false,
+                }
+            }
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                http.ClientStubCtrl.on_get("/v1/models", 302u16, "")
+                let r302 = custom_provider_route_response(paths, data_lock, key_store, http.Method.Post, "/api/custom-provider", "/api/custom-provider", hdrs2, "localhost:3001", "http", std.bytes.of_str("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"authMode\":\"keyless\",\"manualModels\":[\"m1\"]}").view_of())
+                match r302 {
+                    .Some { value } => {
+                        assert value.status == 502u16
+                        std.test.assert_eq_str("302 no fallback", cp_res_body(value), "{\"error\":\"Discovery redirects are not allowed\"}")
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}
