@@ -580,6 +580,11 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core
         json_response(200u16, prompts_response(paths))
     } else if path == "/api/jobs" {
         jobs_response(paths, raw_path)
+    } else if method is http.Method.Head && path == "/api/events" {
+        http.Response.empty(200u16)
+            .with_content_type("text/event-stream")
+            .with_header("Cache-Control", "no-cache, no-transform")
+            .with_header("X-Accel-Buffering", "no")
     } else if path == "/openapi.json" {
         match openapi_response(paths) {
             .Some { value } => value,
@@ -710,17 +715,25 @@ priv fn cap_wait_ms(wait: Option<u64>, cap_ms: u64) -> Option<u64> {
     }
 }
 
+priv fn event_stream_wait_ms(queued: u64, now_ms: u64, next_ping_ms: u64) -> Option<u64> {
+    if queued > 0u64 { return .None }
+    .Some(if now_ms >= next_ping_ms { 0u64 } else { next_ping_ms - now_ms })
+}
+
 priv fn next_event_wait_ms(r: http.Reactor, s: EventStreams, now_ms: u64) -> Option<u64> {
     let entries = event_streams_snapshot(s)
     let best: Option<u64> = .None
     for entry in entries {
         match r.stream_queued(entry.id) {
             .Some { value: queued } => {
-                if queued >= EVENTS_MAX_PULL_BYTES { continue }
-                let rem = if now_ms >= entry.next_ping_ms { 0u64 } else { entry.next_ping_ms - now_ms }
-                best = match best {
-                    .Some { value } => .Some(if rem < value { rem } else { value }),
-                    .None => .Some(rem),
+                match event_stream_wait_ms(queued, now_ms, entry.next_ping_ms) {
+                    .Some { value: rem } => {
+                        best = match best {
+                            .Some { value } => .Some(if rem < value { rem } else { value }),
+                            .None => .Some(rem),
+                        }
+                    },
+                    .None => {},
                 }
             },
             .None => {},
@@ -743,7 +756,7 @@ priv fn flush_event_streams(mut r: http.Reactor, t: http.SocketTransport, s: Eve
                 continue
             },
         }
-        if queued >= EVENTS_MAX_PULL_BYTES { continue }
+        if queued > 0u64 { continue }
         let meta = http.RequestMeta { request_id: entry.request_id, conn_id: entry.id }
         let stopped = false
         let queued_blocked = false
@@ -825,7 +838,9 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
 
     fn check_head(req: http.Request) -> http.HeadVerdict {
         let rx = req.rx.view_of()
-        let raw_path = std.bytes.to_str(http.path_bytes(rx, req.head)) ?? ""
+        let raw_path = try { std.bytes.to_str(http.path_bytes(rx, req.head))? } catch {
+            std.Malformed { .. } => return http.HeadVerdict.Reply(http.Response.status(400u16)),
+        }
         let path = normalize_api_path(raw_path)
         let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
         if !is_api { return http.HeadVerdict.for_head(req.head) }
@@ -1358,6 +1373,78 @@ test "ServerStreamApp check_head enforces url_host fallback" {
             }
             let allowed = check_stream_head("127.0.0.1:3001", static_config, streams, b"POST /api/chats HTTP/1.0\r\nContent-Length: 5\r\n\r\n")?
             assert allowed is http.HeadVerdict.Proceed
+        }
+    }
+}
+
+test "event_stream_wait_ms waits while queued bytes remain" {
+    assert event_stream_wait_ms(1u64, 30_000u64, 25_000u64) is .None
+    assert event_stream_wait_ms(EVENTS_MAX_PULL_BYTES - 1u64, 30_000u64, 25_000u64) is .None
+    match event_stream_wait_ms(0u64, 30_000u64, 25_000u64) {
+        .Some { value } => assert value == 0u64,
+        .None => assert false,
+    }
+    match event_stream_wait_ms(0u64, 10_000u64, 25_000u64) {
+        .Some { value } => assert value == 15_000u64,
+        .None => assert false,
+    }
+}
+
+test "ServerStreamApp check_head fails closed on non-UTF-8 path" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live } {
+            let static_config = resolve_config("/")
+            let streams = event_streams_new(core.new(4u64))
+            defer event_streams_close(move streams)
+            let rx = std.bytes.Bytes.new()
+            rx.push_bytes(b"/api/\xff")
+            let head = http.RequestHead {
+                method: http.Method.Get,
+                target: std.bytes.Span { off: 0u32, len: 6u32 },
+                path_len: 6u32,
+                minor: 1u8,
+                headers: std.bytes.Span { off: 0u32, len: 0u32 },
+                header_count: 0u32,
+                content_length: 0u64,
+                chunked: false,
+                keep_alive: false,
+            }
+            let wire = http.WireRequest {
+                head,
+                body: std.bytes.Span { off: 6u32, len: 0u32 },
+                trailers: std.bytes.Span { off: 0u32, len: 0u32 },
+            }
+            let req = http.Request.from_wire(wire, move rx)
+            let denied = provide { ServerStreamApp("127.0.0.1:3001", static_config.clone(), streams) } {
+                http.StreamApp.check_head(req)
+            }
+            match denied {
+                .Reply(response) => assert response.status == 400u16,
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "HEAD /api/events answers 200 text/event-stream with no body" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            let static_config = resolve_config("/")
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
+                let res = http.call_exchange(http.TestReq.head("/api/events"))
+                assert res.status == 200u16
+                std.test.assert_eq_str("content-type", res.header("content-type") ?? "", "text/event-stream")
+                std.test.assert_eq_str("body", res.body_text()?, "")
+            }
         }
     }
 }
