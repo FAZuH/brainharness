@@ -279,3 +279,22 @@ test "is_valid_browser_action_id requires 36 lowercase hex or hyphen chars" {
     assert !is_valid_browser_action_id("bad")
     assert !is_valid_browser_action_id("00000000-0000-0000-0000-00000000000")
 }
+
+test "write_private_json_line creates missing directories with 0700 and preserves existing mode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sub_dir_mode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let existing: str = std.path.join(root, "existing")
+        std.sys.Fs.create_dir_mode(existing, 493u32)?
+        let before_mode: u16 = std.sys.Fs.stat(existing)?.mode & 4095u16
+        let mid: str = std.path.join(existing, "a")
+        let leaf: str = std.path.join(mid, "b")
+        let file: str = std.path.join(leaf, "chatgpt-credentials.json")
+        write_private_json_line(file, json_u64(1u64))?
+        assert (std.sys.Fs.stat(existing)?.mode & 4095u16) == before_mode
+        assert (std.sys.Fs.stat(mid)?.mode & 4095u16) == 448u16
+        assert (std.sys.Fs.stat(leaf)?.mode & 4095u16) == 448u16
+        assert (std.sys.Fs.stat(file)?.mode & 4095u16) == 384u16
+    }
+}

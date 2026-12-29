@@ -233,3 +233,41 @@ test "/api/subscriptions/browser enforces access gates and id validation" {
         std.test.assert_eq_str("desktop", sub_res_body(r5), "{\"error\":\"Unavailable.\"}")
     }
 }
+
+test "HEAD /api/subscriptions requires matching Origin and writes nothing when refused" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/authdir")?
+        let paths = sub_route_test_paths()
+        let lock = std.sync.Mutex.new<()>(())
+        defer { let _ = std.sync.Mutex.into_inner(move lock) }
+        let bus = core.new(8u64)
+        defer core.close(move bus)
+        let sub_store = core.subscription_store_new()
+        defer core.subscription_store_close(move sub_store)
+
+        let h_no_origin: Vec<Header> = Vec.new()
+        h_no_origin.push(Header { name: "host", value: "127.0.0.1:3001" })
+        h_no_origin.push(Header { name: "x-learnharness-subscriptions", value: "1" })
+        let r1 = sub_call(paths, lock, bus, sub_store, http.Method.Head, "/api/subscriptions", h_no_origin, "")
+        assert r1.status == 403u16
+        sub_assert_sec_headers(r1)
+        std.test.assert_eq_str("403 body", sub_res_body(r1), "{\"error\":\"Subscription controls require a same-origin LearnHarness request.\"}")
+        assert !std.sys.Fs.exists("/authdir/chatgpt-credentials.json")?
+
+        let h_bad_origin: Vec<Header> = Vec.new()
+        h_bad_origin.push(Header { name: "host", value: "127.0.0.1:3001" })
+        h_bad_origin.push(Header { name: "x-learnharness-subscriptions", value: "1" })
+        h_bad_origin.push(Header { name: "origin", value: "http://evil.invalid" })
+        let r2 = sub_call(paths, lock, bus, sub_store, http.Method.Head, "/api/subscriptions", h_bad_origin, "")
+        assert r2.status == 403u16
+        assert !std.sys.Fs.exists("/authdir/chatgpt-credentials.json")?
+
+        let h_ok: Vec<Header> = Vec.new()
+        h_ok.push(Header { name: "host", value: "127.0.0.1:3001" })
+        h_ok.push(Header { name: "x-learnharness-subscriptions", value: "1" })
+        h_ok.push(Header { name: "origin", value: "http://127.0.0.1:3001" })
+        let r3 = sub_call(paths, lock, bus, sub_store, http.Method.Head, "/api/subscriptions", h_ok, "")
+        assert r3.status == 200u16
+        assert std.sys.Fs.exists("/authdir/chatgpt-credentials.json")?
+    }
+}

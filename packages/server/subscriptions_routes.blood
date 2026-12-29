@@ -48,7 +48,7 @@ priv fn sub_authorized(method: http.Method, headers: [Header], url_host: str, sc
         return false
     }
     let supplied = access_header_value(headers, "origin")
-    if method is http.Method.Get || method is http.Method.Head {
+    if method is http.Method.Get {
         match supplied {
             .None => true,
             .Some { value } => value == origin,
