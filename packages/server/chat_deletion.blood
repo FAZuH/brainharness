@@ -1,10 +1,10 @@
 namespace server
 
 // Session deletion choreography matching old-ts chat-deletion.ts and
-// chat-deletion-reservation.ts. Turns, extractions, live jobs, ACP sessions,
-// delivery queues and side chats do not run in Blood yet (pending job
-// deliveries are discarded in JobRuntime); explicit seams answer "none" and
-// take running jobs from the job store.
+// chat-deletion-reservation.ts. Turns, extractions, ACP sessions,
+// delivery queues and side chats do not run in Blood yet (live jobs and
+// pending job deliveries are wired to JobRuntime); remaining seams answer
+// "none" and take running jobs from the job store.
 // Lock ordering: callers hold data_lock before calling into deletion helpers
 // that acquire JobRuntime.state (same order as runtime_jobs.blood).
 
@@ -114,8 +114,10 @@ pub fn seam_extraction_statuses() -> Vec<str> {
     Vec.new<str>()
 }
 
-pub fn seam_is_job_live(_job_id: str) -> bool {
-    false
+// Caller must hold data_lock before JobRuntime.state (same order as runtime_jobs.blood).
+// job_id is in internal string form to match JobRuntimeState keys.
+pub fn seam_is_job_live(rt: JobRuntime, job_id: str) -> bool {
+    runtime_is_job_live(rt, job_id)
 }
 
 pub fn seam_abort_extraction(_chat_id: str) {}
@@ -272,7 +274,7 @@ priv fn cd_is_js_truthy(v: std.json.Value) -> bool {
     }
 }
 
-pub fn running_work_blocker(data_dir: str, chat_id: str) -> Option<ChatDeletionError> needs { std.sys.Fs } {
+pub fn running_work_blocker(data_dir: str, job_runtime: JobRuntime, chat_id: str) -> Option<ChatDeletionError> needs { std.sys.Fs } {
     if seam_is_turn_running(chat_id) {
         return .Some(ChatDeletionError {
             message: "A turn is running in this session — try again when it finishes",
@@ -293,7 +295,7 @@ pub fn running_work_blocker(data_dir: str, chat_id: str) -> Option<ChatDeletionE
             .Some { value } => cd_is_js_truthy(value),
             .None => false,
         }
-        let live = !has_result || seam_is_job_live(id)
+        let live = !has_result || seam_is_job_live(job_runtime, id)
         if live {
             running_ids.push(core.decode_internal_str(id))
         }
@@ -537,6 +539,7 @@ pub fn delete_reserved_chat_record(
 
 pub fn prepare_reserved_chats(
     data_dir: str,
+    job_runtime: JobRuntime,
     res: view DeletionReservations,
     chat_ids: [str],
     mode: str,
@@ -563,7 +566,7 @@ pub fn prepare_reserved_chats(
                 return .Err(del_not_found_error(id))
             },
         }
-        match running_work_blocker(data_dir, id) {
+        match running_work_blocker(data_dir, job_runtime, id) {
             .Some { value: err } => {
                 release_chat_deletion(res, reservation)
                 return .Err(err)
@@ -614,6 +617,7 @@ pub fn prepare_reserved_chats(
 
 pub fn recheck_reserved_chats(
     data_dir: str,
+    job_runtime: JobRuntime,
     res: view DeletionReservations,
     reservation: ChatDeletionReservation,
     mut plans: Vec<DeletePlan>,
@@ -622,7 +626,7 @@ pub fn recheck_reserved_chats(
         let plan = plans[i]
         let current = del_require_current(data_dir, res, reservation, plan.chat, plan.target, .None)?
         let chat_id = core.decode_internal_str(current.id() ?? "")
-        match running_work_blocker(data_dir, chat_id) {
+        match running_work_blocker(data_dir, job_runtime, chat_id) {
             .Some { value: err } => return .Err(err),
             .None => {},
         }
@@ -659,12 +663,12 @@ pub fn delete_chat_session(
     mode: str,
 ) -> ChatDeleteOutcome needs { std.sys.Fs, std.sys.Clock } {
     let ids: [str] = [chat_id.clone()]
-    let (reservation, plans, report) = match prepare_reserved_chats(paths.data, res, ids, mode) {
+    let (reservation, plans, report) = match prepare_reserved_chats(paths.data, job_runtime, res, ids, mode) {
         .Ok { value } => value,
         .Err { error } => return ChatDeleteOutcome.Err { error },
     }
     defer release_chat_deletion(res, reservation)
-    match recheck_reserved_chats(paths.data, res, reservation, mut plans) {
+    match recheck_reserved_chats(paths.data, job_runtime, res, reservation, mut plans) {
         .Ok { .. } => {},
         .Err { error } => return ChatDeleteOutcome.Err { error },
     }

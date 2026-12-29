@@ -1422,6 +1422,293 @@ pub fn runtime_recover_stale_jobs(
     )
 }
 
+pub fn runtime_recover_stale_jobs_for_paths_locked(
+    paths: core.Paths,
+    bus: core.EventBus,
+    rt: JobRuntime,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    runtime_recover_stale_jobs_locked_with(
+        paths.data,
+        bus,
+        rt,
+        TurnRunnerSeam.Noop,
+        |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
+            WakeOutcome { status: -1i64, turn_running: false }
+        },
+        RespawnSeam.Wired,
+        |job_id: str| -> () {
+            runtime_respawn_job_seam_locked(
+                paths,
+                bus,
+                rt,
+                job_id,
+                TurnRunnerSeam.Noop,
+                |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome {
+                    WakeOutcome { status: -1i64, turn_running: false }
+                },
+            )
+        },
+    )
+}
+
+priv fn rj_job_role_slot(kind: str) -> Option<(str, str, bool)> {
+    if kind == "research" { return .Some(("researcher", "cheap", true)) }
+    if kind == "demo" { return .Some(("demoBuilder", "cheap", true)) }
+    if kind == "visual" { return .Some(("visualMaker", "vision", true)) }
+    if kind == "pdf" { return .Some(("pdfReader", "vision", false)) }
+    .None
+}
+
+priv fn rj_role_provider(record: Option<std.json.Value>, role: str, slot: str, has_override: bool) -> Option<str> {
+    let rec = match record {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if has_override {
+        let override_slot: Option<std.json.Value> = match core.obj_get_obj(rec, "agent") {
+            .Some { value: agent } => match core.obj_get_obj(agent, "models") {
+                .Some { value: amodels } => core.obj_get_obj(amodels, role),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        match slot_model_provider(override_slot) {
+            .Some { value } => return .Some(value),
+            .None => {},
+        }
+    }
+    let tier_slot: Option<std.json.Value> = match core.obj_get_obj(rec, "models") {
+        .Some { value: models } => core.obj_get_obj(models, slot),
+        .None => .None,
+    }
+    slot_model_provider(tier_slot)
+}
+
+priv fn rj_resolve_job_input(data_dir: str, job: core.JobRecord) -> Option<std.json.Value> needs { std.sys.Fs } {
+    match core.obj_get(job.raw, "input") {
+        .Some { value } => return .Some(value),
+        .None => {},
+    }
+    let chat_id = job.chat_id() ?? ""
+    if chat_id.is_empty() { return .None }
+    let chat = match core.get_chat(data_dir, core.decode_internal_str(chat_id)) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let tool_call_id = job.tool_call_id() ?? ""
+    let msgs = rj_chat_messages(chat)
+    for m in msgs {
+        if (core.obj_get_str(m, "role") ?? "") != "assistant" { continue }
+        let blocks = match core.obj_get(m, "content") {
+            .Some { value: c } => core.json_items(c),
+            .None => continue,
+        }
+        for block in blocks {
+            if (core.obj_get_str(block, "type") ?? "") == "toolCall" && (core.obj_get_str(block, "id") ?? "") == tool_call_id {
+                return core.obj_get(block, "arguments")
+            }
+        }
+    }
+    .None
+}
+
+priv fn rj_refuse_job_locked(
+    data_dir: str,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    job: core.JobRecord,
+    reason: str,
+    runner_seam: TurnRunnerSeam,
+    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let job_id = match job.id() {
+        .Some { value } => value,
+        .None => return,
+    }
+    let kind = job.kind() ?? ""
+    let current = match core.job_store_get(data_dir, job_id) {
+        .Some { value } => value,
+        .None => return,
+    }
+    if (current.status() ?? "") == "running" {
+        let err_patch = std.json.object()
+        err_patch.push("error", core.json_str(reason))
+        let _ = try {
+            core.job_store_update(data_dir, bus, job_id, err_patch.finish())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let resolved = rj_resolve_job_input(data_dir, current)
+    let result: std.json.Value = if kind == "research" {
+        let o = std.json.object()
+        o.push("brief", core.json_str("Research failed: ${reason}"))
+        o.push("sources", core.json_list(Vec.new<std.json.Value>()))
+        o.finish()
+    } else if kind == "demo" {
+        let raw_title = match resolved {
+            .Some { value: inp } => core.obj_get_str(inp, "title") ?? "",
+            .None => "",
+        }
+        let title = if !core.js_trim(raw_title).is_empty() { raw_title } else { "Interactive demo" }
+        let o = std.json.object()
+        o.push("title", core.json_str(title))
+        o.push("html", core.json_str(""))
+        o.push("tested", core.json_bool(true))
+        o.push("notes", core.json_str("FAILED: ${reason}"))
+        o.finish()
+    } else if kind == "visual" {
+        let o = std.json.object()
+        o.push("svg", core.json_str(""))
+        o.push("notes", core.json_str("FAILED: ${reason}"))
+        o.finish()
+    } else {
+        let path = match resolved {
+            .Some { value: inp } => core.obj_get_str(inp, "path") ?? "",
+            .None => "",
+        }
+        let question = match resolved {
+            .Some { value: inp } => core.obj_get_str(inp, "question") ?? "",
+            .None => "",
+        }
+        let o = std.json.object()
+        o.push("path", core.json_str(path))
+        o.push("question", core.json_str(question))
+        o.push("brief", core.json_str("PDF failed: ${reason}"))
+        o.push("pagesRead", core.json_list(Vec.new<std.json.Value>()))
+        o.push("pagesConsulted", core.json_list(Vec.new<std.json.Value>()))
+        o.finish()
+    }
+    let after_err = match core.job_store_get(data_dir, job_id) {
+        .Some { value } => value,
+        .None => return,
+    }
+    if (after_err.status() ?? "") != "running" { return }
+    let delivery: Vec<(str, std.json.Value)> = Vec.new()
+    delivery.push(("kind", core.json_str("result")))
+    delivery.push(("status", core.json_str("pending")))
+    let patch: Vec<(str, std.json.Value)> = Vec.new()
+    patch.push(("result", result.clone()))
+    patch.push(("status", core.json_str("error")))
+    patch.push(("activity", core.json_str("failed")))
+    patch.push(("delivery", core.json_object(delivery)))
+    let _ = try {
+        core.job_store_update(data_dir, bus, job_id, core.json_object(patch))?
+        true
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let chat_id = after_err.chat_id() ?? ""
+    rj_queue_steer_checked_locked(data_dir, bus, rt, chat_id, build_subagent_steer(after_err, result, rj_now_ms()), false)
+    rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
+}
+
+// Mirrors old-ts jobRunner.runJob pre-model gates during stale-job recovery:
+// unknown kinds fail with "unknown kind <kind>", missing models/keys record
+// the exact runner refusal + pending failure steer, and configured+keyed jobs
+// stop at this seam (no network/provider calls are implemented in Blood).
+pub fn runtime_respawn_job_seam_locked(
+    paths: core.Paths,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    job_id: str,
+    runner_seam: TurnRunnerSeam,
+    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let job = match core.job_store_get(paths.data, job_id) {
+        .Some { value } => value,
+        .None => return,
+    }
+    if (job.status() ?? "") != "running" { return }
+    let kind = job.kind() ?? ""
+    if kind == "plugin" { return }
+    let (role, slot, has_override) = match rj_job_role_slot(kind) {
+        .Some { value } => value,
+        .None => {
+            let patch: Vec<(str, std.json.Value)> = Vec.new()
+            patch.push(("status", core.json_str("error")))
+            patch.push(("error", core.json_str("unknown kind ${kind}")))
+            patch.push(("activity", core.json_str("failed")))
+            let _ = try {
+                core.job_store_update(paths.data, bus, job_id, core.json_object(patch))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return
+        },
+    }
+    let chat_id = job.chat_id() ?? ""
+    match core.get_chat(paths.data, core.decode_internal_str(chat_id)) {
+        .Some { value: saved } => if !core.chat_is_native_kind(saved) { return },
+        .None => {},
+    }
+    if runtime_is_job_live(rt, job_id) { return }
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let record = core.read_settings(paths, dictation)
+    let provider = match rj_role_provider(record, role, slot, has_override) {
+        .Some { value } => value,
+        .None => {
+            rj_refuse_job_locked(
+                paths.data,
+                bus,
+                rt,
+                job,
+                "No model configured — set up your models first (missing: ${slot})",
+                runner_seam,
+                run_turn,
+            )
+            return
+        },
+    }
+    match provider_key_missing_error(paths, record, provider) {
+        .Some { value: msg } => {
+            rj_refuse_job_locked(paths.data, bus, rt, job, msg, runner_seam, run_turn)
+            return
+        },
+        .None => {},
+    }
+    // Model execution / sub-agent respawn is not yet implemented in Blood.
+}
+
+pub fn runtime_list_jobs_for_paths(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    chat_id_plain: str,
+) -> Vec<core.JobRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    std.sync.Mutex.with<(), Vec<core.JobRecord>>(data_lock, |mut _u: ()| -> Vec<core.JobRecord> {
+        let chat_id = core.encode_plain_str(chat_id_plain)
+        if !runtime_is_turn_running(rt, chat_id) && !runtime_has_failed_handoff(rt, chat_id) {
+            match core.get_chat(paths.data, chat_id_plain) {
+                .Some { value: record } => {
+                    let messages = rj_chat_messages(record)
+                    if rj_restore_probe_handoff_locked(rt, chat_id, messages.view_of(), false) {
+                        rj_restore_pending_deliveries_locked(paths.data, bus, rt, chat_id)
+                        rj_pump_locked(
+                            paths.data,
+                            bus,
+                            rt,
+                            chat_id,
+                            TurnRunnerSeam.Noop,
+                            |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome {
+                                WakeOutcome { status: -1i64, turn_running: false }
+                            },
+                        )
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !rj_is_env_test() {
+            runtime_recover_stale_jobs_for_paths_locked(paths, bus, rt)
+        }
+        core.job_store_list(paths.data, chat_id_plain)
+    })
+}
+
 pub fn runtime_list_jobs_with(
     data_dir: str,
     data_lock: view std.sync.Mutex<()>,

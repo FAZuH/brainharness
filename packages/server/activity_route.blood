@@ -35,17 +35,7 @@ pub fn activity_feed(
 ) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     std.sync.Mutex.with<(), std.json.Value>(data_lock, |mut _u: ()| -> std.json.Value {
         if !act_is_env_test() {
-            runtime_recover_stale_jobs_locked_with(
-                paths.data,
-                bus,
-                rt,
-                TurnRunnerSeam.Noop,
-                |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
-                    WakeOutcome { status: -1i64, turn_running: false }
-                },
-                RespawnSeam.Noop,
-                |_job_id: str| -> () {},
-            )
+            runtime_recover_stale_jobs_for_paths_locked(paths, bus, rt)
         }
         let chats = core.list_chats(paths.data)
         let pairs: Vec<(str, std.json.Value)> = Vec.new()
@@ -192,7 +182,7 @@ pub fn jobs_response_with_runtime(
     if !jobs_valid_chat_id(chat) {
         return jobs_error(400u16, "Invalid chatId")
     }
-    let jobs = runtime_list_jobs(paths.data, data_lock, bus, rt, chat)
+    let jobs = runtime_list_jobs_for_paths(paths, data_lock, bus, rt, chat)
     let items: Vec<std.json.Value> = Vec.new()
     for job in jobs {
         items.push(job.raw.clone())

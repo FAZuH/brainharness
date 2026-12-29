@@ -280,8 +280,17 @@ test "delete chat blocks running jobs, allows terminal running-status job, and e
             assert !(try std.sys.Fs.exists("/data/chats/${cid}.json"))?
         }
 
-        // A running job holding a terminal result waiting for delivery does not block.
+        // A running job holding a terminal result waiting for delivery does not block when not live,
+        // and DOES block (409 jobs_running) when registered live in JobRuntime.
         dt_write_file("/data/jobs/job_live.json", "{\"id\":\"job_live\",\"kind\":\"builtin\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc1\",\"status\":\"running\",\"result\":{\"ok\":true},\"activity\":\"done\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")?
+        runtime_register_job_live(rt, "job_live")
+        assert seam_is_job_live(rt, "job_live")
+        let live_blocked = delete_chat_response(paths, lock, bus, rt, "chat_1", "/api/chats/chat_1?mode=preserve")
+        std.test.assert_eq("live result blocked", live_blocked.status, 409u16)
+        assert dt_body(live_blocked).contains("\"jobs_running\"")
+        assert dt_body(live_blocked).contains("job_live")
+        runtime_unregister_job_live(rt, "job_live")
+        assert !seam_is_job_live(rt, "job_live")
 
         // Reservation blocks a concurrent delete of the same chat.
         let held_ids: [str] = ["chat_1"]

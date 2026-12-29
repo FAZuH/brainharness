@@ -38,13 +38,15 @@ test "activity_response returns empty feed with graphRevision" {
             let bus: core.EventBus = core.new(8u64)
             let prices: core.PriceCatalog = core.load_price_catalog()
             let rt: JobRuntime = job_runtime_new()
+            defer {
+                job_runtime_close(move rt)
+                core.close(move bus)
+                let _ = std.sync.Mutex.into_inner<()>(move lock)
+            }
 
             let res = activity_response(paths, lock, bus, prices, rt)
             act_assert_json(res, 200u16, "{\"jobs\":[],\"pluginWorkers\":[],\"extractions\":[],\"graphRevision\":0}")
 
-            job_runtime_close(move rt)
-            core.close(move bus)
-            let _ = std.sync.Mutex.into_inner<()>(move lock)
         }
     }
 }
@@ -66,6 +68,11 @@ test "activity_response returns running jobs oldest first with costUsd, title an
             let bus: core.EventBus = core.new(8u64)
             let prices: core.PriceCatalog = core.load_price_catalog()
             let rt: JobRuntime = job_runtime_new()
+            defer {
+                job_runtime_close(move rt)
+                core.close(move bus)
+                let _ = std.sync.Mutex.into_inner<()>(move lock)
+            }
 
             let res = activity_response(paths, lock, bus, prices, rt)
             std.test.assert_eq("status", res.status, 200u16)
@@ -83,9 +90,6 @@ test "activity_response returns running jobs oldest first with costUsd, title an
             let ex = core.json_items(core.obj_get(parsed, "extractions") ?? core.json_null())
             std.test.assert_eq("extractions empty", ex.len(), 0u64)
 
-            job_runtime_close(move rt)
-            core.close(move bus)
-            let _ = std.sync.Mutex.into_inner<()>(move lock)
         }
     }
 }
@@ -141,6 +145,11 @@ test "activity_response triggers recovery under NODE_ENV=production" {
             let bus: core.EventBus = core.new(8u64)
             let prices: core.PriceCatalog = core.load_price_catalog()
             let rt: JobRuntime = job_runtime_new()
+            defer {
+                job_runtime_close(move rt)
+                core.close(move bus)
+                let _ = std.sync.Mutex.into_inner<()>(move lock)
+            }
 
             let res = activity_response(paths, lock, bus, prices, rt)
             act_assert_json(res, 200u16, "{\"jobs\":[],\"pluginWorkers\":[],\"extractions\":[],\"graphRevision\":0}")
@@ -149,9 +158,6 @@ test "activity_response triggers recovery under NODE_ENV=production" {
             std.test.assert_eq_str("normalized status", stored.status() ?? "", "done")
             std.test.assert_eq_str("normalized activity", stored.activity() ?? "", "finished")
 
-            job_runtime_close(move rt)
-            core.close(move bus)
-            let _ = std.sync.Mutex.into_inner<()>(move lock)
         }
     }
 }
@@ -164,6 +170,11 @@ test "jobs_response_with_runtime reports turnInFlight and empty 400 without chat
             let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
             let bus: core.EventBus = core.new(8u64)
             let rt: JobRuntime = job_runtime_new()
+            defer {
+                job_runtime_close(move rt)
+                core.close(move bus)
+                let _ = std.sync.Mutex.into_inner<()>(move lock)
+            }
             runtime_register_turn(rt, "chat_1")
 
             let missing = jobs_response_with_runtime(paths, lock, bus, rt, "/api/jobs")
@@ -174,9 +185,6 @@ test "jobs_response_with_runtime reports turnInFlight and empty 400 without chat
             let ok = jobs_response_with_runtime(paths, lock, bus, rt, "/api/jobs?chatId=chat_1")
             act_assert_json(ok, 200u16, "{\"jobs\":[],\"turnInFlight\":true}")
 
-            job_runtime_close(move rt)
-            core.close(move bus)
-            let _ = std.sync.Mutex.into_inner<()>(move lock)
         }
     }
 }
@@ -197,30 +205,113 @@ test "activity routes dispatch through ServerExchange" {
             provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let feed = http.call_exchange(http.TestReq.get("/api/activity"))
                 assert feed.status == 200u16
-                let feed_body = feed.body_text()?
-                assert feed_body.contains("\"job_live\"")
-                assert feed_body.contains("\"pluginWorkers\":[]")
-                assert feed_body.contains("\"extractions\":[]")
-                assert feed_body.contains("\"graphRevision\":0")
-
-                let aborted = http.call_exchange(http.TestReq.post("/api/activity/abort").body_text("{\"kind\":\"job\",\"id\":\"job_live\"}"))
-                assert aborted.status == 200u16
-                std.test.assert_eq_str("abort body", aborted.body_text()?, "{\"ok\":true}")
+                std.test.assert_eq_str("after recovery feed", feed.body_text()?, "{\"jobs\":[],\"pluginWorkers\":[],\"extractions\":[],\"graphRevision\":0}")
 
                 let second = http.call_exchange(http.TestReq.post("/api/activity/abort").body_text("{\"kind\":\"job\",\"id\":\"job_live\"}"))
                 assert second.status == 409u16
-                std.test.assert_eq_str("second abort", second.body_text()?, "{\"ok\":false,\"reason\":\"not_running\"}")
-
-                let after = http.call_exchange(http.TestReq.get("/api/activity"))
-                assert after.status == 200u16
-                std.test.assert_eq_str("after feed", after.body_text()?, "{\"jobs\":[],\"pluginWorkers\":[],\"extractions\":[],\"graphRevision\":0}")
+                std.test.assert_eq_str("abort recovered", second.body_text()?, "{\"ok\":false,\"reason\":\"not_running\"}")
 
                 let jobs_res = http.call_exchange(http.TestReq.get("/api/jobs?chatId=chat_1"))
                 assert jobs_res.status == 200u16
                 let jobs_body = jobs_res.body_text()?
                 assert jobs_body.contains("\"status\":\"error\"")
-                assert jobs_body.contains("\"Aborted by learner\"")
+                assert jobs_body.contains("\"activity\":\"failed\"")
+                assert jobs_body.contains("No model configured — set up your models first (missing: cheap)")
+                assert jobs_body.contains("\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"}")
+
+                let del_res = http.call_exchange(http.TestReq.delete("/api/chats/chat_1?mode=preserve"))
+                assert del_res.status == 200u16
             }
+        }
+    }
+}
+
+test "stale job recovery matches old-ts across all kinds, input fallback, unknown kind, missing key, and keyed seam" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        std.sys.Env.Test.set("NODE_ENV", "production")
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/data/jobs")?
+            let chat_n = "{\"id\":\"chat_n\",\"title\":\"Native\",\"kind\":\"teach\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":[{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"tc_demo_hist\",\"name\":\"demo\",\"arguments\":{\"title\":\"  From History  \"}}]}]}"
+            let chat_p = "{\"id\":\"chat_p\",\"title\":\"Plug\",\"kind\":\"acme:plug\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_n.json", std.bytes.of_str(chat_n))?
+            std.sys.Fs.write("/data/chats/chat_p.json", std.bytes.of_str(chat_p))?
+            std.sys.Fs.write("/data/jobs/j_research.json", std.bytes.of_str("{\"id\":\"j_research\",\"kind\":\"research\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc1\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:01.000Z\"}"))?
+            std.sys.Fs.write("/data/jobs/j_demo_hist.json", std.bytes.of_str("{\"id\":\"j_demo_hist\",\"kind\":\"demo\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc_demo_hist\",\"status\":\"running\",\"activity\":\"building\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:02.000Z\"}"))?
+            std.sys.Fs.write("/data/jobs/j_demo_null_in.json", std.bytes.of_str("{\"id\":\"j_demo_null_in\",\"kind\":\"demo\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc_demo_hist\",\"input\":null,\"status\":\"running\",\"activity\":\"building\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:03.000Z\"}"))?
+            std.sys.Fs.write("/data/jobs/j_visual.json", std.bytes.of_str("{\"id\":\"j_visual\",\"kind\":\"visual\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc3\",\"status\":\"running\",\"activity\":\"drawing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:04.000Z\"}"))?
+            std.sys.Fs.write("/data/jobs/j_pdf.json", std.bytes.of_str("{\"id\":\"j_pdf\",\"kind\":\"pdf\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc4\",\"input\":{\"path\":\"a.pdf\",\"question\":\"Why?\"},\"status\":\"running\",\"activity\":\"reading\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:05.000Z\"}"))?
+            std.sys.Fs.write("/data/jobs/j_builtin.json", std.bytes.of_str("{\"id\":\"j_builtin\",\"kind\":\"builtin\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc5\",\"status\":\"running\",\"activity\":\"work\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:06.000Z\"}"))?
+            std.sys.Fs.write("/data/jobs/j_plugin.json", std.bytes.of_str("{\"id\":\"j_plugin\",\"kind\":\"plugin\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc6\",\"status\":\"running\",\"activity\":\"work\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:07.000Z\"}"))?
+            std.sys.Fs.write("/data/jobs/j_plugchat.json", std.bytes.of_str("{\"id\":\"j_plugchat\",\"kind\":\"research\",\"chatId\":\"chat_p\",\"toolCallId\":\"tc7\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:08.000Z\"}"))?
+
+            let paths = act_test_paths()
+            let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let bus: core.EventBus = core.new(8u64)
+            let prices: core.PriceCatalog = core.load_price_catalog()
+            let rt: JobRuntime = job_runtime_new()
+            defer {
+                job_runtime_close(move rt)
+                core.close(move bus)
+                let _ = std.sync.Mutex.into_inner<()>(move lock)
+            }
+
+            let res = jobs_response_with_runtime(paths, lock, bus, rt, "/api/jobs?chatId=chat_n")
+            std.test.assert_eq("jobs status", res.status, 200u16)
+
+            let jr = core.job_store_get(paths.data, "j_research") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("jr status", jr.status() ?? "", "error")
+            std.test.assert_eq_str("jr error", jr.error() ?? "", "No model configured — set up your models first (missing: cheap)")
+            std.test.assert_eq_str("jr brief", core.obj_get_str(jr.result() ?? core.json_null(), "brief") ?? "", "Research failed: No model configured — set up your models first (missing: cheap)")
+
+            let jdh = core.job_store_get(paths.data, "j_demo_hist") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("jdh title", core.obj_get_str(jdh.result() ?? core.json_null(), "title") ?? "", "  From History  ")
+
+            let jdn = core.job_store_get(paths.data, "j_demo_null_in") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("jdn title", core.obj_get_str(jdn.result() ?? core.json_null(), "title") ?? "", "Interactive demo")
+
+            let jv = core.job_store_get(paths.data, "j_visual") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("jv error", jv.error() ?? "", "No model configured — set up your models first (missing: vision)")
+
+            let jp = core.job_store_get(paths.data, "j_pdf") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("jp path", core.obj_get_str(jp.result() ?? core.json_null(), "path") ?? "", "a.pdf")
+            std.test.assert_eq_str("jp q", core.obj_get_str(jp.result() ?? core.json_null(), "question") ?? "", "Why?")
+
+            let jb = core.job_store_get(paths.data, "j_builtin") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("jb status", jb.status() ?? "", "error")
+            std.test.assert_eq_str("jb error", jb.error() ?? "", "unknown kind builtin")
+            assert core.obj_get(jb.raw, "result").is_none()
+            assert core.obj_get(jb.raw, "delivery").is_none()
+
+            let jpl = core.job_store_get(paths.data, "j_plugin") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("jpl stays running", jpl.status() ?? "", "running")
+
+            let jpc = core.job_store_get(paths.data, "j_plugchat") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("jpc stays running", jpc.status() ?? "", "running")
+
+            // Model configured without key refuses with provider_key_missing message.
+            std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":2,\"models\":{\"cheap\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"m\"}},\"vision\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"v\"}}}}"))?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{}"))?
+            std.sys.Fs.write("/data/jobs/j_nokey.json", std.bytes.of_str("{\"id\":\"j_nokey\",\"kind\":\"research\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc8\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:09.000Z\"}"))?
+            runtime_reset_sweep_throttle(rt)
+            let _ = activity_response(paths, lock, bus, prices, rt)
+            let jnk = core.job_store_get(paths.data, "j_nokey") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("jnk status", jnk.status() ?? "", "error")
+            std.test.assert_eq_str("jnk error", jnk.error() ?? "", "No OpenRouter key is set — add one in Settings → Providers")
+
+            // Model configured WITH key stops at respawn seam (no network call).
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENROUTER_API_KEY\":\"sk-fake\"}"))?
+            std.sys.Fs.write("/data/jobs/j_keyed.json", std.bytes.of_str("{\"id\":\"j_keyed\",\"kind\":\"research\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc9\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:10.000Z\"}"))?
+            runtime_reset_sweep_throttle(rt)
+            let _ = activity_response(paths, lock, bus, prices, rt)
+            let jk = core.job_store_get(paths.data, "j_keyed") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("jk stays running at seam", jk.status() ?? "", "running")
+            std.test.assert_eq_str("jk recovering activity", jk.activity() ?? "", "recovering: re-running")
+
         }
     }
 }

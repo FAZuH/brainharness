@@ -898,6 +898,7 @@ priv fn register_server_routes(mut b: http.RouterBuilder) fails { http.RouteConf
     b.add(http.Method.Trace, "/*rest", 10u32)?
     b.add(http.Method.Query, "/*rest", 11u32)?
     let chat_extra_policy = http.RoutePolicy { max_body: .Some(IMPORT_MAX_BODY_BYTES) }
+    b.add(http.Method.Post, "/api/chats", 19u32, chat_extra_policy)?
     b.add(http.Method.Post, "/api/chats/{id}/dismiss", 14u32, chat_extra_policy)?
     b.add(http.Method.Post, "/api/chats/{id}/artifact-ui", 15u32, chat_extra_policy)?
     b.add(http.Method.Post, "/api/chats/{id}/steer", 16u32, chat_extra_policy)?
@@ -1013,6 +1014,7 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         b.add(http.Method.Patch, "/api/*rest", 6u32)?
         b.add(http.Method.Get, "/openapi.json", 5u32)?
         let chat_extra_policy = http.RoutePolicy { max_body: .Some(IMPORT_MAX_BODY_BYTES) }
+        b.add(http.Method.Post, "/api/chats", 19u32, chat_extra_policy)?
         b.add(http.Method.Post, "/api/chats/{id}/dismiss", 14u32, chat_extra_policy)?
         b.add(http.Method.Post, "/api/chats/{id}/artifact-ui", 15u32, chat_extra_policy)?
         b.add(http.Method.Post, "/api/chats/{id}/steer", 16u32, chat_extra_policy)?
@@ -1423,6 +1425,10 @@ test "server routes compile and allow encoded slashes" {
     assert head is http.TargetMatch.Found { .. }
     let patch = router.match_target_bytes(http.Method.Patch, b"/api/boot", mut spans)
     assert patch is http.TargetMatch.Found { .. }
+    match router.match_target_bytes(http.Method.Post, b"/api/chats", mut spans) {
+        .Found { policy, .. } => assert policy.max_body == .Some(IMPORT_MAX_BODY_BYTES),
+        _ => assert false,
+    }
     match router.match_target_bytes(http.Method.Post, b"/api/chats/c1/dismiss", mut spans) {
         .Found { policy, .. } => assert policy.max_body == .Some(IMPORT_MAX_BODY_BYTES),
         _ => assert false,

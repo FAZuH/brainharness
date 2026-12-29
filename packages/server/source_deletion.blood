@@ -283,7 +283,7 @@ pub fn delete_sources(
                 ChatRecordTarget.None { .. } => {},
             }
         }
-        match running_work_blocker(paths.data, id) {
+        match running_work_blocker(paths.data, job_runtime, id) {
             .Some { value: err } => return .Err(sd_map_chat_error(err, initial)),
             .None => {},
         }
@@ -560,7 +560,7 @@ pub fn delete_folder_with_sessions(
     for cid in before.chat_ids {
         chat_ids_plain.push(core.decode_internal_str(cid))
     }
-    let (reservation, plans, report) = match prepare_reserved_chats(paths.data, res, chat_ids_plain.view_of(), mode) {
+    let (reservation, plans, report) = match prepare_reserved_chats(paths.data, job_runtime, res, chat_ids_plain.view_of(), mode) {
         .Ok { value } => value,
         .Err { error } => {
             if mode == "purge" && error.code == "not_found" && sd_all_reviewed_chats_native(initial, expected) {
@@ -585,7 +585,7 @@ pub fn delete_folder_with_sessions(
         .Ok { .. } => {},
         .Err { error } => return .Err(sd_err(error.message, error.status, error.code)),
     }
-    match recheck_reserved_chats(paths.data, res, reservation, mut plans) {
+    match recheck_reserved_chats(paths.data, job_runtime, res, reservation, mut plans) {
         .Ok { .. } => {},
         .Err { error } => return .Err(sd_map_chat_error(error, initial)),
     }

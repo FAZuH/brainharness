@@ -1000,7 +1000,7 @@ priv enum ExtractionReadinessError {
     ProviderKeyMissing { error: str, provider: str, slots: Vec<str> },
 }
 
-priv fn slot_model_provider(slot_obj: Option<std.json.Value>) -> Option<str> {
+fn slot_model_provider(slot_obj: Option<std.json.Value>) -> Option<str> {
     let slot = match slot_obj {
         .Some { value } => value,
         .None => return .None,
@@ -1040,7 +1040,7 @@ priv fn stage_provider(record: Option<std.json.Value>, role: str) -> Option<str>
     slot_model_provider(cheap_slot)
 }
 
-priv fn provider_key_missing_error(paths: core.Paths, record: Option<std.json.Value>, provider: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+fn provider_key_missing_error(paths: core.Paths, record: Option<std.json.Value>, provider: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if provider == "custom" {
         if core.custom_provider_available(paths, record) { return .None }
         return .Some("No custom key is set — add one in Settings → Providers")
