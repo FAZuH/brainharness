@@ -38,21 +38,6 @@ pub fn phase_at_3_lh_upto(messages: [std.json.Value], up_to_index: u64) -> str {
             }
             for ci in 0..content.len() {
                 let block = content[ci]
-                let ann = read_plugin_question_message_annotation(m, ci)
-                match ann {
-                    PluginQuestionAnnotation.Absent => {},
-                    PluginQuestionAnnotation.Posed { snapshot } => {
-                        if json_get_plain(snapshot, "variant") == .Some("teach") {
-                            let inp = obj_get(snapshot, "input") ?? std.json.Value.Null
-                            if ph_tagged_node_id(inp) {
-                                phase = "teach"
-                                break
-                            }
-                        }
-                        continue
-                    },
-                    _ => continue,
-                }
                 let btype = json_get_plain(block, "type") ?? ""
                 let bname = json_get_plain(block, "name") ?? ""
                 if btype == "toolCall" && (bname == "quiz" || bname == "explain") {

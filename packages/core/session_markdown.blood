@@ -14,16 +14,6 @@ pub struct SessionMarkdownOptions {
     pub tz_offset_secs: Option<i64>,
 }
 
-pub fn default_session_markdown_options() -> SessionMarkdownOptions {
-    SessionMarkdownOptions {
-        title: .None,
-        anchors: true,
-        learner_record: false,
-        created_at: .None,
-        tz_offset_secs: .None,
-    }
-}
-
 enum BodyLine {
     Raw { text: str },
     Quoted { text: str, preserve_tab_stops: bool },
@@ -143,15 +133,79 @@ fn sm_pad_u64(v: u64, width: u64) -> str {
     out
 }
 
-fn sm_format_datetime_with_offset(dt: std.time.DateTime, offset_secs: i64) -> str {
+fn sm_format_date_time_with_offset(date: std.time.Date, hour: u64, minute: u64, second: u64, offset_secs: i64) -> str {
     let sign = if offset_secs < 0i64 { "-" } else { "+" }
     let abs_secs = if offset_secs < 0i64 { -offset_secs } else { offset_secs }
     let total_mins = (abs_secs / 60i64).to_u64()
     let oh = total_mins / 60u64
     let om = total_mins % 60u64
-    let y = dt.date.year
+    let y = date.year
     let y_str = if y < 0i32 { "-${sm_pad_u64((-y).to_u64(), 4u64)}" } else { sm_pad_u64(y.to_u64(), 4u64) }
-    "${y_str}-${sm_pad_u64(dt.date.month.to_u64(), 2u64)}-${sm_pad_u64(dt.date.day.to_u64(), 2u64)}T${sm_pad_u64(dt.time.hour.to_u64(), 2u64)}:${sm_pad_u64(dt.time.minute.to_u64(), 2u64)}:${sm_pad_u64(dt.time.second.to_u64(), 2u64)}${sign}${sm_pad_u64(oh, 2u64)}:${sm_pad_u64(om, 2u64)}"
+    "${y_str}-${sm_pad_u64(date.month.to_u64(), 2u64)}-${sm_pad_u64(date.day.to_u64(), 2u64)}T${sm_pad_u64(hour, 2u64)}:${sm_pad_u64(minute, 2u64)}:${sm_pad_u64(second, 2u64)}${sign}${sm_pad_u64(oh, 2u64)}:${sm_pad_u64(om, 2u64)}"
+}
+
+fn sm_format_datetime_with_offset(dt: std.time.DateTime, offset_secs: i64) -> str {
+    sm_format_date_time_with_offset(dt.date, dt.time.hour.to_u64(), dt.time.minute.to_u64(), dt.time.second.to_u64(), offset_secs)
+}
+
+fn sm_valid_js_ms(ms: i64) -> bool {
+    ms >= -8640000000000000i64 && ms <= 8640000000000000i64
+}
+
+fn sm_parse_iso_with_offset_ms(s: str) -> Option<i64> {
+    let b: [u8] = s
+    let n = b.len
+    if n < 10u64 { return .None }
+    if n == 10u64 {
+        let d = try { std.time.parse_date(s)? } catch { std.Malformed { .. } => return .None }
+        let ms = std.time.days_from_civil(d) * 86400000i64
+        return if sm_valid_js_ms(ms) { .Some { value: ms } } else { .None }
+    }
+    if n < 20u64 { return .None }
+    if b[4] != 45u8 || b[7] != 45u8 || b[10] != 84u8 || b[13] != 58u8 || b[16] != 58u8 {
+        return .None
+    }
+    let year = try { parse_digits(b, 0u64, 4u64)? } catch { std.Malformed { .. } => return .None }
+    let month = try { parse_digits(b, 5u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+    let day = try { parse_digits(b, 8u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+    let hour = try { parse_digits(b, 11u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+    let minute = try { parse_digits(b, 14u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+    let second = try { parse_digits(b, 17u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+    let ms: i64 = 0i64
+    let pos: u64 = 19u64
+    if pos < n && b[pos] == 46u8 {
+        pos += 1u64
+        let frac_start = pos
+        while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
+            pos += 1u64
+        }
+        let frac_len = pos - frac_start
+        if frac_len == 0u64 { return .None }
+        let d0 = (b[frac_start] - 48u8).to_i64()
+        let d1 = if frac_len > 1u64 { (b[frac_start + 1u64] - 48u8).to_i64() } else { 0i64 }
+        let d2 = if frac_len > 2u64 { (b[frac_start + 2u64] - 48u8).to_i64() } else { 0i64 }
+        ms = d0 * 100i64 + d1 * 10i64 + d2
+    }
+    let offset_ms: i64 = 0i64
+    if pos < n && b[pos] == 90u8 && pos + 1u64 == n {
+        offset_ms = 0i64
+    } else if pos + 6u64 == n && (b[pos] == 43u8 || b[pos] == 45u8) && b[pos + 3u64] == 58u8 {
+        let sign: i64 = if b[pos] == 45u8 { -1i64 } else { 1i64 }
+        let oh = try { parse_digits(b, pos + 1u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+        let om = try { parse_digits(b, pos + 4u64, 2u64)? } catch { std.Malformed { .. } => return .None }
+        if oh > 23i64 || om > 59i64 { return .None }
+        offset_ms = sign * (oh * 3600i64 + om * 60i64) * 1000i64
+    } else {
+        return .None
+    }
+    if month < 1i64 || month > 12i64 { return .None }
+    if day < 1i64 || day > days_in_month(year, month) { return .None }
+    if hour < 0i64 || hour > 23i64 || minute < 0i64 || minute > 59i64 || second < 0i64 || second > 59i64 {
+        return .None
+    }
+    let days = days_from_civil(year, month, day)
+    let total = days * 86400000i64 + hour * 3600000i64 + minute * 60000i64 + second * 1000i64 + ms - offset_ms
+    if sm_valid_js_ms(total) { .Some { value: total } } else { .None }
 }
 
 fn sm_parse_timestamp_ms(val: Option<std.json.Value>) -> Option<i64> {
@@ -160,7 +214,9 @@ fn sm_parse_timestamp_ms(val: Option<std.json.Value>) -> Option<i64> {
             .Number { value: n } => match json_number_f64(.Number { value: n.clone() }) {
                 .Some { value: x } => {
                     if std.f64.is_nan(x) || x == 1.0 / 0.0 || x == -1.0 / 0.0 { return .None }
-                    .Some { value: x.trunc().to_i64() }
+                    let t = x.trunc()
+                    if t < -8640000000000000.0 || t > 8640000000000000.0 { return .None }
+                    .Some { value: t.to_i64() }
                 },
                 .None => .None,
             },
@@ -169,11 +225,8 @@ fn sm_parse_timestamp_ms(val: Option<std.json.Value>) -> Option<i64> {
                 if js_trim(p).is_empty() { return .None }
                 let ms1: Option<i64> = try { Option.Some(parse_iso_ms(p)?) } catch { std.Malformed { .. } => Option.None }
                 match ms1 {
-                    .Some { value: m } => .Some { value: m },
-                    .None => try {
-                        let ts = std.time.parse_rfc3339(p)?
-                        Option.Some(ts.ns / 1000000i64)
-                    } catch { std.Malformed { .. } => Option.None },
+                    .Some { value: m } => if sm_valid_js_ms(m) { .Some { value: m } } else { .None },
+                    .None => sm_parse_iso_with_offset_ms(p),
                 }
             },
             _ => .None,
@@ -182,20 +235,42 @@ fn sm_parse_timestamp_ms(val: Option<std.json.Value>) -> Option<i64> {
     }
 }
 
+fn sm_format_time_offset_ms(ms: i64, offset_secs: i64) -> str {
+    let shifted = ms + offset_secs * 1000i64
+    let mut_days = shifted / 86400000i64
+    let rem = shifted % 86400000i64
+    if rem < 0i64 {
+        mut_days -= 1i64
+        rem += 86400000i64
+    }
+    if mut_days < std.time.CIVIL_MIN_DAY || mut_days > std.time.CIVIL_MAX_DAY {
+        return "time unavailable"
+    }
+    let date = std.time.civil_from_days(mut_days)
+    let sec_of_day = (rem / 1000i64).to_u64()
+    let hour = sec_of_day / 3600u64
+    let minute = (sec_of_day % 3600u64) / 60u64
+    let second = sec_of_day % 60u64
+    sm_format_date_time_with_offset(date, hour, minute, second, offset_secs)
+}
+
 fn sm_format_time_offset(val: Option<std.json.Value>, offset_secs: i64) -> str {
     let ms = match sm_parse_timestamp_ms(val) {
         .Some { value: m } => m,
         .None => return "time unavailable",
     }
-    let ts = std.time.Timestamp { ns: ms * 1000000i64 }
-    let dt = std.time.at_offset(ts, offset_secs)
-    sm_format_datetime_with_offset(dt, offset_secs)
+    sm_format_time_offset_ms(ms, offset_secs)
 }
 
 fn sm_format_time_local(val: Option<std.json.Value>) -> str needs { std.sys.Clock } {
     let ms = match sm_parse_timestamp_ms(val) {
         .Some { value: m } => m,
         .None => return "time unavailable",
+    }
+    // std.time.local takes i64 nanoseconds (~1677-2262). Outside that range,
+    // fall back to UTC rather than trapping on integer overflow.
+    if ms < -9223372036854i64 || ms > 9223372036854i64 {
+        return sm_format_time_offset_ms(ms, 0i64)
     }
     let ts = std.time.Timestamp { ns: ms * 1000000i64 }
     let dt_utc = std.time.utc(ts)
@@ -350,6 +425,111 @@ fn sm_starts_with_footnote(source: str) -> bool {
     false
 }
 
+fn sm_is_ascii_letter(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8)
+}
+
+fn sm_ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5au8 { b + 32u8 } else { b }
+}
+
+fn sm_is_html_block_tag(tag: str) -> bool {
+    tag == "address" || tag == "article" || tag == "aside" || tag == "base" ||
+    tag == "basefont" || tag == "blockquote" || tag == "body" || tag == "caption" ||
+    tag == "center" || tag == "col" || tag == "colgroup" || tag == "dd" ||
+    tag == "details" || tag == "dialog" || tag == "dir" || tag == "div" ||
+    tag == "dl" || tag == "dt" || tag == "fieldset" || tag == "figcaption" ||
+    tag == "figure" || tag == "footer" || tag == "form" || tag == "frame" ||
+    tag == "frameset" || tag == "h1" || tag == "h2" || tag == "h3" ||
+    tag == "h4" || tag == "h5" || tag == "h6" || tag == "head" ||
+    tag == "header" || tag == "hr" || tag == "html" || tag == "iframe" ||
+    tag == "legend" || tag == "li" || tag == "link" || tag == "main" ||
+    tag == "menu" || tag == "menuitem" || tag == "nav" || tag == "noframes" ||
+    tag == "ol" || tag == "optgroup" || tag == "option" || tag == "p" ||
+    tag == "param" || tag == "pre" || tag == "script" || tag == "search" ||
+    tag == "section" || tag == "style" || tag == "summary" || tag == "table" ||
+    tag == "tbody" || tag == "td" || tag == "textarea" || tag == "tfoot" ||
+    tag == "th" || tag == "thead" || tag == "title" || tag == "tr" ||
+    tag == "track" || tag == "ul" || tag == "br"
+}
+
+fn sm_starts_with_html_block(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len < 2u64 || bytes[0] != 0x3cu8 { return false }
+    if s.starts_with("<!--") || s.starts_with("<?") || s.starts_with("<![CDATA[") {
+        return true
+    }
+    if bytes[1] == 0x21u8 && bytes.len >= 3u64 && sm_is_ascii_letter(bytes[2]) {
+        return true
+    }
+    let i: u64 = if bytes[1] == 0x2fu8 { 2u64 } else { 1u64 }
+    let start = i
+    while i < bytes.len && (sm_is_ascii_letter(bytes[i]) || (bytes[i] >= 0x30u8 && bytes[i] <= 0x39u8)) {
+        i += 1u64
+    }
+    if i == start { return false }
+    if i < bytes.len {
+        let next = bytes[i]
+        let is_delim = next == 0x20u8 || next == 0x09u8 || next == 0x0au8 || next == 0x0du8 || next == 0x3eu8 ||
+            (next == 0x2fu8 && i + 1u64 < bytes.len && bytes[i + 1u64] == 0x3eu8)
+        if !is_delim { return false }
+    } else {
+        return false
+    }
+    let tag_bytes: Vec<u8> = Vec.new()
+    for j in start..i { tag_bytes.push(sm_ascii_lower(bytes[j])) }
+    let tag = try { std.text.from_utf8(tag_bytes)? } catch { std.Malformed { .. } => return false }
+    sm_is_html_block_tag(tag)
+}
+
+fn sm_starts_with_link_def(source: str) -> bool {
+    let bytes: [u8] = source
+    if bytes.len < 4u64 || bytes[0] != 0x5bu8 { return false }
+    let i: u64 = 1u64
+    let label_len: u64 = 0u64
+    let has_non_ws = false
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == 0x5du8 {
+            if !has_non_ws || label_len == 0u64 || label_len > 999u64 { return false }
+            if i + 1u64 >= bytes.len || bytes[i + 1u64] != 0x3au8 { return false }
+            let j = i + 2u64
+            while j < bytes.len && (bytes[j] == 0x20u8 || bytes[j] == 0x09u8) { j += 1u64 }
+            if j >= bytes.len || bytes[j] == 0x0au8 || bytes[j] == 0x0du8 { return false }
+            return true
+        }
+        if b == 0x5cu8 && i + 1u64 < bytes.len {
+            has_non_ws = true
+            i += 2u64
+            label_len += 2u64
+            continue
+        }
+        if b == 0x5bu8 { return false }
+        if b != 0x20u8 && b != 0x09u8 && b != 0x0au8 && b != 0x0du8 { has_non_ws = true }
+        i += 1u64
+        label_len += 1u64
+    }
+    false
+}
+
+fn sm_is_setext_underline(line: str) -> bool {
+    let sp = match sm_leading_spaces_upto(line, 3u64) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let bytes: [u8] = line
+    if sp >= bytes.len { return false }
+    let ch = bytes[sp]
+    if ch != 0x3du8 && ch != 0x2du8 { return false }
+    let i = sp
+    while i < bytes.len && bytes[i] == ch { i += 1u64 }
+    while i < bytes.len {
+        if bytes[i] != 0x20u8 && bytes[i] != 0x09u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
 fn sm_starts_with_block_syntax(label: str) -> bool {
     if label.is_empty() { return true }
     let bytes: [u8] = label
@@ -370,28 +550,19 @@ fn sm_starts_with_block_syntax(label: str) -> bool {
     }
     if sm_starts_with_fence(label) { return true }
     if b == 0x2du8 || b == 0x2bu8 || b == 0x2au8 {
-        if sp + 1u64 < bytes.len && (bytes[sp + 1u64] == 0x20u8 || bytes[sp + 1u64] == 0x09u8) {
-            return true // unordered list
+        if sp + 1u64 == bytes.len || bytes[sp + 1u64] == 0x20u8 || bytes[sp + 1u64] == 0x09u8 ||
+            bytes[sp + 1u64] == 0x0au8 || bytes[sp + 1u64] == 0x0du8 {
+            return true // unordered list (including bare marker)
         }
     }
     if b >= 0x30u8 && b <= 0x39u8 {
         let j = sp
         while j < bytes.len && bytes[j] >= 0x30u8 && bytes[j] <= 0x39u8 { j += 1u64 }
-        if j < bytes.len && (bytes[j] == 0x2eu8 || bytes[j] == 0x29u8) &&
-            (j + 1u64 == bytes.len || bytes[j + 1u64] == 0x20u8 || bytes[j + 1u64] == 0x09u8) {
-            return true // ordered list
-        }
-    }
-    // Check setext heading (second line is === or ---)
-    let lines = sm_split_lines(label)
-    if lines.len() >= 2u64 {
-        let l2 = js_trim(lines[1])
-        let b2: [u8] = l2
-        if b2.len > 0u64 && (b2[0] == 0x3du8 || b2[0] == 0x2du8) {
-            let all_same = for k in 0..b2.len {
-                if b2[k] != b2[0] { break false }
-            } else { true }
-            if all_same { return true }
+        let digits = j - sp
+        if digits >= 1u64 && digits <= 9u64 && j < bytes.len && (bytes[j] == 0x2eu8 || bytes[j] == 0x29u8) &&
+            (j + 1u64 == bytes.len || bytes[j + 1u64] == 0x20u8 || bytes[j + 1u64] == 0x09u8 ||
+             bytes[j + 1u64] == 0x0au8 || bytes[j + 1u64] == 0x0du8) {
+            return true // ordered list (CommonMark caps marker at 9 digits)
         }
     }
     if b == 0x2du8 || b == 0x2au8 || b == 0x5fu8 { // thematic break
@@ -406,13 +577,36 @@ fn sm_starts_with_block_syntax(label: str) -> bool {
         }
         if ok && count >= 3u64 { return true }
     }
-    // Display math block $$
+    // Display math block $$: only if no `$` appears in the remainder of the opening line.
     if b == 0x24u8 && sp + 1u64 < bytes.len && bytes[sp + 1u64] == 0x24u8 {
-        return true
+        let k = sp + 2u64
+        let has_dollar = false
+        while k < bytes.len && bytes[k] != 0x0au8 && bytes[k] != 0x0du8 {
+            if bytes[k] == 0x24u8 { has_dollar = true; break }
+            k += 1u64
+        }
+        if !has_dollar { return true }
     }
     let trimmed_start = label[sp..bytes.len].clone()
-    if sm_starts_with_footnote(trimmed_start) || sm_starts_with_table(trimmed_start) {
+    if sm_starts_with_html_block(trimmed_start) ||
+        sm_starts_with_footnote(trimmed_start) ||
+        sm_starts_with_link_def(trimmed_start) ||
+        sm_starts_with_table(trimmed_start) {
         return true
+    }
+    // Check setext heading underline after one or more paragraph lines.
+    let lines = sm_split_lines(label)
+    if lines.len() >= 2u64 {
+        for li in 1..lines.len() {
+            let ln = lines[li]
+            if sm_is_blank_line(ln) { break }
+            if sm_is_setext_underline(ln) { return true }
+            let lsp = match sm_leading_spaces_upto(ln, 3u64) {
+                .Some { value } => value,
+                .None => continue,
+            }
+            if lsp < ln.len() && (ln.byte(lsp) == 0x3eu8 || ln.byte(lsp) == 0x23u8) { break }
+        }
     }
     false
 }
@@ -584,7 +778,6 @@ struct SmContext {
     failed_output_calls: std.Set<str>,
     learner_record: bool,
     answered_inputs: std.Map<u64, std.json.Value>,
-    selected_practice: Option<SelectedPracticeHistory>,
     tz_offset_secs: Option<i64>,
     use_local_tz: bool,
 }
@@ -637,79 +830,24 @@ priv fn sm_build_context(messages: [std.json.Value], learner_record: bool, tz_of
         }
     }
     let failed = failed_output_call_ids(chat_msgs)
-    let selected = selected_practice_history_of(messages)
     SmContext {
         messages: msgs_vec,
         calls,
         failed_output_calls: failed,
         learner_record,
         answered_inputs,
-        selected_practice: selected,
         tz_offset_secs,
         use_local_tz,
     }
 }
 
-fn sm_tool_result_body(result: std.json.Value, msg_index: u64, ctx: SmContext) -> (str, Vec<BodyLine>) {
+fn sm_tool_result_body(result: std.json.Value, msg_index: u64, ctx: SmContext) -> Option<(str, Vec<BodyLine>)> {
     let lr = ctx.learner_record
     let details = obj_get(result, "details") ?? std.json.Value.Null
-    let plugin_answer = read_plugin_question_answer(details, .None)
-    let cancellation = read_plugin_question_cancellation(details, .None)
-    if plugin_answer.is_some() || cancellation.is_some() {
-        let bound = for m in ctx.messages.view_of() {
-            if json_get_plain(m, "role") != .Some("assistant") { continue }
-            let mid = json_get_istr(m, "id") ?? ""
-            let blocks = match obj_get(m, "content") { .Some { value: c } => json_items(c), .None => [] }
-            let hit = for ci in 0..blocks.len() {
-                let b = blocks[ci]
-                if json_get_plain(b, "type") != .Some("toolCall") { continue }
-                let ann = read_plugin_question_message_annotation(m, ci)
-                if ann is PluginQuestionAnnotation.Absent { continue }
-                let occ = PluginQuestionOccurrence {
-                    message_id: mid.clone(),
-                    content_index: ci,
-                    tool_call_id: json_get_istr(b, "id") ?? "",
-                    tool_name: json_get_istr(b, "name") ?? "",
-                }
-                if plugin_question_result_matches(result, occ, ann) { break true }
-            } else { false }
-            if hit { break true }
-        } else { false }
-        if !bound {
-            let b: Vec<BodyLine> = Vec.new()
-            b.push(BodyLine.Raw { text: "Question unavailable" })
-            return ("Question", b)
-        }
-        if cancellation.is_some() {
-            let b: Vec<BodyLine> = Vec.new()
-            b.push(BodyLine.Raw { text: "The question was cancelled without a learner answer." })
-            return ("Question", b)
-        }
-        let pa = match plugin_answer { .Some { value: x } => x, .None => std.json.Value.Null }
-        let ans_val = obj_get(pa, "answer") ?? std.json.Value.Null
-        let ans_text = match ans_val {
-            .Str { value: s } => decode_internal_str(s),
-            _ => write_json_compact(ans_val),
-        }
-        let body: Vec<BodyLine> = Vec.new()
-        let fields: Vec<(str, Option<str>)> = Vec.new()
-        fields.push(("Answer", .Some { value: ans_text }))
-        fields.push(("Thinking", json_get_plain(pa, "thinking")))
-        fields.push(("Reading thinking", json_get_plain(pa, "readingThinking")))
-        for f in fields {
-            match f.1 {
-                .Some { value: txt } => {
-                    if lr {
-                        body.push(BodyLine.Raw { text: "**${f.0}:**" })
-                        body.push(BodyLine.Quoted { text: txt.clone(), preserve_tab_stops: false })
-                    } else {
-                        body.push(BodyLine.Raw { text: "**${f.0}:** ${txt}" })
-                    }
-                },
-                .None => {},
-            }
-        }
-        return ("Learner answer", body)
+    // Leave legacy plugin question and plugin practice records out of exports.
+    let dkind = json_get_plain(details, "kind") ?? ""
+    if dkind == "plugin-question" || dkind == "plugin-question-cancelled" || json_has(details, "pluginProblem") {
+        return .None
     }
 
     let tname = json_get_plain(result, "toolName") ?? ""
@@ -810,26 +948,7 @@ fn sm_tool_result_body(result: std.json.Value, msg_index: u64, ctx: SmContext) -
                 .None => {},
             }
         }
-        return (heading, body)
-    }
-
-    match obj_get(details, "pluginProblem") {
-        .Some { value: raw_pp } => match read_plugin_problem_snapshot(raw_pp) {
-            .Some { value: pp } => {
-                let pid = json_get_istr(pp, "problemId") ?? ""
-                if plugin_problem_by_id(ctx.messages.view_of(), pid).is_some() {
-                    let stmt = match obj_get(pp, "input") {
-                        .Some { value: pi } => json_get_plain(pi, "statement") ?? "",
-                        .None => "",
-                    }
-                    let b: Vec<BodyLine> = Vec.new()
-                    b.push(BodyLine.Raw { text: stmt })
-                    return ("Problem", b)
-                }
-            },
-            .None => {},
-        },
-        .None => {},
+        return .Some { value: (heading, body) }
     }
 
     let tid = json_get_istr(result, "toolCallId") ?? ""
@@ -850,7 +969,7 @@ fn sm_tool_result_body(result: std.json.Value, msg_index: u64, ctx: SmContext) -
         }
         let b: Vec<BodyLine> = Vec.new()
         b.push(BodyLine.Raw { text })
-        return ("Problem", b)
+        return .Some { value: ("Problem", b) }
     }
 
     if tname == practice_conclude_tool() {
@@ -875,7 +994,7 @@ fn sm_tool_result_body(result: std.json.Value, msg_index: u64, ctx: SmContext) -
         if outcome == "dismissed" {
             let b: Vec<BodyLine> = Vec.new()
             b.push(BodyLine.Raw { text: "The learner skipped this problem." })
-            return ("Concluded", b)
+            return .Some { value: ("Concluded", b) }
         }
         let label = if !outcome.is_empty() { "**${sm_outcome_label(outcome)}.**" } else { "**Concluded.**" }
         let first_line = match verdict {
@@ -896,7 +1015,7 @@ fn sm_tool_result_body(result: std.json.Value, msg_index: u64, ctx: SmContext) -
             },
             .None => {},
         }
-        return ("Concluded", body)
+        return .Some { value: ("Concluded", body) }
     }
 
     if tname == "ask_user_question" {
@@ -952,12 +1071,12 @@ fn sm_tool_result_body(result: std.json.Value, msg_index: u64, ctx: SmContext) -
             }
         }
         sm_append_thinking(mut body, details, lr)
-        return ("Question", body)
+        return .Some { value: ("Question", body) }
     }
 
     let b: Vec<BodyLine> = Vec.new()
     b.push(BodyLine.Raw { text: "*${tname} result delivered*" })
-    ("Tool", b)
+    .Some { value: ("Tool", b) }
 }
 
 fn sm_render_body(body: [BodyLine], learner_record: bool) -> str {
@@ -1013,41 +1132,7 @@ fn sm_message_markdown_with_ctx(
 
     if role == "custom" {
         let ct = json_get_plain(message, "customType") ?? ""
-        if ct == "selected-practice-dismissed" {
-            let show = match ctx.selected_practice {
-                .Some { value: sp } => sp.dismissals.contains(msg_index),
-                .None => false,
-            }
-            if show {
-                parts.push("### Dismissed${anchor}\n\nThe learner dismissed the problem.")
-            }
-        } else if ct == "plugin-problem-submission" {
-            let selected = is_selected_practice_submission(message, msg_index, ctx.selected_practice)
-            let submitted: Option<std.json.Value> = if selected {
-                match ctx.selected_practice {
-                    .Some { value: sp } => sp.admitted_attempts.lookup(msg_index),
-                    .None => .None,
-                }
-            } else {
-                read_plugin_problem_submission(obj_get(message, "details") ?? std.json.Value.Null)
-            }
-            match submitted {
-                .Some { value: sub } => {
-                    let entries: Vec<(str, std.json.Value)> = Vec.new()
-                    entries.push(("submission", obj_get(sub, "submission") ?? std.json.Value.Null))
-                    entries.push(("thinking", obj_get(sub, "thinking") ?? std.json.Value.Null))
-                    if !selected {
-                        match obj_get(sub, "processing") {
-                            .Some { value: proc } => entries.push(("processing", proc)),
-                            .None => {},
-                        }
-                    }
-                    let json_txt = write_json_pretty_two(json_object(entries))
-                    parts.push("### Learner${anchor}\n\n```json\n${json_txt}\n```")
-                },
-                .None => {},
-            }
-        } else if lr && ct == "practice-thinking" {
+        if lr && ct == "practice-thinking" {
             match obj_get(message, "details") {
                 .Some { value: d } => match json_get_plain(d, "text") {
                     .Some { value: t } => if !js_trim(t).is_empty() {
@@ -1078,21 +1163,6 @@ fn sm_message_markdown_with_ctx(
                     let plain = decode_internal_str(t)
                     parts.push("### Teacher${anchor}\n\n${js_trim(plain)}")
                 }
-                let blocks = json_items(c)
-                for ci in 0..blocks.len() {
-                    let b = blocks[ci]
-                    if json_get_plain(b, "type") != .Some("toolCall") { continue }
-                    match read_plugin_question_message_annotation(message, ci) {
-                        PluginQuestionAnnotation.Posed { snapshot } => {
-                            let q = match obj_get(snapshot, "input") {
-                                .Some { value: inp } => json_get_plain(inp, "question") ?? "",
-                                .None => "",
-                            }
-                            parts.push("### Question${anchor}\n\n${q}")
-                        },
-                        _ => {},
-                    }
-                }
             },
             .None => {},
         }
@@ -1101,18 +1171,15 @@ fn sm_message_markdown_with_ctx(
         let tname = json_get_plain(message, "toolName") ?? ""
         if is_err || tname == send_to_user_tool() { return .None }
         if json_has(message, "lhPracticePose") || json_has(message, "lhPracticeClose") {
-            let vis: Option<SelectedPracticePublicResult> = match ctx.selected_practice {
-                .Some { value: sp } => sp.public_results.lookup(msg_index),
-                .None => .None,
-            }
-            return match vis {
-                .Some { value: v } => .Some { value: "### ${v.kind}${anchor}\n\n${citations_to_readable_text(v.statement)}" },
-                .None => .None,
-            }
+            return .None
         }
-        let (heading, body) = sm_tool_result_body(message, msg_index, ctx)
-        let rendered = sm_render_body(body.view_of(), lr)
-        parts.push("### ${heading}${anchor}\n\n${rendered}")
+        match sm_tool_result_body(message, msg_index, ctx) {
+            .Some { value: (heading, body) } => {
+                let rendered = sm_render_body(body.view_of(), lr)
+                parts.push("### ${heading}${anchor}\n\n${rendered}")
+            },
+            .None => return .None,
+        }
     }
 
     if parts.len() > 0u64 {
@@ -1164,15 +1231,6 @@ pub fn session_markdown_local(messages: [std.json.Value], opts: SessionMarkdownO
     sm_session_markdown_impl(messages, opts, true)
 }
 
-pub fn message_markdown(message: std.json.Value, mid: str, anchors: bool) -> Option<str> {
-    let arr: Vec<std.json.Value> = Vec.new()
-    arr.push(message.clone())
-    provide { std.sys.Clock.Fixed } {
-        let ctx = sm_build_context(arr.view_of(), false, .None, false)
-        sm_message_markdown_with_ctx(message, 0u64, mid, anchors, ctx)
-    }
-}
-
 pub fn slugify_markdown_title(title: str) -> str {
     let bytes: [u8] = title
     let out: Vec<u8> = Vec.new()
@@ -1205,4 +1263,48 @@ pub fn slugify_markdown_title(title: str) -> str {
     }
     if out.len() == 0u64 { return "session" }
     try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "session" }
+}
+
+fn sm_is_combining_mark(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036fu32) ||
+    (cp >= 0x1ab0u32 && cp <= 0x1affu32) ||
+    (cp >= 0x1dc0u32 && cp <= 0x1dffu32) ||
+    (cp >= 0x20d0u32 && cp <= 0x20ffu32) ||
+    (cp >= 0xfe20u32 && cp <= 0xfe2fu32)
+}
+
+pub fn slugify_markdown_title_unicode(title: str) -> str {
+    let chars: Vec<std.text.Char> = Vec.new()
+    let dash = std.text.Char(0x2du32)
+    let prev_dash = true
+    for c in std.text.chars(title) {
+        if c < 1114112u32 && (c < 55296u32 || c > 57343u32) {
+            let ch = std.text.Char(c)
+            let lc = std.text.lower_char(ch)
+            let keep = std.text.is_alphanumeric(lc) || sm_is_combining_mark(lc)
+            if keep {
+                chars.push(lc)
+                prev_dash = false
+            } else if !prev_dash {
+                chars.push(dash)
+                prev_dash = true
+            }
+        } else if !prev_dash {
+            chars.push(dash)
+            prev_dash = true
+        }
+    }
+    while chars.len() > 0u64 && chars[chars.len() - 1u64] == dash {
+        let _ = try { chars.pop()? } catch { NotFound {} => dash }
+    }
+    let limit = std.num.min<u64>(chars.len(), 60u64)
+    while limit > 0u64 && chars[limit - 1u64] == dash {
+        limit -= 1u64
+    }
+    if limit == 0u64 { return "session" }
+    let out: str = ""
+    for i in 0..limit {
+        std.text.push_char(mut out, chars[i])
+    }
+    out
 }

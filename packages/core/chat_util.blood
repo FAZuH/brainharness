@@ -3,20 +3,12 @@ namespace core
 // Shared helpers for chat helpers: JSON values hold internal strings; plain
 // constants and plain exits convert explicitly.
 
-pub fn istr(s: str) -> str {
-    encode_internal_str(s)
-}
-
-pub fn pstr(s: str) -> str {
-    decode_internal_str(s)
-}
-
 pub fn json_istr(s: str) -> std.json.Value {
     std.json.Value.Str { value: s.clone() }
 }
 
 pub fn json_pstr(s: str) -> std.json.Value {
-    std.json.Value.Str { value: encode_internal_str(s) }
+    std.json.Value.Str { value: encode_plain_str(s) }
 }
 
 pub fn json_get_istr(v: std.json.Value, key: str) -> Option<str> {
@@ -38,10 +30,6 @@ pub fn json_get_plain(v: std.json.Value, key: str) -> Option<str> {
 
 pub fn json_has(v: std.json.Value, key: str) -> bool {
     obj_get(v, key).is_some()
-}
-
-pub fn json_is_object(v: std.json.Value) -> bool {
-    v.is_object()
 }
 
 pub fn json_is_array(v: std.json.Value) -> bool {
@@ -115,13 +103,6 @@ pub fn json_keys(v: std.json.Value) -> Vec<str> {
     out
 }
 
-pub fn json_trimmed_nonempty(v: std.json.Value) -> bool {
-    match v {
-        .Str { value: s } => !js_trim(decode_internal_str(s)).is_empty(),
-        _ => false,
-    }
-}
-
 pub fn json_js_string(v: std.json.Value) -> str {
     match v {
         .Null => "null",
@@ -149,4 +130,39 @@ pub fn json_js_string(v: std.json.Value) -> str {
 
 pub fn json_undefined_string() -> str {
     "undefined"
+}
+
+pub fn json_values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Number { value: x }, .Number { value: y }) => {
+            let fx = try { std.num.parse_f64(x.text)? } catch { std.Malformed { .. } => 0.0 / 0.0 }
+            let fy = try { std.num.parse_f64(y.text)? } catch { std.Malformed { .. } => 0.0 / 0.0 }
+            fx == fy
+        },
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !json_values_equal(xs.get(i), ys.get(i)) { return false }
+            }
+            true
+        },
+        (.Object { keys: xk, values: xv }, .Object { keys: yk, values: yv }) => {
+            if xk.len() != yk.len() { return false }
+            for i in 0..xk.len() {
+                let k = xk.get(i)
+                let found = for j in 0..yk.len() {
+                    if yk.get(j) == k {
+                        if !json_values_equal(xv.get(i), yv.get(j)) { return false }
+                        break true
+                    }
+                } else { false }
+                if !found { return false }
+            }
+            true
+        },
+        _ => false,
+    }
 }

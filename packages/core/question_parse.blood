@@ -39,12 +39,74 @@ pub fn displayed_option_letter(order: std.json.Value, display_index: u64) -> Opt
     if json_has(order, letter) { .Some { value: letter } } else { .None }
 }
 
+fn qp_istr_to_json_raw(s: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let (cp, n, valid) = decode_utf8_at(bytes, i)
+            if valid && cp == 0xe000u32 && i + n < bytes.len {
+                let (cp2, n2, valid2) = decode_utf8_at(bytes, i + n)
+                if valid2 && cp2 == 0xe000u32 {
+                    std.text.push_scalar(mut out, 0xe000u32)
+                    i += n + n2
+                    continue
+                }
+                if valid2 && cp2 >= 0xe001u32 && cp2 <= 0xe800u32 {
+                    let sur: u32 = 0xd800u32 + (cp2 - 0xe001u32)
+                    out.push("\\u")
+                    push_hex4(mut out, sur.to_u64())
+                    i += n + n2
+                    continue
+                }
+            }
+            if valid {
+                std.text.push_scalar(mut out, cp)
+            } else {
+                std.text.push_scalar(mut out, 0xfffdu32)
+            }
+            i += n
+        }
+    }
+    out
+}
+
 fn qp_coerce_str_value(v: std.json.Value) -> Option<str> {
     match v {
-        .Str { value: s } => .Some { value: decode_internal_str(s) },
+        .Str { value: s } => .Some { value: s.clone() },
         .Bool { value: b } => .Some { value: if b { "true" } else { "false" } },
         .Number { value: n } => .Some { value: js_number_text(n.text) },
         _ => .None,
+    }
+}
+
+fn qp_js_string_istr(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => {
+            let x: f64 = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 / 0.0 }
+            if std.f64.is_nan(x) { "NaN" } else if x == 1.0 / 0.0 { "Infinity" } else if x == -1.0 / 0.0 { "-Infinity" } else { js_number(x) }
+        },
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0u64 { out.push(",") }
+                let item = items.get(i)
+                match item {
+                    .Null => {},
+                    _ => out.push(qp_js_string_istr(item)),
+                }
+            }
+            out
+        },
+        .Object { .. } => "[object Object]",
     }
 }
 
@@ -69,7 +131,7 @@ fn qp_try_parse_json(raw: str) -> Option<std.json.Value> {
 
 fn qp_heal_encoded_field(obj: std.json.Value, key: str, kind: str) -> std.json.Value {
     let raw = match json_get_istr(obj, key) {
-        .Some { value: s } => decode_internal_str(s),
+        .Some { value: s } => qp_istr_to_json_raw(s),
         .None => return obj.clone(),
     }
     let parsed = match qp_try_parse_json(raw) {
@@ -97,22 +159,32 @@ fn qp_convert_option(raw: std.json.Value, keep_desc: bool) -> Option<std.json.Va
         },
         .None => return .None,
     }
-    let entries: Vec<(str, std.json.Value)> = Vec.new()
-    entries.push(("label", json_pstr(label)))
-    match obj_get(raw, "value") {
+    let val_out: Option<str> = match obj_get(raw, "value") {
         .Some { value: vv } => match qp_coerce_str_value(vv) {
-            .Some { value: s } => entries.push(("value", json_pstr(s))),
+            .Some { value: s } => .Some { value: s },
             .None => return .None,
         },
-        .None => {},
+        .None => .None,
     }
-    if keep_desc {
+    let desc_out: Option<str> = if keep_desc {
         match obj_get(raw, "description") {
             .Some { value: dv } => match qp_coerce_str_value(dv) {
-                .Some { value: s } => entries.push(("description", json_pstr(s))),
+                .Some { value: s } => .Some { value: s },
                 .None => return .None,
             },
-            .None => {},
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    for k in json_keys(raw) {
+        if k == "label" {
+            entries.push(("label", json_istr(label)))
+        } else if k == "value" {
+            if val_out is .Some { value: s } { entries.push(("value", json_istr(s))) }
+        } else if keep_desc && k == "description" {
+            if desc_out is .Some { value: s } { entries.push(("description", json_istr(s))) }
         }
     }
     .Some { value: json_object(entries) }
@@ -123,12 +195,12 @@ fn qp_option_problems(options: [std.json.Value]) -> (Vec<str>, Vec<str>) {
     let keys: Vec<str> = Vec.new()
     for i in 0..options.len {
         let opt = options[i]
-        let label = js_trim(json_get_plain(opt, "label") ?? "")
+        let label = js_trim(json_get_istr(opt, "label") ?? "")
         if label.is_empty() {
             problems.push("options[${i}].label is empty — every option needs a label.")
             continue
         }
-        let raw_val = match json_get_plain(opt, "value") {
+        let raw_val = match json_get_istr(opt, "value") {
             .Some { value: v } => js_trim(v).clone(),
             .None => "",
         }
@@ -161,23 +233,22 @@ pub fn coerce_correct_answer(correct_answer: std.json.Value, option_values: [str
     match correct_answer {
         .List { items } => {
             for i in 0..items.len() {
-                out.push(qp_clean_answer_token(json_js_string(items.get(i)), option_values))
+                out.push(qp_clean_answer_token(qp_js_string_istr(items.get(i)), option_values))
             }
             out
         },
         .Str { value: s } => {
-            let plain = decode_internal_str(s)
-            let trimmed = js_trim(plain).clone()
+            let trimmed = js_trim(s).clone()
             if qp_vec_contains(option_values, trimmed) {
                 out.push(trimmed)
                 return out
             }
             if trimmed.starts_with("[") && trimmed.ends_with("]") {
-                match qp_try_parse_json(trimmed) {
+                match qp_try_parse_json(qp_istr_to_json_raw(trimmed)) {
                     .Some { value: parsed } => match parsed {
                         .List { items } => {
                             for i in 0..items.len() {
-                                out.push(qp_clean_answer_token(json_js_string(items.get(i)), option_values))
+                                out.push(qp_clean_answer_token(qp_js_string_istr(items.get(i)), option_values))
                             }
                             return out
                         },
@@ -186,11 +257,11 @@ pub fn coerce_correct_answer(correct_answer: std.json.Value, option_values: [str
                     .None => {},
                 }
             }
-            out.push(qp_clean_answer_token(plain, option_values))
+            out.push(qp_clean_answer_token(s, option_values))
             out
         },
         _ => {
-            out.push(qp_clean_answer_token(json_js_string(correct_answer), option_values))
+            out.push(qp_clean_answer_token(qp_js_string_istr(correct_answer), option_values))
             out
         },
     }
@@ -248,7 +319,7 @@ pub fn parse_quiz_input(input: std.json.Value) -> Option<std.json.Value> {
                 let arr: Vec<std.json.Value> = Vec.new()
                 for i in 0..items.len() {
                     match qp_coerce_str_value(items.get(i)) {
-                        .Some { value: s } => arr.push(json_pstr(s)),
+                        .Some { value: s } => arr.push(json_istr(s)),
                         .None => return .None,
                     }
                 }
@@ -257,6 +328,20 @@ pub fn parse_quiz_input(input: std.json.Value) -> Option<std.json.Value> {
             _ => return .None,
         },
         .None => return .None,
+    }
+    let details_val: Option<str> = match obj_get(healed, "details") {
+        .Some { value: dv } => match qp_coerce_str_value(dv) {
+            .Some { value: s } => .Some { value: s },
+            .None => return .None,
+        },
+        .None => .None,
+    }
+    let type_val: Option<str> = match obj_get(healed, "type") {
+        .Some { value: tv } => match qp_coerce_str_value(tv) {
+            .Some { value: s } => .Some { value: s },
+            .None => return .None,
+        },
+        .None => .None,
     }
     let (problems, keys) = qp_option_problems(raw_opts.view_of())
     if problems.len() > 0u64 { return .None }
@@ -273,24 +358,22 @@ pub fn parse_quiz_input(input: std.json.Value) -> Option<std.json.Value> {
     let is_multi = match multi_select { .Some { value: b } => b, .None => false }
     if unique.len() > 1u64 && !is_multi { return .None }
     let out: Vec<(str, std.json.Value)> = Vec.new()
-    out.push(("question", json_pstr(question)))
-    out.push(("options", json_list(raw_opts)))
-    match multi_select { .Some { value: b } => out.push(("multiSelect", json_bool(b))), .None => {} }
-    out.push(("explanation", json_pstr(explanation)))
-    out.push(("correctAnswer", correct_val))
-    match obj_get(healed, "details") {
-        .Some { value: dv } => match qp_coerce_str_value(dv) {
-            .Some { value: s } => out.push(("details", json_pstr(s))),
-            .None => return .None,
-        },
-        .None => {},
-    }
-    match obj_get(healed, "type") {
-        .Some { value: tv } => match qp_coerce_str_value(tv) {
-            .Some { value: s } => out.push(("type", json_pstr(s))),
-            .None => return .None,
-        },
-        .None => {},
+    for k in json_keys(healed) {
+        if k == "question" {
+            out.push(("question", json_istr(question)))
+        } else if k == "options" {
+            out.push(("options", json_list(raw_opts)))
+        } else if k == "multiSelect" {
+            match multi_select { .Some { value: b } => out.push(("multiSelect", json_bool(b))), .None => {} }
+        } else if k == "explanation" {
+            out.push(("explanation", json_istr(explanation)))
+        } else if k == "correctAnswer" {
+            out.push(("correctAnswer", correct_val.clone()))
+        } else if k == "details" {
+            if details_val is .Some { value: s } { out.push(("details", json_istr(s))) }
+        } else if k == "type" {
+            if type_val is .Some { value: s } { out.push(("type", json_istr(s))) }
+        }
     }
     .Some { value: json_object(out) }
 }
@@ -307,16 +390,14 @@ pub fn parse_ask_input(input: std.json.Value) -> Option<std.json.Value> {
         },
         .None => return .None,
     }
-    let out: Vec<(str, std.json.Value)> = Vec.new()
-    out.push(("question", json_pstr(question)))
-    match obj_get(healed, "details") {
+    let details_val: Option<str> = match obj_get(healed, "details") {
         .Some { value: dv } => match qp_coerce_str_value(dv) {
-            .Some { value: s } => out.push(("details", json_pstr(s))),
+            .Some { value: s } => .Some { value: s },
             .None => return .None,
         },
-        .None => {},
+        .None => .None,
     }
-    match obj_get(healed, "options") {
+    let opts_val: Option<Vec<std.json.Value>> = match obj_get(healed, "options") {
         .Some { value: ov } => match ov {
             .List { items } => {
                 if items.len() < 2u64 { return .None }
@@ -329,18 +410,30 @@ pub fn parse_ask_input(input: std.json.Value) -> Option<std.json.Value> {
                 }
                 let (problems, _) = qp_option_problems(opts.view_of())
                 if problems.len() > 0u64 { return .None }
-                out.push(("options", json_list(opts)))
+                .Some { value: opts }
             },
             _ => return .None,
         },
-        .None => {},
+        .None => .None,
     }
-    match obj_get(healed, "multiSelect") {
+    let multi_val: Option<bool> = match obj_get(healed, "multiSelect") {
         .Some { value: mv } => match qp_coerce_bool_value(mv) {
-            .Some { value: b } => out.push(("multiSelect", json_bool(b))),
+            .Some { value: b } => .Some { value: b },
             .None => return .None,
         },
-        .None => {},
+        .None => .None,
+    }
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    for k in json_keys(healed) {
+        if k == "question" {
+            out.push(("question", json_istr(question)))
+        } else if k == "details" {
+            if details_val is .Some { value: s } { out.push(("details", json_istr(s))) }
+        } else if k == "options" {
+            if opts_val is .Some { value: opts } { out.push(("options", json_list(opts))) }
+        } else if k == "multiSelect" {
+            match multi_val { .Some { value: b } => out.push(("multiSelect", json_bool(b))), .None => {} }
+        }
     }
     .Some { value: json_object(out) }
 }
@@ -362,22 +455,31 @@ pub fn parse_explain_input(input: std.json.Value) -> Option<std.json.Value> {
         .None => return .None,
     }
     if js_trim(correct_answer).is_empty() { return .None }
-    let out: Vec<(str, std.json.Value)> = Vec.new()
-    out.push(("question", json_pstr(question)))
-    out.push(("correctAnswer", json_pstr(correct_answer)))
-    match obj_get(input, "details") {
+    let details_val: Option<str> = match obj_get(input, "details") {
         .Some { value: dv } => match qp_coerce_str_value(dv) {
-            .Some { value: s } => out.push(("details", json_pstr(s))),
+            .Some { value: s } => .Some { value: s },
             .None => return .None,
         },
-        .None => {},
+        .None => .None,
     }
-    match obj_get(input, "type") {
+    let type_val: Option<str> = match obj_get(input, "type") {
         .Some { value: tv } => match qp_coerce_str_value(tv) {
-            .Some { value: s } => out.push(("type", json_pstr(s))),
+            .Some { value: s } => .Some { value: s },
             .None => return .None,
         },
-        .None => {},
+        .None => .None,
+    }
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    for k in json_keys(input) {
+        if k == "question" {
+            out.push(("question", json_istr(question)))
+        } else if k == "correctAnswer" {
+            out.push(("correctAnswer", json_istr(correct_answer)))
+        } else if k == "details" {
+            if details_val is .Some { value: s } { out.push(("details", json_istr(s))) }
+        } else if k == "type" {
+            if type_val is .Some { value: s } { out.push(("type", json_istr(s))) }
+        }
     }
     .Some { value: json_object(out) }
 }
@@ -389,10 +491,10 @@ pub fn parse_question_input(tool: str, input: std.json.Value) -> Option<std.json
     .None
 }
 
-// Normalized display options: Vec<(label_plain, value_plain)>
+// Normalized display options: Vec<(label_internal, value_internal)>
 pub fn normalize_options_pairs(raw_options: std.json.Value) -> Vec<(str, str)> {
     let list_val = match raw_options {
-        .Str { value: s } => match qp_try_parse_json(decode_internal_str(s)) {
+        .Str { value: s } => match qp_try_parse_json(qp_istr_to_json_raw(s)) {
             .Some { value: p } => p,
             .None => return [],
         },
@@ -402,9 +504,9 @@ pub fn normalize_options_pairs(raw_options: std.json.Value) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = Vec.new()
     let seen: std.Set<str> = std.Set.new()
     for item in items {
-        let label = js_trim(json_get_plain(item, "label") ?? "").clone()
+        let label = js_trim(json_get_istr(item, "label") ?? "").clone()
         if label.is_empty() { continue }
-        let raw_v = match json_get_plain(item, "value") {
+        let raw_v = match json_get_istr(item, "value") {
             .Some { value: v } => js_trim(v).clone(),
             .None => "",
         }
@@ -565,7 +667,7 @@ pub fn answer_for_presentation(answer: std.json.Value, kind: str, input: Option<
         }
         let cands: Vec<u64> = Vec.new()
         for oi in 0..original.len() {
-            let ov_json = json_pstr(original[oi].1)
+            let ov_json = json_istr(original[oi].1)
             let hit = for v in vals.view_of() {
                 if json_values_equal(v, ov_json) { break true }
             } else { false }
@@ -578,7 +680,7 @@ pub fn answer_for_presentation(answer: std.json.Value, kind: str, input: Option<
     // Pass 2: bind by exact label match.
     let lbl_cands: Vec<Vec<u64>> = Vec.new()
     for si in 0..saved_opts.len() {
-        let s_lbl = json_get_plain(saved_opts[si], "label") ?? ""
+        let s_lbl = json_get_istr(saved_opts[si], "label") ?? ""
         let cands: Vec<u64> = Vec.new()
         for oi in 0..original.len() {
             if original[oi].0 == s_lbl { cands.push(oi) }
@@ -604,7 +706,7 @@ pub fn answer_for_presentation(answer: std.json.Value, kind: str, input: Option<
     let out_opts: Vec<std.json.Value> = Vec.new()
     for si in 0..saved_opts.len() {
         match bindings.lookup(si) {
-            .Some { value: oi } => out_opts.push(object_set(saved_opts[si], "label", json_pstr(original[oi].0))),
+            .Some { value: oi } => out_opts.push(object_set(saved_opts[si], "label", json_istr(original[oi].0))),
             .None => out_opts.push(saved_opts[si].clone()),
         }
     }

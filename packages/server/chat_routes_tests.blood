@@ -170,9 +170,9 @@ test "POST, GET, list, rename chats and validation" {
                 let first = core.list_at(chats, 0u64) ?? std.json.Value.Null
                 assert core.obj_get_bool(first, "busy") == .Some(false)
                 assert core.obj_get_bool(first, "compacting") == .Some(false)
-                assert core.obj_get(first, "phase").is_none()
-                assert core.obj_get(first, "pendingQuestion").is_none()
-                assert core.obj_get(first, "pendingProblem").is_none()
+                assert core.obj_get_str(first, "phase") == .Some("probe")
+                assert core.obj_get_bool(first, "pendingQuestion") == .Some(false)
+                assert core.obj_get_bool(first, "pendingProblem") == .Some(false)
             }
         }
     }
