@@ -321,4 +321,9 @@ test "settings dictation parakeet body check" {
 
     assert not_dropped(dropped_response(dropped_request_body("PUT", "/api/settings/dictation", "{\"language\":\"en\"}")))
     assert not_dropped(dropped_response(dropped_request_body("GET", "/api/settings/dictation", "{\"engine\":\"parakeet\"}")))
+
+    let bytes_parakeet = must_dropped(dropped_response_bytes("PUT", "/api/settings/dictation", b"{\"engine\":\"parakeet\"}"))
+    assert_dropped_json(bytes_parakeet, 400u16, UNSUPPORTED_DICTATION)
+    assert not_dropped(dropped_response_bytes("POST", "/api/graph/import", b"\xff\xff\xff"))
+    assert not_dropped(dropped_response_bytes("PUT", "/api/settings/dictation", b"\xff\xff\xff"))
 }

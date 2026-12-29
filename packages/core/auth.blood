@@ -2,6 +2,131 @@ namespace core
 
 pub const CUSTOM_STT_AUTH: str = "LH_CUSTOM_STT_AUTH";
 pub const CUSTOM_AUTH_BINDING: str = "__learnharness_custom_provider_binding";
+pub const CUSTOM_PROVIDER_ENV_VAR: str = "CUSTOM_OPENAI_API_KEY";
+
+struct CustomAuthBinding {
+    id: str,
+    auth_mode: str,
+    base_url: Option<str>,
+    file_key_base_url: Option<str>,
+}
+
+fn parse_custom_auth_binding(raw_val: std.json.Value) -> Option<CustomAuthBinding> {
+    let raw = match value_as_str(raw_val) {
+        .Some { value: s } => s,
+        .None => return .None,
+    }
+    let b = match parse_json(decode_internal_str(raw)) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !b.is_object() { return .None }
+    let version_ok = match obj_get(b, "version") {
+        .Some { value } => value.as_f64() == .Some(1.0f64),
+        .None => false,
+    }
+    if !version_ok { return .None }
+    let id = match obj_get_str(b, "id") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !settings_is_hex32(id) { return .None }
+    let auth_mode = match obj_get_str(b, "authMode") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if auth_mode != "apiKey" && auth_mode != "keyless" && auth_mode != "disabled" { return .None }
+    let base_url: Option<str> = match obj_get(b, "baseUrl") {
+        .Some { value } => {
+            let s = match value_as_str(value) { .Some { value } => value, .None => return .None }
+            if s.len == 0u64 || settings_normalize_base_url(s) != s { return .None }
+            .Some(s)
+        },
+        .None => {
+            if auth_mode != "disabled" { return .None }
+            .None
+        },
+    }
+    let file_key_base_url: Option<str> = match obj_get(b, "fileKeyBaseUrl") {
+        .Some { value } => {
+            let s = match value_as_str(value) { .Some { value } => value, .None => return .None }
+            if s.len == 0u64 || settings_normalize_base_url(s) != s { return .None }
+            .Some(s)
+        },
+        .None => .None,
+    }
+    .Some(CustomAuthBinding { id, auth_mode, base_url, file_key_base_url })
+}
+
+pub fn custom_provider_available(paths: Paths, record: Option<std.json.Value>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let rec = match record {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let cp = match obj_get_obj(rec, "customProvider") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let cp_base_raw = match obj_get_str(cp, "baseUrl") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let cp_base = settings_normalize_base_url(cp_base_raw)
+    if cp_base.len == 0u64 { return false }
+    let cp_auth_mode = match obj_get_str(cp, "authMode") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if cp_auth_mode != "keyless" && cp_auth_mode != "apiKey" { return false }
+    let cp_binding_id = match obj_get_str(cp, "credentialBindingId") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let auth_map = match read_json_file(paths.auth_file) {
+        .Ok { value } => value,
+        .Missing | .Invalid => return false,
+    }
+    if !auth_map.is_object() { return false }
+    let binding = match obj_get(auth_map, CUSTOM_AUTH_BINDING) {
+        .Some { value } => match parse_custom_auth_binding(value) {
+            .Some { value: b } => b,
+            .None => return false,
+        },
+        .None => return false,
+    }
+    match obj_get(auth_map, CUSTOM_PROVIDER_ENV_VAR) {
+        .Some { value } => {
+            if value.as_str().is_none() { return false }
+        },
+        .None => {},
+    }
+    if binding.auth_mode == "disabled" { return false }
+    if cp_binding_id != binding.id || cp_auth_mode != binding.auth_mode { return false }
+    match binding.base_url {
+        .Some { value } => if value != cp_base { return false },
+        .None => return false,
+    }
+    if cp_auth_mode == "keyless" { return true }
+    let env_key: Option<str> = if env_keys_ignored() {
+        .None
+    } else {
+        std.sys.Env.var(CUSTOM_PROVIDER_ENV_VAR)
+    }
+    match env_key {
+        .Some { value } => settings_js_trim(value).len > 0u64,
+        .None => {
+            let file_key = match obj_get_str(auth_map, CUSTOM_PROVIDER_ENV_VAR) {
+                .Some { value } => value,
+                .None => return false,
+            }
+            if settings_js_trim(decode_internal_str(file_key)).len == 0u64 { return false }
+            match binding.file_key_base_url {
+                .Some { value } => value == cp_base,
+                .None => false,
+            }
+        },
+    }
+}
 
 pub fn read_auth_vars(paths: Paths) -> std.Map<str, str> needs { std.sys.Fs } {
     let out: std.Map<str, str> = std.Map.new<str, str>()

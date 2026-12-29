@@ -238,86 +238,1130 @@ pub fn get_graph_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>)
     })
 }
 
+priv struct SourceDirectoryData {
+    organization: core.SourceOrganization,
+    sources_json: Vec<std.json.Value>,
+    source_ids: std.Set<str>,
+    source_kinds: std.Map<str, str>,
+}
+
+@derive(Copy)
+priv enum SourceDirError {
+    Format,
+    Store,
+}
+
+priv fn read_source_directory(paths: core.Paths) -> Result<SourceDirectoryData, SourceDirError> needs { std.sys.Fs } {
+    let organization = try { core.graph_store_read_source_organization(paths.data)? } catch {
+        core.GraphFormatError { .. } => return .Err(SourceDirError.Format),
+        core.GraphStoreError { .. } => return .Err(SourceDirError.Store),
+        std.sys.IoError { .. } => return .Err(SourceDirError.Store),
+    }
+    let sources_list = try { core.graph_store_read_sources(paths.data)? } catch {
+        core.GraphFormatError { .. } => return .Err(SourceDirError.Format),
+    }
+    let nodes = try { core.graph_store_read_nodes(paths.data)? } catch {
+        core.GraphFormatError { .. } => return .Err(SourceDirError.Format),
+    }
+    let chains = try { core.graph_store_read_chains(paths.data)? } catch {
+        core.GraphFormatError { .. } => return .Err(SourceDirError.Format),
+    }
+    let chats = core.list_chats(paths.data)
+    let vals: Vec<std.json.Value> = Vec.new()
+    let idx: std.Map<str, u64> = std.Map.new<str, u64>()
+    let kinds: std.Map<str, str> = std.Map.new<str, str>()
+    for c in chats {
+        let id = c.id() ?? ""
+        let o = std.json.object()
+        o.push("id", json_internal_str(id))
+        o.push("kind", json_internal_str("chat"))
+        o.push("chatKind", match c.kind() {
+            .Some { value } => json_internal_str(value),
+            .None => core.json_null(),
+        })
+        o.push("label", match c.title() {
+            .Some { value } => json_internal_str(value),
+            .None => core.json_null(),
+        })
+        o.push("createdAt", match c.created_at() {
+            .Some { value } => json_internal_str(value),
+            .None => core.json_null(),
+        })
+        match core.obj_get_bool(c.raw, "hasRecord") {
+            .Some { value: false } => o.push("hasRecord", core.json_bool(false)),
+            _ => {},
+        }
+        source_entry_set(mut vals, mut idx, id, o.finish())
+        kinds.insert(id, "chat")
+    }
+    for s in sources_list {
+        let id = s.id() ?? ""
+        let file_path = s.file_path() ?? ""
+        let label = match core.placement_of(organization, id) {
+            .Some { value: p } => match p.name() {
+                .Some { value: n } => n,
+                .None => graph_source_file_label(file_path),
+            },
+            .None => graph_source_file_label(file_path),
+        }
+        let o = std.json.object()
+        o.push("id", json_internal_str(id))
+        o.push("kind", json_internal_str("notes"))
+        o.push("label", json_internal_str(label))
+        o.push("filePath", json_internal_str(file_path))
+        o.push("createdAt", match s.imported_at() {
+            .Some { value } => json_internal_str(value),
+            .None => core.json_null(),
+        })
+        source_entry_set(mut vals, mut idx, id, o.finish())
+        kinds.insert(id, "notes")
+    }
+    for node in core.get_graph(nodes, chains).nodes {
+        for p in node.provenance() {
+            if !idx.contains(p.chat_id) {
+                let o = std.json.object()
+                o.push("id", json_internal_str(p.chat_id))
+                o.push("kind", json_internal_str("missing"))
+                o.push("label", core.json_null())
+                o.push("createdAt", core.json_null())
+                source_entry_set(mut vals, mut idx, p.chat_id, o.finish())
+                kinds.insert(p.chat_id.clone(), "missing")
+            }
+        }
+    }
+    let source_ids: std.Set<str> = std.Set.new<str>()
+    for k in idx.keys_view() {
+        source_ids.insert(k.clone())
+    }
+    .Ok(SourceDirectoryData {
+        organization,
+        sources_json: vals,
+        source_ids,
+        source_kinds: kinds,
+    })
+}
+
+priv fn source_directory_response(dir: SourceDirectoryData, created_folder_id: Option<str>) -> http.Response {
+    let out = std.json.object()
+    out.push("organization", dir.organization.to_json())
+    out.push("sources", core.json_list(dir.sources_json))
+    match created_folder_id {
+        .Some { value: fid } => out.push("createdFolderId", core.json_str(core.encode_plain_str(fid))),
+        .None => {},
+    }
+    json_response(200u16, out.finish())
+}
+
 pub fn get_graph_sources_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>) -> http.Response needs { std.sys.Fs } {
     std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
-        let organization = try { core.graph_store_read_source_organization(paths.data)? } catch {
-            core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
-            core.GraphStoreError { .. } => return error_response(500u16, "Could not read source organization."),
-            std.sys.IoError { .. } => return error_response(500u16, "Could not read source organization."),
+        match read_source_directory(paths) {
+            .Ok { value: dir } => source_directory_response(dir, .None),
+            .Err { error: SourceDirError.Format } => error_response(500u16, "Unsupported graph format version"),
+            .Err { error: SourceDirError.Store } => error_response(500u16, "Could not read source organization."),
         }
-        let sources_list = try { core.graph_store_read_sources(paths.data)? } catch {
+    })
+}
+
+// ─── GET /api/graph/costs ────────────────────────────────────────────────────
+
+priv struct CostStageAcc {
+    subscription_runs: u64,
+    subscription_providers: Vec<str>,
+    dollars: f64,
+    unpriced_runs: u64,
+    runs: u64,
+    tokens: core.CallUsage,
+}
+
+priv struct CostRecentRun {
+    subscription_runs: u64,
+    subscription_providers: Vec<str>,
+    started_at: f64,
+    at: str,
+    duration_ms: f64,
+    title: str,
+    dollars: Option<f64>,
+    tokens: core.CallUsage,
+    merged: Option<core.EmissionStats>,
+}
+
+priv fn empty_call_usage() -> core.CallUsage {
+    core.CallUsage {
+        input_tokens: .None,
+        output_tokens: .None,
+        cache_read_tokens: .None,
+        cache_write_tokens: .None,
+        cache_write1h_tokens: .None,
+        cache_write1h_present: false,
+        reasoning_tokens: .None,
+    }
+}
+
+priv fn empty_cost_stage() -> CostStageAcc {
+    CostStageAcc {
+        subscription_runs: 0u64,
+        subscription_providers: Vec.new<str>(),
+        dollars: 0.0f64,
+        unpriced_runs: 0u64,
+        runs: 0u64,
+        tokens: empty_call_usage(),
+    }
+}
+
+priv fn add_opt_f64(acc: Option<f64>, val: Option<f64>) -> Option<f64> {
+    match val {
+        .Some { value: v } => match acc {
+            .Some { value: a } => .Some(a + v),
+            .None => .Some(v),
+        },
+        .None => acc,
+    }
+}
+
+priv fn sum_steps(steps: Vec<core.CallUsage>) -> core.CallUsage {
+    let input: Option<f64> = .None
+    let output: Option<f64> = .None
+    let cache_read: Option<f64> = .None
+    let cache_write: Option<f64> = .None
+    let cache_write1h: Option<f64> = .None
+    let missing_1h = false
+    let reasoning: Option<f64> = .None
+    for s in steps {
+        input = add_opt_f64(input, s.input_tokens)
+        output = add_opt_f64(output, s.output_tokens)
+        cache_read = add_opt_f64(cache_read, s.cache_read_tokens)
+        cache_write = add_opt_f64(cache_write, s.cache_write_tokens)
+        if (s.cache_write_tokens ?? 0.0f64) > 0.0f64 && s.cache_write1h_tokens.is_none() {
+            missing_1h = true
+        }
+        cache_write1h = add_opt_f64(cache_write1h, s.cache_write1h_tokens)
+        reasoning = add_opt_f64(reasoning, s.reasoning_tokens)
+    }
+    let cw1h: Option<f64> = if missing_1h { .None } else { cache_write1h }
+    core.CallUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        cache_write1h_tokens: cw1h,
+        cache_write1h_present: cw1h.is_some(),
+        reasoning_tokens: reasoning,
+    }
+}
+
+priv fn merge_stage_tokens(into: core.CallUsage, steps: Vec<core.CallUsage>) -> core.CallUsage {
+    let summed = sum_steps(steps)
+    let pair: Vec<core.CallUsage> = Vec.new()
+    pair.push(into.clone())
+    pair.push(summed.clone())
+    let cw1h = sum_steps(pair).cache_write1h_tokens
+    core.CallUsage {
+        input_tokens: .Some((into.input_tokens ?? 0.0f64) + (summed.input_tokens ?? 0.0f64)),
+        output_tokens: .Some((into.output_tokens ?? 0.0f64) + (summed.output_tokens ?? 0.0f64)),
+        cache_read_tokens: .Some((into.cache_read_tokens ?? 0.0f64) + (summed.cache_read_tokens ?? 0.0f64)),
+        cache_write_tokens: .Some((into.cache_write_tokens ?? 0.0f64) + (summed.cache_write_tokens ?? 0.0f64)),
+        cache_write1h_tokens: cw1h,
+        cache_write1h_present: cw1h.is_some(),
+        reasoning_tokens: .Some((into.reasoning_tokens ?? 0.0f64) + (summed.reasoning_tokens ?? 0.0f64)),
+    }
+}
+
+priv fn push_unique_labels(mut dst: Vec<str>, model: str) {
+    let models: Vec<str> = Vec.new()
+    models.push(model.clone())
+    for label in core.subscription_labels(models) {
+        if !dst.contains(label) {
+            dst.push(label.clone())
+        }
+    }
+}
+
+priv fn cost_stage_dollars(catalog: core.PriceCatalog, model: str, steps: Vec<core.CallUsage>) -> Option<f64> {
+    if core.is_subscription_model(model) || steps.len() == 0u64 { return .None }
+    let total = 0.0f64
+    for step in steps {
+        match core.call_cost(catalog, step, model) {
+            .Some { value } => { total += value },
+            .None => return .None,
+        }
+    }
+    .Some(total)
+}
+
+priv fn cost_call_usage_to_json(u: core.CallUsage) -> std.json.Value {
+    let o = std.json.object()
+    match u.input_tokens { .Some { value } => o.push("inputTokens", json_f64_value(value)), .None => {} }
+    match u.output_tokens { .Some { value } => o.push("outputTokens", json_f64_value(value)), .None => {} }
+    match u.cache_read_tokens { .Some { value } => o.push("cacheReadTokens", json_f64_value(value)), .None => {} }
+    match u.cache_write_tokens { .Some { value } => o.push("cacheWriteTokens", json_f64_value(value)), .None => {} }
+    match u.cache_write1h_tokens { .Some { value } => o.push("cacheWrite1hTokens", json_f64_value(value)), .None => {} }
+    match u.reasoning_tokens { .Some { value } => o.push("reasoningTokens", json_f64_value(value)), .None => {} }
+    o.finish()
+}
+
+priv fn cost_stage_to_json(s: CostStageAcc) -> std.json.Value {
+    let o = std.json.object()
+    o.push("dollars", json_f64_value(s.dollars))
+    o.push("unpricedRuns", core.json_u64(s.unpriced_runs))
+    o.push("runs", core.json_u64(s.runs))
+    o.push("tokens", cost_call_usage_to_json(s.tokens))
+    if s.subscription_runs > 0u64 {
+        o.push("subscriptionRuns", core.json_u64(s.subscription_runs))
+        o.push("subscriptionProviders", graph_str_list_to_json(s.subscription_providers))
+    }
+    o.finish()
+}
+
+priv fn fold_extraction_run(
+    catalog: core.PriceCatalog,
+    run: core.ExtractionRunUsage,
+    title: str,
+    mut extraction: CostStageAcc,
+    mut audit: CostStageAcc,
+    mut runs: Vec<CostRecentRun>,
+) {
+    let ext_model = run.stages.extractor.model.clone()
+    let ext_steps = run.stages.extractor.steps.clone()
+    extraction.runs += 1u64
+    extraction.tokens = merge_stage_tokens(extraction.tokens, ext_steps)
+    let ext_dollars = cost_stage_dollars(catalog, ext_model, ext_steps)
+    let ext_sub = core.is_subscription_model(ext_model)
+    if ext_sub {
+        extraction.subscription_runs += 1u64
+        push_unique_labels(mut extraction.subscription_providers, ext_model)
+    } else {
+        match ext_dollars {
+            .Some { value } => { extraction.dollars += value },
+            .None => { extraction.unpriced_runs += 1u64 },
+        }
+    }
+
+    let aud_model = run.stages.auditor.model.clone()
+    let aud_steps = run.stages.auditor.steps.clone()
+    audit.runs += 1u64
+    audit.tokens = merge_stage_tokens(audit.tokens, aud_steps)
+    let aud_dollars = cost_stage_dollars(catalog, aud_model, aud_steps)
+    let aud_sub = core.is_subscription_model(aud_model)
+    if aud_sub {
+        audit.subscription_runs += 1u64
+        push_unique_labels(mut audit.subscription_providers, aud_model)
+    } else {
+        match aud_dollars {
+            .Some { value } => { audit.dollars += value },
+            .None => { audit.unpriced_runs += 1u64 },
+        }
+    }
+
+    let run_dollars: Option<f64> = match (ext_dollars, aud_dollars) {
+        (.None, .None) => .None,
+        (.Some { value: e }, .None) => .Some(e),
+        (.None, .Some { value: a }) => .Some(a),
+        (.Some { value: e }, .Some { value: a }) => .Some(e + a),
+    }
+    let sub_runs = (if ext_sub { 1u64 } else { 0u64 }) + (if aud_sub { 1u64 } else { 0u64 })
+    let sub_models: Vec<str> = Vec.new()
+    sub_models.push(ext_model)
+    sub_models.push(aud_model)
+    let sub_providers = core.subscription_labels(sub_models)
+    let all_steps: Vec<core.CallUsage> = Vec.new()
+    for st in ext_steps { all_steps.push(st.clone()) }
+    for st in aud_steps { all_steps.push(st.clone()) }
+    runs.push(CostRecentRun {
+        subscription_runs: sub_runs,
+        subscription_providers: sub_providers,
+        started_at: run.started_at,
+        at: run.at.clone(),
+        duration_ms: run.duration_ms,
+        title: title.clone(),
+        dollars: run_dollars,
+        tokens: sum_steps(all_steps),
+        merged: run.stats,
+    })
+}
+
+pub fn get_graph_costs_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, price_catalog: core.PriceCatalog) -> http.Response needs { std.sys.Fs } {
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        let sources = try { core.graph_store_read_sources(paths.data)? } catch {
             core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
         }
+        let extraction = empty_cost_stage()
+        let audit = empty_cost_stage()
+        let runs: Vec<CostRecentRun> = Vec.new()
+        for summary in core.list_chats(paths.data) {
+            let id = summary.id() ?? ""
+            match core.get_chat(paths.data, core.decode_internal_str(id)) {
+                .Some { value: record } => {
+                    let ex = record.extractions()
+                    if ex.len() > 0u64 {
+                        let title = record.title() ?? id
+                        for run in ex {
+                            fold_extraction_run(price_catalog, run, title, mut extraction, mut audit, mut runs)
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        for s in sources {
+            let ex = s.extractions()
+            if ex.len() > 0u64 {
+                let fp = s.file_path() ?? ""
+                for run in ex {
+                    fold_extraction_run(price_catalog, run, fp, mut extraction, mut audit, mut runs)
+                }
+            }
+        }
+        runs.sort_by { a, b =>
+            if b.started_at < a.started_at { .Less } else if b.started_at > a.started_at { .Greater } else { .Equal }
+        }
+        let unpriced_runs = 0u64
+        for r in runs {
+            if r.dollars.is_none() && r.subscription_runs < 2u64 {
+                unpriced_runs += 1u64
+            }
+        }
+        let cap = if runs.len() < 10u64 { runs.len() } else { 10u64 }
+        let runs_json: Vec<std.json.Value> = Vec.new()
+        for i in 0..cap {
+            let r = runs[i]
+            let ro = std.json.object()
+            if r.subscription_runs > 0u64 {
+                ro.push("subscriptionRuns", core.json_u64(r.subscription_runs))
+                ro.push("subscriptionProviders", graph_str_list_to_json(r.subscription_providers))
+            }
+            ro.push("startedAt", json_f64_value(r.started_at))
+            ro.push("at", json_internal_str(r.at))
+            ro.push("durationMs", json_f64_value(r.duration_ms))
+            ro.push("kind", json_internal_str("extraction"))
+            ro.push("title", json_internal_str(r.title))
+            match r.dollars {
+                .Some { value } => ro.push("dollars", json_f64_value(value)),
+                .None => ro.push("dollars", core.json_null()),
+            }
+            ro.push("tokens", cost_call_usage_to_json(r.tokens))
+            match r.merged {
+                .Some { value: stats } => ro.push("merged", stats.to_json()),
+                .None => {},
+            }
+            runs_json.push(ro.finish())
+        }
+        let total_sub = extraction.subscription_runs + audit.subscription_runs
+        let out = std.json.object()
+        if total_sub > 0u64 {
+            out.push("subscriptionRuns", core.json_u64(total_sub))
+            let providers: Vec<str> = Vec.new()
+            for p in extraction.subscription_providers {
+                if !providers.contains(p) { providers.push(p.clone()) }
+            }
+            for p in audit.subscription_providers {
+                if !providers.contains(p) { providers.push(p.clone()) }
+            }
+            out.push("subscriptionProviders", graph_str_list_to_json(providers))
+        }
+        out.push("totalDollars", json_f64_value(extraction.dollars + audit.dollars))
+        out.push("unpricedRuns", core.json_u64(unpriced_runs))
+        let stages = std.json.object()
+        stages.push("extraction", cost_stage_to_json(extraction))
+        stages.push("audit", cost_stage_to_json(audit))
+        out.push("stages", stages.finish())
+        out.push("runs", core.json_list(runs_json))
+        json_response(200u16, out.finish())
+    })
+}
+
+// ─── PUT /api/graph/positions ────────────────────────────────────────────────
+
+priv const MAX_GRAPH_COORD: f64 = 1_000_000.0f64
+
+priv fn clamp_graph_coord(v: f64) -> f64 {
+    if v < -MAX_GRAPH_COORD { -MAX_GRAPH_COORD } else if v > MAX_GRAPH_COORD { MAX_GRAPH_COORD } else { v }
+}
+
+priv fn position_to_json(pos: core.Position) -> std.json.Value {
+    let o = std.json.object()
+    o.push("x", json_f64_value(pos.x))
+    o.push("y", json_f64_value(pos.y))
+    o.finish()
+}
+
+priv fn positions_entries_from_map(m: std.Map<str, core.Position>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    for k in m.keys_view() {
+        match m.lookup(k.clone()) {
+            .Some { value: pos } => out.push((k.clone(), position_to_json(pos))),
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn build_settle_input(graph: core.DerivedGraph, view: core.DerivedView, previous: std.Map<str, core.Position>) -> core.SettleInput {
+    let propositions: Vec<core.ClusterNode> = Vec.new()
+    for node in graph.nodes {
+        let id = node.id() ?? ""
+        let cprov: Vec<core.ProvenancePoint> = Vec.new()
+        for pt in node.provenance() {
+            cprov.push(core.ProvenancePoint { chat_id: pt.chat_id.clone() })
+        }
+        propositions.push(core.ClusterNode { id, provenance: cprov })
+    }
+    let chains: Vec<core.ClusterChain> = Vec.new()
+    for chain in graph.chains {
+        let id = chain.id() ?? ""
+        let conclusion = chain.conclusion() ?? ""
+        let premises = chain.premises()
+        let cprov: Vec<core.ProvenancePoint> = Vec.new()
+        for pt in chain.provenance() {
+            cprov.push(core.ProvenancePoint { chat_id: pt.chat_id.clone() })
+        }
+        chains.push(core.ClusterChain { id, premises, conclusion, provenance: cprov })
+    }
+    let view_nodes: Vec<core.NodeId> = Vec.new()
+    for node in view.nodes {
+        view_nodes.push(core.NodeId { id: node.id() ?? "" })
+    }
+    let view_edges: Vec<core.LayoutEdge> = Vec.new()
+    for edge in view.edges {
+        view_edges.push(core.LayoutEdge { from: edge.from.clone(), to: edge.to.clone() })
+    }
+    let logical_edges: Vec<core.LayoutEdge> = Vec.new()
+    for edge in view.logical_edges {
+        logical_edges.push(core.LayoutEdge { from: edge.from.clone(), to: edge.to.clone() })
+    }
+    core.SettleInput {
+        propositions,
+        chains,
+        view_nodes,
+        view_edges,
+        logical_edges,
+        imp_links: view.imp_links.clone(),
+        previous: previous.clone(),
+    }
+}
+
+pub fn put_graph_positions_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let raw = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => return error_response(400u16, "invalid JSON body"),
+    }
+    if !raw.is_object() {
+        let o = std.json.object()
+        o.push("positions", std.json.object().finish())
+        return json_response(200u16, o.finish())
+    }
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
         let nodes = try { core.graph_store_read_nodes(paths.data)? } catch {
             core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
         }
         let chains = try { core.graph_store_read_chains(paths.data)? } catch {
             core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
         }
-        let chats = core.list_chats(paths.data)
-        let vals: Vec<std.json.Value> = Vec.new()
-        let idx: std.Map<str, u64> = std.Map.new<str, u64>()
-        for c in chats {
-            let id = c.id() ?? ""
-            let o = std.json.object()
-            o.push("id", json_internal_str(id))
-            o.push("kind", json_internal_str("chat"))
-            o.push("chatKind", match c.kind() {
-                .Some { value } => json_internal_str(value),
-                .None => core.json_null(),
-            })
-            o.push("label", match c.title() {
-                .Some { value } => json_internal_str(value),
-                .None => core.json_null(),
-            })
-            o.push("createdAt", match c.created_at() {
-                .Some { value } => json_internal_str(value),
-                .None => core.json_null(),
-            })
-            match core.obj_get_bool(c.raw, "hasRecord") {
-                .Some { value: false } => o.push("hasRecord", core.json_bool(false)),
-                _ => {},
-            }
-            source_entry_set(mut vals, mut idx, id, o.finish())
+        let graph = core.get_graph(nodes, chains)
+        let view = core.derive_view(graph)
+        let known: std.Set<str> = std.Set.new<str>()
+        for n in view.nodes {
+            known.insert(n.id() ?? "")
         }
-        for s in sources_list {
-            let id = s.id() ?? ""
-            let file_path = s.file_path() ?? ""
-            let label = match core.placement_of(organization, id) {
-                .Some { value: p } => match p.name() {
-                    .Some { value: n } => n,
-                    .None => graph_source_file_label(file_path),
-                },
-                .None => graph_source_file_label(file_path),
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        let saved_map: std.Map<str, core.Position> = std.Map.new<str, core.Position>()
+        let saved_obj = std.json.object()
+        for pair in core.object_entries(raw) {
+            let id = pair.0
+            if !known.contains(id) { continue }
+            if !pair.1.is_object() { continue }
+            let x = match core.obj_get_f64(pair.1, "x") {
+                .Some { value } => value,
+                .None => continue,
             }
-            let o = std.json.object()
-            o.push("id", json_internal_str(id))
-            o.push("kind", json_internal_str("notes"))
-            o.push("label", json_internal_str(label))
-            o.push("filePath", json_internal_str(file_path))
-            o.push("createdAt", match s.imported_at() {
-                .Some { value } => json_internal_str(value),
-                .None => core.json_null(),
-            })
-            source_entry_set(mut vals, mut idx, id, o.finish())
+            let y = match core.obj_get_f64(pair.1, "y") {
+                .Some { value } => value,
+                .None => continue,
+            }
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) { continue }
+            let pos = core.Position { x: clamp_graph_coord(x), y: clamp_graph_coord(y) }
+            let pj = position_to_json(pos)
+            entries.push((id.clone(), pj.clone()))
+            saved_map.insert(id.clone(), pos)
+            saved_obj.push(id, pj)
         }
-        for node in core.get_graph(nodes, chains).nodes {
-            for p in node.provenance() {
-                if !idx.contains(p.chat_id) {
-                    let o = std.json.object()
-                    o.push("id", json_internal_str(p.chat_id))
-                    o.push("kind", json_internal_str("missing"))
-                    o.push("label", core.json_null())
-                    o.push("createdAt", core.json_null())
-                    source_entry_set(mut vals, mut idx, p.chat_id, o.finish())
+        if entries.len() > 0u64 {
+            try { core.graph_store_write_positions(paths.data, entries)? } catch {
+                std.sys.IoError { .. } => return http.Response.empty(500u16),
+            }
+            let missing_known = for id in known.items_view() {
+                if !saved_map.contains(id) { break true }
+            } else { false }
+            if missing_known {
+                let settle_input = build_settle_input(graph, view, saved_map)
+                match core.settle_graph_layout(settle_input) {
+                    .Some { value: settled } => {
+                        try { core.graph_store_write_positions(paths.data, positions_entries_from_map(settled))? } catch {
+                            std.sys.IoError { .. } => return http.Response.empty(500u16),
+                        }
+                    },
+                    .None => {},
                 }
             }
         }
         let out = std.json.object()
-        out.push("organization", organization.to_json())
-        out.push("sources", core.json_list(vals))
+        out.push("positions", saved_obj.finish())
         json_response(200u16, out.finish())
     })
+}
+
+// ─── POST /api/graph/sources ─────────────────────────────────────────────────
+
+priv const SOURCE_ORG_MAX_BODY_BYTES: u64 = 65536u64
+
+priv fn org_with_renamed_notes_source(state: core.SourceOrganization, id: str, name: str) -> std.json.Value {
+    let placements_out = std.json.object()
+    let found = false
+    match core.obj_get_obj(state.raw, "placements") {
+        .Some { value: placements } => {
+            for entry in core.object_entries(placements) {
+                if entry.0 == id {
+                    found = true
+                    let po = std.json.object()
+                    let folder_val: std.json.Value = match core.obj_get(entry.1, "folderId") {
+                        .Some { value } => value,
+                        .None => core.json_null(),
+                    }
+                    po.push("folderId", folder_val)
+                    for pe in core.object_entries(entry.1) {
+                        if pe.0 != "folderId" && pe.0 != "name" {
+                            po.push(pe.0, pe.1)
+                        }
+                    }
+                    po.push("name", json_internal_str(name))
+                    placements_out.push(entry.0, po.finish())
+                } else {
+                    placements_out.push(entry.0, entry.1)
+                }
+            }
+        },
+        .None => {},
+    }
+    if !found {
+        let po = std.json.object()
+        po.push("folderId", core.json_null())
+        po.push("name", json_internal_str(name))
+        placements_out.push(id, po.finish())
+    }
+    let finished_placements = placements_out.finish()
+    let out = std.json.object()
+    for entry in core.object_entries(state.raw) {
+        if entry.0 != "placements" {
+            out.push(entry.0, entry.1)
+        }
+    }
+    out.push("placements", finished_placements)
+    out.finish()
+}
+
+pub fn post_graph_sources_bytes_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, body_bytes: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if body_bytes.len > SOURCE_ORG_MAX_BODY_BYTES {
+        return error_response(413u16, "Source organization request is too large.")
+    }
+    let body: str = if body_bytes.len == 0u64 { "" } else { std.text.from_utf8_lossy(body_bytes) }
+    post_graph_sources_text_response(paths, data_lock, bus, body)
+}
+
+pub fn post_graph_sources_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    post_graph_sources_bytes_response(paths, data_lock, bus, std.bytes.of_str(body))
+}
+
+priv fn post_graph_sources_text_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let raw = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => return error_response(400u16, "Could not read source organization action."),
+    }
+    let action = match core.parse_organization_action(raw) {
+        .Ok { value } => value,
+        .Err { error: msg } => return error_response(400u16, msg),
+    }
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        let dir = match read_source_directory(paths) {
+            .Ok { value } => value,
+            .Err { error: SourceDirError.Format } => return error_response(500u16, "Unsupported graph format version"),
+            .Err { error: SourceDirError.Store } => return error_response(500u16, "Could not save source organization."),
+        }
+        let created_folder_id: Option<str> = .None
+        match action {
+            core.OrganizationAction.RenameSource { id, name } => {
+                let kind = match dir.source_kinds.lookup(id) {
+                    .Some { value } => value,
+                    .None => return error_response(400u16, "Source no longer exists."),
+                }
+                if kind == "missing" {
+                    return error_response(400u16, "Source no longer exists.")
+                }
+                if kind == "chat" {
+                    match core.rename_chat_internal_title(paths.data, bus, core.decode_internal_str(id), name) {
+                        .Ok { .. } => {},
+                        .Err { .. } => return error_response(500u16, "Could not save source organization."),
+                    }
+                } else {
+                    let next_raw = org_with_renamed_notes_source(dir.organization, id, name)
+                    try { core.graph_store_write_source_organization(paths.data, bus, next_raw)? } catch {
+                        core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+                        core.GraphStoreError { .. } => return error_response(500u16, "Could not save source organization."),
+                        std.sys.IoError { .. } => return error_response(500u16, "Could not save source organization."),
+                    }
+                }
+            },
+            _ => {
+                let uuid = try { core.uuid_v4()? } catch {
+                    std.os.Errno { .. } => return error_response(500u16, "Could not save source organization."),
+                }
+                let folder_id = "folder_${uuid}"
+                let fresh = core.FolderSeed { id: folder_id.clone(), created_at: core.iso_now() }
+                let is_create = match action { core.OrganizationAction.CreateFolder { .. } => true, _ => false }
+                let next = match core.apply_organization_action(dir.organization, action, dir.source_ids, fresh) {
+                    .Ok { value } => value,
+                    .Err { error: msg } => return error_response(400u16, msg),
+                }
+                try { core.graph_store_write_source_organization(paths.data, bus, next.raw)? } catch {
+                    core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+                    core.GraphStoreError { .. } => return error_response(500u16, "Could not save source organization."),
+                    std.sys.IoError { .. } => return error_response(500u16, "Could not save source organization."),
+                }
+                if is_create {
+                    created_folder_id = .Some(folder_id)
+                }
+            },
+        }
+        match read_source_directory(paths) {
+            .Ok { value: updated } => source_directory_response(updated, created_folder_id),
+            .Err { error: SourceDirError.Format } => error_response(500u16, "Unsupported graph format version"),
+            .Err { error: SourceDirError.Store } => error_response(500u16, "Could not save source organization."),
+        }
+    })
+}
+
+// ─── DELETE /api/graph/nodes/:id ─────────────────────────────────────────────
+
+priv fn graph_revision(data_dir: str) -> f64 needs { std.sys.Fs } {
+    let graph_dir = std.path.join(data_dir, "graph")
+    let files: Vec<str> = Vec.new()
+    files.push("nodes.jsonl")
+    files.push("chains.jsonl")
+    files.push("sessions.jsonl")
+    files.push("coverage.jsonl")
+    files.push("positions.json")
+    let best = 0.0f64
+    for name in files {
+        let p = std.path.join(graph_dir, name)
+        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(p)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match st {
+            .Some { value } => {
+                let ms = value.modified.ns.to_f64() / 1_000_000.0f64
+                if ms > best { best = ms }
+            },
+            .None => {},
+        }
+    }
+    best
+}
+
+pub fn delete_graph_node_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        let nodes = try { core.graph_store_read_nodes(paths.data)? } catch {
+            core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+        }
+        let chains = try { core.graph_store_read_chains(paths.data)? } catch {
+            core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+        }
+        let positions = core.graph_store_read_positions(paths.data)
+        let ledgers = core.GraphLedgers {
+            nodes,
+            chains,
+            checkpoints: Vec.new<core.SessionCheckpoint>(),
+            coverage: Vec.new<core.CoverageEntry>(),
+            positions,
+        }
+        let outcome = match core.delete_node_traces(ledgers, id) {
+            .Some { value } => value,
+            .None => {
+                let o = std.json.object()
+                o.push("error", core.json_str("No such node"))
+                o.push("code", core.json_str("not_found"))
+                return json_response(404u16, o.finish())
+            },
+        }
+        if outcome.nodes_changed || outcome.chains_changed {
+            let rewrite = core.GraphLedgerRewrite {
+                nodes: if outcome.nodes_changed { .Some(outcome.nodes) } else { .None },
+                chains: if outcome.chains_changed { .Some(outcome.chains) } else { .None },
+                checkpoints: .None,
+            }
+            try { core.graph_store_rewrite_ledgers(paths.data, rewrite)? } catch {
+                std.sys.IoError { .. } => return http.Response.empty(500u16),
+            }
+        }
+        if outcome.positions_changed {
+            let pos_entries: Vec<(str, std.json.Value)> = Vec.new()
+            for entry in outcome.positions {
+                pos_entries.push((entry.0.clone(), position_to_json(entry.1)))
+            }
+            try { core.graph_store_write_positions(paths.data, pos_entries)? } catch {
+                std.sys.IoError { .. } => return http.Response.empty(500u16),
+            }
+        }
+        let stats_obj = std.json.object()
+        stats_obj.push("chainsRemoved", core.json_u64(outcome.stats.chains_removed))
+        let out = std.json.object()
+        out.push("stats", stats_obj.finish())
+        out.push("graphRevision", json_f64_value(graph_revision(paths.data)))
+        json_response(200u16, out.finish())
+    })
+}
+
+// ─── Model/provider readiness checks (coverage/extract & import errors) ──────
+
+priv struct ProviderKeySpec {
+    env_var: str,
+    legacy_env_var: Option<str>,
+    label: str,
+}
+
+priv fn provider_key_spec(provider: str) -> Option<ProviderKeySpec> {
+    if provider == "ant-ling" { return .Some(ProviderKeySpec { env_var: "ANT_LING_API_KEY", legacy_env_var: .None, label: "Ant Ling" }) }
+    if provider == "anthropic" { return .Some(ProviderKeySpec { env_var: "ANTHROPIC_API_KEY", legacy_env_var: .None, label: "Anthropic" }) }
+    if provider == "baseten" { return .Some(ProviderKeySpec { env_var: "BASETEN_API_KEY", legacy_env_var: .None, label: "Baseten" }) }
+    if provider == "cerebras" { return .Some(ProviderKeySpec { env_var: "CEREBRAS_API_KEY", legacy_env_var: .None, label: "Cerebras" }) }
+    if provider == "deepseek" { return .Some(ProviderKeySpec { env_var: "DEEPSEEK_API_KEY", legacy_env_var: .None, label: "DeepSeek" }) }
+    if provider == "fireworks" { return .Some(ProviderKeySpec { env_var: "FIREWORKS_API_KEY", legacy_env_var: .None, label: "Fireworks" }) }
+    if provider == "google" { return .Some(ProviderKeySpec { env_var: "GEMINI_API_KEY", legacy_env_var: .None, label: "Google" }) }
+    if provider == "groq" { return .Some(ProviderKeySpec { env_var: "GROQ_API_KEY", legacy_env_var: .None, label: "Groq" }) }
+    if provider == "huggingface" { return .Some(ProviderKeySpec { env_var: "HF_TOKEN", legacy_env_var: .None, label: "Hugging Face" }) }
+    if provider == "kimi-coding" { return .Some(ProviderKeySpec { env_var: "KIMI_API_KEY", legacy_env_var: .None, label: "Kimi For Coding" }) }
+    if provider == "meta" { return .Some(ProviderKeySpec { env_var: "META_API_KEY", legacy_env_var: .None, label: "Meta" }) }
+    if provider == "minimax" { return .Some(ProviderKeySpec { env_var: "MINIMAX_API_KEY", legacy_env_var: .None, label: "MiniMax" }) }
+    if provider == "minimax-cn" { return .Some(ProviderKeySpec { env_var: "MINIMAX_CN_API_KEY", legacy_env_var: .None, label: "MiniMax CN" }) }
+    if provider == "mistral" { return .Some(ProviderKeySpec { env_var: "MISTRAL_API_KEY", legacy_env_var: .None, label: "Mistral" }) }
+    if provider == "moonshotai" { return .Some(ProviderKeySpec { env_var: "MOONSHOT_API_KEY", legacy_env_var: .None, label: "Moonshot AI" }) }
+    if provider == "moonshotai-cn" { return .Some(ProviderKeySpec { env_var: "MOONSHOT_API_KEY", legacy_env_var: .None, label: "Moonshot AI CN" }) }
+    if provider == "nvidia" { return .Some(ProviderKeySpec { env_var: "NVIDIA_API_KEY", legacy_env_var: .None, label: "NVIDIA" }) }
+    if provider == "openai" { return .Some(ProviderKeySpec { env_var: "OPENAI_API_KEY", legacy_env_var: .None, label: "OpenAI" }) }
+    if provider == "opencode" { return .Some(ProviderKeySpec { env_var: "OPENCODE_API_KEY", legacy_env_var: .None, label: "OpenCode Zen" }) }
+    if provider == "opencode-go" { return .Some(ProviderKeySpec { env_var: "OPENCODE_API_KEY", legacy_env_var: .None, label: "OpenCode Go" }) }
+    if provider == "openrouter" { return .Some(ProviderKeySpec { env_var: "OPENROUTER_API_KEY", legacy_env_var: .None, label: "OpenRouter" }) }
+    if provider == "qwen-token-plan" { return .Some(ProviderKeySpec { env_var: "QWEN_TOKEN_PLAN_TEAM_API_KEY", legacy_env_var: .Some("QWEN_TOKEN_PLAN_API_KEY"), label: "Qwen Token Plan Team" }) }
+    if provider == "qwen-token-plan-cn" { return .Some(ProviderKeySpec { env_var: "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", legacy_env_var: .Some("QWEN_TOKEN_PLAN_CN_API_KEY"), label: "Qwen Token Plan Team CN" }) }
+    if provider == "qwen-token-plan-individual" { return .Some(ProviderKeySpec { env_var: "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", legacy_env_var: .Some("QWEN_TOKEN_PLAN_API_KEY"), label: "Qwen Token Plan Individual" }) }
+    if provider == "qwen-token-plan-individual-cn" { return .Some(ProviderKeySpec { env_var: "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", legacy_env_var: .Some("QWEN_TOKEN_PLAN_CN_API_KEY"), label: "Qwen Token Plan Individual CN" }) }
+    if provider == "radius" { return .Some(ProviderKeySpec { env_var: "RADIUS_API_KEY", legacy_env_var: .None, label: "Radius" }) }
+    if provider == "together" { return .Some(ProviderKeySpec { env_var: "TOGETHER_API_KEY", legacy_env_var: .None, label: "Together" }) }
+    if provider == "typesafe" { return .Some(ProviderKeySpec { env_var: "TYPESAFE_API_KEY", legacy_env_var: .None, label: "TypeSafe" }) }
+    if provider == "vercel-ai-gateway" { return .Some(ProviderKeySpec { env_var: "AI_GATEWAY_API_KEY", legacy_env_var: .None, label: "Vercel AI Gateway" }) }
+    if provider == "xai" { return .Some(ProviderKeySpec { env_var: "XAI_API_KEY", legacy_env_var: .None, label: "xAI" }) }
+    if provider == "xiaomi" { return .Some(ProviderKeySpec { env_var: "XIAOMI_API_KEY", legacy_env_var: .None, label: "Xiaomi" }) }
+    if provider == "xiaomi-token-plan-ams" { return .Some(ProviderKeySpec { env_var: "XIAOMI_TOKEN_PLAN_AMS_API_KEY", legacy_env_var: .None, label: "Xiaomi Token Plan AMS" }) }
+    if provider == "xiaomi-token-plan-cn" { return .Some(ProviderKeySpec { env_var: "XIAOMI_TOKEN_PLAN_CN_API_KEY", legacy_env_var: .None, label: "Xiaomi Token Plan CN" }) }
+    if provider == "xiaomi-token-plan-sgp" { return .Some(ProviderKeySpec { env_var: "XIAOMI_TOKEN_PLAN_SGP_API_KEY", legacy_env_var: .None, label: "Xiaomi Token Plan SGP" }) }
+    if provider == "zai" { return .Some(ProviderKeySpec { env_var: "ZAI_API_KEY", legacy_env_var: .None, label: "Z.AI" }) }
+    if provider == "zai-coding-cn" { return .Some(ProviderKeySpec { env_var: "ZAI_CODING_CN_API_KEY", legacy_env_var: .None, label: "Z.AI Coding CN" }) }
+    .None
+}
+
+priv enum ExtractionReadinessError {
+    ModelsNotConfigured { missing: Vec<str> },
+    ProviderKeyMissing { error: str, provider: str, slots: Vec<str> },
+}
+
+priv fn slot_model_provider(slot_obj: Option<std.json.Value>) -> Option<str> {
+    let slot = match slot_obj {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let model = match core.obj_get_obj(slot, "model") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let provider = match core.obj_get_str(model, "provider") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if core.obj_get_str(model, "id").is_none() { return .None }
+    .Some(provider)
+}
+
+priv fn stage_provider(record: Option<std.json.Value>, role: str) -> Option<str> {
+    let rec = match record {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let override_slot: Option<std.json.Value> = match core.obj_get_obj(rec, "agent") {
+        .Some { value: agent } => match core.obj_get_obj(agent, "models") {
+            .Some { value: amodels } => core.obj_get_obj(amodels, role),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match slot_model_provider(override_slot) {
+        .Some { value } => return .Some(value),
+        .None => {},
+    }
+    let cheap_slot: Option<std.json.Value> = match core.obj_get_obj(rec, "models") {
+        .Some { value: models } => core.obj_get_obj(models, "cheap"),
+        .None => .None,
+    }
+    slot_model_provider(cheap_slot)
+}
+
+priv fn provider_key_missing_error(paths: core.Paths, record: Option<std.json.Value>, provider: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if provider == "custom" {
+        if core.custom_provider_available(paths, record) { return .None }
+        return .Some("No custom key is set — add one in Settings → Providers")
+    }
+    if provider == "claude-code" {
+        return .Some("Claude Code is unavailable. Enable and set it up in Settings → Providers.")
+    }
+    if provider == "antigravity" {
+        return .Some("Antigravity (ACP) is unavailable. Enable and set it up in Settings → Providers.")
+    }
+    let spec = match provider_key_spec(provider) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if core.key_value(paths, spec.env_var).is_some() { return .None }
+    match spec.legacy_env_var {
+        .Some { value: legacy } => if core.key_value(paths, legacy).is_some() { return .None },
+        .None => {},
+    }
+    .Some("No ${spec.label} key is set — add one in Settings → Providers")
+}
+
+priv fn check_extraction_readiness(paths: core.Paths) -> Option<ExtractionReadinessError> needs { std.sys.Fs, std.sys.Env } {
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let record = core.read_settings(paths, dictation)
+    let ext_provider = stage_provider(record, "extractor")
+    let aud_provider = stage_provider(record, "auditor")
+    if ext_provider.is_none() || aud_provider.is_none() {
+        let missing: Vec<str> = Vec.new()
+        missing.push("cheap")
+        return .Some(ExtractionReadinessError.ModelsNotConfigured { missing })
+    }
+    let ep = ext_provider ?? ""
+    match provider_key_missing_error(paths, record, ep) {
+        .Some { value: msg } => {
+            let slots: Vec<str> = Vec.new()
+            slots.push("cheap")
+            return .Some(ExtractionReadinessError.ProviderKeyMissing { error: msg, provider: ep, slots })
+        },
+        .None => {},
+    }
+    let ap = aud_provider ?? ""
+    match provider_key_missing_error(paths, record, ap) {
+        .Some { value: msg } => {
+            let slots: Vec<str> = Vec.new()
+            slots.push("cheap")
+            return .Some(ExtractionReadinessError.ProviderKeyMissing { error: msg, provider: ap, slots })
+        },
+        .None => {},
+    }
+    .None
+}
+
+// ─── POST /api/graph/coverage/extract (validation & error paths) ────────────
+
+pub fn post_graph_coverage_extract_response(paths: core.Paths, body: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let parsed = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => return error_response(400u16, "Invalid JSON body"),
+    }
+    if !parsed.is_object() {
+        return error_response(400u16, "Body must be {chatId: string}")
+    }
+    let chat_id = match core.obj_get_str(parsed, "chatId") {
+        .Some { value } => value,
+        .None => return error_response(400u16, "Body must be {chatId: string}"),
+    }
+    if chat_id.is_empty() {
+        return error_response(400u16, "Body must be {chatId: string}")
+    }
+    let record = match core.get_chat(paths.data, core.decode_internal_str(chat_id)) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    match record.kind() {
+        .Some { value: "practice" } => {
+            return error_response(400u16, "Practice sessions do not extract into the knowledge graph.")
+        },
+        .Some { value: "teach" } | .None => {},
+        .Some { .. } => {
+            return error_response(501u16, "Plugin record extraction is not implemented.")
+        },
+    }
+    let coverage = try { core.graph_store_read_coverage(paths.data)? } catch {
+        core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+    }
+    let covered = core.coverage_of(record.messages(), coverage, chat_id)
+    if covered.uncovered.len() == 0u64 {
+        let o = std.json.object()
+        o.push("started", core.json_bool(false))
+        return json_response(200u16, o.finish())
+    }
+    match check_extraction_readiness(paths) {
+        .Some { value: ExtractionReadinessError.ModelsNotConfigured { missing } } => {
+            let o = std.json.object()
+            o.push("error", core.json_str("No model configured — set up your models first"))
+            o.push("code", core.json_str("models_not_configured"))
+            o.push("missing", graph_str_list_to_json(missing))
+            json_response(503u16, o.finish())
+        },
+        .Some { value: ExtractionReadinessError.ProviderKeyMissing { error, provider, slots } } => {
+            let o = std.json.object()
+            o.push("error", core.json_str(core.encode_plain_str(error)))
+            o.push("code", core.json_str("provider_key_missing"))
+            o.push("provider", json_internal_str(provider))
+            o.push("slots", graph_str_list_to_json(slots))
+            json_response(503u16, o.finish())
+        },
+        .None => error_response(501u16, "Extraction pipeline is not implemented."),
+    }
+}
+
+// ─── POST /api/graph/import (validation & error paths) ──────────────────────
+
+priv fn find_header_value(headers: [Header], name: str) -> Option<str> {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(name) {
+            return .Some(h.value.trim())
+        }
+    }
+    .None
+}
+
+priv fn parse_content_length_header(headers: [Header]) -> Option<u64> {
+    match find_header_value(headers, "content-length") {
+        .Some { value } => {
+            if value.is_empty() { return .None }
+            try { .Some(std.num.parse_u64(value)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn import_result_failed(file_path: str, request_index: u64, error: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("filePath", core.json_str(core.encode_plain_str(file_path)))
+    o.push("requestIndex", core.json_u64(request_index))
+    o.push("outcome", core.json_str("failed"))
+    o.push("ok", core.json_bool(false))
+    o.push("error", core.json_str(core.encode_plain_str(error)))
+    o.finish()
+}
+
+pub fn post_graph_import_response(paths: core.Paths, bus: core.EventBus, headers: [Header], body_bytes: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let content_type = find_header_value(headers, "content-type") ?? ""
+    let content_length = parse_content_length_header(headers)
+    let validation = import_validate_with_length(content_type, content_length, body_bytes)
+    match validation.error {
+        .Some { value: err_msg } => {
+            return http.Response.text(validation.status, import_error_body(err_msg))
+                .with_content_type("application/json")
+        },
+        .None => {},
+    }
+    let total = validation.refusals.len() + validation.files.len()
+    let results: Vec<std.json.Value> = Vec.new()
+    for _i in 0..total {
+        results.push(core.json_null())
+    }
+    for r in validation.refusals {
+        if r.request_index < results.len() {
+            results[r.request_index] = import_result_failed(r.file_path, r.request_index, r.error)
+        }
+        let _ = core.emit(bus, core.EVENT_SOURCES_CHANGED, "{}")
+    }
+    for f in validation.files {
+        let entry: std.json.Value = match check_extraction_readiness(paths) {
+            .Some { value: ExtractionReadinessError.ModelsNotConfigured { missing } } => {
+                let o = std.json.object()
+                o.push("filePath", core.json_str(core.encode_plain_str(f.file_path)))
+                o.push("ok", core.json_bool(false))
+                o.push("requestIndex", core.json_u64(f.request_index))
+                o.push("outcome", core.json_str("failed"))
+                o.push("error", core.json_str("No model configured — set up your models first"))
+                o.push("code", core.json_str("models_not_configured"))
+                o.push("missing", graph_str_list_to_json(missing))
+                o.finish()
+            },
+            .Some { value: ExtractionReadinessError.ProviderKeyMissing { error, provider, slots } } => {
+                let o = std.json.object()
+                o.push("filePath", core.json_str(core.encode_plain_str(f.file_path)))
+                o.push("ok", core.json_bool(false))
+                o.push("requestIndex", core.json_u64(f.request_index))
+                o.push("outcome", core.json_str("failed"))
+                o.push("error", core.json_str(core.encode_plain_str(error)))
+                o.push("code", core.json_str("provider_key_missing"))
+                o.push("provider", json_internal_str(provider))
+                o.push("slots", graph_str_list_to_json(slots))
+                o.finish()
+            },
+            .None => import_result_failed(f.file_path, f.request_index, "Notes import pipeline is not implemented."),
+        }
+        if f.request_index < results.len() {
+            results[f.request_index] = entry
+        }
+        let _ = core.emit(bus, core.EVENT_SOURCES_CHANGED, "{}")
+    }
+    let out = std.json.object()
+    out.push("results", core.json_list(results))
+    json_response(200u16, out.finish())
+}
+
+// ─── Route dispatcher for new graph routes ───────────────────────────────────
+
+priv fn graph_node_id_from_path(collapsed: str) -> Option<str> {
+    let prefix = "/api/graph/nodes/"
+    if !collapsed.starts_with(prefix) { return .None }
+    let tail = collapsed[prefix.len()..collapsed.len()]
+    if tail.is_empty() || tail.contains("/") { return .None }
+    decode_strict(tail)
+}
+
+priv fn graph_route_response(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    price_catalog: core.PriceCatalog,
+    method: http.Method,
+    normalized_path: str,
+    headers: [Header],
+    body: str,
+    body_bytes: [u8],
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let is_get = (method is http.Method.Get) || (method is http.Method.Head)
+    if is_get && normalized_path == "/api/graph/costs" {
+        return .Some(get_graph_costs_response(paths, data_lock, price_catalog))
+    }
+    if method is http.Method.Put && normalized_path == "/api/graph/positions" {
+        return .Some(put_graph_positions_response(paths, data_lock, body))
+    }
+    if method is http.Method.Post && normalized_path == "/api/graph/sources" {
+        return .Some(post_graph_sources_response(paths, data_lock, bus, body))
+    }
+    if method is http.Method.Post && normalized_path == "/api/graph/coverage/extract" {
+        return .Some(post_graph_coverage_extract_response(paths, body))
+    }
+    if method is http.Method.Post && normalized_path == "/api/graph/import" {
+        return .Some(post_graph_import_response(paths, bus, headers, body_bytes))
+    }
+    if method is http.Method.Delete {
+        let collapsed = collapse_slashes(normalized_path)
+        match graph_node_id_from_path(collapsed) {
+            .Some { value: id } => return .Some(delete_graph_node_response(paths, data_lock, id)),
+            .None => {},
+        }
+    }
+    .None
 }
 
 fn graph_test_paths() -> core.Paths {
@@ -539,5 +1583,397 @@ test "graph get and sources refuse newer format version and corrupt organization
         graph_assert_json(get_graph_sources_response(paths, lock2), 500u16, "{\"error\":\"Could not read source organization.\"}")
 
         let _ = std.sync.Mutex.into_inner<()>(move lock2)
+    }
+}
+
+test "graph costs returns empty summary and folds chat and source runs" {
+    provide { std.sys.MemFs } {
+        let paths = graph_test_paths()
+        std.sys.Fs.make_dir_all("/data/graph")?
+        std.sys.Fs.make_dir_all("/data/chats")?
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+        let prices: core.PriceCatalog = core.load_price_catalog()
+
+        let empty = get_graph_costs_response(paths, lock, prices)
+        graph_assert_json(empty, 200u16, "{\"totalDollars\":0,\"unpricedRuns\":0,\"stages\":{\"extraction\":{\"dollars\":0,\"unpricedRuns\":0,\"runs\":0,\"tokens\":{}},\"audit\":{\"dollars\":0,\"unpricedRuns\":0,\"runs\":0,\"tokens\":{}}},\"runs\":[]}")
+
+        let chat = "{\"id\":\"chat_1\",\"title\":\"Linear\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-02T00:00:00Z\",\"messages\":[],\"extractions\":[{\"startedAt\":1000,\"at\":\"2026-01-01T00:00:01Z\",\"durationMs\":500,\"stats\":{\"nodes\":2,\"chains\":1},\"stages\":{\"extractor\":{\"model\":\"unknown:m\",\"steps\":[{\"inputTokens\":100,\"outputTokens\":50}]},\"auditor\":{\"model\":\"chatgpt:gpt-5\",\"steps\":[{\"inputTokens\":10,\"outputTokens\":5}]}}}]}"
+        std.sys.Fs.write("/data/chats/chat_1.json", std.bytes.of_str(chat))?
+
+        let sources = "{\"src_1\":{\"id\":\"src_1\",\"filePath\":\"/notes/a.md\",\"importedAt\":\"2026-01-03T00:00:00Z\",\"extractions\":[{\"startedAt\":2000,\"at\":\"2026-01-01T00:00:02Z\",\"durationMs\":300,\"stages\":{\"extractor\":{\"model\":\"unknown:m2\",\"steps\":[{\"inputTokens\":20,\"outputTokens\":10}]},\"auditor\":{\"model\":\"unknown:m2\",\"steps\":[]}}}]}}"
+        std.sys.Fs.write("/data/graph/sources.json", std.bytes.of_str(sources))?
+
+        let res = get_graph_costs_response(paths, lock, prices)
+        std.test.assert_eq("status", res.status, 200u16)
+        let body = core.parse_json(graph_body_text(res)) ?? core.json_null()
+        std.test.assert_eq("subscriptionRuns", core.obj_get_u64(body, "subscriptionRuns") ?? 0u64, 1u64)
+        std.test.assert_eq("unpricedRuns", core.obj_get_u64(body, "unpricedRuns") ?? 0u64, 2u64)
+        let runs = core.obj_get_list(body, "runs") ?? core.json_list(Vec.new<std.json.Value>())
+        match runs {
+            .List { items } => {
+                std.test.assert_eq("runs len", items.len(), 2u64)
+                std.test.assert_eq_str("newest first", core.obj_get_str(items.get(0), "title") ?? "", "/notes/a.md")
+                std.test.assert_eq_str("second", core.obj_get_str(items.get(1), "title") ?? "", "Linear")
+                std.test.assert_eq("second sub runs", core.obj_get_u64(items.get(1), "subscriptionRuns") ?? 0u64, 1u64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "graph positions sanitizes, keeps derived args, settles missing, rejects bad JSON" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = graph_test_paths()
+        std.sys.Fs.make_dir_all("/data/graph")?
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        graph_assert_json(put_graph_positions_response(paths, lock, "{bad"), 400u16, "{\"error\":\"invalid JSON body\"}")
+        graph_assert_json(put_graph_positions_response(paths, lock, "[]"), 200u16, "{\"positions\":{}}")
+
+        let nodes = "{\"id\":\"n1\",\"name\":\"A\",\"statement\":\"s1\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m1\"}]}\n{\"id\":\"n2\",\"name\":\"B\",\"statement\":\"s2\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m2\"}]}\n{\"id\":\"n3\",\"name\":\"C\",\"statement\":\"s3\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m3\"}]}\n"
+        std.sys.Fs.write("/data/graph/nodes.jsonl", std.bytes.of_str(nodes))?
+        let chains = "{\"id\":\"arg_1\",\"premises\":[\"n1\",\"n2\"],\"conclusion\":\"n3\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m4\"}]}\n"
+        std.sys.Fs.write("/data/graph/chains.jsonl", std.bytes.of_str(chains))?
+
+        let unknown_only = put_graph_positions_response(paths, lock, "{\"ghost\":{\"x\":1,\"y\":2}}")
+        graph_assert_json(unknown_only, 200u16, "{\"positions\":{}}")
+        assert !(std.sys.Fs.exists("/data/graph/positions.json")?)
+
+        let put = put_graph_positions_response(paths, lock, "{\"n1\":{\"x\":9999999,\"y\":-9999999},\"arg_1\":{\"x\":10,\"y\":20},\"ghost\":{\"x\":1,\"y\":2},\"n2\":{\"x\":\"bad\",\"y\":0}}")
+        graph_assert_json(put, 200u16, "{\"positions\":{\"n1\":{\"x\":1000000,\"y\":-1000000},\"arg_1\":{\"x\":10,\"y\":20}}}")
+
+        // n2 and n3 were missing from the payload, so settle_graph_layout persisted them too.
+        let stored = core.graph_store_read_positions(paths.data)
+        std.test.assert_eq("settled count", stored.len(), 4u64)
+    }
+}
+
+test "graph sources post handles create, rename, move, delete, and errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let paths = graph_test_paths()
+        std.sys.Fs.make_dir_all("/data/graph")?
+        std.sys.Fs.make_dir_all("/data/chats")?
+        let sources = "{\"src_1\":{\"id\":\"src_1\",\"filePath\":\"/notes/alpha.md\",\"importedAt\":\"2026-01-03T00:00:00Z\"}}"
+        std.sys.Fs.write("/data/graph/sources.json", std.bytes.of_str(sources))?
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
+
+        graph_assert_json(post_graph_sources_response(paths, lock, bus, "{bad"), 400u16, "{\"error\":\"Could not read source organization action.\"}")
+        graph_assert_json(post_graph_sources_response(paths, lock, bus, "{\"action\":\"bogus\"}"), 400u16, "{\"error\":\"Unknown source organization action.\"}")
+        graph_assert_json(post_graph_sources_response(paths, lock, bus, "{\"action\":\"create-folder\",\"name\":\"X\"}"), 400u16, "{\"error\":\"Invalid parent folder.\"}")
+
+        let big: str = ""
+        for _i in 0..65537u64 { big.push("a") }
+        graph_assert_json(post_graph_sources_response(paths, lock, bus, big), 413u16, "{\"error\":\"Source organization request is too large.\"}")
+
+        let created = post_graph_sources_response(paths, lock, bus, "{\"action\":\"create-folder\",\"name\":\"Math\",\"parentId\":null}")
+        std.test.assert_eq("created status", created.status, 200u16)
+        let created_json = core.parse_json(graph_body_text(created)) ?? core.json_null()
+        let fid = core.obj_get_str(created_json, "createdFolderId") ?? ""
+        assert fid.starts_with("folder_")
+
+        let renamed = post_graph_sources_response(paths, lock, bus, "{\"action\":\"rename-folder\",\"id\":\"${fid}\",\"name\":\"Algebra\"}")
+        std.test.assert_eq("rename status", renamed.status, 200u16)
+
+        let renamed_src = post_graph_sources_response(paths, lock, bus, "{\"action\":\"rename-source\",\"id\":\"src_1\",\"name\":\"Renamed\"}")
+        std.test.assert_eq("rename source status", renamed_src.status, 200u16)
+        let rs_json = core.parse_json(graph_body_text(renamed_src)) ?? core.json_null()
+        let org_obj = core.obj_get_obj(rs_json, "organization") ?? core.json_null()
+        let pl_obj = core.obj_get_obj(org_obj, "placements") ?? core.json_null()
+        let s1_pl = core.obj_get_obj(pl_obj, "src_1") ?? core.json_null()
+        assert (core.obj_get(s1_pl, "folderId") ?? core.json_str("x")).is_null()
+        std.test.assert_eq_str("src_1 name", core.obj_get_str(s1_pl, "name") ?? "", "Renamed")
+
+        let moved = post_graph_sources_response(paths, lock, bus, "{\"action\":\"move\",\"kind\":\"source\",\"id\":\"src_1\",\"parentId\":\"${fid}\"}")
+        std.test.assert_eq("move status", moved.status, 200u16)
+
+        let del_nonempty = post_graph_sources_response(paths, lock, bus, "{\"action\":\"delete-folder\",\"id\":\"${fid}\"}")
+        graph_assert_json(del_nonempty, 400u16, "{\"error\":\"Only empty folders can be removed. Move their entries out first.\"}")
+
+        let _ = post_graph_sources_response(paths, lock, bus, "{\"action\":\"move\",\"kind\":\"source\",\"id\":\"src_1\",\"parentId\":null}")
+        let deleted = post_graph_sources_response(paths, lock, bus, "{\"action\":\"delete-folder\",\"id\":\"${fid}\"}")
+        let got = get_graph_sources_response(paths, lock)
+        graph_assert_json(deleted, 200u16, graph_body_text(got))
+
+        core.close(move bus)
+        let _ = std.sync.Mutex.into_inner<()>(move lock)
+    }
+}
+
+test "graph node delete removes node, touching chains, positions, and returns 404 when missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = graph_test_paths()
+        std.sys.Fs.make_dir_all("/data/graph")?
+        let nodes = "{\"id\":\"n1\",\"name\":\"A\",\"statement\":\"s1\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m1\"}]}\n{\"id\":\"n2\",\"name\":\"B\",\"statement\":\"s2\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m2\"}]}\n"
+        std.sys.Fs.write("/data/graph/nodes.jsonl", std.bytes.of_str(nodes))?
+        let chains = "{\"id\":\"arg_1\",\"premises\":[\"n1\"],\"conclusion\":\"n2\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"provenance\":[{\"chatId\":\"c1\",\"messageId\":\"m3\"}]}\n"
+        std.sys.Fs.write("/data/graph/chains.jsonl", std.bytes.of_str(chains))?
+        let pos = "{\"positions\":{\"n1\":{\"x\":1,\"y\":2},\"n2\":{\"x\":3,\"y\":4},\"arg_1\":{\"x\":5,\"y\":6}},\"updatedAt\":\"2026-01-01T00:00:00Z\"}"
+        std.sys.Fs.write("/data/graph/positions.json", std.bytes.of_str(pos))?
+
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+        graph_assert_json(delete_graph_node_response(paths, lock, "nope"), 404u16, "{\"error\":\"No such node\",\"code\":\"not_found\"}")
+
+        let del = delete_graph_node_response(paths, lock, "n1")
+        std.test.assert_eq("status", del.status, 200u16)
+        let parsed = core.parse_json(graph_body_text(del)) ?? core.json_null()
+        let stats = core.obj_get_obj(parsed, "stats") ?? core.json_null()
+        std.test.assert_eq("chainsRemoved", core.obj_get_u64(stats, "chainsRemoved") ?? 0u64, 1u64)
+        assert core.obj_get_f64(parsed, "graphRevision").is_some()
+        std.test.assert_eq("remaining nodes", core.graph_store_read_nodes(paths.data)?.len(), 1u64)
+        std.test.assert_eq("remaining chains", core.graph_store_read_chains(paths.data)?.len(), 0u64)
+        std.test.assert_eq("remaining positions", core.graph_store_read_positions(paths.data).len(), 1u64)
+    }
+}
+
+test "graph coverage extract and import validate errors and missing keys" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs } {
+            let paths = graph_test_paths()
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat = "{\"id\":\"chat_1\",\"title\":\"T\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"messages\":[{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}],\"timestamp\":1}]}"
+            std.sys.Fs.write("/data/chats/chat_1.json", std.bytes.of_str(chat))?
+            let empty_chat = "{\"id\":\"chat_empty\",\"title\":\"E\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_empty.json", std.bytes.of_str(empty_chat))?
+            let practice = "{\"id\":\"chat_p\",\"kind\":\"practice\",\"title\":\"P\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_p.json", std.bytes.of_str(practice))?
+
+            graph_assert_json(post_graph_coverage_extract_response(paths, "{bad"), 400u16, "{\"error\":\"Invalid JSON body\"}")
+            graph_assert_json(post_graph_coverage_extract_response(paths, "[]"), 400u16, "{\"error\":\"Body must be {chatId: string}\"}")
+            graph_assert_json(post_graph_coverage_extract_response(paths, "{}"), 400u16, "{\"error\":\"Body must be {chatId: string}\"}")
+            graph_assert_json(post_graph_coverage_extract_response(paths, "{\"chatId\":\"\"}"), 400u16, "{\"error\":\"Body must be {chatId: string}\"}")
+            graph_assert_json(post_graph_coverage_extract_response(paths, "{\"chatId\":\"missing\"}"), 404u16, "{\"error\":\"Unknown chat\"}")
+            graph_assert_json(post_graph_coverage_extract_response(paths, "{\"chatId\":\"chat_p\"}"), 400u16, "{\"error\":\"Practice sessions do not extract into the knowledge graph.\"}")
+            graph_assert_json(post_graph_coverage_extract_response(paths, "{\"chatId\":\"chat_empty\"}"), 200u16, "{\"started\":false}")
+            graph_assert_json(post_graph_coverage_extract_response(paths, "{\"chatId\":\"chat_1\"}"), 503u16, "{\"error\":\"No model configured — set up your models first\",\"code\":\"models_not_configured\",\"missing\":[\"cheap\"]}")
+
+            let settings = "{\"version\":1,\"models\":{\"cheap\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"openai/gpt-4o-mini\"}}}}"
+            std.sys.Fs.write("/data/settings.json", std.bytes.of_str(settings))?
+            graph_assert_json(post_graph_coverage_extract_response(paths, "{\"chatId\":\"chat_1\"}"), 503u16, "{\"error\":\"No OpenRouter key is set — add one in Settings → Providers\",\"code\":\"provider_key_missing\",\"provider\":\"openrouter\",\"slots\":[\"cheap\"]}")
+
+            let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
+            defer core.close(move bus)
+            let ct = Header { name: "Content-Type", value: "multipart/form-data; boundary=B" }
+
+            graph_assert_json(
+                post_graph_import_response(paths, bus, [ct.clone()], b"garbage"),
+                400u16,
+                "{\"results\":[],\"error\":\"Could not read the upload. It may be incomplete; please select the files again.\"}",
+            )
+            graph_assert_json(
+                post_graph_import_response(paths, bus, [ct.clone()], b"--B--\r\n"),
+                400u16,
+                "{\"results\":[],\"error\":\"no files\"}",
+            )
+            graph_assert_json(
+                post_graph_import_response(paths, bus, [ct.clone()], b"--B\r\nContent-Disposition: form-data; name=\"files\"; filename=\"bad.exe\"\r\n\r\nhi\r\n--B--\r\n"),
+                200u16,
+                "{\"results\":[{\"filePath\":\"bad.exe\",\"requestIndex\":0,\"outcome\":\"failed\",\"ok\":false,\"error\":\"This file type isn't supported. Use text, Markdown, or PDF.\"}]}",
+            )
+            graph_assert_json(
+                post_graph_import_response(paths, bus, [ct.clone()], b"--B\r\nContent-Disposition: form-data; name=\"files\"; filename=\"bin.txt\"\r\n\r\na\x00b\r\n--B--\r\n"),
+                200u16,
+                "{\"results\":[{\"filePath\":\"bin.txt\",\"requestIndex\":0,\"outcome\":\"failed\",\"ok\":false,\"error\":\"This file isn't plain text.\"}]}",
+            )
+            graph_assert_json(
+                post_graph_import_response(paths, bus, [ct], b"--B\r\nContent-Disposition: form-data; name=\"files\"; filename=\"note.md\"\r\n\r\n# Hello\r\n--B--\r\n"),
+                200u16,
+                "{\"results\":[{\"filePath\":\"note.md\",\"ok\":false,\"requestIndex\":0,\"outcome\":\"failed\",\"error\":\"No OpenRouter key is set — add one in Settings → Providers\",\"code\":\"provider_key_missing\",\"provider\":\"openrouter\",\"slots\":[\"cheap\"]}]}",
+            )
+            assert !(std.sys.Fs.exists("/data/graph/sources.json")?)
+        }
+    }
+}
+
+test "new graph routes dispatch through respond" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let paths = graph_test_paths()
+            std.sys.Fs.make_dir_all("/data/graph")?
+            let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+            let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
+            defer core.close(move bus)
+            let prices: core.PriceCatalog = core.load_price_catalog()
+            let static_cfg = resolve_config("/")
+
+            graph_assert_json(
+                respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/costs", http.Method.Get, [], "", .None),
+                200u16,
+                "{\"totalDollars\":0,\"unpricedRuns\":0,\"stages\":{\"extraction\":{\"dollars\":0,\"unpricedRuns\":0,\"runs\":0,\"tokens\":{}},\"audit\":{\"dollars\":0,\"unpricedRuns\":0,\"runs\":0,\"tokens\":{}}},\"runs\":[]}",
+            )
+            graph_assert_json(
+                respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/positions", http.Method.Put, [], "{", .None),
+                400u16,
+                "{\"error\":\"invalid JSON body\"}",
+            )
+            graph_assert_json(
+                respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/sources", http.Method.Post, [], "{", .None),
+                400u16,
+                "{\"error\":\"Could not read source organization action.\"}",
+            )
+            graph_assert_json(
+                respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/nodes/missing", http.Method.Delete, [], "", .None),
+                404u16,
+                "{\"error\":\"No such node\",\"code\":\"not_found\"}",
+            )
+            graph_assert_json(
+                respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/coverage/extract", http.Method.Post, [], "{", .None),
+                400u16,
+                "{\"error\":\"Invalid JSON body\"}",
+            )
+            graph_assert_json(
+                respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/import", http.Method.Post, [Header { name: "Content-Type", value: "multipart/form-data; boundary=B" }], "--B--\r\n", .None),
+                400u16,
+                "{\"results\":[],\"error\":\"no files\"}",
+            )
+        }
+    }
+}
+
+test "graph positions accepts bodies over 1 MiB through ServerExchange" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            std.sys.Fs.make_dir_all("/data/graph")?
+            let pad = ce_repeat_str("a", 1_100_000u64)
+            let body = "{\"${pad}\":{\"x\":1,\"y\":2}}"
+            assert body.len() > 1_048_576u64
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let res = http.call_exchange(
+                    http.TestReq.put("/api/graph/positions")
+                        .header("Content-Type", "application/json")
+                        .body_text(body)
+                )
+                std.test.assert_eq("status", res.status, 200u16)
+                std.test.assert_eq_str("content-type", res.header("content-type") ?? "", "application/json")
+                assert res.header("cache-control").is_none()
+                std.test.assert_eq_str("body", res.body_text()?, "{\"positions\":{}}")
+            }
+        }
+    }
+}
+
+test "graph sources checks 64 KiB limit on raw bytes and import handles invalid UTF-8 bytes" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let paths = graph_test_paths()
+            std.sys.Fs.make_dir_all("/data/graph")?
+            let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+            let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
+            defer core.close(move bus)
+            let prices: core.PriceCatalog = core.load_price_catalog()
+            let static_cfg = resolve_config("/")
+
+            // 30,000 raw 0xff bytes expand to 90,000 bytes under lossy UTF-8,
+            // but must pass the 64 KiB raw-byte limit and fail JSON parsing with 400.
+            let raw_ff: Vec<u8> = Vec.with_capacity(30_000u64)
+            for _i in 0..30_000u64 {
+                raw_ff.push(0xffu8)
+            }
+            graph_assert_json(
+                respond_raw(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/sources", http.Method.Post, [], raw_ff.view_of(), .None),
+                400u16,
+                "{\"error\":\"Could not read source organization action.\"}",
+            )
+
+            let too_big: Vec<u8> = Vec.with_capacity(65_537u64)
+            for _i in 0..65_537u64 {
+                too_big.push(0x61u8)
+            }
+            graph_assert_json(
+                respond_raw(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/sources", http.Method.Post, [], too_big.view_of(), .None),
+                413u16,
+                "{\"error\":\"Source organization request is too large.\"}",
+            )
+
+            graph_assert_json(
+                respond_raw(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/import", http.Method.Post, [Header { name: "Content-Type", value: "multipart/form-data; boundary=B" }], raw_ff.view_of(), .None),
+                400u16,
+                "{\"results\":[],\"error\":\"Could not read the upload. It may be incomplete; please select the files again.\"}",
+            )
+        }
+    }
+}
+
+test "graph coverage extract and import enforce custom provider readiness" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs } {
+            let paths = graph_test_paths()
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat = "{\"id\":\"chat_1\",\"title\":\"T\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"messages\":[{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}],\"timestamp\":1}]}"
+            std.sys.Fs.write("/data/chats/chat_1.json", std.bytes.of_str(chat))?
+
+            let unconfigured = "{\"version\":1,\"models\":{\"cheap\":{\"model\":{\"provider\":\"custom\",\"id\":\"my-model\"}}}}"
+            std.sys.Fs.write("/data/settings.json", std.bytes.of_str(unconfigured))?
+            graph_assert_json(
+                post_graph_coverage_extract_response(paths, "{\"chatId\":\"chat_1\"}"),
+                503u16,
+                "{\"error\":\"No custom key is set — add one in Settings → Providers\",\"code\":\"provider_key_missing\",\"provider\":\"custom\",\"slots\":[\"cheap\"]}",
+            )
+
+            let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
+            defer core.close(move bus)
+            let ct = Header { name: "Content-Type", value: "multipart/form-data; boundary=B" }
+            graph_assert_json(
+                post_graph_import_response(paths, bus, [ct], b"--B\r\nContent-Disposition: form-data; name=\"files\"; filename=\"note.md\"\r\n\r\n# Hello\r\n--B--\r\n"),
+                200u16,
+                "{\"results\":[{\"filePath\":\"note.md\",\"ok\":false,\"requestIndex\":0,\"outcome\":\"failed\",\"error\":\"No custom key is set — add one in Settings → Providers\",\"code\":\"provider_key_missing\",\"provider\":\"custom\",\"slots\":[\"cheap\"]}]}",
+            )
+
+            let bid = "0123456789abcdef0123456789abcdef"
+            let base = "http://localhost:8000/v1"
+            let keyless_settings = "{\"version\":1,\"models\":{\"cheap\":{\"model\":{\"provider\":\"custom\",\"id\":\"my-model\"}}},\"customProvider\":{\"credentialBindingId\":\"${bid}\",\"authMode\":\"keyless\",\"baseUrl\":\"${base}\"}}"
+            let keyless_binding = "{\\\"version\\\":1,\\\"id\\\":\\\"${bid}\\\",\\\"authMode\\\":\\\"keyless\\\",\\\"baseUrl\\\":\\\"${base}\\\"}"
+            std.sys.Fs.write("/data/settings.json", std.bytes.of_str(keyless_settings))?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${keyless_binding}\"}"))?
+            graph_assert_json(
+                post_graph_coverage_extract_response(paths, "{\"chatId\":\"chat_1\"}"),
+                501u16,
+                "{\"error\":\"Extraction pipeline is not implemented.\"}",
+            )
+
+            let apikey_settings = "{\"version\":1,\"models\":{\"cheap\":{\"model\":{\"provider\":\"custom\",\"id\":\"my-model\"}}},\"customProvider\":{\"credentialBindingId\":\"${bid}\",\"authMode\":\"apiKey\",\"baseUrl\":\"${base}\"}}"
+            let apikey_binding_ok = "{\\\"version\\\":1,\\\"id\\\":\\\"${bid}\\\",\\\"authMode\\\":\\\"apiKey\\\",\\\"baseUrl\\\":\\\"${base}\\\",\\\"fileKeyBaseUrl\\\":\\\"${base}\\\"}"
+            let apikey_binding_bad = "{\\\"version\\\":1,\\\"id\\\":\\\"${bid}\\\",\\\"authMode\\\":\\\"apiKey\\\",\\\"baseUrl\\\":\\\"${base}\\\",\\\"fileKeyBaseUrl\\\":\\\"http://localhost:9000/v1\\\"}"
+            std.sys.Fs.write("/data/settings.json", std.bytes.of_str(apikey_settings))?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${apikey_binding_bad}\",\"CUSTOM_OPENAI_API_KEY\":\"sk-local\"}"))?
+            graph_assert_json(
+                post_graph_coverage_extract_response(paths, "{\"chatId\":\"chat_1\"}"),
+                503u16,
+                "{\"error\":\"No custom key is set — add one in Settings → Providers\",\"code\":\"provider_key_missing\",\"provider\":\"custom\",\"slots\":[\"cheap\"]}",
+            )
+
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${apikey_binding_ok}\",\"CUSTOM_OPENAI_API_KEY\":\"sk-local\"}"))?
+            graph_assert_json(
+                post_graph_coverage_extract_response(paths, "{\"chatId\":\"chat_1\"}"),
+                501u16,
+                "{\"error\":\"Extraction pipeline is not implemented.\"}",
+            )
+        }
     }
 }

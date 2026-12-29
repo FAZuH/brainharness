@@ -223,12 +223,19 @@ fn dr_dictation_body_rejects_parakeet(body: str) -> bool {
 }
 
 pub fn dropped_response(req: DroppedRequest) -> Option<http.Response> {
-    let method = req.method
-    let normalized = match dr_normalize_path(req.path, true) {
+    dropped_response_inner(req.method, req.path, .Some(req.body.clone()), [])
+}
+
+pub fn dropped_response_bytes(method: str, path: str, body_bytes: [u8]) -> Option<http.Response> {
+    dropped_response_inner(method, path, .None, body_bytes)
+}
+
+fn dropped_response_inner(method: str, path: str, body_opt: Option<str>, body_bytes: [u8]) -> Option<http.Response> {
+    let normalized = match dr_normalize_path(path, true) {
         .Some { value } => value,
         .None => return .None,
     }
-    let doc_path = match dr_normalize_path(req.path, false) {
+    let doc_path = match dr_normalize_path(path, false) {
         .Some { value } => value,
         .None => return .None,
     }
@@ -317,8 +324,14 @@ pub fn dropped_response(req: DroppedRequest) -> Option<http.Response> {
         return .None
     }
     if dr_eq_ci(s1, "settings") && n == 3u64 && segs[2] == "dictation" {
-        if method == "PUT" && dr_dictation_body_rejects_parakeet(req.body) {
-            return .Some(dr_json_response_plain(400u16, dr_error_body("Unsupported dictation engine")))
+        if method == "PUT" {
+            let body_text: str = match body_opt {
+                .Some { value } => value,
+                .None => if body_bytes.len == 0u64 { "" } else { std.text.from_utf8_lossy(body_bytes) },
+            }
+            if dr_dictation_body_rejects_parakeet(body_text) {
+                return .Some(dr_json_response_plain(400u16, dr_error_body("Unsupported dictation engine")))
+            }
         }
         return .None
     }

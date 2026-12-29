@@ -488,6 +488,10 @@ priv fn refusal_response(refusal: AccessRefusal) -> http.Response {
 }
 
 priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, price_catalog: core.PriceCatalog, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body: str, if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    respond_raw(paths, data_lock, bus, price_catalog, static_config, url_host, scheme, raw_path, method, headers, std.bytes.of_str(body), if_none_match)
+}
+
+priv fn respond_raw(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, price_catalog: core.PriceCatalog, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let path = normalize_api_path(raw_path)
     let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
     if !is_api {
@@ -509,15 +513,26 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core
         .Some { value } => return refusal_response(value),
         .None => {},
     }
-    match dropped_response(DroppedRequest { method: method_name(method), path: path.clone(), body: body.clone() }) {
+    match dropped_response_bytes(method_name(method), path, body_bytes) {
         .Some { value } => return value,
         .None => {},
     }
+    if method is http.Method.Post && path == "/api/graph/import" {
+        return post_graph_import_response(paths, bus, headers, body_bytes)
+    }
+    if method is http.Method.Post && path == "/api/graph/sources" {
+        return post_graph_sources_bytes_response(paths, data_lock, bus, body_bytes)
+    }
+    let body: str = if body_bytes.len == 0u64 { "" } else { std.text.from_utf8_lossy(body_bytes) }
     match chat_route_response(paths, data_lock, bus, price_catalog, method, raw_path, path, body) {
         .Some { value } => return value,
         .None => {},
     }
     match chat_extra_route_response(paths, data_lock, bus, method, path, body) {
+        .Some { value } => return value,
+        .None => {},
+    }
+    match graph_route_response(paths, data_lock, bus, price_catalog, method, path, headers, body, body_bytes) {
         .Some { value } => return value,
         .None => {},
     }
@@ -831,6 +846,9 @@ priv fn register_server_routes(mut b: http.RouterBuilder) fails { http.RouteConf
     let encoded_policy = http.RoutePolicy { encoding: http.ParamEncoding.Encoded }
     b.add(http.Method.Put, "/api/settings/prompts/{segment}", 1u32, encoded_policy)?
     b.add(http.Method.Delete, "/api/settings/prompts/{segment}", 2u32, encoded_policy)?
+    b.add(http.Method.Post, "/api/graph/sources", 12u32, http.RoutePolicy { max_body: .Some(SOURCE_ORG_MAX_BODY_BYTES) })?
+    b.add(http.Method.Post, "/api/graph/import", 13u32, http.RoutePolicy { max_body: .Some(IMPORT_MAX_BODY_BYTES) })?
+    b.add(http.Method.Put, "/api/graph/positions", 17u32, http.RoutePolicy { max_body: .Some(IMPORT_MAX_BODY_BYTES) })?
     b.add(http.Method.Get, "/*rest", 3u32)?
     b.add(http.Method.Head, "/*rest", 4u32)?
     b.add(http.Method.Post, "/*rest", 5u32)?
@@ -908,8 +926,8 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
                 },
             }
         }
-        let body_text = std.text.from_utf8_lossy(http.Request.body_bytes(req))
-        let response = respond(paths, data_lock, streams.events.bus, price_catalog, static_config, url_host, scheme, raw_path, wire.head.method, headers, body_text, http.Request.header(req, "if-none-match"))
+        let body_bytes = http.Request.body_bytes(req)
+        let response = respond_raw(paths, data_lock, streams.events.bus, price_catalog, static_config, url_host, scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
         let mode = if wire.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
         http.write_response(mut tx, response, date, close, mode)
         http.StreamAction.Respond
@@ -941,18 +959,19 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         b.add(http.Method.Post, "/api/chats/{id}/dismiss", 14u32, chat_extra_policy)?
         b.add(http.Method.Post, "/api/chats/{id}/artifact-ui", 15u32, chat_extra_policy)?
         b.add(http.Method.Post, "/api/chats/{id}/steer", 16u32, chat_extra_policy)?
+        b.add(http.Method.Put, "/api/graph/positions", 17u32, chat_extra_policy)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let _ = meta
         let _ = body
         let wire = http.Request.wire(req)
-        let body_text = std.text.from_utf8_lossy(http.Request.body_bytes(req))
+        let body_bytes = http.Request.body_bytes(req)
         let rx = req.rx.view_of()
         let raw_path = cr_request_target(wire.head, rx)
         let headers = request_headers(wire, rx)
         let scheme = request_scheme(wire.head, rx)
-        let response = respond(paths, data_lock, bus, price_catalog, static_config, "", scheme, raw_path, wire.head.method, headers, body_text, http.Request.header(req, "if-none-match"))
+        let response = respond_raw(paths, data_lock, bus, price_catalog, static_config, "", scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
         http.Outcome.Reply(response)
     }
 }
@@ -1355,6 +1374,10 @@ test "server routes compile and allow encoded slashes" {
         _ => assert false,
     }
     match router.match_target_bytes(http.Method.Post, b"/api/chats/c1/steer", mut spans) {
+        .Found { policy, .. } => assert policy.max_body == .Some(IMPORT_MAX_BODY_BYTES),
+        _ => assert false,
+    }
+    match router.match_target_bytes(http.Method.Put, b"/api/graph/positions", mut spans) {
         .Found { policy, .. } => assert policy.max_body == .Some(IMPORT_MAX_BODY_BYTES),
         _ => assert false,
     }

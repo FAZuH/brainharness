@@ -48,3 +48,95 @@ test "key_value prefers env unless env keys are ignored" {
         std.sys.Env.Test.unset("DEEPGRAM_API_KEY")
     }
 }
+
+test "custom_provider_available matches old readiness rule" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let paths = test_paths("/data/settings.json")
+        let bid = "0123456789abcdef0123456789abcdef"
+        let base = "http://localhost:8000/v1"
+        let other = "http://localhost:9000/v1"
+
+        // Missing settings / customProvider.
+        assert !custom_provider_available(paths, .None)
+        assert !custom_provider_available(paths, parse_json("{}"))
+
+        // Keyless with matching binding succeeds even without a key.
+        let keyless_settings = parse_json("{\"version\":1,\"customProvider\":{\"credentialBindingId\":\"${bid}\",\"authMode\":\"keyless\",\"baseUrl\":\"${base}\"}}")
+        assert !custom_provider_available(paths, keyless_settings)
+        let keyless_binding = "{\\\"version\\\":1,\\\"id\\\":\\\"${bid}\\\",\\\"authMode\\\":\\\"keyless\\\",\\\"baseUrl\\\":\\\"${base}\\\"}"
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${keyless_binding}\"}"))?
+        assert custom_provider_available(paths, keyless_settings)
+
+        // Non-string CUSTOM_OPENAI_API_KEY corrupts the auth record even in keyless mode.
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${keyless_binding}\",\"CUSTOM_OPENAI_API_KEY\":123}"))?
+        assert !custom_provider_available(paths, keyless_settings)
+
+        // Trailing slash in binding baseUrl is rejected.
+        let slash_binding = "{\\\"version\\\":1,\\\"id\\\":\\\"${bid}\\\",\\\"authMode\\\":\\\"keyless\\\",\\\"baseUrl\\\":\\\"${base}/\\\"}"
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${slash_binding}\"}"))?
+        assert !custom_provider_available(paths, keyless_settings)
+
+        // Disabled binding is rejected.
+        let disabled_binding = "{\\\"version\\\":1,\\\"id\\\":\\\"${bid}\\\",\\\"authMode\\\":\\\"disabled\\\",\\\"baseUrl\\\":\\\"${base}\\\"}"
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${disabled_binding}\"}"))?
+        assert !custom_provider_available(paths, keyless_settings)
+
+        // Invalid binding version / id rejected.
+        let bad_ver = "{\\\"version\\\":2,\\\"id\\\":\\\"${bid}\\\",\\\"authMode\\\":\\\"keyless\\\",\\\"baseUrl\\\":\\\"${base}\\\"}"
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${bad_ver}\"}"))?
+        assert !custom_provider_available(paths, keyless_settings)
+        let bad_id = "{\\\"version\\\":1,\\\"id\\\":\\\"not-hex\\\",\\\"authMode\\\":\\\"keyless\\\",\\\"baseUrl\\\":\\\"${base}\\\"}"
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${bad_id}\"}"))?
+        assert !custom_provider_available(paths, keyless_settings)
+
+        // apiKey mode: file key requires matching fileKeyBaseUrl.
+        let apikey_settings = parse_json("{\"version\":1,\"customProvider\":{\"credentialBindingId\":\"${bid}\",\"authMode\":\"apiKey\",\"baseUrl\":\"${base}\"}}")
+        let apikey_no_fk_url = "{\\\"version\\\":1,\\\"id\\\":\\\"${bid}\\\",\\\"authMode\\\":\\\"apiKey\\\",\\\"baseUrl\\\":\\\"${base}\\\"}"
+        let apikey_wrong_fk_url = "{\\\"version\\\":1,\\\"id\\\":\\\"${bid}\\\",\\\"authMode\\\":\\\"apiKey\\\",\\\"baseUrl\\\":\\\"${base}\\\",\\\"fileKeyBaseUrl\\\":\\\"${other}\\\"}"
+        let apikey_ok_fk_url = "{\\\"version\\\":1,\\\"id\\\":\\\"${bid}\\\",\\\"authMode\\\":\\\"apiKey\\\",\\\"baseUrl\\\":\\\"${base}\\\",\\\"fileKeyBaseUrl\\\":\\\"${base}\\\"}"
+
+        std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
+        std.sys.Env.Test.unset("CUSTOM_OPENAI_API_KEY")
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${apikey_ok_fk_url}\"}"))?
+        assert !custom_provider_available(paths, apikey_settings)
+
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${apikey_no_fk_url}\",\"CUSTOM_OPENAI_API_KEY\":\"sk-file\"}"))?
+        assert !custom_provider_available(paths, apikey_settings)
+
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${apikey_wrong_fk_url}\",\"CUSTOM_OPENAI_API_KEY\":\"sk-file\"}"))?
+        assert !custom_provider_available(paths, apikey_settings)
+
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${apikey_ok_fk_url}\",\"CUSTOM_OPENAI_API_KEY\":\"sk-file\"}"))?
+        assert custom_provider_available(paths, apikey_settings)
+
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${apikey_ok_fk_url}\",\"CUSTOM_OPENAI_API_KEY\":\"   \"}"))?
+        assert !custom_provider_available(paths, apikey_settings)
+
+        // Env key satisfies apiKey mode even without fileKeyBaseUrl.
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${apikey_no_fk_url}\"}"))?
+        std.sys.Env.Test.set("CUSTOM_OPENAI_API_KEY", "sk-env")
+        assert custom_provider_available(paths, apikey_settings)
+
+        // Whitespace env key shadows a valid file key.
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${apikey_ok_fk_url}\",\"CUSTOM_OPENAI_API_KEY\":\"sk-file\"}"))?
+        std.sys.Env.Test.set("CUSTOM_OPENAI_API_KEY", "   ")
+        assert !custom_provider_available(paths, apikey_settings)
+
+        // LH_IGNORE_ENV_KEYS=1 ignores env key and uses authorized file key.
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        std.sys.Env.Test.set("CUSTOM_OPENAI_API_KEY", "sk-env")
+        assert custom_provider_available(paths, apikey_settings)
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${apikey_no_fk_url}\"}"))?
+        assert !custom_provider_available(paths, apikey_settings)
+
+        // Mismatched authMode / credentialBindingId / baseUrl fail.
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"${keyless_binding}\",\"CUSTOM_OPENAI_API_KEY\":\"sk-file\"}"))?
+        assert !custom_provider_available(paths, apikey_settings)
+        let other_settings = parse_json("{\"version\":1,\"customProvider\":{\"credentialBindingId\":\"${bid}\",\"authMode\":\"keyless\",\"baseUrl\":\"${other}\"}}")
+        assert !custom_provider_available(paths, other_settings)
+
+        std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
+        std.sys.Env.Test.unset("CUSTOM_OPENAI_API_KEY")
+    }
+}
