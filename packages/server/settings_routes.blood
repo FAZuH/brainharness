@@ -1,0 +1,1420 @@
+namespace server
+
+priv fn collapse_slashes(path: str) -> str {
+    let out: str = ""
+    let prev_slash = false
+    let start = 0u64
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 {
+            if prev_slash {
+                if i > start { out.push(path[start..i]) }
+                start = i + 1u64
+            } else {
+                prev_slash = true
+            }
+        } else {
+            prev_slash = false
+        }
+        i += 1u64
+    }
+    if start < path.len() { out.push(path[start..path.len()]) }
+    if out.len() > 1u64 && out.byte(out.len() - 1u64) == 47u8 {
+        let trimmed: str = ""
+        trimmed.push(out[0u64..out.len() - 1u64])
+        return trimmed
+    }
+    out
+}
+
+priv fn decode_strict(raw: str) -> Option<str> {
+    let bytes: Vec<u8> = Vec.new()
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= n { return .None }
+            let hi = match hex_val(raw.byte(i + 1u64)) {
+                .Some { value } => value,
+                .None => return .None,
+            }
+            let lo = match hex_val(raw.byte(i + 2u64)) {
+                .Some { value } => value,
+                .None => return .None,
+            }
+            bytes.push(hi * 16u8 + lo)
+            i += 3u64
+        } else {
+            bytes.push(b)
+            i += 1u64
+        }
+    }
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn decode_lenient(raw: str) -> str {
+    match decode_strict(raw) {
+        .Some { value } => value,
+        .None => raw.clone(),
+    }
+}
+
+priv fn error_body(message: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("error", core.json_str(core.encode_plain_str(message)))
+    o.finish()
+}
+
+priv fn error_response(status: u16, message: str) -> http.Response {
+    json_response(status, error_body(message))
+}
+
+priv fn error_response_raw(status: u16, message: str) -> http.Response {
+    let o = std.json.object()
+    o.push("error", std.json.Value.Str { value: message.clone() })
+    json_response(status, o.finish())
+}
+
+priv fn prompt_path_from(path: str) -> Result<str, u16> {
+    let prefix = "/api/settings/prompts/"
+    if !path.starts_with(prefix) { return .Err(400u16) }
+    let tail = path[prefix.len()..path.len()].clone()
+    let parts = std.text.split(tail, "/")
+    let out: str = ""
+    let first = true
+    for part in parts {
+        if part.len() == 0u64 { continue }
+        let decoded1 = decode_lenient(part)
+        let decoded2 = match decode_strict(decoded1) {
+            .Some { value } => value,
+            .None => return .Err(500u16),
+        }
+        if !first { out.push("/") }
+        first = false
+        out.push(decoded2)
+    }
+    .Ok(out)
+}
+
+priv fn theme_id_from_path(path: str) -> Option<str> {
+    let prefix = "/api/themes/"
+    if !path.starts_with(prefix) { return .None }
+    let tail = path[prefix.len()..path.len()].clone()
+    if tail.len() == 0u64 { return .None }
+    if tail.contains("/") { return .None }
+    decode_strict(tail)
+}
+
+priv fn create_theme_response(paths: core.Paths, body: str) -> http.Response needs { std.sys.Fs } {
+    let raw = core.parse_json(body)
+    let catalog = load_catalog_or_empty(paths.shared_data_dir)
+    let slug_map = core.load_slug_map(paths.shared_data_dir)
+    let res: Result<core.Theme, str> = try {
+        core.create_theme(paths.themes_dir, raw, catalog, slug_map)?
+    } catch {
+        std.sys.IoError { .. } => return http.Response.empty(500u16),
+    }
+    match res {
+        .Ok { value } => {
+            let o = std.json.object()
+            o.push("theme", theme_json(value))
+            json_response(201u16, o.finish())
+        },
+        .Err { error } => error_response(400u16, error),
+    }
+}
+
+priv fn remove_theme_response(paths: core.Paths, id: str) -> http.Response needs { std.sys.Fs } {
+    let catalog = load_catalog_or_empty(paths.shared_data_dir)
+    let slug_map = core.load_slug_map(paths.shared_data_dir)
+    if core.is_builtin_theme_id(catalog, id) {
+        return error_response(400u16, "\"${id}\" is a built-in theme")
+    }
+    let res: Result<core.Theme, str> = try {
+        core.remove_theme(paths.themes_dir, id, catalog, slug_map)?
+    } catch {
+        std.sys.IoError { .. } => return http.Response.empty(500u16),
+    }
+    match res {
+        .Ok { value } => {
+            let dictation = load_dictation_or_empty(paths.shared_data_dir)
+            let record = core.read_settings(paths, dictation)
+            match record {
+                .Some { value: rec } => {
+                    match core.obj_get_obj(rec, "appearance") {
+                        .Some { value: app } => {
+                            let enc_id = core.encode_plain_str(id)
+                            match core.obj_get_str(app, "theme") {
+                                .Some { value: active } => {
+                                    if active == enc_id {
+                                        let next_app = core.object_set(app, "theme", core.json_str("default"))
+                                        let next_rec = core.object_set(rec, "appearance", next_app)
+                                        let write_res: Result<std.json.Value, str> = try {
+                                            core.write_settings(paths, next_rec, dictation)?
+                                        } catch {
+                                            std.sys.IoError { .. } => return http.Response.empty(500u16),
+                                        }
+                                        match write_res {
+                                            .Ok { .. } => {},
+                                            .Err { .. } => return http.Response.empty(500u16),
+                                        }
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            let o = std.json.object()
+            o.push("theme", theme_json(value))
+            json_response(200u16, o.finish())
+        },
+        .Err { error } => error_response(404u16, error),
+    }
+}
+
+priv fn put_prompt_response(paths: core.Paths, segment_path: str, body: str) -> http.Response needs { std.sys.Fs } {
+    let grammar = match core.load_prompt_grammar(paths.shared_data_dir) {
+        .Some { value } => value,
+        .None => fallback_grammar(),
+    }
+    match core.validate_prompt_segment_path(segment_path, grammar) {
+        .Err { error } => return error_response(400u16, error),
+        .Ok { .. } => {},
+    }
+    let text_opt: Option<str> = match core.parse_json(body) {
+        .Some { value } => core.obj_get_str(value, "text"),
+        .None => .None,
+    }
+    let text = match text_opt {
+        .Some { value } => value,
+        .None => return error_response(400u16, "body must be {text: string}"),
+    }
+    let res: Result<(), str> = try {
+        core.put_prompt_override(paths.prompts_override_dir, paths.prompts_dir, segment_path, .Some(text.clone()), grammar)?
+    } catch {
+        std.sys.IoError { .. } => return http.Response.empty(500u16),
+    }
+    match res {
+        .Ok { .. } => {
+            let o = std.json.object()
+            o.push("path", core.json_str(core.encode_plain_str(segment_path)))
+            o.push("text", std.json.Value.Str { value: text })
+            json_response(200u16, o.finish())
+        },
+        .Err { error } => {
+            if error == "\"${segment_path}\" is not a current source segment" {
+                let supported: Vec<std.json.Value> = Vec.new()
+                for p in core.all_segment_paths(paths.prompts_dir, grammar) {
+                    supported.push(core.json_str(core.encode_plain_str(p)))
+                }
+                let o = std.json.object()
+                o.push("error", core.json_str(core.encode_plain_str(error)))
+                o.push("supported", core.json_list(supported))
+                json_response(400u16, o.finish())
+            } else {
+                error_response(400u16, error)
+            }
+        },
+    }
+}
+
+priv fn delete_prompt_response(paths: core.Paths, segment_path: str) -> http.Response needs { std.sys.Fs } {
+    let grammar = match core.load_prompt_grammar(paths.shared_data_dir) {
+        .Some { value } => value,
+        .None => fallback_grammar(),
+    }
+    match core.validate_prompt_segment_path(segment_path, grammar) {
+        .Err { error } => return error_response(400u16, error),
+        .Ok { .. } => {},
+    }
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let record = core.read_settings(paths, dictation)
+    let had_switch = false
+    match record {
+        .Some { value: rec } => {
+            match core.obj_get_obj(rec, "agent") {
+                .Some { value: agent } => {
+                    match core.obj_get_obj(agent, "prompts") {
+                        .Some { value: prompts } => {
+                            let enc_path = core.encode_plain_str(segment_path)
+                            match core.obj_get(prompts, enc_path) {
+                                .Some { value: entry } => {
+                                    had_switch = match entry.as_bool() {
+                                        .Some { value: b } => b,
+                                        .None => false,
+                                    }
+                                    let next_prompts = core.object_without(prompts, enc_path)
+                                    let next_agent = core.object_set(agent, "prompts", next_prompts)
+                                    let next_rec = core.object_set(rec, "agent", next_agent)
+                                    let write_res: Result<std.json.Value, str> = try {
+                                        core.write_settings(paths, next_rec, dictation)?
+                                    } catch {
+                                        std.sys.IoError { .. } => return http.Response.empty(500u16),
+                                    }
+                                    match write_res {
+                                        .Ok { .. } => {},
+                                        .Err { .. } => return http.Response.empty(500u16),
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let _ = core.delete_prompt_override(paths.prompts_override_dir, segment_path, grammar)
+    let o = std.json.object()
+    o.push("path", core.json_str(core.encode_plain_str(segment_path)))
+    o.push("deleted", core.json_bool(true))
+    o.push("switchCleared", core.json_bool(had_switch))
+    json_response(200u16, o.finish())
+}
+
+priv fn is_settings_section(section: str) -> bool {
+    match section {
+        "general" | "chat" | "agent" | "appearance" | "graph" | "records" | "compaction" | "models" | "dictation" | "claudeCode" | "antigravity" => true,
+        _ => false,
+    }
+}
+
+priv fn settings_sections_json() -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    items.push(core.json_str("general"))
+    items.push(core.json_str("chat"))
+    items.push(core.json_str("agent"))
+    items.push(core.json_str("appearance"))
+    items.push(core.json_str("graph"))
+    items.push(core.json_str("records"))
+    items.push(core.json_str("compaction"))
+    items.push(core.json_str("models"))
+    items.push(core.json_str("dictation"))
+    items.push(core.json_str("claudeCode"))
+    items.push(core.json_str("antigravity"))
+    core.json_list(items)
+}
+
+priv fn settings_section_from_path(path: str) -> Option<str> {
+    let prefix = "/api/settings/"
+    if !path.starts_with(prefix) { return .None }
+    let tail = path[prefix.len()..path.len()].clone()
+    if tail.len() == 0u64 || tail.contains("/") { return .None }
+    decode_strict(tail)
+}
+
+priv fn vec_has_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn join_strs(xs: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let first = true
+    for x in xs {
+        if !first { out.push(sep) }
+        first = false
+        out.push(x)
+    }
+    out
+}
+
+priv fn json_is_finite_num(v: std.json.Value) -> Option<f64> {
+    let f = match v.as_f64() {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !std.f64.is_finite(f) { return .None }
+    .Some(f)
+}
+
+priv fn json_is_int(v: std.json.Value) -> Option<f64> {
+    let f = match json_is_finite_num(v) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if std.f64.floor(f) != f { return .None }
+    .Some(f)
+}
+
+priv fn json_int_value(f: f64) -> std.json.Value {
+    if f >= 0.0f64 && f <= 9007199254740991.0f64 {
+        core.json_u64(f.to_u64())
+    } else {
+        std.json.Value.from_f64(f)
+    }
+}
+
+priv fn json_is_safe_pos_int(v: std.json.Value) -> Option<u64> {
+    let f = match json_is_int(v) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if f <= 0.0f64 || f > 9007199254740991.0f64 { return .None }
+    .Some(f.to_u64())
+}
+
+priv fn ss_is_slug(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0u64 { return false }
+    let prev_dash = true
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        let alnum = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8)
+        if alnum {
+            prev_dash = false
+        } else if c == 45u8 {
+            if prev_dash { return false }
+            prev_dash = true
+        } else {
+            return false
+        }
+    }
+    !prev_dash
+}
+
+priv fn ss_is_plugin_kind_id(s: str) -> bool {
+    let b: [u8] = s
+    let colon: u64 = 0u64
+    let count: u64 = 0u64
+    for i in 0..b.len {
+        if b[i] == 58u8 {
+            colon = i
+            count += 1u64
+        }
+    }
+    if count != 1u64 { return false }
+    ss_is_slug(s[0u64..colon].clone()) && ss_is_slug(s[colon + 1u64..].clone())
+}
+
+priv fn ss_js_ws_len_at(bytes: [u8], at: u64) -> u64 {
+    let b: u8 = bytes[at]
+    if b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 { return 1u64 }
+    if b == 0xc2u8 && at + 1u64 < bytes.len && bytes[at + 1u64] == 0xa0u8 { return 2u64 }
+    if b == 0xe1u8 && at + 2u64 < bytes.len && bytes[at + 1u64] == 0x9au8 && bytes[at + 2u64] == 0x80u8 { return 3u64 }
+    if b == 0xe2u8 && at + 2u64 < bytes.len {
+        let b1: u8 = bytes[at + 1u64]
+        let b2: u8 = bytes[at + 2u64]
+        if b1 == 0x80u8 && (b2 <= 0x8au8 || b2 == 0xa8u8 || b2 == 0xa9u8 || b2 == 0xafu8) { return 3u64 }
+        if b1 == 0x81u8 && b2 == 0x9fu8 { return 3u64 }
+    }
+    if b == 0xe3u8 && at + 2u64 < bytes.len && bytes[at + 1u64] == 0x80u8 && bytes[at + 2u64] == 0x80u8 { return 3u64 }
+    if b == 0xefu8 && at + 2u64 < bytes.len && bytes[at + 1u64] == 0xbbu8 && bytes[at + 2u64] == 0xbfu8 { return 3u64 }
+    0u64
+}
+
+priv fn ss_js_ws_len_before(bytes: [u8], hi: u64) -> u64 {
+    if hi == 0u64 { return 0u64 }
+    let b: u8 = bytes[hi - 1u64]
+    if b == 32u8 || b == 9u8 || b == 10u8 || b == 11u64.to_u8() || b == 12u8 || b == 13u8 { return 1u64 }
+    if hi >= 2u64 && bytes[hi - 2u64] == 0xc2u8 && b == 0xa0u8 { return 2u64 }
+    if hi >= 3u64 {
+        let b0: u8 = bytes[hi - 3u64]
+        let b1: u8 = bytes[hi - 2u64]
+        if b0 == 0xe1u8 && b1 == 0x9au8 && b == 0x80u8 { return 3u64 }
+        if b0 == 0xe2u8 && b1 == 0x80u8 && (b <= 0x8au8 || b == 0xa8u8 || b == 0xa9u8 || b == 0xafu8) { return 3u64 }
+        if b0 == 0xe2u8 && b1 == 0x81u8 && b == 0x9fu8 { return 3u64 }
+        if b0 == 0xe3u8 && b1 == 0x80u8 && b == 0x80u8 { return 3u64 }
+        if b0 == 0xefu8 && b1 == 0xbbu8 && b == 0xbfu8 { return 3u64 }
+    }
+    0u64
+}
+
+priv fn ss_js_trim(s: str) -> str {
+    let bytes: [u8] = s
+    let lo: u64 = 0u64
+    let hi: u64 = bytes.len
+    while lo < hi {
+        let w = ss_js_ws_len_at(bytes, lo)
+        if w == 0u64 { break }
+        lo += w
+    }
+    while hi > lo {
+        let w = ss_js_ws_len_before(bytes, hi)
+        if w == 0u64 { break }
+        hi -= w
+    }
+    s[lo..hi].clone()
+}
+
+priv fn ss_js_str_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    let pending_e000 = false
+    for c in std.text.chars(s) {
+        if pending_e000 {
+            pending_e000 = false
+            n += 1u64
+            continue
+        }
+        if c == 0xe000u32 {
+            pending_e000 = true
+        } else if c > 0xffffu32 {
+            n += 2u64
+        } else {
+            n += 1u64
+        }
+    }
+    if pending_e000 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn ss_normalize_base_url(raw: str) -> str {
+    let decoded = core.decode_internal_str(raw)
+    let value = ss_js_trim(decoded)
+    if value.len() == 0u64 { return "" }
+    let b: [u8] = value
+    for i in 0..b.len {
+        if b[i] == 63u8 || b[i] == 35u8 { return "" }
+    }
+    let u = try { std.url.parse(value)? } catch { std.Malformed { .. } => return "" }
+    let href = u.href()
+    if !(href.starts_with("http://") || href.starts_with("https://")) { return "" }
+    if u.username().len() > 0u64 || u.password().len() > 0u64 { return "" }
+    let out: str = href
+    loop {
+        if out.ends_with("/") && out.len() > 1u64 {
+            out = out[0u64..out.len() - 1u64].clone()
+        } else {
+            break
+        }
+    }
+    core.encode_plain_str(out)
+}
+
+priv fn ss_writable_tool_key(key: str) -> bool {
+    match key {
+        "research" | "demo" | "visual" | "pdf" | "explain" | "query_sessions" => true,
+        _ => false,
+    }
+}
+
+priv fn ss_search_engine_id(value: str) -> bool {
+    match value {
+        "tavily" | "brave" | "exa" | "firecrawl" | "ollama" | "deepseek-search" => true,
+        _ => false,
+    }
+}
+
+priv fn ss_is_posix_or_tilde_abs(folder: str) -> bool {
+    folder == "~" || folder.starts_with("~/") || folder.starts_with("/")
+}
+
+priv fn ss_parse_hex_or_null(v: std.json.Value, field: str) -> Result<std.json.Value, str> {
+    if v.is_null() { return .Ok(core.json_null()) }
+    match core.value_as_str(v) {
+        .Some { value: s } => {
+            if core.is_hex_color(s) {
+                .Ok(std.json.Value.Str { value: s })
+            } else {
+                .Err("${field} must be a #hex color or null")
+            }
+        },
+        .None => .Err("${field} must be a #hex color or null"),
+    }
+}
+
+priv fn ss_parse_role_override(v: std.json.Value, role: str) -> Result<std.json.Value, str> {
+    if !v.is_object() { return .Err("${role} must be an object") }
+    let o = std.json.object()
+    match core.obj_get(v, "model") {
+        .Some { value: mv } => {
+            if !mv.is_object() && !mv.is_array() {
+                return .Err("${role}.model must be {provider, id}")
+            }
+            let provider = match core.obj_get_str(mv, "provider") {
+                .Some { value } => value,
+                .None => return .Err("${role}.model must be {provider, id}"),
+            }
+            let id = match core.obj_get_str(mv, "id") {
+                .Some { value } => value,
+                .None => return .Err("${role}.model must be {provider, id}"),
+            }
+            let mo = std.json.object()
+            mo.push("provider", std.json.Value.Str { value: provider })
+            mo.push("id", std.json.Value.Str { value: id })
+            o.push("model", mo.finish())
+        },
+        .None => {},
+    }
+    match core.obj_get(v, "thinkingLevel") {
+        .Some { value: tv } => {
+            let level = match core.value_as_str(tv) {
+                .Some { value } => value,
+                .None => return .Err("${role}.thinkingLevel must be a string"),
+            }
+            o.push("thinkingLevel", std.json.Value.Str { value: level })
+        },
+        .None => {},
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_parse_bool_map(v: std.json.Value, field: str) -> Result<std.json.Value, str> {
+    if !v.is_object() { return .Err("${field} must be an object") }
+    let o = std.json.object()
+    for entry in core.object_entries(v) {
+        match entry.1.as_bool() {
+            .Some { value: b } => o.push(entry.0, core.json_bool(b)),
+            .None => return .Err("${field}.${entry.0} must be a boolean"),
+        }
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_parse_general(body: std.json.Value) -> Result<std.json.Value, str> {
+    if !body.is_object() { return .Err("Invalid JSON body") }
+    let o = std.json.object()
+    match core.obj_get(body, "autoUpdate") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => o.push("autoUpdate", core.json_bool(b)),
+            .None => return .Err("autoUpdate must be a boolean"),
+        },
+        .None => {},
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_parse_toggle_enabled(body: std.json.Value) -> Result<std.json.Value, str> {
+    if !body.is_object() { return .Err("Invalid JSON body") }
+    let o = std.json.object()
+    match core.obj_get(body, "enabled") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => o.push("enabled", core.json_bool(b)),
+            .None => return .Err("enabled must be a boolean"),
+        },
+        .None => {},
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_parse_chat(body: std.json.Value) -> Result<std.json.Value, str> {
+    if !body.is_object() { return .Err("Invalid JSON body") }
+    let o = std.json.object()
+    match core.obj_get(body, "model") {
+        .Some { value: mv } => {
+            if !mv.is_object() && !mv.is_array() {
+                return .Err("model must be {provider, id}")
+            }
+            let provider = match core.obj_get_str(mv, "provider") {
+                .Some { value } => value,
+                .None => return .Err("model must be {provider, id}"),
+            }
+            let id = match core.obj_get_str(mv, "id") {
+                .Some { value } => value,
+                .None => return .Err("model must be {provider, id}"),
+            }
+            let mo = std.json.object()
+            mo.push("provider", std.json.Value.Str { value: provider })
+            mo.push("id", std.json.Value.Str { value: id })
+            o.push("model", mo.finish())
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "thinkingLevel") {
+        .Some { value: tv } => {
+            let level = match core.value_as_str(tv) {
+                .Some { value } => value,
+                .None => return .Err("thinkingLevel must be a string"),
+            }
+            o.push("thinkingLevel", std.json.Value.Str { value: level })
+        },
+        .None => {},
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_parse_agent(body: std.json.Value, defaults: core.SettingsDefaults) -> Result<std.json.Value, str> {
+    if !body.is_object() { return .Err("Invalid JSON body") }
+    let o = std.json.object()
+    match core.obj_get(body, "workerRequestConcurrency") {
+        .Some { value } => match json_is_safe_pos_int(value) {
+            .Some { value: n } => o.push("workerRequestConcurrency", core.json_u64(n)),
+            .None => return .Err("workerRequestConcurrency must be a positive, safely representable whole number"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "models") {
+        .Some { value: mv } => {
+            if !mv.is_object() { return .Err("models must be an object") }
+            let models_o = std.json.object()
+            let count: u64 = 0u64
+            for entry in core.object_entries(mv) {
+                if !vec_has_str(defaults.background_model_roles, entry.0) {
+                    let sup = join_strs(defaults.background_model_roles, ", ")
+                    return .Err("unknown role \"${entry.0}\" (supported: ${sup})")
+                }
+                let ov = match ss_parse_role_override(entry.1, entry.0) {
+                    .Ok { value } => value,
+                    .Err { error } => return .Err(error),
+                }
+                if core.object_entries(ov).len() > 0u64 {
+                    models_o.push(entry.0, ov)
+                    count += 1u64
+                }
+            }
+            if count > 0u64 {
+                o.push("models", models_o.finish())
+            }
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "tools") {
+        .Some { value: tv } => {
+            let tools = match ss_parse_bool_map(tv, "tools") {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
+            for entry in core.object_entries(tools) {
+                if !ss_writable_tool_key(entry.0) {
+                    return .Err("unknown tool \"${entry.0}\" (supported: research, demo, visual, pdf, explain, query_sessions)")
+                }
+            }
+            o.push("tools", tools)
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "prompts") {
+        .Some { value: pv } => {
+            let prompts = match ss_parse_bool_map(pv, "prompts") {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
+            o.push("prompts", prompts)
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "search") {
+        .Some { value: sv } => {
+            if !sv.is_object() { return .Err("search must be an object") }
+            match core.obj_get(sv, "engine") {
+                .Some { value: ev } => {
+                    let eng = match core.value_as_str(ev) {
+                        .Some { value } => value,
+                        .None => return .Err("search.engine must be \"tavily\", \"brave\", \"exa\", \"firecrawl\", \"ollama\", \"deepseek-search\""),
+                    }
+                    if !ss_search_engine_id(eng) {
+                        return .Err("search.engine must be \"tavily\", \"brave\", \"exa\", \"firecrawl\", \"ollama\", \"deepseek-search\"")
+                    }
+                    let so = std.json.object()
+                    so.push("engine", std.json.Value.Str { value: eng })
+                    o.push("search", so.finish())
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "graphTools") {
+        .Some { value: gv } => {
+            if !gv.is_object() { return .Err("graphTools must be an object") }
+            let go = std.json.object()
+            match core.obj_get(gv, "enabled") {
+                .Some { value: ev } => match ev.as_bool() {
+                    .Some { value: b } => go.push("enabled", core.json_bool(b)),
+                    .None => return .Err("graphTools.enabled must be a boolean"),
+                },
+                .None => {},
+            }
+            o.push("graphTools", go.finish())
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "fileAccess") {
+        .Some { value: fav } => {
+            let parsed = core.parse_file_access_settings(fav)
+            if !parsed.ok { return .Err(parsed.error) }
+            for folder in parsed.settings.folders {
+                if !ss_is_posix_or_tilde_abs(folder) {
+                    return .Err("fileAccess.folders must be absolute on the server filesystem (or start with ~/)")
+                }
+            }
+            let fa_o = std.json.object()
+            fa_o.push("restricted", core.json_bool(parsed.settings.restricted))
+            let fl: Vec<std.json.Value> = Vec.new()
+            for folder in parsed.settings.folders {
+                fl.push(std.json.Value.Str { value: folder.clone() })
+            }
+            fa_o.push("folders", core.json_list(fl))
+            o.push("fileAccess", fa_o.finish())
+        },
+        .None => {},
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_parse_appearance(body: std.json.Value, defaults: core.SettingsDefaults, catalog: core.ThemeCatalog) -> Result<std.json.Value, str> {
+    if !body.is_object() { return .Err("Invalid JSON body") }
+    let o = std.json.object()
+    match core.obj_get(body, "theme") {
+        .Some { value: tv } => {
+            let theme = match core.value_as_str(tv) {
+                .Some { value } => value,
+                .None => return .Err("theme must be a theme id (lowercase slug)"),
+            }
+            if !core.is_theme_id(theme) {
+                return .Err("theme must be a theme id (lowercase slug)")
+            }
+            o.push("theme", std.json.Value.Str { value: theme })
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "background") {
+        .Some { value: bv } => {
+            let bg = match ss_parse_hex_or_null(bv, "background") {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
+            o.push("background", bg)
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "colors") {
+        .Some { value: cv } => {
+            if !cv.is_object() { return .Err("colors must be an object") }
+            let co = std.json.object()
+            for entry in core.object_entries(cv) {
+                if !vec_has_str(catalog.override_keys, entry.0) {
+                    let sup = join_strs(catalog.override_keys, ", ")
+                    return .Err("unknown color \"${entry.0}\" (supported: ${sup})")
+                }
+                let parsed = match ss_parse_hex_or_null(entry.1, "colors.${entry.0}") {
+                    .Ok { value } => value,
+                    .Err { error } => return .Err(error),
+                }
+                co.push(entry.0, parsed)
+            }
+            o.push("colors", co.finish())
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "fontFamily") {
+        .Some { value: fv } => {
+            if fv.is_null() {
+                o.push("fontFamily", core.json_null())
+            } else {
+                match core.value_as_str(fv) {
+                    .Some { value: s } => {
+                        if ss_js_trim(s).len() == 0u64 {
+                            return .Err("fontFamily must be a non-empty string or null")
+                        }
+                        o.push("fontFamily", std.json.Value.Str { value: s })
+                    },
+                    .None => return .Err("fontFamily must be a non-empty string or null"),
+                }
+            }
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "proseFontSize") {
+        .Some { value: pv } => match json_is_int(pv) {
+            .Some { value: f } => {
+                if f < 12.0f64 || f > 24.0f64 {
+                    return .Err("proseFontSize must be an integer between 12 and 24")
+                }
+                o.push("proseFontSize", json_int_value(f))
+            },
+            .None => return .Err("proseFontSize must be an integer between 12 and 24"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "codeLigatures") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => o.push("codeLigatures", core.json_bool(b)),
+            .None => return .Err("codeLigatures must be a boolean"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "sessionNameSerif") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => o.push("sessionNameSerif", core.json_bool(b)),
+            .None => return .Err("sessionNameSerif must be a boolean"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "compactSessionList") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => o.push("compactSessionList", core.json_bool(b)),
+            .None => return .Err("compactSessionList must be a boolean"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "transcriptMaxWidth") {
+        .Some { value: wv } => {
+            let tw = defaults.transcript_width
+            let min_f = tw.min_rem.to_f64()
+            let max_f = tw.max_rem.to_f64()
+            let step = if tw.step_rem == 0u64 { 1u64 } else { tw.step_rem }
+            match json_is_int(wv) {
+                .Some { value: f } => {
+                    if f < min_f || f > max_f || (f.to_u64() - tw.min_rem) % step != 0u64 {
+                        return .Err("transcriptMaxWidth must be an even integer between ${tw.min_rem} and ${tw.max_rem} (rem); omit it for Full")
+                    }
+                    o.push("transcriptMaxWidth", json_int_value(f))
+                },
+                .None => return .Err("transcriptMaxWidth must be an even integer between ${tw.min_rem} and ${tw.max_rem} (rem); omit it for Full"),
+            }
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "adaptiveQuestions") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => o.push("adaptiveQuestions", core.json_bool(b)),
+            .None => return .Err("adaptiveQuestions must be a boolean"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "mdRendering") {
+        .Some { value: mdv } => {
+            if !mdv.is_object() { return .Err("mdRendering must be an object") }
+            let md_o = std.json.object()
+            let count: u64 = 0u64
+            match core.obj_get(mdv, "headingWeight") {
+                .Some { value: hwv } => match json_is_int(hwv) {
+                    .Some { value: f } => {
+                        if f < 100.0f64 || f > 900.0f64 {
+                            return .Err("mdRendering.headingWeight must be an integer between 100 and 900")
+                        }
+                        md_o.push("headingWeight", json_int_value(f))
+                        count += 1u64
+                    },
+                    .None => return .Err("mdRendering.headingWeight must be an integer between 100 and 900"),
+                },
+                .None => {},
+            }
+            match core.obj_get(mdv, "boldColor") {
+                .Some { value: bv } => {
+                    let c = match ss_parse_hex_or_null(bv, "mdRendering.boldColor") {
+                        .Ok { value } => value,
+                        .Err { error } => return .Err(error),
+                    }
+                    md_o.push("boldColor", c)
+                    count += 1u64
+                },
+                .None => {},
+            }
+            match core.obj_get(mdv, "italicColor") {
+                .Some { value: iv } => {
+                    let c = match ss_parse_hex_or_null(iv, "mdRendering.italicColor") {
+                        .Ok { value } => value,
+                        .Err { error } => return .Err(error),
+                    }
+                    md_o.push("italicColor", c)
+                    count += 1u64
+                },
+                .None => {},
+            }
+            if count > 0u64 {
+                o.push("mdRendering", md_o.finish())
+            }
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "expandByDefault") {
+        .Some { value: ev } => {
+            if !ev.is_object() { return .Err("expandByDefault must be an object") }
+            let eo = std.json.object()
+            let kinds: Vec<str> = Vec.new()
+            for k in defaults.disclosures.keys_view() {
+                kinds.push(k.clone())
+            }
+            let sup = join_strs(kinds, ", ")
+            for entry in core.object_entries(ev) {
+                if !defaults.disclosures.contains(entry.0) {
+                    return .Err("unknown expandByDefault kind \"${entry.0}\" (supported: ${sup})")
+                }
+                match entry.1.as_bool() {
+                    .Some { value: b } => eo.push(entry.0, core.json_bool(b)),
+                    .None => return .Err("expandByDefault.${entry.0} must be a boolean"),
+                }
+            }
+            o.push("expandByDefault", eo.finish())
+        },
+        .None => {},
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_parse_graph(body: std.json.Value, defaults: core.SettingsDefaults) -> Result<std.json.Value, str> {
+    if !body.is_object() { return .Err("Invalid JSON body") }
+    let o = std.json.object()
+    match core.obj_get(body, "enabled") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => o.push("enabled", core.json_bool(b)),
+            .None => return .Err("enabled must be a boolean"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "rendering") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => o.push("rendering", core.json_bool(b)),
+            .None => return .Err("rendering must be a boolean"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "extractionChunkTokens") {
+        .Some { value } => match json_is_finite_num(value) {
+            .Some { value: f } => {
+                let floored = std.f64.floor(f)
+                let floor_u = defaults.extraction_chunk_tokens_floor
+                if floored < floor_u.to_f64() {
+                    return .Err("extractionChunkTokens must be at least ${floor_u} (smaller batches waste the per-run graph overhead)")
+                }
+                o.push("extractionChunkTokens", json_int_value(floored))
+            },
+            .None => return .Err("extractionChunkTokens must be a number"),
+        },
+        .None => {},
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_parse_models(body: std.json.Value, defaults: core.SettingsDefaults) -> Result<std.json.Value, str> {
+    if !body.is_object() { return .Err("Invalid JSON body") }
+    let o = std.json.object()
+    let sup = join_strs(defaults.model_slots, ", ")
+    for entry in core.object_entries(body) {
+        if !vec_has_str(defaults.model_slots, entry.0) {
+            return .Err("unknown slot \"${entry.0}\" (supported: ${sup})")
+        }
+        let parsed = match ss_parse_role_override(entry.1, entry.0) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        if core.obj_get_obj(parsed, "model").is_none() {
+            return .Err("slot \"${entry.0}\" must set a model (thinkingLevel alone cannot run — absent slot = unset)")
+        }
+        let slot = parsed
+        match core.obj_get(entry.1, "cacheRetention") {
+            .Some { value: rv } => {
+                let ret = match core.value_as_str(rv) {
+                    .Some { value } => value,
+                    .None => return .Err("${entry.0}.cacheRetention must be none, short, or long"),
+                }
+                if !vec_has_str(defaults.cache_retentions, ret) {
+                    return .Err("${entry.0}.cacheRetention must be none, short, or long")
+                }
+                slot = core.object_set(slot, "cacheRetention", std.json.Value.Str { value: ret })
+            },
+            .None => {},
+        }
+        o.push(entry.0, slot)
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_parse_compaction(body: std.json.Value, defaults: core.SettingsDefaults) -> Result<std.json.Value, str> {
+    if !body.is_object() { return .Err("Invalid JSON body") }
+    let o = std.json.object()
+    match core.obj_get(body, "includeReasoning") {
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => o.push("includeReasoning", core.json_bool(b)),
+            .None => return .Err("includeReasoning must be a boolean"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "thresholdTokens") {
+        .Some { value } => match json_is_finite_num(value) {
+            .Some { value: f } => {
+                let floored = std.f64.floor(f)
+                let floor_u = defaults.compaction_threshold_floor
+                if floored < floor_u.to_f64() {
+                    return .Err("thresholdTokens must be at least ${floor_u} (compaction keeps a ~20k-token recent tail — smaller budgets would churn it)")
+                }
+                o.push("thresholdTokens", json_int_value(floored))
+            },
+            .None => return .Err("thresholdTokens must be a number"),
+        },
+        .None => {},
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_parse_records(body: std.json.Value) -> Result<std.json.Value, str> {
+    if !body.is_object() { return .Err("Invalid JSON body") }
+    let o = std.json.object()
+    for entry in core.object_entries(body) {
+        if !ss_is_plugin_kind_id(entry.0) {
+            return .Err("\"${entry.0}\" is not a plugin record kind id")
+        }
+        if !entry.1.is_object() {
+            return .Err("${entry.0} must be an object")
+        }
+        let eo = std.json.object()
+        match core.obj_get(entry.1, "extraction") {
+            .Some { value: ev } => match ev.as_bool() {
+                .Some { value: b } => eo.push("extraction", core.json_bool(b)),
+                .None => return .Err("${entry.0}.extraction must be a boolean"),
+            },
+            .None => {},
+        }
+        o.push(entry.0, eo.finish())
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_parse_dictation(body: std.json.Value, dictation: core.DictationData) -> Result<std.json.Value, str> {
+    if !body.is_object() { return .Err("Invalid JSON body") }
+    match core.obj_get(body, "language") {
+        .Some { value: lv } => match core.value_as_str(lv) {
+            .Some { value: s } => if !core.is_dictation_language(dictation, s) { return .Err("Unsupported dictation language") },
+            .None => return .Err("Unsupported dictation language"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "engine") {
+        .Some { value: ev } => match core.value_as_str(ev) {
+            .Some { value: s } => if !core.is_dictation_engine_id(dictation, s) { return .Err("Unsupported dictation engine") },
+            .None => return .Err("Unsupported dictation engine"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "groqModel") {
+        .Some { value: gv } => match core.value_as_str(gv) {
+            .Some { value: s } => if !core.is_groq_dictation_model(dictation, s) { return .Err("Unsupported Groq dictation model") },
+            .None => return .Err("Unsupported Groq dictation model"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "customBaseUrl") {
+        .Some { value: uv } => match core.value_as_str(uv) {
+            .Some { value: s } => {
+                if ss_js_str_len(s) > 2048u64 { return .Err("Invalid transcription server base URL") }
+                let trimmed = ss_js_trim(s)
+                if trimmed.len() > 0u64 && ss_normalize_base_url(s).len() == 0u64 {
+                    return .Err("Invalid transcription server base URL")
+                }
+            },
+            .None => return .Err("Invalid transcription server base URL"),
+        },
+        .None => {},
+    }
+    match core.obj_get(body, "customModel") {
+        .Some { value: mv } => match core.value_as_str(mv) {
+            .Some { value: s } => if ss_js_str_len(s) > 256u64 { return .Err("Invalid transcription model name") },
+            .None => return .Err("Invalid transcription model name"),
+        },
+        .None => {},
+    }
+    let o = std.json.object()
+    match core.obj_get_str(body, "engine") {
+        .Some { value: s } => if core.is_dictation_engine_id(dictation, s) { o.push("engine", std.json.Value.Str { value: s }) },
+        .None => {},
+    }
+    match core.obj_get_str(body, "language") {
+        .Some { value: s } => if core.is_dictation_language(dictation, s) { o.push("language", std.json.Value.Str { value: s }) },
+        .None => {},
+    }
+    match core.obj_get_str(body, "customBaseUrl") {
+        .Some { value: s } => if ss_js_str_len(s) <= 2048u64 { o.push("customBaseUrl", std.json.Value.Str { value: ss_normalize_base_url(s) }) },
+        .None => {},
+    }
+    match core.obj_get_str(body, "customModel") {
+        .Some { value: s } => if ss_js_str_len(s) <= 256u64 { o.push("customModel", std.json.Value.Str { value: ss_js_trim(s) }) },
+        .None => {},
+    }
+    match core.obj_get_str(body, "groqModel") {
+        .Some { value: s } => if core.is_groq_dictation_model(dictation, s) { o.push("groqModel", std.json.Value.Str { value: s }) },
+        .None => {},
+    }
+    .Ok(o.finish())
+}
+
+priv fn ss_connection_provider_ids(levels: core.ModelLevels) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for p in levels.providers.keys_view() {
+        out.push(p.clone())
+    }
+    for extra in ["claude-code", "antigravity", "chatgpt", "github-copilot-subscription", "xai-subscription"] {
+        if !vec_has_str(out, extra) {
+            out.push(extra.clone())
+        }
+    }
+    out
+}
+
+priv fn ss_validate_model_pair(levels: core.ModelLevels, providers: Vec<str>, provider: str, id: str) -> Result<(), str> {
+    if !vec_has_str(providers, provider) {
+        let configured = join_strs(providers, ", ")
+        return .Err("Unknown provider \"${provider}\" — configured: ${configured}")
+    }
+    if core.supported_levels(levels, provider, id).is_none() {
+        return .Err("No model \"${id}\" in the ${provider} catalog")
+    }
+    .Ok(())
+}
+
+priv fn ss_thinking_rank(level: str) -> Option<u64> {
+    match level {
+        "off" => .Some(0u64),
+        "minimal" => .Some(1u64),
+        "low" => .Some(2u64),
+        "medium" => .Some(3u64),
+        "high" => .Some(4u64),
+        "xhigh" => .Some(5u64),
+        "max" => .Some(6u64),
+        _ => .None,
+    }
+}
+
+priv fn ss_clamp_level(supported: Vec<str>, level: str) -> str {
+    if supported.len() == 0u64 { return level.clone() }
+    if vec_has_str(supported, level) { return level.clone() }
+    let target = match ss_thinking_rank(level) {
+        .Some { value } => value,
+        .None => return supported.get_cloned(0u64) ?? level.clone(),
+    }
+    let best: str = supported.get_cloned(0u64) ?? level.clone()
+    let best_dist: u64 = 100u64
+    for s in supported {
+        let r = match ss_thinking_rank(s) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let dist: u64 = if r >= target { r - target } else { target - r }
+        if dist < best_dist {
+            best_dist = dist
+            best = s.clone()
+        }
+    }
+    best
+}
+
+priv fn ss_clamp_models_levels(section: std.json.Value, defaults: core.SettingsDefaults, levels: core.ModelLevels) -> std.json.Value {
+    let o = std.json.object()
+    for name in defaults.model_slots {
+        let slot = match core.obj_get_obj(section, name) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let model = match core.obj_get_obj(slot, "model") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        match core.obj_get_str(slot, "thinkingLevel") {
+            .Some { value: level } => {
+                let provider = core.obj_get_str(model, "provider") ?? ""
+                let id = core.obj_get_str(model, "id") ?? ""
+                match core.supported_levels(levels, provider, id) {
+                    .Some { value: sup } => {
+                        let clamped = ss_clamp_level(sup, level)
+                        o.push(name, core.object_set(slot, "thinkingLevel", std.json.Value.Str { value: clamped }))
+                    },
+                    .None => o.push(name, slot),
+                }
+            },
+            .None => o.push(name, slot),
+        }
+    }
+    o.finish()
+}
+
+priv fn clear_custom_stt_key(paths: core.Paths) -> Result<(), str> needs { std.sys.Fs } {
+    let current = match core.read_json_file(paths.auth_file) {
+        .Missing => {
+            if core.file_is_absent(paths.auth_file) { return .Ok(()) }
+            return .Err("Unable to clear the previous custom transcription credential.")
+        },
+        .Invalid => return .Err("Unable to clear the previous custom transcription credential."),
+        .Ok { value } => value,
+    }
+    if !current.is_object() {
+        return .Err("Unable to clear the previous custom transcription credential.")
+    }
+    if core.obj_get(current, core.CUSTOM_STT_AUTH).is_none() {
+        return .Ok(())
+    }
+    let next = core.object_without(current, core.CUSTOM_STT_AUTH)
+    let res: Result<(), std.sys.IoError> = try {
+        core.ensure_parent_dir(paths.auth_file)?
+        core.write_file_atomic_mode(paths.auth_file, core.write_json_pretty_line(next), 384u32)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok { .. } => .Ok(()),
+        .Err { .. } => .Err("Unable to clear the previous custom transcription credential."),
+    }
+}
+
+priv fn put_settings_section_response(paths: core.Paths, section: str, body: str) -> http.Response needs { std.sys.Fs } {
+    let parsed_body: std.json.Value = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => std.json.Value.Null,
+    }
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let defaults = load_defaults_or_empty(paths.shared_data_dir)
+    let catalog = load_catalog_or_empty(paths.shared_data_dir)
+    let parsed_res: Result<std.json.Value, str> = match section {
+        "general" => ss_parse_general(parsed_body),
+        "chat" => ss_parse_chat(parsed_body),
+        "agent" => ss_parse_agent(parsed_body, defaults),
+        "appearance" => ss_parse_appearance(parsed_body, defaults, catalog),
+        "graph" => ss_parse_graph(parsed_body, defaults),
+        "records" => ss_parse_records(parsed_body),
+        "compaction" => ss_parse_compaction(parsed_body, defaults),
+        "models" => ss_parse_models(parsed_body, defaults),
+        "dictation" => ss_parse_dictation(parsed_body, dictation),
+        "claudeCode" => ss_parse_toggle_enabled(parsed_body),
+        "antigravity" => ss_parse_toggle_enabled(parsed_body),
+        _ => return http.Response.empty(404u16),
+    }
+    let section_val = match parsed_res {
+        .Ok { value } => value,
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+    let base_record: std.json.Value = match core.read_settings(paths, dictation) {
+        .Some { value } => value,
+        .None => {
+            let r = std.json.object()
+            r.push("version", core.json_u64(1u64))
+            r.finish()
+        },
+    }
+    let section_out = section_val.clone()
+    if section == "chat" {
+        let levels = core.load_model_levels(paths.shared_data_dir)
+        let providers = ss_connection_provider_ids(levels)
+        match core.obj_get_obj(section_val, "model") {
+            .Some { value: mv } => {
+                let provider = core.obj_get_str(mv, "provider") ?? ""
+                let id = core.obj_get_str(mv, "id") ?? ""
+                match ss_validate_model_pair(levels, providers, provider, id) {
+                    .Ok { .. } => {},
+                    .Err { error } => return error_response_raw(400u16, error),
+                }
+            },
+            .None => {},
+        }
+    } else if section == "models" {
+        let levels = core.load_model_levels(paths.shared_data_dir)
+        let providers = ss_connection_provider_ids(levels)
+        let prev_models: Option<std.json.Value> = core.obj_get_obj(base_record, "models")
+        for name in defaults.model_slots {
+            let slot = match core.obj_get_obj(section_val, name) {
+                .Some { value } => value,
+                .None => continue,
+            }
+            let model = match core.obj_get_obj(slot, "model") {
+                .Some { value } => value,
+                .None => continue,
+            }
+            let provider = core.obj_get_str(model, "provider") ?? ""
+            let id = core.obj_get_str(model, "id") ?? ""
+            let unchanged = match prev_models {
+                .Some { value: pm } => match core.obj_get_obj(pm, name) {
+                    .Some { value: ps } => match core.obj_get_obj(ps, "model") {
+                        .Some { value: prev_m } => (core.obj_get_str(prev_m, "provider") ?? "") == provider && (core.obj_get_str(prev_m, "id") ?? "") == id,
+                        .None => false,
+                    },
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !unchanged {
+                match ss_validate_model_pair(levels, providers, provider, id) {
+                    .Ok { .. } => {},
+                    .Err { error } => return error_response_raw(400u16, error),
+                }
+            }
+        }
+        section_out = ss_clamp_models_levels(section_val, defaults, levels)
+    } else if section == "appearance" {
+        match core.obj_get_str(section_val, "theme") {
+            .Some { value: theme } => {
+                let slug_map = core.load_slug_map(paths.shared_data_dir)
+                let exists = core.is_builtin_theme_id(catalog, theme) || core.read_custom_theme(paths.themes_dir, theme, catalog, slug_map).is_some()
+                if !exists {
+                    let prev_theme: Option<str> = match core.obj_get_obj(base_record, "appearance") {
+                        .Some { value: app } => core.obj_get_str(app, "theme"),
+                        .None => .None,
+                    }
+                    let same = match prev_theme {
+                        .Some { value } => value == theme,
+                        .None => false,
+                    }
+                    if !same {
+                        return error_response_raw(400u16, "unknown theme \"${theme}\"")
+                    }
+                    section_out = core.object_set(section_val, "theme", core.json_str("default"))
+                }
+            },
+            .None => {},
+        }
+    } else if section == "agent" {
+        match core.obj_get_obj(section_val, "prompts") {
+            .Some { value: prompts } => {
+                let grammar = match core.load_prompt_grammar(paths.shared_data_dir) {
+                    .Some { value } => value,
+                    .None => fallback_grammar(),
+                }
+                let segments = core.all_segment_paths(paths.prompts_dir, grammar)
+                let next_prompts = prompts.clone()
+                let healed = false
+                for entry in core.object_entries(prompts) {
+                    let on = match entry.1.as_bool() {
+                        .Some { value: b } => b,
+                        .None => false,
+                    }
+                    if !on { continue }
+                    let plain_path = core.decode_internal_str(entry.0)
+                    let in_tree = vec_has_str(segments, plain_path)
+                    let has_override = if in_tree {
+                        core.read_prompt_override(paths.prompts_override_dir, plain_path, grammar).is_some()
+                    } else {
+                        false
+                    }
+                    if !in_tree || !has_override {
+                        next_prompts = core.object_without(next_prompts, entry.0)
+                        healed = true
+                    }
+                }
+                if healed {
+                    section_out = core.object_set(section_val, "prompts", next_prompts)
+                }
+            },
+            .None => {},
+        }
+    }
+    if section == "dictation" {
+        let prev_base = match core.obj_get_obj(base_record, "dictation") {
+            .Some { value: d } => core.obj_get_str(d, "customBaseUrl") ?? "",
+            .None => "",
+        }
+        let next_base = core.obj_get_str(section_out, "customBaseUrl") ?? ""
+        if prev_base != next_base {
+            match clear_custom_stt_key(paths) {
+                .Ok { .. } => {},
+                .Err { error } => return error_response(500u16, error),
+            }
+        }
+    }
+    let next_record = core.object_set(base_record, section, section_out)
+    let stored = match (try { core.write_settings(paths, next_record, dictation)? } catch { std.sys.IoError { .. } => return http.Response.empty(500u16) }) {
+        .Ok { value } => value,
+        .Err { .. } => return http.Response.empty(500u16),
+    }
+    let o = std.json.object()
+    o.push("settings", stored)
+    match file_access_error(paths) {
+        .Some { value } => o.push("fileAccessError", core.json_str(core.encode_plain_str(value))),
+        .None => {},
+    }
+    json_response(200u16, o.finish())
+}
+

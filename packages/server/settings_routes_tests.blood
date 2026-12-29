@@ -1,0 +1,289 @@
+namespace server
+
+test "theme write routes create and remove custom themes" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/themes")?
+            std.sys.Fs.make_dir_all("/packages/schema/data")?
+            std.sys.Fs.write("/packages/schema/data/themes.json", std.bytes.of_str("{\"colorKeys\":[\"background\",\"accent\",\"surface\",\"bold\",\"border\",\"italic\",\"text\",\"code\",\"textMuted\",\"error\",\"success\",\"warning\"],\"overrideKeys\":[\"surface\",\"border\",\"text\",\"textMuted\",\"accent\",\"code\",\"error\",\"success\",\"warning\"],\"themes\":[{\"id\":\"default\",\"name\":\"Default\",\"mode\":\"dark\",\"builtin\":true,\"colors\":{\"background\":\"#141414\",\"surface\":\"#1c1c1c\",\"border\":\"#434343\",\"text\":\"#e6e6e6\",\"textMuted\":\"#8d8d8d\",\"accent\":\"#8d8d8d\",\"bold\":\"#e6e6e6\",\"italic\":\"#e6e6e6\",\"code\":\"#e6e6e6\",\"error\":\"#ef4444\",\"success\":\"#22c55e\",\"warning\":\"#f59e0b\"}}]}"))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let body = "{\"name\":\"Contract Theme\",\"mode\":\"dark\",\"colors\":{\"background\":\"#000000\",\"surface\":\"#111111\",\"border\":\"#222222\",\"text\":\"#ffffff\",\"textMuted\":\"#aaaaaa\",\"accent\":\"#ff0000\",\"bold\":\"#ffffff\",\"italic\":\"#ffffff\",\"code\":\"#00ff00\",\"error\":\"#ff0000\",\"success\":\"#00ff00\",\"warning\":\"#ffff00\"}}"
+                let created = http.call_exchange(http.TestReq.post("/api/themes").body_json(body))
+                assert created.status == 201u16
+                let created_body = created.body_text()?
+                assert created_body.contains("\"id\":\"contract-theme\"")
+                assert created_body.contains("\"builtin\":false")
+                let duplicate = http.call_exchange(http.TestReq.post("/api/themes/").body_json(body))
+                assert duplicate.status == 201u16
+                assert duplicate.body_text()?.contains("\"id\":\"contract-theme-2\"")
+                let malformed = http.call_exchange(http.TestReq.post("/api/themes").body_text("{bad"))
+                assert malformed.status == 400u16
+                assert malformed.body_text()? == "{\"error\":\"body must be JSON\"}"
+                let builtin = http.call_exchange(http.TestReq.delete("/api/themes/default"))
+                assert builtin.status == 400u16
+                assert builtin.body_text()? == "{\"error\":\"\\\"default\\\" is a built-in theme\"}"
+                let unknown = http.call_exchange(http.TestReq.delete("/api/themes/nope"))
+                assert unknown.status == 404u16
+                assert unknown.body_text()? == "{\"error\":\"unknown theme \\\"nope\\\"\"}"
+                let slash_id = http.call_exchange(http.TestReq.delete("/api/themes//foo/"))
+                assert slash_id.status == 404u16
+                assert slash_id.body_text()? == "{\"error\":\"unknown theme \\\"foo\\\"\"}"
+                let removed = http.call_exchange(http.TestReq.delete("/api/themes/contract-theme"))
+                assert removed.status == 200u16
+                assert removed.body_text()?.contains("\"id\":\"contract-theme\"")
+            }
+        }
+    }
+}
+
+test "prompt override write routes validate and persist" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.make_dir_all("/packages/schema/data")?
+            std.sys.Fs.make_dir_all("/packages/core/prompts/shared")?
+            std.sys.Fs.make_dir_all("/packages/core/prompts/teacher")?
+            std.sys.Fs.write("/packages/schema/data/prompt-grammar.json", std.bytes.of_str("{\"fragmentPattern\":\"^\\\\d+-[\\\\w.-]+\\\\.md$\",\"segmentPathPattern\":\"^(prober|teacher|practice|shared)\\\\/([\\\\w.-]+\\\\.md)$\",\"baseSegmentPath\":\"system-prompt.md\",\"practiceSharedFragments\":[\"10-voice.md\"],\"savedSessionEvidenceFile\":\"18-saved-session-evidence.md\",\"agents\":[\"prober\",\"teacher\",\"practice\"]}"))?
+            std.sys.Fs.write("/packages/core/prompts/system-prompt.md", std.bytes.of_str("base"))?
+            std.sys.Fs.write("/packages/core/prompts/shared/10-voice.md", std.bytes.of_str("voice"))?
+            std.sys.Fs.write("/packages/core/prompts/teacher/20-teaching.md", std.bytes.of_str("teach"))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let saved = http.call_exchange(http.TestReq.put("/api/settings/prompts/shared/10-voice.md").body_json("{\"text\":\"override text\"}"))
+                assert saved.status == 200u16
+                assert saved.body_text()? == "{\"path\":\"shared/10-voice.md\",\"text\":\"override text\"}"
+                let encoded = http.call_exchange(http.TestReq.put("/api/settings/prompts/shared%252F10-voice.md").body_json("{\"text\":\"again\"}"))
+                assert encoded.status == 200u16
+                assert encoded.body_text()? == "{\"path\":\"shared/10-voice.md\",\"text\":\"again\"}"
+                let bad_body = http.call_exchange(http.TestReq.put("/api/settings/prompts/shared/10-voice.md").body_json("{\"text\":5}"))
+                assert bad_body.status == 400u16
+                assert bad_body.body_text()? == "{\"error\":\"body must be {text: string}\"}"
+                let malformed = http.call_exchange(http.TestReq.put("/api/settings/prompts/shared/10-voice.md").body_text("{bad"))
+                assert malformed.status == 400u16
+                assert malformed.body_text()? == "{\"error\":\"body must be {text: string}\"}"
+                let bad_decode = http.call_exchange(http.TestReq.put("/api/settings/prompts/%25zz").body_json("{\"text\":\"x\"}"))
+                assert bad_decode.status == 500u16
+                assert bad_decode.body_text()? == ""
+                let missing = http.call_exchange(http.TestReq.put("/api/settings/prompts/teacher/99-missing.md").body_json("{\"text\":\"x\"}"))
+                assert missing.status == 400u16
+                let missing_body = missing.body_text()?
+                assert missing_body.contains("\"error\":\"\\\"teacher/99-missing.md\\\" is not a current source segment\"")
+                assert missing_body.contains("\"supported\":[")
+                let deleted = http.call_exchange(http.TestReq.delete("/api/settings/prompts/shared/10-voice.md/"))
+                assert deleted.status == 200u16
+                assert deleted.body_text()? == "{\"path\":\"shared/10-voice.md\",\"deleted\":true,\"switchCleared\":false}"
+                let invalid_delete = http.call_exchange(http.TestReq.delete("/api/settings/prompts/nope.md"))
+                assert invalid_delete.status == 400u16
+                assert invalid_delete.body_text()? == "{\"error\":\"invalid segment path\"}"
+            }
+        }
+    }
+}
+
+test "write routes decode percent-encoded path segments" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/themes")?
+            std.sys.Fs.make_dir_all("/packages/schema/data")?
+            std.sys.Fs.make_dir_all("/packages/core/prompts/shared")?
+            std.sys.Fs.write("/packages/schema/data/themes.json", std.bytes.of_str("{\"colorKeys\":[\"background\",\"accent\",\"surface\",\"bold\",\"border\",\"italic\",\"text\",\"code\",\"textMuted\",\"error\",\"success\",\"warning\"],\"overrideKeys\":[\"surface\",\"border\",\"text\",\"textMuted\",\"accent\",\"code\",\"error\",\"success\",\"warning\"],\"themes\":[{\"id\":\"default\",\"name\":\"Default\",\"mode\":\"dark\",\"builtin\":true,\"colors\":{\"background\":\"#141414\",\"surface\":\"#1c1c1c\",\"border\":\"#434343\",\"text\":\"#e6e6e6\",\"textMuted\":\"#8d8d8d\",\"accent\":\"#8d8d8d\",\"bold\":\"#e6e6e6\",\"italic\":\"#e6e6e6\",\"code\":\"#e6e6e6\",\"error\":\"#ef4444\",\"success\":\"#22c55e\",\"warning\":\"#f59e0b\"}}]}"))?
+            std.sys.Fs.write("/packages/schema/data/prompt-grammar.json", std.bytes.of_str("{\"fragmentPattern\":\"^\\\\d+-[\\\\w.-]+\\\\.md$\",\"segmentPathPattern\":\"^(prober|teacher|practice|shared)\\\\/([\\\\w.-]+\\\\.md)$\",\"baseSegmentPath\":\"system-prompt.md\",\"practiceSharedFragments\":[\"10-voice.md\"],\"savedSessionEvidenceFile\":\"18-saved-session-evidence.md\",\"agents\":[\"prober\",\"teacher\",\"practice\"]}"))?
+            std.sys.Fs.write("/packages/core/prompts/system-prompt.md", std.bytes.of_str("base"))?
+            std.sys.Fs.write("/packages/core/prompts/shared/10-voice.md", std.bytes.of_str("voice"))?
+            let paths = core.resolve_paths()
+            let static_config = resolve_config("/")
+            let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let malformed_id = respond(paths, lock, static_config, "localhost", "http", "/api/themes/%zz", http.Method.Delete, [], "", .None)
+            assert malformed_id.status == 404u16
+            assert std.text.from_utf8_lossy(http.Body.as_bytes(malformed_id.body)) == ""
+            let invalid = respond(paths, lock, static_config, "localhost", "http", "/api/settings/prompts/..%2f..%2fetc%2fpasswd", http.Method.Put, [], "{\"text\":\"x\"}", .None)
+            assert invalid.status == 400u16
+            assert std.text.from_utf8_lossy(http.Body.as_bytes(invalid.body)) == "{\"error\":\"invalid segment path\"}"
+            let encoded = respond(paths, lock, static_config, "localhost", "http", "/api/settings/prompts/shared%2F10-voice.md", http.Method.Put, [], "{\"text\":\"encoded\"}", .None)
+            assert encoded.status == 200u16
+            assert std.text.from_utf8_lossy(http.Body.as_bytes(encoded.body)) == "{\"path\":\"shared/10-voice.md\",\"text\":\"encoded\"}"
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+    }
+}
+
+test "deleting active theme resets appearance.theme to default and preserves overrides" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/themes")?
+            std.sys.Fs.make_dir_all("/packages/schema/data")?
+            std.sys.Fs.write("/packages/schema/data/themes.json", std.bytes.of_str("{\"colorKeys\":[\"background\",\"accent\",\"surface\",\"bold\",\"border\",\"italic\",\"text\",\"code\",\"textMuted\",\"error\",\"success\",\"warning\"],\"overrideKeys\":[\"surface\",\"border\",\"text\",\"textMuted\",\"accent\",\"code\",\"error\",\"success\",\"warning\"],\"themes\":[{\"id\":\"default\",\"name\":\"Default\",\"mode\":\"dark\",\"builtin\":true,\"colors\":{\"background\":\"#141414\",\"surface\":\"#1c1c1c\",\"border\":\"#434343\",\"text\":\"#e6e6e6\",\"textMuted\":\"#8d8d8d\",\"accent\":\"#8d8d8d\",\"bold\":\"#e6e6e6\",\"italic\":\"#e6e6e6\",\"code\":\"#e6e6e6\",\"error\":\"#ef4444\",\"success\":\"#22c55e\",\"warning\":\"#f59e0b\"}}]}"))?
+            std.sys.Fs.write("/packages/schema/data/dictation.json", std.bytes.of_str("{\"engines\":[{\"id\":\"openai\",\"label\":\"OpenAI\",\"keyId\":\"OPENAI_API_KEY\"}],\"groqModels\":[\"whisper-large-v3-turbo\"],\"languages\":[{\"code\":\"en\",\"label\":\"English\"}],\"batchLanguages\":[{\"code\":\"en\",\"label\":\"English\"}]}"))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let body = "{\"name\":\"Active Theme\",\"mode\":\"dark\",\"colors\":{\"background\":\"#000000\",\"surface\":\"#111111\",\"border\":\"#222222\",\"text\":\"#ffffff\",\"textMuted\":\"#aaaaaa\",\"accent\":\"#ff0000\",\"bold\":\"#ffffff\",\"italic\":\"#ffffff\",\"code\":\"#00ff00\",\"error\":\"#ff0000\",\"success\":\"#00ff00\",\"warning\":\"#ffff00\"}}"
+                let created = http.call_exchange(http.TestReq.post("/api/themes").body_json(body))
+                assert created.status == 201u16
+                std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"appearance\":{\"theme\":\"active-theme\",\"background\":\"#123456\",\"colors\":{\"accent\":\"#abcdef\"}}}"))?
+                let removed = http.call_exchange(http.TestReq.delete("/api/themes/active-theme"))
+                assert removed.status == 200u16
+                let after = http.call_exchange(http.TestReq.get("/api/settings"))
+                let after_body = after.body_text()?
+                assert after_body.contains("\"theme\":\"default\"")
+                assert after_body.contains("\"background\":\"#123456\"")
+                assert after_body.contains("\"accent\":\"#abcdef\"")
+            }
+        }
+    }
+}
+
+test "deleting prompt override clears agent.prompts switch and reports switchCleared" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.make_dir_all("/packages/schema/data")?
+            std.sys.Fs.make_dir_all("/packages/core/prompts/shared")?
+            std.sys.Fs.make_dir_all("/packages/core/prompts/teacher")?
+            std.sys.Fs.write("/packages/schema/data/prompt-grammar.json", std.bytes.of_str("{\"fragmentPattern\":\"^\\\\d+-[\\\\w.-]+\\\\.md$\",\"segmentPathPattern\":\"^(prober|teacher|practice|shared)\\\\/([\\\\w.-]+\\\\.md)$\",\"baseSegmentPath\":\"system-prompt.md\",\"practiceSharedFragments\":[\"10-voice.md\"],\"savedSessionEvidenceFile\":\"18-saved-session-evidence.md\",\"agents\":[\"prober\",\"teacher\",\"practice\"]}"))?
+            std.sys.Fs.write("/packages/core/prompts/system-prompt.md", std.bytes.of_str("base"))?
+            std.sys.Fs.write("/packages/core/prompts/shared/10-voice.md", std.bytes.of_str("voice"))?
+            std.sys.Fs.write("/packages/core/prompts/teacher/20-teaching.md", std.bytes.of_str("teach"))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let saved = http.call_exchange(http.TestReq.put("/api/settings/prompts/shared/10-voice.md").body_json("{\"text\":\"custom\"}"))
+                assert saved.status == 200u16
+                std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"agent\":{\"prompts\":{\"shared/10-voice.md\":true,\"teacher/20-teaching.md\":false}}}"))?
+                let del_on = http.call_exchange(http.TestReq.delete("/api/settings/prompts/shared/10-voice.md"))
+                assert del_on.status == 200u16
+                assert del_on.body_text()? == "{\"path\":\"shared/10-voice.md\",\"deleted\":true,\"switchCleared\":true}"
+                let del_off = http.call_exchange(http.TestReq.delete("/api/settings/prompts/teacher/20-teaching.md"))
+                assert del_off.status == 200u16
+                assert del_off.body_text()? == "{\"path\":\"teacher/20-teaching.md\",\"deleted\":true,\"switchCleared\":false}"
+                let settings_body = http.call_exchange(http.TestReq.get("/api/settings")).body_text()?
+                assert settings_body.contains("\"agent\":{}")
+            }
+        }
+    }
+}
+
+test "PUT /api/settings/:section validates sections, heals orphans/themes, clamps models, and clears custom stt auth" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/themes")?
+            std.sys.Fs.make_dir_all("/packages/schema/data")?
+            std.sys.Fs.make_dir_all("/packages/core/prompts/shared")?
+            std.sys.Fs.write("/packages/schema/data/settings-defaults.json", std.bytes.of_str("{\"version\":1,\"factory\":{\"version\":1},\"modelSlots\":[\"strong\",\"cheap\",\"vision\"],\"backgroundModelRoles\":[\"researcher\",\"demoBuilder\",\"visualMaker\",\"extractor\",\"auditor\",\"sideQuestion\"],\"roleSlot\":{\"prober\":\"strong\"},\"disclosures\":{\"userThinking\":{\"expandByDefault\":true,\"action\":\"a\",\"label\":\"l\"},\"why\":{\"expandByDefault\":false,\"action\":\"b\",\"label\":\"m\"},\"agentThinking\":{\"expandByDefault\":false,\"action\":\"c\",\"label\":\"n\"}},\"defaultThinkingOrder\":[\"medium\",\"low\",\"high\",\"minimal\",\"xhigh\",\"max\"],\"cacheRetentions\":[\"none\",\"short\",\"long\"],\"transcriptWidth\":{\"minRem\":46,\"maxRem\":120,\"stepRem\":2},\"extractionChunkTokensFloor\":500,\"compactionThresholdFloor\":32000}"))?
+            std.sys.Fs.write("/packages/schema/data/dictation.json", std.bytes.of_str("{\"engines\":[{\"id\":\"deepgram\",\"label\":\"Deepgram\",\"keyId\":\"DEEPGRAM_API_KEY\"},{\"id\":\"openai\",\"label\":\"OpenAI\",\"keyId\":\"OPENAI_API_KEY\"},{\"id\":\"custom\",\"label\":\"Custom\"}],\"groqModels\":[\"whisper-large-v3-turbo\"],\"languages\":[{\"code\":\"en\",\"label\":\"English\"}],\"batchLanguages\":[{\"code\":\"en\",\"label\":\"English\"}]}"))?
+            std.sys.Fs.write("/packages/schema/data/themes.json", std.bytes.of_str("{\"colorKeys\":[\"background\",\"accent\",\"surface\",\"bold\",\"border\",\"italic\",\"text\",\"code\",\"textMuted\",\"error\",\"success\",\"warning\"],\"overrideKeys\":[\"surface\",\"border\",\"text\",\"textMuted\",\"accent\",\"code\",\"error\",\"success\",\"warning\"],\"themes\":[{\"id\":\"default\",\"name\":\"Default\",\"mode\":\"dark\",\"builtin\":true,\"colors\":{\"background\":\"#141414\",\"surface\":\"#1c1c1c\",\"border\":\"#434343\",\"text\":\"#e6e6e6\",\"textMuted\":\"#8d8d8d\",\"accent\":\"#8d8d8d\",\"bold\":\"#e6e6e6\",\"italic\":\"#e6e6e6\",\"code\":\"#e6e6e6\",\"error\":\"#ef4444\",\"success\":\"#22c55e\",\"warning\":\"#f59e0b\"}}]}"))?
+            std.sys.Fs.write("/packages/schema/data/model-levels.json", std.bytes.of_str("{\"openrouter\":{\"deepseek/deepseek-v4.1-flash\":[\"off\",\"low\",\"high\",\"max\"]}}"))?
+            std.sys.Fs.write("/packages/schema/data/prompt-grammar.json", std.bytes.of_str("{\"fragmentPattern\":\"^\\\\d+-[\\\\w.-]+\\\\.md$\",\"segmentPathPattern\":\"^(prober|teacher|practice|shared)\\\\/([\\\\w.-]+\\\\.md)$\",\"baseSegmentPath\":\"system-prompt.md\",\"practiceSharedFragments\":[\"10-voice.md\"],\"savedSessionEvidenceFile\":\"18-saved-session-evidence.md\",\"agents\":[\"prober\",\"teacher\",\"practice\"]}"))?
+            std.sys.Fs.write("/packages/core/prompts/system-prompt.md", std.bytes.of_str("base"))?
+            std.sys.Fs.write("/packages/core/prompts/shared/10-voice.md", std.bytes.of_str("voice"))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let unknown = http.call_exchange(http.TestReq.put("/api/settings/nope").body_text("{bad"))
+                assert unknown.status == 404u16
+                assert unknown.body_text()? == "{\"error\":\"unknown settings section \\\"nope\\\"\",\"supported\":[\"general\",\"chat\",\"agent\",\"appearance\",\"graph\",\"records\",\"compaction\",\"models\",\"dictation\",\"claudeCode\",\"antigravity\"]}"
+                let bad_json = http.call_exchange(http.TestReq.put("/api/settings/general").body_text("{bad"))
+                assert bad_json.status == 400u16
+                assert bad_json.body_text()? == "{\"error\":\"Invalid JSON body\"}"
+                let bad_general = http.call_exchange(http.TestReq.put("/api/settings/general").body_json("{\"autoUpdate\":\"yes\"}"))
+                assert bad_general.status == 400u16
+                assert bad_general.body_text()? == "{\"error\":\"autoUpdate must be a boolean\"}"
+                let gen = http.call_exchange(http.TestReq.put("/api/settings/general").body_json("{\"autoUpdate\":true}"))
+                assert gen.status == 200u16
+                assert gen.body_text()?.contains("\"general\":{\"autoUpdate\":true}")
+                let chat = http.call_exchange(http.TestReq.put("/api/settings/chat").body_json("{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"high\"}"))
+                assert chat.status == 200u16
+                assert !chat.body_text()?.contains("\"chat\"")
+                let bad_chat = http.call_exchange(http.TestReq.put("/api/settings/chat").body_json("{\"model\":{\"provider\":\"nope\",\"id\":\"nope\"}}"))
+                assert bad_chat.status == 400u16
+                assert bad_chat.body_text()?.contains("Unknown provider \\\"nope\\\"")
+                let models = http.call_exchange(http.TestReq.put("/api/settings/models").body_json("{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"medium\",\"cacheRetention\":\"short\"}}"))
+                assert models.status == 200u16
+                let models_body = models.body_text()?
+                assert models_body.contains("\"thinkingLevel\":\"low\"")
+                assert models_body.contains("\"cacheRetention\":\"short\"")
+                let bad_slot = http.call_exchange(http.TestReq.put("/api/settings/models").body_json("{\"strong\":{\"thinkingLevel\":\"low\"}}"))
+                assert bad_slot.status == 400u16
+                assert bad_slot.body_text()?.contains("slot \\\"strong\\\" must set a model")
+                let bad_graph = http.call_exchange(http.TestReq.put("/api/settings/graph").body_json("{\"extractionChunkTokens\":100}"))
+                assert bad_graph.status == 400u16
+                assert bad_graph.body_text()?.contains("extractionChunkTokens must be at least 500")
+                let graph = http.call_exchange(http.TestReq.put("/api/settings/graph").body_json("{\"extractionChunkTokens\":500.9}"))
+                assert graph.status == 200u16
+                assert graph.body_text()?.contains("\"extractionChunkTokens\":500")
+                let bad_comp = http.call_exchange(http.TestReq.put("/api/settings/compaction").body_json("{\"thresholdTokens\":1000}"))
+                assert bad_comp.status == 400u16
+                assert bad_comp.body_text()?.contains("thresholdTokens must be at least 32000")
+                let rec = http.call_exchange(http.TestReq.put("/api/settings/records").body_json("{\"my-plugin:notes\":{\"extraction\":false}}"))
+                assert rec.status == 200u16
+                assert rec.body_text()?.contains("\"my-plugin:notes\":{\"extraction\":false}")
+                let bad_rec = http.call_exchange(http.TestReq.put("/api/settings/records").body_json("{\"bad\":{\"extraction\":false}}"))
+                assert bad_rec.status == 400u16
+                assert bad_rec.body_text()? == "{\"error\":\"\\\"bad\\\" is not a plugin record kind id\"}"
+                let bad_agent_fa = http.call_exchange(http.TestReq.put("/api/settings/agent").body_json("{\"fileAccess\":{\"restricted\":true,\"folders\":[\"C:\\\\temp\"]}}"))
+                assert bad_agent_fa.status == 400u16
+                assert bad_agent_fa.body_text()? == "{\"error\":\"fileAccess.folders must be absolute on the server filesystem (or start with ~/)\"}"
+                let agent = http.call_exchange(http.TestReq.put("/api/settings/agent").body_json("{\"prompts\":{\"shared/10-voice.md\":true,\"system-prompt.md\":true}}"))
+                assert agent.status == 200u16
+                assert agent.body_text()?.contains("\"agent\":{}")
+                let bad_theme = http.call_exchange(http.TestReq.put("/api/settings/appearance").body_json("{\"theme\":\"nope\"}"))
+                assert bad_theme.status == 400u16
+                assert bad_theme.body_text()? == "{\"error\":\"unknown theme \\\"nope\\\"\"}"
+                let existing = core.read_settings(core.resolve_paths(), load_dictation_or_empty("/packages/schema/data")) ?? core.json_object([])
+                let with_vanished = core.object_set(existing, "appearance", core.object_set(core.json_object([]), "theme", core.json_str("vanished")))
+                std.sys.Fs.write("/data/settings.json", std.bytes.of_str(core.write_json_pretty(with_vanished)))?
+                let healed_theme = http.call_exchange(http.TestReq.put("/api/settings/appearance").body_json("{\"theme\":\"vanished\",\"proseFontSize\":18}"))
+                assert healed_theme.status == 200u16
+                assert healed_theme.body_text()?.contains("\"theme\":\"default\"")
+                assert healed_theme.body_text()?.contains("\"proseFontSize\":18")
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENROUTER_API_KEY\":\"k\",\"LH_CUSTOM_STT_AUTH\":{\"baseUrl\":\"https://a.example\",\"key\":\"secret\"}}"))?
+                let dict1 = http.call_exchange(http.TestReq.put("/api/settings/dictation").body_json("{\"engine\":\"custom\",\"customBaseUrl\":\"https://a.example/\",\"customModel\":\"  m  \"}"))
+                assert dict1.status == 200u16
+                assert dict1.body_text()?.contains("\"customBaseUrl\":\"https://a.example\"")
+                assert dict1.body_text()?.contains("\"customModel\":\"m\"")
+                let auth_after_1 = std.text.from_utf8_lossy(std.sys.Fs.read("/auth.json")?.view_of())
+                assert !auth_after_1.contains("LH_CUSTOM_STT_AUTH")
+                assert auth_after_1.contains("OPENROUTER_API_KEY")
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{corrupt"))?
+                let dict_fail = http.call_exchange(http.TestReq.put("/api/settings/dictation").body_json("{\"engine\":\"custom\",\"customBaseUrl\":\"https://b.example\"}"))
+                assert dict_fail.status == 500u16
+                assert dict_fail.body_text()? == "{\"error\":\"Unable to clear the previous custom transcription credential.\"}"
+                let settings_after_fail = http.call_exchange(http.TestReq.get("/api/settings")).body_text()?
+                assert settings_after_fail.contains("\"customBaseUrl\":\"https://a.example\"")
+                let cc = http.call_exchange(http.TestReq.put("/api/settings/claudeCode").body_json("{\"enabled\":true}"))
+                assert cc.status == 200u16
+                assert cc.body_text()?.contains("\"claudeCode\":{\"enabled\":true}")
+                let agy = http.call_exchange(http.TestReq.put("/api/settings/antigravity").body_json("{\"enabled\":true}"))
+                assert agy.status == 200u16
+                assert agy.body_text()?.contains("\"antigravity\":{\"enabled\":true}")
+                let parakeet = http.call_exchange(http.TestReq.put("/api/settings/dictation").body_json("{\"engine\":\"parakeet\"}"))
+                assert parakeet.status == 400u16
+                assert parakeet.body_text()? == "{\"error\":\"Unsupported dictation engine\"}"
+                let unchanged_models = http.call_exchange(http.TestReq.put("/api/settings/models").body_json("{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"high\"}}"))
+                assert unchanged_models.status == 200u16
+            }
+        }
+    }
+}
