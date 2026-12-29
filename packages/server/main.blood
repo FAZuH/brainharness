@@ -567,6 +567,9 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core
             .None => return http.Response.empty(404u16),
         }
     }
+    if method is http.Method.Put && path == "/api/graph/render-settings" {
+        return put_render_settings_response(paths, data_lock, body)
+    }
     if !(method is http.Method.Get) && !(method is http.Method.Head) {
         return http.Response.empty(404u16)
     }
@@ -580,6 +583,10 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core
         json_response(200u16, prompts_response(paths))
     } else if path == "/api/jobs" {
         jobs_response(paths, raw_path)
+    } else if path == "/api/graph/render-settings" {
+        get_render_settings_response(paths)
+    } else if path == "/api/graph/status" {
+        graph_status_response()
     } else if method is http.Method.Head && path == "/api/events" {
         http.Response.empty(200u16)
             .with_content_type("text/event-stream")
