@@ -14,19 +14,65 @@ priv fn cr_utf16_width(cp: u32) -> u64 {
     if cp > 0xFFFFu32 { 2u64 } else { 1u64 }
 }
 
+priv fn cr_internal_atom_end(s: str, at: u64) -> (u64, u64) {
+    let dec = std.text.decode_char(s, at)
+    let next = at + dec.len
+    if dec.c == 0xE000u32 && next < s.len() {
+        let dec2 = std.text.decode_char(s, next)
+        if dec2.c == 0xE000u32 || (dec2.c >= 0xE001u32 && dec2.c <= 0xE800u32) {
+            return (next + dec2.len, 1u64)
+        }
+    }
+    (next, cr_utf16_width(dec.c))
+}
+
+priv fn cr_internal_u16_len(s: str) -> u64 {
+    let acc: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let (next, w) = cr_internal_atom_end(s, pos)
+        acc += w
+        pos = next
+    }
+    acc
+}
+
+priv fn cr_next_cluster_end(s: str, at: u64) -> u64 {
+    let dec = std.text.decode_char(s, at)
+    if dec.c == 0xE000u32 {
+        let (next, _) = cr_internal_atom_end(s, at)
+        if next > at + dec.len { return next }
+    }
+    let end = std.text.next_grapheme(s, at)
+    // Never cut inside an internal U+E000 escape pair that follows a base char.
+    if end < s.len() {
+        let dec_end = std.text.decode_char(s, end)
+        if dec_end.c == 0xE000u32 && end + dec_end.len < s.len() {
+            let dec_prev = std.text.decode_char(s, at)
+            if dec_prev.c != 0xE000u32 { return end }
+        }
+    }
+    end
+}
+
 priv fn cr_title_from_prompt(prompt: str) -> str {
     let one_line: str = ""
     let in_ws = false
-    for cp in prompt.chars() {
-        if cr_is_js_ws(cp) {
+    let p: u64 = 0u64
+    while p < prompt.len() {
+        let (next, _) = cr_internal_atom_end(prompt, p)
+        if next == p { break }
+        let dec = std.text.decode_char(prompt, p)
+        if next == p + dec.len && cr_is_js_ws(dec.c) {
             if !in_ws {
                 one_line.push(" ")
                 in_ws = true
             }
         } else {
-            std.text.push_scalar(mut one_line, cp)
+            one_line.push(prompt[p..next])
             in_ws = false
         }
+        p = next
     }
     let trimmed = core.js_trim(one_line)
     let total_u16: u64 = 0u64
@@ -35,19 +81,18 @@ priv fn cr_title_from_prompt(prompt: str) -> str {
     let byte_pos: u64 = 0u64
     let limit_exceeded = false
     while byte_pos < trimmed.len() {
-        let dec = std.text.decode_char(trimmed, byte_pos)
-        let cp = dec.c
-        let w = cr_utf16_width(cp)
+        let (next, w) = cr_internal_atom_end(trimmed, byte_pos)
+        let is_space = next == byte_pos + 1u64 && trimmed.byte(byte_pos) == 0x20u8
         if !limit_exceeded {
             if u16_pos + w > CHAT_TITLE_MAX_CHARS {
                 limit_exceeded = true
-            } else if cp == 0x20u32 {
+            } else if is_space {
                 last_space_byte = .Some(byte_pos)
             }
         }
         u16_pos += w
         total_u16 += w
-        byte_pos += dec.len
+        byte_pos = next
     }
     if total_u16 <= CHAT_TITLE_MAX_CHARS {
         return trimmed.clone()
@@ -62,11 +107,14 @@ priv fn cr_title_from_prompt(prompt: str) -> str {
         .None => {
             let head: str = ""
             let acc: u64 = 0u64
-            for cp in trimmed.chars() {
-                let w = cr_utf16_width(cp)
+            let pos: u64 = 0u64
+            while pos < trimmed.len() {
+                let end = cr_next_cluster_end(trimmed, pos)
+                let w = cr_internal_u16_len(trimmed[pos..end])
                 if acc + w > CHAT_TITLE_MAX_CHARS { break }
-                std.text.push_scalar(mut head, cp)
+                head.push(trimmed[pos..end])
                 acc += w
+                pos = end
             }
             if head.is_empty() { "" } else {
                 head.push("…")
@@ -123,8 +171,9 @@ priv fn cr_query_decode(raw: str) -> Option<str> {
     }
 }
 
-priv fn cr_query_param(raw_path: str, name: str) -> Option<str> {
-    let qpos: u64 = try { raw_path.find("?")? } catch { NotFound { .. } => return .None }
+priv fn cr_query_values(raw_path: str, name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let qpos: u64 = try { raw_path.find("?")? } catch { NotFound { .. } => return out }
     let rest = raw_path[qpos + 1u64..raw_path.len()]
     let end = rest.len()
     for i in 0..rest.len() {
@@ -146,10 +195,13 @@ priv fn cr_query_param(raw_path: str, name: str) -> Option<str> {
             .None => continue,
         }
         if k == name {
-            return cr_query_decode(raw_v)
+            match cr_query_decode(raw_v) {
+                .Some { value } => out.push(value),
+                .None => {},
+            }
         }
     }
-    .None
+    out
 }
 
 priv fn cr_error_code(status: u16, message: str, code: str) -> http.Response {
@@ -218,28 +270,33 @@ pub fn first_composer_model(models: Option<std.json.Value>, session: Option<std.
         .Some { value } => if value.is_object() { .Some(value.clone()) } else { .None },
         .None => .None,
     }
-    let s = match sess {
-        .Some { value } => value,
-        .None => return core.first_composer_model(models, levels),
-    }
     let strong: Option<std.json.Value> = match models {
         .Some { value } => if value.is_object() { core.obj_get_obj(value, "strong") } else { .None },
         .None => .None,
     }
-    let model_obj: Option<std.json.Value> = match core.obj_get_obj(s, "model") {
-        .Some { value } => .Some(value),
+    let model_obj: Option<std.json.Value> = match sess {
+        .Some { value: s } => match core.obj_get_obj(s, "model") {
+            .Some { value } => .Some(value),
+            .None => match strong {
+                .Some { value: st } => core.obj_get_obj(st, "model"),
+                .None => .None,
+            },
+        },
         .None => match strong {
             .Some { value: st } => core.obj_get_obj(st, "model"),
             .None => .None,
         },
     }
-    let thinking_level: Option<str> = match core.obj_get_str(s, "thinkingLevel") {
-        .Some { value } => if core.is_thinking_level(value) { .Some(value) } else { .None },
-        .None => match strong {
-            .Some { value: st } => match core.obj_get_str(st, "thinkingLevel") {
-                .Some { value } => if core.is_thinking_level(value) { .Some(value) } else { .None },
+    let thinking_level: Option<str> = match sess {
+        .Some { value: s } => match core.obj_get_str(s, "thinkingLevel") {
+            .Some { value } => .Some(value),
+            .None => match strong {
+                .Some { value: st } => core.obj_get_str(st, "thinkingLevel"),
                 .None => .None,
             },
+        },
+        .None => match strong {
+            .Some { value: st } => core.obj_get_str(st, "thinkingLevel"),
             .None => .None,
         },
     }
@@ -352,7 +409,7 @@ priv fn cr_chains_for_selection(picked_ids: Vec<str>, chains: Vec<core.GraphChai
             sorted_premises.push(p.clone())
             let _ = chained.insert(p.clone())
         }
-        sorted_premises.sort_by { a, b => std.text.cmp(a, b) }
+        sorted_premises.sort_by { a, b => core.utf16_cmp(a, b) }
         let _ = chained.insert(conclusion.clone())
         included.push(SelectionChain { id, premises: sorted_premises, conclusion })
     }
@@ -361,13 +418,13 @@ priv fn cr_chains_for_selection(picked_ids: Vec<str>, chains: Vec<core.GraphChai
             included.push(SelectionChain { id: id.clone(), premises: Vec.new<str>(), conclusion: id.clone() })
         }
     }
-    included.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    included.sort_by { a, b => core.utf16_cmp(a.id, b.id) }
     included
 }
 
-priv fn cr_build_graph_context_message(data_dir: str, picks: Vec<GraphContextPick>) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let nodes = try { core.graph_store_read_nodes(data_dir)? } catch { core.GraphFormatError { .. } => Vec.new<core.GraphNode>() }
-    let chains = try { core.graph_store_read_chains(data_dir)? } catch { core.GraphFormatError { .. } => Vec.new<core.GraphChain>() }
+priv fn cr_build_graph_context_message(data_dir: str, picks: Vec<GraphContextPick>) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let nodes = try { core.graph_store_read_nodes(data_dir)? } catch { core.GraphFormatError { .. } => return .Err("Unsupported graph format version") }
+    let chains = try { core.graph_store_read_chains(data_dir)? } catch { core.GraphFormatError { .. } => return .Err("Unsupported graph format version") }
     let names: std.Map<str, str> = std.Map.new<str, str>()
     for node in nodes {
         match (node.id(), node.name()) {
@@ -413,7 +470,7 @@ priv fn cr_build_graph_context_message(data_dir: str, picks: Vec<GraphContextPic
     let details = std.json.object()
     details.push("propositions", core.json_list(props_json))
     details.push("chains", core.json_list(chains_json))
-    let msg_id = try { core.new_message_id()? } catch { std.os.Errno { .. } => "msg_0" }
+    let msg_id = try { core.new_message_id()? } catch { std.os.Errno { code } => return .Err(std.sys.io_of(code, "").kind.message()) }
     let now_ms: u64 = (std.time.wall_ns() / 1_000_000i64).to_u64()
     let msg = std.json.object()
     msg.push("id", core.json_str(core.encode_plain_str(msg_id)))
@@ -423,7 +480,7 @@ priv fn cr_build_graph_context_message(data_dir: str, picks: Vec<GraphContextPic
     msg.push("display", core.json_bool(true))
     msg.push("details", details.finish())
     msg.push("timestamp", core.json_u64(now_ms))
-    msg.finish()
+    .Ok(msg.finish())
 }
 
 // ─── GET /api/chats/:id helpers ──────────────────────────────────────────────
@@ -458,17 +515,17 @@ priv fn cr_plugin_record_bound_practice(chat: core.ChatRecord) -> bool {
     }
 }
 
-priv fn cr_session_coverage_json(data_dir: str, chat: core.ChatRecord) -> std.json.Value needs { std.sys.Fs } {
+priv fn cr_session_coverage_json(data_dir: str, chat: core.ChatRecord) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     let id = match chat.id() {
         .Some { value } => value,
-        .None => return core.json_null(),
+        .None => return .Ok(core.json_null()),
     }
     let kind = chat.kind() ?? "teach"
     let plugin_kind = cr_is_plugin_kind(kind)
     let entries: Vec<core.CoverageEntry> = if plugin_kind || kind == "practice" {
         Vec.new<core.CoverageEntry>()
     } else {
-        try { core.graph_store_read_coverage(data_dir)? } catch { core.GraphFormatError { .. } => return core.json_null() }
+        try { core.graph_store_read_coverage(data_dir)? } catch { core.GraphFormatError { .. } => return .Err("Unsupported graph format version") }
     }
     let cov = core.coverage_of(chat.messages(), entries, id)
     let last_folded_at: Option<str> = .None
@@ -502,7 +559,7 @@ priv fn cr_session_coverage_json(data_dir: str, chat: core.ChatRecord) -> std.js
         .None => o.push("lastFoldedAt", core.json_null()),
     }
     o.push("lastError", core.json_null())
-    o.finish()
+    .Ok(o.finish())
 }
 
 priv fn cr_dispatch_jobs_json(data_dir: str, chat_id: str) -> std.json.Value needs { std.sys.Fs } {
@@ -549,7 +606,15 @@ priv fn list_chats_response(paths: core.Paths, data_lock: view std.sync.Mutex<()
 }
 
 priv fn cr_create_chat_locked(paths: core.Paths, bus: core.EventBus, chat_title: str, kind_arg: Option<str>, picks: Vec<GraphContextPick>) -> Result<core.ChatRecord, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let chat = match core.create_chat(paths.data, bus, chat_title, kind_arg, .None) {
+    let gc_msg: Option<std.json.Value> = if picks.len() > 0u64 {
+        match cr_build_graph_context_message(paths.data, picks) {
+            .Ok { value } => .Some(value),
+            .Err { error } => return .Err(error),
+        }
+    } else {
+        .None
+    }
+    let chat = match core.create_chat_internal_title(paths.data, bus, chat_title, kind_arg, .None) {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
@@ -571,7 +636,10 @@ priv fn cr_create_chat_locked(paths: core.Paths, bus: core.EventBus, chat_title:
                                 .Some { value: tl } => cs.push("thinkingLevel", std.json.Value.Str { value: tl }),
                                 .None => {},
                             }
-                            let _ = core.save_settings(paths.data, plain_id, cs.finish())
+                            match core.save_settings(paths.data, plain_id, cs.finish()) {
+                                .Ok { .. } => {},
+                                .Err { error } => return .Err(error),
+                            }
                         },
                         _ => {},
                     },
@@ -583,11 +651,16 @@ priv fn cr_create_chat_locked(paths: core.Paths, bus: core.EventBus, chat_title:
         },
         .None => {},
     }
-    if picks.len() > 0u64 {
-        let msg = cr_build_graph_context_message(paths.data, picks)
-        let msgs: Vec<std.json.Value> = Vec.new()
-        msgs.push(msg)
-        let _ = core.save_messages(paths.data, plain_id, core.json_list(msgs), false)
+    match gc_msg {
+        .Some { value: msg } => {
+            let msgs: Vec<std.json.Value> = Vec.new()
+            msgs.push(msg)
+            match core.save_messages(paths.data, plain_id, core.json_list(msgs), false) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+        },
+        .None => {},
     }
     .Ok(chat)
 }
@@ -608,7 +681,7 @@ priv fn create_chat_response(paths: core.Paths, data_lock: view std.sync.Mutex<(
     let title_input: str = if raw_title.is_empty() {
         "Untitled session"
     } else {
-        core.decode_internal_str(raw_title)
+        raw_title
     }
     let chat_title: str = cr_title_from_prompt(title_input)
     let kind_arg: Option<str> = if parsed.is_object() {
@@ -645,29 +718,32 @@ priv fn create_chat_response(paths: core.Paths, data_lock: view std.sync.Mutex<(
             match chat.title() { .Some { value } => o.push("title", std.json.Value.Str { value }), .None => {} }
             json_response(200u16, o.finish())
         },
-        .Err { error } => error_response(500u16, error),
+        .Err { .. } => http.Response.empty(500u16),
     }
 }
 
 priv fn get_chat_response(paths: core.Paths, price_catalog: core.PriceCatalog, id: str, raw_path: str) -> http.Response needs { std.sys.Fs } {
+    let views = cr_query_values(raw_path, "view")
+    if views.len() > 1u64 {
+        return http.Response.empty(400u16)
+    }
     let chat = match core.get_chat(paths.data, id) {
         .Some { value } => value,
         .None => return error_response(404u16, "Not found"),
     }
     let pricing = core.session_cost(price_catalog, chat)
-    match cr_query_param(raw_path, "view") {
-        .Some { value: view_mode } => {
-            if view_mode == "stats" {
-                let o = std.json.object()
-                match core.obj_get(chat.raw, "turns") {
-                    .Some { value } => o.push("turns", value),
-                    .None => {},
-                }
-                o.push("pricing", core.SessionPricing.to_json(pricing))
-                return json_response(200u16, o.finish())
-            }
-        },
-        .None => {},
+    if views.len() == 1u64 && views[0] == "stats" {
+        let o = std.json.object()
+        match core.obj_get(chat.raw, "turns") {
+            .Some { value } => o.push("turns", value),
+            .None => {},
+        }
+        o.push("pricing", core.SessionPricing.to_json(pricing))
+        return json_response(200u16, o.finish())
+    }
+    let coverage = match cr_session_coverage_json(paths.data, chat) {
+        .Ok { value } => value,
+        .Err { .. } => return http.Response.empty(500u16),
     }
     let projected = core.object_without(chat.raw, "imageSnapshots")
     projected = core.object_without(projected, "sessionKindBinding")
@@ -675,7 +751,7 @@ priv fn get_chat_response(paths: core.Paths, price_catalog: core.PriceCatalog, i
     projected = core.object_set(projected, "pricing", core.SessionPricing.to_json(pricing))
     projected = core.object_set(projected, "turnInFlight", core.json_bool(false))
     projected = core.object_set(projected, "compacting", core.json_bool(false))
-    projected = core.object_set(projected, "coverage", cr_session_coverage_json(paths.data, chat))
+    projected = core.object_set(projected, "coverage", coverage)
     projected = core.object_set(projected, "hasRecord", core.json_bool(cr_has_record(chat)))
     projected = core.object_set(projected, "pluginRecordBoundPractice", core.json_bool(cr_plugin_record_bound_practice(chat)))
     projected = core.object_set(projected, "jobs", cr_dispatch_jobs_json(paths.data, id))
@@ -699,17 +775,17 @@ priv fn cr_rename_chat_locked(paths: core.Paths, bus: core.EventBus, id: str, bo
     } else {
         return error_response(400u16, "title must be a non-empty string")
     }
-    let plain_title = core.js_trim(core.decode_internal_str(raw_title))
-    if plain_title.is_empty() {
+    let trimmed_title = core.js_trim(raw_title)
+    if trimmed_title.is_empty() {
         return error_response(400u16, "title must be a non-empty string")
     }
-    match core.rename_chat(paths.data, bus, id, plain_title) {
+    match core.rename_chat_internal_title(paths.data, bus, id, trimmed_title) {
         .Ok { value: record } => {
             let o = std.json.object()
             match record.title() { .Some { value } => o.push("title", std.json.Value.Str { value }), .None => {} }
             json_response(200u16, o.finish())
         },
-        .Err { error } => error_response(500u16, error),
+        .Err { .. } => http.Response.empty(500u16),
     }
 }
 

@@ -271,15 +271,14 @@ fn binding_to_json(b: ChatSessionKindBinding) -> std.json.Value {
     json_object(entries)
 }
 
-// title, kind and binding fields are plain text.
-pub fn create_chat(data_dir: str, bus: EventBus, title: str, kind: Option<str>, binding: Option<ChatSessionKindBinding>) -> Result<ChatRecord, str> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+fn create_chat_with_title(data_dir: str, bus: EventBus, title_internal: str, kind: Option<str>, binding: Option<ChatSessionKindBinding>) -> Result<ChatRecord, str> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let now = iso_now()
     let id = try { new_chat_id()? } catch { std.os.Errno { code } => return .Err(std.sys.io_of(code, "").kind.message()) }
-    let trimmed = js_trim(title)
+    let trimmed = js_trim(title_internal)
     let final_title = if trimmed.is_empty() { "Untitled session" } else { trimmed }
     let entries: Vec<(str, std.json.Value)> = Vec.new()
     entries.push(("id", json_str(encode_plain_str(id))))
-    entries.push(("title", json_str(encode_plain_str(final_title))))
+    entries.push(("title", json_str(final_title)))
     entries.push(("createdAt", json_str(encode_plain_str(now))))
     entries.push(("updatedAt", json_str(encode_plain_str(now))))
     entries.push(("messages", json_list(Vec.new<std.json.Value>())))
@@ -310,6 +309,16 @@ pub fn create_chat(data_dir: str, bus: EventBus, title: str, kind: Option<str>, 
     let saved = write_chat(data_dir, record, false)?
     let _ = emit(bus, EVENT_CHATS_CHANGED, "{}")
     .Ok(saved)
+}
+
+// title, kind and binding fields are plain text.
+pub fn create_chat(data_dir: str, bus: EventBus, title: str, kind: Option<str>, binding: Option<ChatSessionKindBinding>) -> Result<ChatRecord, str> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    create_chat_with_title(data_dir, bus, encode_plain_str(title), kind, binding)
+}
+
+// title is internal string form; kind and binding fields are plain text.
+pub fn create_chat_internal_title(data_dir: str, bus: EventBus, title: str, kind: Option<str>, binding: Option<ChatSessionKindBinding>) -> Result<ChatRecord, str> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    create_chat_with_title(data_dir, bus, title, kind, binding)
 }
 
 fn internal_from_utf16_units(units: Vec<u16>, start: u64, end: u64) -> str {
@@ -806,18 +815,27 @@ pub fn save_settings(data_dir: str, id: str, settings: std.json.Value) -> Result
     .Ok(())
 }
 
-// title is plain text.
-pub fn rename_chat(data_dir: str, bus: EventBus, id: str, title: str) -> Result<ChatRecord, str> needs { std.sys.Fs } {
+fn rename_chat_with_title(data_dir: str, bus: EventBus, id: str, title_internal: str) -> Result<ChatRecord, str> needs { std.sys.Fs } {
     let record = match read_stored_chat(data_dir, id) {
         .Some { value } => value,
         .None => return .Err("Chat not found: ${id}"),
     }
-    let trimmed = js_trim(title)
+    let trimmed = js_trim(title_internal)
     let final_title = if trimmed.is_empty() { "Untitled session" } else { trimmed }
-    record = ChatRecord { raw: object_set(record.raw, "title", json_str(encode_plain_str(final_title))) }
+    record = ChatRecord { raw: object_set(record.raw, "title", json_str(final_title)) }
     let _ = write_chat(data_dir, record, false)?
     let _ = emit(bus, EVENT_CHATS_CHANGED, "{}")
     .Ok(public_chat(record))
+}
+
+// title is plain text.
+pub fn rename_chat(data_dir: str, bus: EventBus, id: str, title: str) -> Result<ChatRecord, str> needs { std.sys.Fs } {
+    rename_chat_with_title(data_dir, bus, id, encode_plain_str(title))
+}
+
+// title is internal string form.
+pub fn rename_chat_internal_title(data_dir: str, bus: EventBus, id: str, title: str) -> Result<ChatRecord, str> needs { std.sys.Fs } {
+    rename_chat_with_title(data_dir, bus, id, title)
 }
 
 pub fn delete_chat(data_dir: str, bus: EventBus, id: str) -> bool needs { std.sys.Fs } {

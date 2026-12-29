@@ -382,7 +382,7 @@ fn utf16_len_plain(s: str) -> u64 {
     n
 }
 
-fn utf16_cmp(a: str, b: str) -> std.Ordering {
+pub fn utf16_cmp(a: str, b: str) -> std.Ordering {
     let ua = ids_utf16_units(a)
     let ub = ids_utf16_units(b)
     let n = if ua.len() < ub.len() { ua.len() } else { ub.len() }

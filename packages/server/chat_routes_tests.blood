@@ -232,3 +232,206 @@ test "PUT /api/chats/:id/settings validates and clamps thinkingLevel" {
         }
     }
 }
+
+priv layer FailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5i32 }
+    }
+}
+
+priv fn cr_close_count(move c: std.sync.Mutex<u64>) {
+    let _ = std.sync.Mutex.into_inner<u64>(move c)
+}
+
+priv layer FailNthRenameFs(target: u64): std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    defer cr_close_count(move count)
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let n = std.sync.Mutex.with<u64, u64>(count, |mut c: u64| -> u64 {
+            c += 1u64
+            c
+        })
+        if n == target {
+            fail std.sys.io(std.sys.IoKind.Denied, from.display_safe())
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "POST /api/chats returns 500 when save_settings fails" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        cr_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/schema-data")?
+            std.sys.Fs.write(
+                "/data/settings.json",
+                std.bytes.of_str("{\"version\":1,\"models\":{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"low\"}}}"),
+            )?
+            provide { FailNthRenameFs(2u64) } {
+                let static_config = resolve_config("/")
+                provide { ServerExchange(static_config) } {
+                    let res = http.call_exchange(cr_post_req("/api/chats", "{\"title\":\"Half\"}"))
+                    assert res.status == 500u16
+                    std.test.assert_eq_str("empty", res.body_text()?, "")
+                }
+            }
+        }
+    }
+}
+
+test "POST /api/chats returns 500 when save_messages fails" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        cr_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/schema-data")?
+            provide { FailNthRenameFs(2u64) } {
+                let static_config = resolve_config("/")
+                provide { ServerExchange(static_config) } {
+                    let res = http.call_exchange(cr_post_req(
+                        "/api/chats",
+                        "{\"title\":\"GC\",\"graphContext\":{\"propositions\":[{\"id\":\"n1\",\"name\":\"N1\",\"statement\":\"S1\"}]}}",
+                    ))
+                    assert res.status == 500u16
+                    std.test.assert_eq_str("empty", res.body_text()?, "")
+                }
+            }
+        }
+    }
+}
+
+test "cr_build_graph_context_message propagates new_message_id failure" {
+    provide { std.sys.Clock.Live, FailRandom, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/graph")?
+        let picks: Vec<GraphContextPick> = [GraphContextPick { id: "n1", name: "N1", statement: "S1" }]
+        assert cr_build_graph_context_message("/data", picks).is_err()
+    }
+}
+
+test "future graph format.json returns 500 on GET chat and POST graphContext" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        cr_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/data/graph")?
+            std.sys.Fs.make_dir_all("/schema-data")?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let created = http.call_exchange(cr_post_req("/api/chats", "{\"title\":\"Ok\"}"))
+                assert created.status == 200u16
+                let cb = core.parse_json(created.body_text()?) ?? std.json.Value.Null
+                let id = core.obj_get_str(cb, "id") ?? ""
+
+                std.sys.Fs.write("/data/graph/format.json", std.bytes.of_str("{\"version\":99}"))?
+
+                let get_res = http.call_exchange(http.TestReq.get("/api/chats/${id}"))
+                assert get_res.status == 500u16
+                std.test.assert_eq_str("get future empty", get_res.body_text()?, "")
+
+                let stats_res = http.call_exchange(http.TestReq.get("/api/chats/${id}?view=stats"))
+                assert stats_res.status == 200u16
+
+                let post_res = http.call_exchange(cr_post_req(
+                    "/api/chats",
+                    "{\"title\":\"GC\",\"graphContext\":{\"propositions\":[{\"id\":\"n1\",\"name\":\"N1\",\"statement\":\"S1\"}]}}",
+                ))
+                assert post_res.status == 500u16
+                std.test.assert_eq_str("post future empty", post_res.body_text()?, "")
+            }
+        }
+    }
+}
+
+test "POST and PUT rename preserve lone surrogates and literal U+E000" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        cr_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/schema-data")?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let created = http.call_exchange(cr_post_req("/api/chats", "{\"title\":\"A\\ud800B\\ue000C\"}"))
+                assert created.status == 200u16
+                let cbody = created.body_text()?
+                assert cbody.contains("\"title\":\"A\\ud800B\u{E000}C\"")
+                assert !cbody.contains("\u{FFFD}")
+                let cb = core.parse_json(cbody) ?? std.json.Value.Null
+                let id = core.obj_get_str(cb, "id") ?? ""
+                let disk1 = std.sys.Fs.read_text("/data/chats/${id}.json")?
+                assert disk1.contains("\"title\": \"A\\ud800B\u{E000}C\"")
+                assert !disk1.contains("\u{FFFD}")
+
+                let renamed = http.call_exchange(cr_put_req("/api/chats/${id}", "{\"title\":\"  X\\ud800Y\u{E000}Z  \"}"))
+                assert renamed.status == 200u16
+                let rbody = renamed.body_text()?
+                std.test.assert_eq_str("rename body", rbody, "{\"title\":\"X\\ud800Y\u{E000}Z\"}")
+                let disk2 = std.sys.Fs.read_text("/data/chats/${id}.json")?
+                assert disk2.contains("\"title\": \"X\\ud800Y\u{E000}Z\"")
+                assert !disk2.contains("\u{FFFD}")
+            }
+        }
+    }
+}
+
+test "first_composer_model keeps unknown thinkingLevel, chains sort UTF-16, repeated view returns 400" {
+    let levels = cr_test_levels()
+    let models = core.parse_json("{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"weird-strong\"}}") ?? std.json.Value.Null
+    let d_no_sess = first_composer_model(.Some(models.clone()), .None, levels)
+    std.test.assert_eq_str("no sess keeps unknown", d_no_sess.thinking_level ?? "", "weird-strong")
+    let sess = core.parse_json("{\"thinkingLevel\":\"weird-sess\"}") ?? std.json.Value.Null
+    let d_sess = first_composer_model(.Some(models), .Some(sess), levels)
+    std.test.assert_eq_str("sess keeps unknown", d_sess.thinking_level ?? "", "weird-sess")
+
+    // UTF-16 order: U+1F600 (0xD83D 0xDE00) < U+E000 (0xE000), whereas UTF-8 F0... > EE...
+    let emoji_id = "\u{1F600}"
+    let pua_id = "\u{E000}\u{E000}"
+    let chain_raw = core.parse_json("{\"id\":\"arg_1\",\"premises\":[\"\\ue000\",\"\u{1F600}\"],\"conclusion\":\"c\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"provenance\":[]}") ?? std.json.Value.Null
+    let chain = match core.parse_graph_chain(chain_raw) {
+        .Some { value } => value,
+        .None => { assert false; core.GraphChain { raw: std.json.Value.Null } },
+    }
+    let sel = cr_chains_for_selection([emoji_id.clone(), pua_id.clone(), "c"], [chain])
+    assert sel.len() == 1u64
+    std.test.assert_eq_str("first premise is emoji", sel[0].premises[0], emoji_id)
+    std.test.assert_eq_str("second premise is pua", sel[0].premises[1], pua_id)
+
+    let singletons = cr_chains_for_selection([pua_id.clone(), emoji_id.clone()], Vec.new<core.GraphChain>())
+    assert singletons.len() == 2u64
+    std.test.assert_eq_str("first singleton id is emoji", singletons[0].id, emoji_id)
+    std.test.assert_eq_str("second singleton id is pua", singletons[1].id, pua_id)
+
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        cr_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/schema-data")?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let created = http.call_exchange(cr_post_req("/api/chats", "{\"title\":\"V\"}"))
+                let cb = core.parse_json(created.body_text()?) ?? std.json.Value.Null
+                let id = core.obj_get_str(cb, "id") ?? ""
+                let rep1 = http.call_exchange(http.TestReq.get("/api/chats/${id}?view=stats&view=stats"))
+                assert rep1.status == 400u16
+                std.test.assert_eq_str("rep1 empty", rep1.body_text()?, "")
+                let rep2 = http.call_exchange(http.TestReq.get("/api/chats/${id}?view=stats&view=other"))
+                assert rep2.status == 400u16
+                std.test.assert_eq_str("rep2 empty", rep2.body_text()?, "")
+            }
+        }
+    }
+}
+
+test "title_from_prompt cuts at grapheme boundaries" {
+    // 71 'a's + "e\u{0301}" (2 UTF-16 code units, 1 grapheme cluster) = 73 UTF-16 units
+    let prefix71 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let input = "${prefix71}e\u{0301}z"
+    std.test.assert_eq_str("combining mark kept whole", cr_title_from_prompt(input), "${prefix71}…")
+    // 71 'a's + U+1F600 (2 UTF-16 code units, 1 grapheme) = 73 UTF-16 units
+    std.test.assert_eq_str("surrogate pair kept whole", cr_title_from_prompt("${prefix71}\u{1F600}"), "${prefix71}…")
+    // 70 'a's + family emoji ZWJ (7 UTF-16 units, 1 grapheme) = 77 UTF-16 units
+    let prefix70 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    std.test.assert_eq_str("zwj emoji kept whole", cr_title_from_prompt("${prefix70}👨\u{200D}👩\u{200D}👧"), "${prefix70}…")
+}
