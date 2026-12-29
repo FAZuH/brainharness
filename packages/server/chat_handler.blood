@@ -318,20 +318,127 @@ priv fn ch_is_side_question_marker(m: std.json.Value) -> bool {
     ct == "side-question" || ct == "side-question-told"
 }
 
+// pluginQuestionResultMatches without the plugin schema check of a saved answer.
 priv fn ch_result_matches_occ(result: std.json.Value, occ: ChatOccurrence) -> bool {
     if (core.json_get_plain(result, "role") ?? "") != "toolResult" { return false }
-    let ro = match core.obj_get_obj(result, "lhQuestionOccurrence") {
+    if core.obj_get(result, "isError").is_some() && ce_json_truthy(core.obj_get(result, "isError") ?? std.json.Value.Null) {
+        return false
+    }
+    if (core.json_get_istr(result, "toolCallId") ?? "") != occ.tool_call_id { return false }
+    if (core.json_get_istr(result, "toolName") ?? "") != occ.tool_name { return false }
+    let details = core.obj_get(result, "details") ?? std.json.Value.Null
+    if (core.json_get_plain(details, "kind") ?? "") == "plugin-question-cancelled" &&
+       ch_occurrence_equals(details, "occurrence", occ) {
+        let reason = core.json_get_plain(details, "reason") ?? ""
+        let id_ok = match core.obj_get(details, "questionId") {
+            .Some { .. } => !core.js_trim(core.json_get_istr(details, "questionId") ?? "").is_empty(),
+            .None => reason != "incompatible",
+        }
+        if id_ok && (reason == "dismissed" || reason == "incompatible" || reason == "unreadable-protocol") {
+            return true
+        }
+    }
+    ch_occurrence_equals(result, "lhQuestionOccurrence", occ)
+}
+
+priv fn ch_occurrence_equals(parent: std.json.Value, key: str, occ: ChatOccurrence) -> bool {
+    let value = match core.obj_get_obj(parent, key) {
         .Some { value } => value,
         .None => return false,
     }
-    match ch_parse_occurrence(ro) {
-        .Ok { value } => ch_same_occurrence(value, occ),
+    match ch_parse_occurrence(value) {
+        .Ok { value: parsed } => ch_same_occurrence(parsed, occ),
         .Err { .. } => false,
     }
 }
 
+// Matches /^[a-z0-9]+(?:-[a-z0-9]+)*$/ from schema/src/plugin-questions.ts.
+priv fn ch_is_plugin_id(s: str) -> bool {
+    if s.is_empty() { return false }
+    let prev_dash = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_alnum = (b >= 0x61u8 && b <= 0x7au8) || (b >= 0x30u8 && b <= 0x39u8)
+        if is_alnum {
+            prev_dash = false
+        } else if b == 0x2du8 && !prev_dash {
+            prev_dash = true
+        } else {
+            return false
+        }
+    }
+    !prev_dash
+}
+
+// Matches /^[A-Za-z0-9_-]{1,128}$/ from schema/src/plugin-questions.ts.
+priv fn ch_is_local_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 128u64 { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 0x41u8 && b <= 0x5au8) ||
+                 (b >= 0x61u8 && b <= 0x7au8) ||
+                 (b >= 0x30u8 && b <= 0x39u8) ||
+                 b == 0x5fu8 || b == 0x2du8
+        if !ok { return false }
+    }
+    true
+}
+
+// Matches readAnnotation()'s attempt branch in schema/src/plugin-questions.ts:523-541.
+// Raw saved lhQuestions entries have no "status" field; attempts lack snapshot fields.
+priv fn ch_is_raw_plugin_question_attempt(ann: std.json.Value) -> bool {
+    if !ann.is_object() { return false }
+    let pv = match core.obj_get(ann, "protocolVersion") {
+        .Some { value } => match sc_is_safe_nonneg_int(value) {
+            .Some { value: n } => n,
+            .None => return false,
+        },
+        .None => return false,
+    }
+    if pv != 1u64 && pv != 2u64 && pv != 3u64 { return false }
+    let pid = match core.json_get_istr(ann, "pluginId") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if !ch_is_plugin_id(pid) { return false }
+    let tid = match core.json_get_istr(ann, "typeId") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if !ch_is_local_id(tid) { return false }
+    let label = match core.json_get_istr(ann, "label") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if core.js_trim(label).is_empty() { return false }
+    let variant = match core.json_get_istr(ann, "variant") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if variant != "probe" && variant != "teach" { return false }
+    let has_rg = core.json_has(ann, "requiresGrading")
+    let rg_true = core.obj_get_bool(ann, "requiresGrading") == .Some(true)
+    if pv == 2u64 {
+        if !rg_true { return false }
+    } else if has_rg && (pv != 3u64 || !rg_true) {
+        return false
+    }
+    let snap_fields = [
+        "questionId", "occurrence", "contractVersion", "input",
+        "questionSchema", "answerSchema", "showThinking",
+        "requiresAnswerRefinement", "teachPresentation",
+    ]
+    for i in 0..snap_fields.len {
+        if core.json_has(ann, snap_fields[i]) {
+            return false
+        }
+    }
+    true
+}
+
 // Conservative check matching pluginQuestionCallsOf().some(c => answerable || unreadable).
-// Blood does not host plugins, so any unresolved non-failed lhQuestions annotation
+// Blood does not host plugins, so any unresolved non-attempt lhQuestions annotation
 // blocks non-plugin-question inputs with the old 400 error.
 priv fn ch_has_pending_plugin_question(messages: [std.json.Value]) -> bool {
     let mi = messages.len
@@ -339,7 +446,7 @@ priv fn ch_has_pending_plugin_question(messages: [std.json.Value]) -> bool {
         mi -= 1u64
         let m = messages[mi]
         if (core.json_get_plain(m, "role") ?? "") != "assistant" { continue }
-        let lhq = match core.obj_get_obj(m, "lhQuestions") {
+        let lhq = match core.obj_get(m, "lhQuestions") {
             .Some { value } => value,
             .None => continue,
         }
@@ -355,9 +462,11 @@ priv fn ch_has_pending_plugin_question(messages: [std.json.Value]) -> bool {
             if (core.json_get_plain(block, "type") ?? "") != "toolCall" { continue }
             let key: str = ""
             std.text.push_u64(mut key, ci)
-            if core.obj_get(lhq, key).is_none() { continue }
+            // A map that is not an object makes every tool call unreadable.
+            if lhq.is_object() && core.obj_get(lhq, key).is_none() { continue }
             let tid = core.json_get_istr(block, "id") ?? ""
             let tname = core.json_get_istr(block, "name") ?? ""
+            let identified = !core.js_trim(mid).is_empty() && !core.js_trim(tid).is_empty() && !core.js_trim(tname).is_empty()
             let occ = ChatOccurrence { message_id: mid.clone(), content_index: ci, tool_call_id: tid, tool_name: tname }
             let answered = false
             for j in (mi + 1u64)..messages.len {
@@ -368,13 +477,7 @@ priv fn ch_has_pending_plugin_question(messages: [std.json.Value]) -> bool {
             }
             if answered || is_blocked { continue }
             let ann = core.obj_get(lhq, key) ?? std.json.Value.Null
-            let status = core.json_get_plain(ann, "status") ?? ""
-            if status == "posed" || status == "unreadable" || ann.is_object() {
-                if status != "attempt" {
-                    return true
-                }
-            } else {
-                // Non-object annotation is unreadable.
+            if !identified || !ch_is_raw_plugin_question_attempt(ann) {
                 return true
             }
         }
@@ -702,18 +805,92 @@ priv fn ch_same_json_opt(a: Option<std.json.Value>, b: Option<std.json.Value>) -
     }
 }
 
+// ─── Submitted image checks (runtime/submission-images.ts) ──────────────────
+
+priv fn ch_bytes_at(bytes: [u8], offset: u64, expected: [u8]) -> bool {
+    if bytes.len < offset + expected.len { return false }
+    for i in 0..expected.len {
+        if bytes[offset + i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn ch_image_bytes_match(mime: str, bytes: [u8]) -> bool {
+    if mime == "image/png" { return ch_bytes_at(bytes, 0u64, [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]) }
+    if mime == "image/jpeg" {
+        return ch_bytes_at(bytes, 0u64, [0xffu8, 0xd8u8, 0xffu8]) && (bytes.len < 4u64 || bytes[3u64] != 0xf7u8)
+    }
+    if mime == "image/gif" { return ch_bytes_at(bytes, 0u64, b"GIF87a") || ch_bytes_at(bytes, 0u64, b"GIF89a") }
+    mime == "image/webp" && ch_bytes_at(bytes, 0u64, b"RIFF") && ch_bytes_at(bytes, 8u64, b"WEBP")
+}
+
+priv fn ch_images_match(images: std.json.Value) -> bool {
+    for image in core.json_items(images) {
+        let mime = core.obj_get_str(image, "mimeType") ?? ""
+        let bytes = core.base64_decode(core.obj_get_str(image, "data") ?? "")
+        if !ch_image_bytes_match(mime, bytes.view_of()) { return false }
+    }
+    true
+}
+
+priv fn ch_submitted_images_match(input_val: std.json.Value, input: ChatInput) -> bool {
+    match input {
+        ChatInput.Text { .. } | ChatInput.Thinking { .. } => match core.obj_get(input_val, "images") {
+            .Some { value } => ch_images_match(value),
+            .None => true,
+        },
+        ChatInput.Answer { answer, .. } => {
+            let channels = match core.obj_get(answer, "images") {
+                .Some { value } => value,
+                .None => return true,
+            }
+            for key in ["answer", "thinking", "readingThinking"] {
+                match core.obj_get(channels, key) {
+                    .Some { value } => if !ch_images_match(value) { return false },
+                    .None => {},
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+// Every check runs again on the record read under data_lock: another request
+// may have written or reserved the chat since the unlocked preflight.
 priv fn ch_save_parallel_answer_locked(
     paths: core.Paths,
     chat_id_plain: str,
-    tool_call_id: str,
-    tool_name: str,
-    answer: std.json.Value,
+    reservations: view DeletionReservations,
+    captured_created_at: Option<std.json.Value>,
+    captured_kind: Option<std.json.Value>,
+    input: ChatInput,
 ) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tool_call_id = match input {
+        ChatInput.Answer { tool_call_id: tid, .. } => tid,
+        _ => return .None,
+    }
     let current = match core.get_chat(paths.data, chat_id_plain) {
         .Some { value } => value,
         .None => return .Some(error_response(404u16, "Unknown chat")),
     }
     let msgs = core.json_items(current.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
+    if !ch_same_json_opt(captured_created_at, current.created_at_raw()) ||
+       !ch_same_json_opt(captured_kind, current.kind_raw()) ||
+       ch_assert_plugin_question_input_allowed(msgs.view_of(), input).is_err() ||
+       ch_assert_native_submission_target(msgs.view_of(), input).is_err() {
+        return .Some(ch_stale_submission_response())
+    }
+    if chat_deletion_reserved(reservations, chat_id_plain) {
+        return .Some(ch_deletion_pending_response())
+    }
+    let (tool_name, answer) = match ch_validate_input_targets(current, msgs.view_of(), input) {
+        .Ok { value } => match value {
+            .Some { value: target } => target,
+            .None => return .None,
+        },
+        .Err { error } => return .Some(error_response_raw(400u16, error)),
+    }
     let msg_id = try { core.new_message_id()? } catch {
         std.os.Errno { .. } => return .Some(http.Response.text(500u16, "Your input could not be saved. Please try again.")),
     }
@@ -726,6 +903,10 @@ priv fn ch_save_parallel_answer_locked(
     merged.push(appended)
     if !has_unresolved_question(merged.view_of()) && !ch_has_pending_plugin_question(merged.view_of()) {
         return .None
+    }
+    // Blood cannot decode or resize images, so none are ever saved.
+    if core.obj_get(answer, "images").is_some() {
+        return .Some(error_response(400u16, "Could not prepare the submitted image. Your input has been kept."))
     }
     match core.save_messages(paths.data, chat_id_plain, core.json_list(merged), false) {
         .Ok { .. } => .Some(settled_turn_response(.None)),
@@ -857,6 +1038,10 @@ pub fn post_chat_response(
         return provider_key_missing_response(conversation.provider, ["strong"])
     }
 
+    if !ch_submitted_images_match(input_val, input) {
+        return error_response(400u16, "Submitted image bytes do not match their declared format")
+    }
+
     // 6. Compaction gate seam.
     seam_chat_await_compaction(chat_id_plain)
     let post_compaction = match core.get_chat(paths.data, chat_id_plain) {
@@ -902,28 +1087,21 @@ pub fn post_chat_response(
 
     // 9. Parallel-question gate: an answer leaving a sibling question dangling
     // saves write-ahead and settles without starting a model turn.
-    match answer_to_save {
-        .Some { value: (tool_name, answer_json) } => {
-            let tool_call_id = match input {
-                ChatInput.Answer { tool_call_id: tid, .. } => tid,
-                _ => "",
-            }
-            let saved_res = std.sync.Mutex.with<(), Option<http.Response>>(data_lock, |mut _u: ()| -> Option<http.Response> {
-                ch_save_parallel_answer_locked(paths, chat_id_plain, tool_call_id, tool_name, answer_json)
-            })
-            match saved_res {
-                .Some { value: resp } => {
-                    if resp.status == 200u16 {
-                        let ev = std.json.object()
-                        ev.push("chatId", core.json_str(chat_id_internal))
-                        let _ = core.emit(bus, core.EVENT_RECORD_CHANGED, core.write_json_compact(ev.finish()))
-                    }
-                    return resp
-                },
-                .None => {},
-            }
-        },
-        .None => {},
+    if answer_to_save.is_some() {
+        let saved_res = std.sync.Mutex.with<(), Option<http.Response>>(data_lock, |mut _u: ()| -> Option<http.Response> {
+            ch_save_parallel_answer_locked(paths, chat_id_plain, job_runtime.reservations, captured_created_at, captured_kind, input)
+        })
+        match saved_res {
+            .Some { value: resp } => {
+                if resp.status == 200u16 {
+                    let ev = std.json.object()
+                    ev.push("chatId", core.json_str(chat_id_internal))
+                    let _ = core.emit(bus, core.EVENT_RECORD_CHANGED, core.write_json_compact(ev.finish()))
+                }
+                return resp
+            },
+            .None => {},
+        }
     }
 
     // 10. Foreground-turn requirement gate (continue).

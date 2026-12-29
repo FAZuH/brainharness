@@ -95,7 +95,7 @@ test "POST /api/chat validation order, BYOK/key gates, and no writes on refusal 
             std.sys.Fs.write("/data/chats/chat_ch_or.json", std.bytes.of_str(chat_or))?
 
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { ServerExchange(static_config.clone()) } {
                 let bad_json = http.call_exchange(ce_post_req("/api/chat", "{bad"))
                 assert bad_json.status == 400u16
                 std.test.assert_eq_str("bad json", bad_json.body_text()?, "{\"error\":\"Invalid JSON body\"}")
@@ -219,4 +219,130 @@ test "POST /api/chat returns 409 for deletion pending and running turn, and pers
             assert saved2.message_count() == 2u64
         }
     }
+}
+
+test "POST /api/chat allows raw lhQuestions attempt entries but blocks posed/invalid ones" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ch_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let base_prefix = "{\"version\":2,\"id\":\"chat_ch_lhq\",\"title\":\"LHQ\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"pq1\",\"name\":\"plug_q\",\"arguments\":{}}],\"lhQuestions\":{\"0\":"
+            let base_suffix = "},\"timestamp\":1700000000000}]}"
+
+            // 1. Raw protocolVersion 1 attempt (no "status" field) passes guard -> 503 models_not_configured.
+            let attempt_v1 = "{\"protocolVersion\":1,\"pluginId\":\"acme\",\"typeId\":\"t\",\"label\":\"Q\",\"variant\":\"probe\"}"
+            std.sys.Fs.write("/data/chats/chat_ch_lhq.json", std.bytes.of_str("${base_prefix}${attempt_v1}${base_suffix}"))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config.clone()) } {
+                let res_v1 = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"chat_ch_lhq\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}"))
+                assert res_v1.status == 503u16
+            }
+
+            // 2. Raw protocolVersion 2 attempt requires requiresGrading: true.
+            let attempt_v2_ok = "{\"protocolVersion\":2,\"requiresGrading\":true,\"pluginId\":\"acme-1\",\"typeId\":\"T_1\",\"label\":\"Q\",\"variant\":\"teach\"}"
+            std.sys.Fs.write("/data/chats/chat_ch_lhq.json", std.bytes.of_str("${base_prefix}${attempt_v2_ok}${base_suffix}"))?
+            provide { ServerExchange(static_config.clone()) } {
+                let res_v2_ok = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"chat_ch_lhq\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}"))
+                assert res_v2_ok.status == 503u16
+            }
+
+            // 3. Invalid attempt (v2 missing requiresGrading) is unreadable -> 400 blocked.
+            let attempt_v2_bad = "{\"protocolVersion\":2,\"pluginId\":\"acme\",\"typeId\":\"t\",\"label\":\"Q\",\"variant\":\"probe\"}"
+            std.sys.Fs.write("/data/chats/chat_ch_lhq.json", std.bytes.of_str("${base_prefix}${attempt_v2_bad}${base_suffix}"))?
+            provide { ServerExchange(static_config.clone()) } {
+                let res_v2_bad = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"chat_ch_lhq\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}"))
+                assert res_v2_bad.status == 400u16
+                std.test.assert_eq_str("lhq bad v2", res_v2_bad.body_text()?, "{\"error\":\"Answer or dismiss the pending plugin question first\"}")
+            }
+
+            // 4. Entry carrying a snapshot field (e.g. questionId) is NOT an attempt -> 400 blocked.
+            let with_qid = "{\"protocolVersion\":1,\"pluginId\":\"acme\",\"typeId\":\"t\",\"label\":\"Q\",\"variant\":\"probe\",\"questionId\":\"q1\"}"
+            std.sys.Fs.write("/data/chats/chat_ch_lhq.json", std.bytes.of_str("${base_prefix}${with_qid}${base_suffix}"))?
+            provide { ServerExchange(static_config.clone()) } {
+                let res_qid = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"chat_ch_lhq\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}"))
+                assert res_qid.status == 400u16
+                std.test.assert_eq_str("lhq snapshot", res_qid.body_text()?, "{\"error\":\"Answer or dismiss the pending plugin question first\"}")
+            }
+        }
+    }
+}
+
+priv fn ch_image_answer_body(data: str) -> str {
+    "{\"chatId\":\"chat_ch_par2\",\"input\":{\"type\":\"answer\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"ask\",\"text\":\"A\",\"images\":{\"answer\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${data}\"}]}},\"occurrence\":{\"messageId\":\"a1\",\"contentIndex\":0,\"toolCallId\":\"q1\",\"toolName\":\"ask_user_question\"}}}"
+}
+
+test "parallel answer with images is refused before anything is saved" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ch_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat = "{\"version\":2,\"id\":\"chat_ch_par2\",\"title\":\"Par\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"settings\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"test/model\"}},\"messages\":[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"q1\",\"name\":\"ask_user_question\",\"arguments\":{\"question\":\"One?\"}},{\"type\":\"toolCall\",\"id\":\"q2\",\"name\":\"ask_user_question\",\"arguments\":{\"question\":\"Two?\"}}],\"timestamp\":1700000000000}]}"
+            std.sys.Fs.write("/data/chats/chat_ch_par2.json", std.bytes.of_str(chat))?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENROUTER_API_KEY\":\"sk-fake-test-key-0000\"}\n"))?
+            provide { ServerExchange(resolve_config("/")) } {
+                let bad = http.call_exchange(ce_post_req("/api/chat", ch_image_answer_body("AA==")))
+                assert bad.status == 400u16
+                std.test.assert_eq_str("mismatch", bad.body_text()?, "{\"error\":\"Submitted image bytes do not match their declared format\"}")
+
+                let png = http.call_exchange(ce_post_req("/api/chat", ch_image_answer_body("iVBORw0KGgo=")))
+                assert png.status == 400u16
+                std.test.assert_eq_str("unprepared", png.body_text()?, "{\"error\":\"Could not prepare the submitted image. Your input has been kept.\"}")
+            }
+            std.test.assert_eq_str("unchanged", std.sys.Fs.read_text("/data/chats/chat_ch_par2.json")?, chat)
+        }
+    }
+}
+
+test "parallel answer save re-validates the record under the lock" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ch_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.write("/data/chats/chat_ch_par2.json", std.bytes.of_str("{\"version\":2,\"id\":\"chat_ch_par2\",\"title\":\"Par\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"settings\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"test/model\"}},\"messages\":[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"q1\",\"name\":\"ask_user_question\",\"arguments\":{\"question\":\"One?\"}},{\"type\":\"toolCall\",\"id\":\"q2\",\"name\":\"ask_user_question\",\"arguments\":{\"question\":\"Two?\"}}],\"timestamp\":1700000000000}]}"))?
+            let paths = core.resolve_paths()
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
+            let record = core.get_chat(paths.data, "chat_ch_par2") ?? core.ChatRecord { raw: core.json_null() }
+            let created = record.created_at_raw()
+            let kind = record.kind_raw()
+            let input = match parse_chat_input(ch_json_val("{\"type\":\"answer\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"ask\",\"text\":\"A\"}}")) {
+                .Ok { value } => value,
+                .Err { .. } => { assert false; return },
+            }
+
+            let other_created: Option<std.json.Value> = .Some(core.json_str("2027-01-01T00:00:00.000Z"))
+            let stale = ch_save_parallel_answer_locked(paths, "chat_ch_par2", rt.reservations, other_created, kind, input) ?? settled_turn_response(.None)
+            assert stale.status == 412u16
+            let other_kind: Option<std.json.Value> = .Some(core.json_str("practice"))
+            let stale_kind = ch_save_parallel_answer_locked(paths, "chat_ch_par2", rt.reservations, created, other_kind, input) ?? settled_turn_response(.None)
+            assert stale_kind.status == 412u16
+
+            let held = match reserve_chat_deletion(rt.reservations, ["chat_ch_par2"]) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
+            let reserved = ch_save_parallel_answer_locked(paths, "chat_ch_par2", rt.reservations, created, kind, input) ?? settled_turn_response(.None)
+            assert reserved.status == 409u16
+            release_chat_deletion(rt.reservations, held)
+
+            let first = ch_save_parallel_answer_locked(paths, "chat_ch_par2", rt.reservations, created, kind, input) ?? ch_stale_submission_response()
+            assert first.status == 200u16
+            let second = ch_save_parallel_answer_locked(paths, "chat_ch_par2", rt.reservations, created, kind, input) ?? settled_turn_response(.None)
+            assert second.status == 400u16
+            std.test.assert_eq_str("answered", ce_resp_text(second), "{\"error\":\"answer input targets no pending question call\"}")
+            let saved = core.get_chat(paths.data, "chat_ch_par2") ?? core.ChatRecord { raw: core.json_null() }
+            assert saved.message_count() == 2u64
+        }
+    }
+}
+
+test "pending plugin question guard matches the old unreadable and resolved derivation" {
+    let call = "{\"id\":\"a1\",\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"pq1\",\"name\":\"plug_q\"}],\"lhQuestions\":"
+    let posed = "${call}{\"0\":{\"questionId\":\"q\"}}}"
+    let cancelled = "{\"role\":\"toolResult\",\"toolCallId\":\"pq1\",\"toolName\":\"plug_q\",\"details\":{\"kind\":\"plugin-question-cancelled\",\"reason\":\"dismissed\",\"occurrence\":{\"messageId\":\"a1\",\"contentIndex\":0,\"toolCallId\":\"pq1\",\"toolName\":\"plug_q\"}}}"
+    let failed = "{\"role\":\"toolResult\",\"isError\":true,\"toolCallId\":\"pq1\",\"toolName\":\"plug_q\",\"lhQuestionOccurrence\":{\"messageId\":\"a1\",\"contentIndex\":0,\"toolCallId\":\"pq1\",\"toolName\":\"plug_q\"}}"
+    assert ch_has_pending_plugin_question([ch_json_val("${call}null}")])
+    assert ch_has_pending_plugin_question([ch_json_val(posed)])
+    assert ch_has_pending_plugin_question([ch_json_val(posed), ch_json_val(failed)])
+    assert !ch_has_pending_plugin_question([ch_json_val(posed), ch_json_val(cancelled)])
 }
