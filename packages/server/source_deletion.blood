@@ -21,6 +21,10 @@ priv fn sd_err(message: str, status: u16, code: str) -> SourceDeletionError {
     SourceDeletionError { message: message.clone(), status, code: code.clone(), report: .None }
 }
 
+priv fn sd_err_no_code(message: str, status: u16) -> SourceDeletionError {
+    SourceDeletionError { message: message.clone(), status, code: "", report: .None }
+}
+
 priv fn sd_invalid(message: str) -> SourceDeletionError {
     sd_err(message, 400u16, "invalid_source_deletion")
 }
@@ -207,7 +211,9 @@ priv fn sd_emit_all(bus: core.EventBus) {
 priv fn sd_error_response(err: SourceDeletionError) -> http.Response {
     let o = std.json.object()
     o.push("error", core.json_str(core.encode_plain_str(err.message)))
-    o.push("code", core.json_str(core.encode_plain_str(err.code)))
+    if !err.code.is_empty() {
+        o.push("code", core.json_str(core.encode_plain_str(err.code)))
+    }
     match err.report {
         .Some { value: r } => o.push("report", deletion_report_to_json(r)),
         .None => {},
@@ -229,7 +235,7 @@ pub fn delete_sources(
     }
     let initial = match source_directory_read(paths.data) {
         .Ok { value } => value,
-        .Err { .. } => return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed")),
+        .Err { .. } => return .Err(sd_err_no_code("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16)),
     }
     let ids_plain: Vec<str> = Vec.new()
     if request.delete_sessions {
@@ -335,7 +341,7 @@ pub fn delete_sources(
                 let err = deletion_io_failure(report)
                 return .Err(sd_map_chat_error(err, initial))
             }
-            return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+            return .Err(sd_err_no_code("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16))
         },
     }
     let _ = try { core.graph_store_delete_sources(paths.data, note_ids)? } catch {
@@ -344,14 +350,14 @@ pub fn delete_sources(
                 let err = deletion_io_failure(report)
                 return .Err(sd_map_chat_error(err, initial))
             }
-            return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+            return .Err(sd_err_no_code("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16))
         },
         std.sys.IoError { .. } => {
             if request.delete_sessions {
                 let err = deletion_io_failure(report)
                 return .Err(sd_map_chat_error(err, initial))
             }
-            return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+            return .Err(sd_err_no_code("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16))
         },
     }
     report.graph = "completed"
@@ -375,21 +381,21 @@ pub fn delete_sources(
                     let err = deletion_io_failure(report)
                     return .Err(sd_map_chat_error(err, initial))
                 }
-                return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+                return .Err(sd_err_no_code("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16))
             },
             core.GraphStoreError { .. } => {
                 if request.delete_sessions {
                     let err = deletion_io_failure(report)
                     return .Err(sd_map_chat_error(err, initial))
                 }
-                return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+                return .Err(sd_err_no_code("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16))
             },
             std.sys.IoError { .. } => {
                 if request.delete_sessions {
                     let err = deletion_io_failure(report)
                     return .Err(sd_map_chat_error(err, initial))
                 }
-                return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+                return .Err(sd_err_no_code("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16))
             },
         }
     }
@@ -400,7 +406,7 @@ pub fn delete_sources(
                 let err = deletion_io_failure(report)
                 return .Err(sd_map_chat_error(err, initial))
             }
-            return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+            return .Err(sd_err_no_code("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16))
         },
     }
     let out = source_directory_to_json(final_dir)
@@ -726,7 +732,10 @@ pub fn delete_folder_response(
     body: str,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let modes = cr_query_values(raw_path, "mode")
-    let mode = if modes.len() > 0u64 { modes[0].clone() } else { "" }
+    if modes.len() != 1u64 || (modes[0] != "preserve" && modes[0] != "purge") {
+        return http.Response.empty(400u16)
+    }
+    let mode = modes[0].clone()
     let raw = match read_organization_action_body(body) {
         .Ok { value } => value,
         .Err { error } => {

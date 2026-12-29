@@ -22,6 +22,20 @@ priv fn dt_body(res: http.Response) -> str {
     }
 }
 
+priv fn dt_has_header(res: http.Response, name: str) -> bool {
+    if name.eq_ignore_ascii_case("content-type") && !res.content_type.is_empty() {
+        return true
+    }
+    for line in res.headers.lines() {
+        let eq: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+        match eq {
+            .Some { value: idx } => if line[0u64..idx].trim().eq_ignore_ascii_case(name) { return true },
+            .None => {},
+        }
+    }
+    false
+}
+
 priv fn dt_write_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     core.ensure_parent_dir(path)?
     std.sys.Fs.write(path, std.bytes.of_str(content))?
@@ -68,13 +82,50 @@ test "delete chat validates mode and missing chat" {
         defer core.close(move bus)
         defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
 
+        dt_seed_chat("chat_1", "Keep", "2026-01-01T00:00:00.000Z")?
+
         let missing_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1")
         std.test.assert_eq("missing mode status", missing_mode.status, 400u16)
-        std.test.assert_eq_str("missing mode body", dt_body(missing_mode), "{\"error\":\"mode is required and must be \\\"preserve\\\" or \\\"purge\\\"\",\"code\":\"bad_mode\"}")
+        std.test.assert_eq_str("missing mode body", dt_body(missing_mode), "")
+        assert !dt_has_header(missing_mode, "content-type")
+
+        let empty_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=")
+        std.test.assert_eq("empty mode status", empty_mode.status, 400u16)
+        std.test.assert_eq_str("empty mode body", dt_body(empty_mode), "")
+        assert !dt_has_header(empty_mode, "content-type")
+
+        let bare_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode")
+        std.test.assert_eq("bare mode status", bare_mode.status, 400u16)
+        std.test.assert_eq_str("bare mode body", dt_body(bare_mode), "")
+        assert !dt_has_header(bare_mode, "content-type")
 
         let bad_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=nuke")
         std.test.assert_eq("bad mode status", bad_mode.status, 400u16)
-        std.test.assert_eq_str("bad mode body", dt_body(bad_mode), "{\"error\":\"mode is required and must be \\\"preserve\\\" or \\\"purge\\\"\",\"code\":\"bad_mode\"}")
+        std.test.assert_eq_str("bad mode body", dt_body(bad_mode), "")
+        assert !dt_has_header(bad_mode, "content-type")
+
+        let dup_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve&mode=purge")
+        std.test.assert_eq("dup mode status", dup_mode.status, 400u16)
+        std.test.assert_eq_str("dup mode body", dt_body(dup_mode), "")
+        assert !dt_has_header(dup_mode, "content-type")
+
+        let dup_same = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve&mode=preserve")
+        std.test.assert_eq("dup same status", dup_same.status, 400u16)
+        std.test.assert_eq_str("dup same body", dt_body(dup_same), "")
+
+        let dup_enc = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve&%6dode=purge")
+        std.test.assert_eq("dup encoded status", dup_enc.status, 400u16)
+        std.test.assert_eq_str("dup encoded body", dt_body(dup_enc), "")
+
+        let upper_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?Mode=preserve")
+        std.test.assert_eq("upper mode status", upper_mode.status, 400u16)
+        std.test.assert_eq_str("upper mode body", dt_body(upper_mode), "")
+
+        let space_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve%20")
+        std.test.assert_eq("space mode status", space_mode.status, 400u16)
+        std.test.assert_eq_str("space mode body", dt_body(space_mode), "")
+
+        assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
 
         let unknown = delete_chat_response(paths, lock, bus, "chat_missing", "/api/chats/chat_missing?mode=preserve")
         std.test.assert_eq("unknown status", unknown.status, 404u16)
@@ -189,6 +240,37 @@ test "delete chat blocks running jobs, allows terminal running-status job, and e
         assert core.obj_get_str(bjson, "code") == .Some("jobs_running")
         assert dt_body(blocked).contains("job_live")
         assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
+
+        let falsy_results: [str] = ["null", "false", "0", "-0", "\"\""]
+        dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[{\"id\":\"f_busy\",\"name\":\"Busy\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"chat_1\":{\"folderId\":\"f_busy\"}}}")?
+        let folder_body = "{\"parentId\":null,\"folderIds\":[\"f_busy\"],\"chatIds\":[\"chat_1\"],\"noteIds\":[]}"
+        let src_body = "{\"sourceIds\":[\"chat_1\"],\"folderIds\":[],\"deleteSessions\":true}"
+        for i in 0..falsy_results.len {
+            let r = falsy_results[i]
+            dt_write_file("/data/jobs/job_live.json", "{\"id\":\"job_live\",\"kind\":\"builtin\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc1\",\"status\":\"running\",\"result\":${r},\"activity\":\"work\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")?
+            let c_res = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve")
+            std.test.assert_eq("falsy chat status ${r}", c_res.status, 409u16)
+            assert dt_body(c_res).contains("\"jobs_running\"")
+            let s_res = delete_sources_response(paths, lock, bus, src_body)
+            std.test.assert_eq("falsy sources status ${r}", s_res.status, 409u16)
+            assert dt_body(s_res).contains("\"jobs_running\"")
+            let f_res = delete_folder_response(paths, lock, bus, "f_busy", "/api/graph/sources/folders/f_busy?mode=preserve", folder_body)
+            std.test.assert_eq("falsy folder status ${r}", f_res.status, 409u16)
+            assert dt_body(f_res).contains("\"jobs_running\"")
+            assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
+        }
+
+        // Truthy terminal results waiting for delivery do not block deletion.
+        let truthy_results: [str] = ["true", "{}", "[]", "\"0\"", "\"false\"", "1"]
+        for i in 0..truthy_results.len {
+            let r = truthy_results[i]
+            let cid = "chat_tr_${i}"
+            dt_seed_chat(cid, "Truthy", "2026-01-01T00:00:00.000Z")?
+            dt_write_file("/data/jobs/job_tr_${i}.json", "{\"id\":\"job_tr_${i}\",\"kind\":\"builtin\",\"chatId\":\"${cid}\",\"toolCallId\":\"tc1\",\"status\":\"running\",\"result\":${r},\"activity\":\"done\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")?
+            let tr_res = delete_chat_response(paths, lock, bus, cid, "/api/chats/${cid}?mode=preserve")
+            std.test.assert_eq("truthy chat status ${r}", tr_res.status, 200u16)
+            assert !(try std.sys.Fs.exists("/data/chats/${cid}.json"))?
+        }
 
         // A running job holding a terminal result waiting for delivery does not block.
         dt_write_file("/data/jobs/job_live.json", "{\"id\":\"job_live\",\"kind\":\"builtin\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc1\",\"status\":\"running\",\"result\":{\"ok\":true},\"activity\":\"done\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")?
@@ -312,9 +394,25 @@ test "delete folder validates scope and preserves or purges within reviewed tree
         std.test.assert_eq("bad scope", bad_scope.status, 400u16)
         std.test.assert_eq_str("bad scope body", dt_body(bad_scope), "{\"error\":\"A folder deletion must include the reviewed scope.\",\"code\":\"bad_folder_scope\"}")
 
-        let bad_mode = delete_folder_response(paths, lock, bus, "f_root", "/api/graph/sources/folders/f_root?mode=bogus", "{\"parentId\":\"f_parent\",\"folderIds\":[\"f_root\",\"f_child\"],\"chatIds\":[\"chat_1\"],\"noteIds\":[\"src_in\"]}")
-        std.test.assert_eq("bad mode", bad_mode.status, 400u16)
-        assert dt_body(bad_mode).contains("mode must be \\\"preserve\\\" or \\\"purge\\\"")
+        let sub = core.subscribe(bus)
+        let bad_folder_paths: [str] = [
+            "/api/graph/sources/folders/f_root",
+            "/api/graph/sources/folders/f_root?mode=",
+            "/api/graph/sources/folders/f_root?mode",
+            "/api/graph/sources/folders/f_root?mode=bogus",
+            "/api/graph/sources/folders/f_root?mode=preserve&mode=purge",
+            "/api/graph/sources/folders/f_root?mode=preserve&mode=preserve",
+            "/api/graph/sources/folders/f_root?mode=preserve&%6dode=purge",
+        ]
+        for i in 0..bad_folder_paths.len {
+            let p = bad_folder_paths[i]
+            let bad_mode = delete_folder_response(paths, lock, bus, "f_root", p, "{\"parentId\":\"f_parent\",\"folderIds\":[\"f_root\",\"f_child\"],\"chatIds\":[\"chat_1\"],\"noteIds\":[\"src_in\"]}")
+            std.test.assert_eq("bad mode ${p}", bad_mode.status, 400u16)
+            std.test.assert_eq_str("bad mode body ${p}", dt_body(bad_mode), "")
+            assert !dt_has_header(bad_mode, "content-type")
+        }
+        assert core.poll(bus, sub).len() == 0u64
+        assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
 
         let missing = delete_folder_response(paths, lock, bus, "f_nope", "/api/graph/sources/folders/f_nope?mode=purge", "{\"parentId\":null,\"folderIds\":[\"f_nope\"],\"chatIds\":[],\"noteIds\":[]}")
         std.test.assert_eq("missing folder", missing.status, 404u16)
@@ -427,5 +525,27 @@ test "delete routes dispatch through respond and node delete stays untouched" {
             let node_404 = respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/nodes/n1", http.Method.Delete, [], "", .None)
             std.test.assert_eq("node delete not added", node_404.status, 404u16)
         }
+    }
+}
+
+test "delete sources 500 error omits code field" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = dt_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus = core.new(8u64)
+        defer core.close(move bus)
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        dt_write_file("/data/graph/format.json", "{\"version\":1}\n")?
+        dt_write_file("/data/graph/source-organization.json", "{corrupt")?
+
+        let want = "{\"error\":\"Could not finish source deletion. Some entries may already have been removed; refresh or retry.\"}"
+        let r_false = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"x\"],\"folderIds\":[],\"deleteSessions\":false}")
+        std.test.assert_eq("500 false status", r_false.status, 500u16)
+        std.test.assert_eq_str("500 false body", dt_body(r_false), want)
+
+        let r_true = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"x\"],\"folderIds\":[],\"deleteSessions\":true}")
+        std.test.assert_eq("500 true status", r_true.status, 500u16)
+        std.test.assert_eq_str("500 true body", dt_body(r_true), want)
     }
 }

@@ -252,6 +252,19 @@ pub fn deletion_io_failure(report: DeletionReport) -> ChatDeletionError {
     }
 }
 
+priv fn cd_is_js_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => {
+            let x: f64 = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 }
+            x != 0.0 && x == x
+        },
+        .Str { value } => !value.is_empty(),
+        _ => true,
+    }
+}
+
 pub fn running_work_blocker(data_dir: str, chat_id: str) -> Option<ChatDeletionError> needs { std.sys.Fs } {
     if seam_is_turn_running(chat_id) {
         return .Some(ChatDeletionError {
@@ -269,7 +282,11 @@ pub fn running_work_blocker(data_dir: str, chat_id: str) -> Option<ChatDeletionE
         let status = job.status() ?? ""
         if status != "running" { continue }
         let id = job.id() ?? ""
-        let live = job.result().is_none() || seam_is_job_live(id)
+        let has_result = match job.result() {
+            .Some { value } => cd_is_js_truthy(value),
+            .None => false,
+        }
+        let live = !has_result || seam_is_job_live(id)
         if live {
             running_ids.push(core.decode_internal_str(id))
         }
@@ -694,10 +711,10 @@ pub fn delete_chat_response(
     raw_path: str,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let modes = cr_query_values(raw_path, "mode")
-    let mode = if modes.len() > 0u64 { modes[0].clone() } else { "" }
-    if mode != "preserve" && mode != "purge" {
-        return cr_error_code(400u16, "mode is required and must be \"preserve\" or \"purge\"", "bad_mode")
+    if modes.len() != 1u64 || (modes[0] != "preserve" && modes[0] != "purge") {
+        return http.Response.empty(400u16)
     }
+    let mode = modes[0].clone()
     let outcome: ChatDeleteOutcome = std.sync.Mutex.with<(), ChatDeleteOutcome>(data_lock, |mut _u: ()| -> ChatDeleteOutcome {
         let res = deletion_reservations_new()
         let out = delete_chat_session(paths, bus, res, id, mode)
