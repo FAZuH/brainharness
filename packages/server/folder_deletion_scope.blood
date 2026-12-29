@@ -1,0 +1,180 @@
+namespace server
+
+// Folder deletion scope calculation and active-purge guard matching old-ts
+// util/src/session-folders.ts (folderAndDescendants, folderDeletionScope) and
+// server/src/runtime/folder-deletion-scope.ts.
+
+pub struct FolderDeletionScope {
+    pub parent_id: Option<str>,
+    pub folder_ids: Vec<str>,
+    pub chat_ids: Vec<str>,
+    pub note_ids: Vec<str>,
+}
+
+pub fn folder_and_descendants(org: core.SourceOrganization, id: str) -> Vec<str> {
+    let want = core.encode_internal_str(id)
+    let out: Vec<str> = Vec.new()
+    let seen: std.Set<str> = std.Set.new<str>()
+    out.push(want.clone())
+    seen.insert(want)
+    let folders = org.folders()
+    let i: u64 = 0u64
+    while i < out.len() {
+        let cur = out[i].clone()
+        for f in folders {
+            let fid = match f.id() {
+                .Some { value } => value,
+                .None => continue,
+            }
+            if seen.contains(fid) { continue }
+            match f.parent_id() {
+                .Some { value: pid } => {
+                    if pid == cur {
+                        seen.insert(fid.clone())
+                        out.push(fid)
+                    }
+                },
+                .None => {},
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn folder_deletion_scope(dir: SourceDirectory, folder_id: str) -> Option<FolderDeletionScope> {
+    let want = core.encode_internal_str(folder_id)
+    let folder = match dir.organization.folder(want) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let folder_ids = folder_and_descendants(dir.organization, want)
+    folder_ids.sort_by { a, b => core.utf16_cmp(a, b) }
+    let inside: std.Set<str> = std.Set.new<str>()
+    for fid in folder_ids {
+        inside.insert(fid.clone())
+    }
+    let chat_ids: Vec<str> = Vec.new()
+    let note_ids: Vec<str> = Vec.new()
+    for src in dir.sources {
+        let placed = match core.placement_of(dir.organization, src.id) {
+            .Some { value: p } => match p.folder_id() {
+                .Some { value: fid } => fid,
+                .None => continue,
+            },
+            .None => continue,
+        }
+        if !inside.contains(placed) { continue }
+        if src.kind == "chat" {
+            chat_ids.push(src.id.clone())
+        } else if src.kind == "notes" {
+            note_ids.push(src.id.clone())
+        }
+    }
+    chat_ids.sort_by { a, b => core.utf16_cmp(a, b) }
+    note_ids.sort_by { a, b => core.utf16_cmp(a, b) }
+    .Some(FolderDeletionScope {
+        parent_id: folder.parent_id(),
+        folder_ids,
+        chat_ids,
+        note_ids,
+    })
+}
+
+priv fn fds_equal_ids(a: [str], b: [str]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn equal_folder_deletion_scopes(a_opt: Option<FolderDeletionScope>, b: FolderDeletionScope) -> bool {
+    let a = match a_opt {
+        .Some { value } => value,
+        .None => return false,
+    }
+    a.parent_id == b.parent_id &&
+        fds_equal_ids(a.folder_ids.view_of(), b.folder_ids.view_of()) &&
+        fds_equal_ids(a.chat_ids.view_of(), b.chat_ids.view_of()) &&
+        fds_equal_ids(a.note_ids.view_of(), b.note_ids.view_of())
+}
+
+pub const FOLDER_DELETION_PENDING_CODE: str = "folder_deletion_pending"
+pub const FOLDER_DELETION_PENDING_ERROR: str = "This change would alter a folder being deleted — try again when deletion finishes."
+
+pub struct FolderDeletionPendingError {
+    pub message: str,
+    pub status: u16,
+    pub code: str,
+}
+
+priv struct ProtectedScope {
+    token: u64,
+    folder_id: str,
+    scope: FolderDeletionScope,
+}
+
+priv struct FolderScopeState {
+    next_token: u64,
+    entries: Vec<ProtectedScope>,
+}
+
+pub struct FolderDeletionScopes {
+    state: std.sync.Mutex<FolderScopeState>,
+}
+
+pub fn folder_deletion_scopes_new() -> FolderDeletionScopes {
+    FolderDeletionScopes {
+        state: std.sync.Mutex.new(FolderScopeState {
+            next_token: 1u64,
+            entries: Vec.new<ProtectedScope>(),
+        }),
+    }
+}
+
+pub fn folder_deletion_scopes_close(move scopes: FolderDeletionScopes) {
+    let _ = std.sync.Mutex.into_inner(move scopes.state)
+}
+
+pub fn protect_folder_scope(scopes: view FolderDeletionScopes, folder_id: str, scope: FolderDeletionScope) -> u64 {
+    std.sync.Mutex.with<FolderScopeState, u64>(scopes.state, |mut st: FolderScopeState| -> u64 {
+        let token = st.next_token
+        st.next_token = token + 1u64
+        st.entries.push(ProtectedScope {
+            token,
+            folder_id: core.encode_internal_str(folder_id),
+            scope: scope.clone(),
+        })
+        token
+    })
+}
+
+pub fn release_folder_scope(scopes: view FolderDeletionScopes, token: u64) {
+    std.sync.Mutex.with<FolderScopeState, ()>(scopes.state, |mut st: FolderScopeState| -> () {
+        let kept: Vec<ProtectedScope> = Vec.new()
+        for entry in st.entries {
+            if entry.token != token {
+                kept.push(entry.clone())
+            }
+        }
+        st.entries = kept
+    })
+}
+
+pub fn require_folder_scopes_unchanged(scopes: view FolderDeletionScopes, next: SourceDirectory) -> Result<(), FolderDeletionPendingError> {
+    let snapshot: Vec<ProtectedScope> = std.sync.Mutex.with<FolderScopeState, Vec<ProtectedScope>>(scopes.state, |mut st: FolderScopeState| -> Vec<ProtectedScope> {
+        st.entries.clone()
+    })
+    for entry in snapshot {
+        let actual = folder_deletion_scope(next, entry.folder_id)
+        if !equal_folder_deletion_scopes(actual, entry.scope) {
+            return .Err(FolderDeletionPendingError {
+                message: FOLDER_DELETION_PENDING_ERROR,
+                status: 409u16,
+                code: FOLDER_DELETION_PENDING_CODE,
+            })
+        }
+    }
+    .Ok(())
+}

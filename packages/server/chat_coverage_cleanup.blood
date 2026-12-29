@@ -1,0 +1,176 @@
+namespace server
+
+// Deletion-only plugin record coverage bookkeeping matching old-ts
+// chat-coverage-cleanup.ts. Blood does not host plugin record ledgers yet:
+// native teach/practice and valid no-record bindings report 0 removed / no skips;
+// unresolvable or plugin-bound record references are reported in `skipped`
+// rather than guessed at or rewritten.
+
+pub struct CoverageCleanup {
+    pub removed_rows: u64,
+    pub skipped: Vec<str>,
+}
+
+priv fn ccc_has_own(v: std.json.Value, key: str) -> bool {
+    core.obj_get(v, key).is_some()
+}
+
+priv fn ccc_is_core_plugin(plugin_id: str) -> bool {
+    plugin_id == "flashcards" ||
+    plugin_id == "coding-questions" ||
+    plugin_id == "drawing-pad" ||
+    plugin_id == "rich-code-blocks" ||
+    plugin_id == "session-notes"
+}
+
+priv fn ccc_scan_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return }
+            out.push(dir.clone())
+            return
+        },
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        out.push(dir.clone())
+        return
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            out.push(dir.clone())
+            return
+        },
+    }
+    let ids: Vec<str> = Vec.new()
+    for entry in entries {
+        if is_plugin_kind_local_id(entry.name) {
+            ids.push(entry.name.clone())
+        }
+    }
+    ids.sort_by { a, b => core.utf16_cmp(a, b) }
+    for id in ids {
+        out.push(id.clone())
+    }
+}
+
+priv fn ccc_plugin_data_dir(paths: core.Paths, plugin_id: str) -> str {
+    if ccc_is_core_plugin(plugin_id) {
+        std.path.join(std.path.join(paths.data, "core-plugins"), plugin_id)
+    } else {
+        std.path.join(std.path.join(std.path.join(paths.data, "plugins"), plugin_id), "data")
+    }
+}
+
+pub fn cleanup_chat_coverage(paths: core.Paths, chat: core.ChatRecord) -> CoverageCleanup needs { std.sys.Fs } {
+    let skipped: Vec<str> = Vec.new()
+    if ccc_has_own(chat.raw, "sessionKindBinding") {
+        if has_no_bound_record(chat) {
+            return CoverageCleanup { removed_rows: 0u64, skipped }
+        }
+        let binding_opt: Option<std.json.Value> = match core.obj_get_obj(chat.raw, "sessionKindBinding") {
+            .Some { value: raw_binding } => {
+                let shape = core.obj_get_str(raw_binding, "shape") ?? ""
+                if shape == "free" {
+                    saved_session_kind_binding(chat)
+                } else {
+                    .Some(raw_binding)
+                }
+            },
+            .None => .None,
+        }
+        let ref_opt: Option<str> = match binding_opt {
+            .Some { value: binding } => {
+                let shape = core.obj_get_str(binding, "shape") ?? ""
+                if is_plugin_session_shape(shape) {
+                    core.obj_get_str(binding, "recordKindId")
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+        match ref_opt {
+            .Some { value: rk } => {
+                if rk == NATIVE_GRAPH_RECORD_KIND {
+                    return CoverageCleanup { removed_rows: 0u64, skipped }
+                }
+                match parse_plugin_kind_id(rk) {
+                    .Some { value: pair } => {
+                        // In old-ts, plugin record coverage fails closed when plugin
+                        // storage cannot be verified/accessed (no plugin host in Blood).
+                        skipped.push("${pair.0}:${pair.1}")
+                    },
+                    .None => skipped.push("saved-binding"),
+                }
+            },
+            .None => skipped.push("saved-binding"),
+        }
+        return CoverageCleanup { removed_rows: 0u64, skipped }
+    }
+    let kind_opt = chat.kind()
+    if !is_native_session_kind(kind_opt) {
+        let kind = kind_opt ?? ""
+        let ver_ok = match chat.version() {
+            .None => true,
+            .Some { value: v } => v == 1.0f64 || v == 2.0f64,
+        }
+        if !is_plugin_session_kind_id(kind) || !ver_ok {
+            skipped.push("saved-binding")
+            return CoverageCleanup { removed_rows: 0u64, skipped }
+        }
+        // Pre-binding legacy plugin chat: report any community/core plugin record
+        // ledgers that exist on disk without rewriting them.
+        let community_root = std.path.join(paths.data, "plugins")
+        let comm_ids: Vec<str> = Vec.new()
+        let comm_st = try { std.sys.Fs.lstat(community_root)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is std.sys.IoKind.NotFound) {
+                    skipped.push("community")
+                }
+                return CoverageCleanup { removed_rows: 0u64, skipped }
+            },
+        }
+        if !(comm_st.kind is std.sys.FileKind.Dir) {
+            skipped.push("community")
+            return CoverageCleanup { removed_rows: 0u64, skipped }
+        }
+        let comm_entries = try { std.sys.Fs.list(community_root)? } catch {
+            std.sys.IoError { .. } => {
+                skipped.push("community")
+                return CoverageCleanup { removed_rows: 0u64, skipped }
+            },
+        }
+        for entry in comm_entries {
+            if is_plugin_kind_local_id(entry.name) && !ccc_is_core_plugin(entry.name) {
+                comm_ids.push(entry.name.clone())
+            }
+        }
+        comm_ids.sort_by { a, b => core.utf16_cmp(a, b) }
+        for pid in comm_ids {
+            let records_dir = std.path.join(ccc_plugin_data_dir(paths, pid), "records")
+            let local_ids: Vec<str> = Vec.new()
+            ccc_scan_dir(records_dir, mut local_ids)
+            for lid in local_ids {
+                if lid.contains("/") {
+                    skipped.push(pid.clone())
+                } else {
+                    skipped.push("${pid}:${lid}")
+                }
+            }
+        }
+        let core_ids: Vec<str> = ["flashcards", "coding-questions", "drawing-pad", "rich-code-blocks", "session-notes"]
+        for pid in core_ids {
+            let records_dir = std.path.join(ccc_plugin_data_dir(paths, pid), "records")
+            let local_ids: Vec<str> = Vec.new()
+            ccc_scan_dir(records_dir, mut local_ids)
+            for lid in local_ids {
+                if lid.contains("/") {
+                    skipped.push(pid.clone())
+                } else {
+                    skipped.push("${pid}:${lid}")
+                }
+            }
+        }
+    }
+    CoverageCleanup { removed_rows: 0u64, skipped }
+}

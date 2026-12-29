@@ -1,0 +1,431 @@
+namespace server
+
+priv fn dt_paths() -> core.Paths {
+    core.Paths {
+        root: "/",
+        data: "/data",
+        settings_file: "/data/settings.json",
+        prompts_override_dir: "/data/prompts",
+        themes_dir: "/data/themes",
+        auth_file: "/auth.json",
+        prompts_dir: "/prompts",
+        shared_data_dir: "/schema-data",
+    }
+}
+
+priv fn dt_body(res: http.Response) -> str {
+    match res.body {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_lossy(v),
+        .SizedEmpty(_) => "",
+    }
+}
+
+priv fn dt_write_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    core.ensure_parent_dir(path)?
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn dt_read_file(path: str) -> str needs { std.sys.Fs } {
+    core.read_text_file(path) ?? ""
+}
+
+priv fn dt_seed_chat(id: str, title: str, created_at: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "{\"id\":\"${id}\",\"title\":\"${title}\",\"createdAt\":\"${created_at}\",\"updatedAt\":\"${created_at}\",\"messages\":[],\"version\":2}"
+    dt_write_file("/data/chats/${id}.json", text)?
+}
+
+priv fn dt_seed_graph() needs { std.sys.Fs } fails { std.sys.IoError } {
+    dt_write_file("/data/graph/format.json", "{\"version\":1}\n")?
+    let nodes = ""
+    nodes.push("{\"id\":\"n_only_c1\",\"name\":\"Only C1\",\"statement\":\"s1\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"aliases\":[\"a1\"],\"provenance\":[{\"chatId\":\"chat_1\",\"messageId\":\"m1\"}]}\n")
+    nodes.push("{\"id\":\"n_shared\",\"name\":\"Shared\",\"statement\":\"s2\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"aliases\":[\"c1_alias\"],\"provenance\":[{\"chatId\":\"chat_1\",\"messageId\":\"m1\"}]}\n")
+    nodes.push("{\"id\":\"n_shared\",\"name\":\"Shared\",\"statement\":\"s2\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"aliases\":[\"c2_alias\"],\"provenance\":[{\"chatId\":\"chat_2\",\"messageId\":\"m2\"}]}\n")
+    nodes.push("{\"id\":\"n_only_c2\",\"name\":\"Only C2\",\"statement\":\"s3\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"aliases\":[\"a2\"],\"provenance\":[{\"chatId\":\"chat_2\",\"messageId\":\"m2\"}]}\n")
+    dt_write_file("/data/graph/nodes.jsonl", nodes)?
+    let chains = ""
+    chains.push("{\"id\":\"arg_c1\",\"premises\":[\"n_only_c1\"],\"conclusion\":\"n_shared\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_1\",\"messageId\":\"m1\"}]}\n")
+    chains.push("{\"id\":\"arg_c2\",\"premises\":[\"n_only_c2\"],\"conclusion\":\"n_shared\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_2\",\"messageId\":\"m2\"}]}\n")
+    dt_write_file("/data/graph/chains.jsonl", chains)?
+    let sessions = ""
+    sessions.push("{\"chatId\":\"chat_1\",\"foldedAt\":\"2026-01-01T00:00:00.000Z\",\"lastMessageId\":\"m1\"}\n")
+    sessions.push("{\"chatId\":\"chat_2\",\"foldedAt\":\"2026-01-01T00:00:00.000Z\",\"lastMessageId\":\"m2\"}\n")
+    dt_write_file("/data/graph/sessions.jsonl", sessions)?
+    let coverage = ""
+    coverage.push("{\"chatId\":\"chat_1\",\"fp\":\"fp1\",\"foldedAt\":\"2026-01-01T00:00:00.000Z\",\"tokens\":10}\n")
+    coverage.push("{\"chatId\":\"chat_2\",\"fp\":\"fp2\",\"foldedAt\":\"2026-01-01T00:00:00.000Z\",\"tokens\":20}\n")
+    dt_write_file("/data/graph/coverage.jsonl", coverage)?
+    let pos = "{\"positions\":{\"n_only_c1\":{\"x\":1,\"y\":2},\"n_shared\":{\"x\":3,\"y\":4},\"n_only_c2\":{\"x\":5,\"y\":6},\"arg_c1\":{\"x\":7,\"y\":8},\"arg_c2\":{\"x\":9,\"y\":10}},\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}"
+    dt_write_file("/data/graph/positions.json", pos)?
+}
+
+test "delete chat validates mode and missing chat" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = dt_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus = core.new(8u64)
+        defer core.close(move bus)
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        let missing_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1")
+        std.test.assert_eq("missing mode status", missing_mode.status, 400u16)
+        std.test.assert_eq_str("missing mode body", dt_body(missing_mode), "{\"error\":\"mode is required and must be \\\"preserve\\\" or \\\"purge\\\"\",\"code\":\"bad_mode\"}")
+
+        let bad_mode = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=nuke")
+        std.test.assert_eq("bad mode status", bad_mode.status, 400u16)
+        std.test.assert_eq_str("bad mode body", dt_body(bad_mode), "{\"error\":\"mode is required and must be \\\"preserve\\\" or \\\"purge\\\"\",\"code\":\"bad_mode\"}")
+
+        let unknown = delete_chat_response(paths, lock, bus, "chat_missing", "/api/chats/chat_missing?mode=preserve")
+        std.test.assert_eq("unknown status", unknown.status, 404u16)
+        std.test.assert_eq_str("unknown body", dt_body(unknown), "{\"error\":\"No such session\",\"code\":\"not_found\"}")
+    }
+}
+
+test "delete chat preserve keeps graph nodes and removes bookkeeping and jobs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = dt_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus = core.new(16u64)
+        let sub = core.subscribe(bus)
+        defer core.close(move bus)
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        dt_seed_chat("chat_1", "First", "2026-01-01T00:00:00.000Z")?
+        dt_seed_chat("chat_2", "Second", "2026-01-02T00:00:00.000Z")?
+        dt_seed_graph()?
+        dt_write_file("/data/jobs/job_done.json", "{\"id\":\"job_done\",\"kind\":\"builtin\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc1\",\"status\":\"done\",\"activity\":\"done\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")?
+        dt_write_file("/data/jobs/job_other.json", "{\"id\":\"job_other\",\"kind\":\"builtin\",\"chatId\":\"chat_2\",\"toolCallId\":\"tc2\",\"status\":\"running\",\"activity\":\"work\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")?
+
+        let nodes_before = dt_read_file("/data/graph/nodes.jsonl")
+        let chains_before = dt_read_file("/data/graph/chains.jsonl")
+        let pos_before = dt_read_file("/data/graph/positions.json")
+
+        let res = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve")
+        std.test.assert_eq("status", res.status, 200u16)
+        let parsed = core.parse_json(dt_body(res)) ?? core.json_null()
+        assert core.obj_get_bool(parsed, "ok") == .Some(true)
+        assert core.obj_get_str(parsed, "mode") == .Some("preserve")
+        assert core.obj_get_u64(parsed, "jobsRemoved") == .Some(1u64)
+        let stats = core.obj_get_obj(parsed, "stats") ?? core.json_null()
+        assert core.obj_get_u64(stats, "nodesRemoved") == .Some(0u64)
+        assert core.obj_get_u64(stats, "chainsRemoved") == .Some(0u64)
+        assert core.obj_get_u64(stats, "coverageRemoved") == .Some(1u64)
+        assert core.obj_get_u64(stats, "checkpointsRemoved") == .Some(1u64)
+        let report = core.obj_get_obj(parsed, "report") ?? core.json_null()
+        assert core.obj_get_str(report, "graph") == .Some("completed")
+
+        assert !(try std.sys.Fs.exists("/data/chats/chat_1.json"))?
+        assert (try std.sys.Fs.exists("/data/chats/chat_2.json"))?
+        assert !(try std.sys.Fs.exists("/data/jobs/job_done.json"))?
+        assert (try std.sys.Fs.exists("/data/jobs/job_other.json"))?
+        std.test.assert_eq_str("nodes unchanged", dt_read_file("/data/graph/nodes.jsonl"), nodes_before)
+        std.test.assert_eq_str("chains unchanged", dt_read_file("/data/graph/chains.jsonl"), chains_before)
+        std.test.assert_eq_str("positions unchanged", dt_read_file("/data/graph/positions.json"), pos_before)
+        assert !dt_read_file("/data/graph/coverage.jsonl").contains("chat_1")
+        assert dt_read_file("/data/graph/coverage.jsonl").contains("chat_2")
+        assert !dt_read_file("/data/graph/sessions.jsonl").contains("chat_1")
+        assert dt_read_file("/data/graph/sessions.jsonl").contains("chat_2")
+        let evs = core.poll(bus, sub)
+        assert evs.len() >= 2u64
+    }
+}
+
+test "delete chat purge removes orphan traces and preserves shared identity and other chats" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = dt_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus = core.new(8u64)
+        defer core.close(move bus)
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        dt_seed_chat("chat_1", "First", "2026-01-01T00:00:00.000Z")?
+        dt_seed_chat("chat_2", "Second", "2026-01-02T00:00:00.000Z")?
+        dt_seed_graph()?
+
+        let res = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=purge")
+        std.test.assert_eq("status", res.status, 200u16)
+        let parsed = core.parse_json(dt_body(res)) ?? core.json_null()
+        let stats = core.obj_get_obj(parsed, "stats") ?? core.json_null()
+        assert core.obj_get_u64(stats, "nodesRemoved") == .Some(1u64)
+        assert core.obj_get_u64(stats, "chainsRemoved") == .Some(1u64)
+        assert core.obj_get_u64(stats, "coverageRemoved") == .Some(1u64)
+        assert core.obj_get_u64(stats, "checkpointsRemoved") == .Some(1u64)
+
+        let nodes = dt_read_file("/data/graph/nodes.jsonl")
+        assert !nodes.contains("n_only_c1")
+        assert nodes.contains("n_shared")
+        assert !nodes.contains("c1_alias")
+        assert nodes.contains("c2_alias")
+        assert nodes.contains("n_only_c2")
+        let chains = dt_read_file("/data/graph/chains.jsonl")
+        assert !chains.contains("arg_c1")
+        assert chains.contains("arg_c2")
+        let pos = dt_read_file("/data/graph/positions.json")
+        assert !pos.contains("n_only_c1")
+        assert !pos.contains("arg_c1")
+        assert pos.contains("n_shared")
+        assert pos.contains("n_only_c2")
+        assert pos.contains("arg_c2")
+    }
+}
+
+test "delete chat blocks running jobs, allows terminal running-status job, and enforces reservations" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = dt_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus = core.new(8u64)
+        let resv = deletion_reservations_new()
+        defer deletion_reservations_close(move resv)
+        defer core.close(move bus)
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        dt_seed_chat("chat_1", "Busy", "2026-01-01T00:00:00.000Z")?
+        dt_write_file("/data/jobs/job_live.json", "{\"id\":\"job_live\",\"kind\":\"builtin\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc1\",\"status\":\"running\",\"activity\":\"work\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")?
+
+        let blocked = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve")
+        std.test.assert_eq("blocked status", blocked.status, 409u16)
+        let bjson = core.parse_json(dt_body(blocked)) ?? core.json_null()
+        assert core.obj_get_str(bjson, "code") == .Some("jobs_running")
+        assert dt_body(blocked).contains("job_live")
+        assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
+
+        // A running job holding a terminal result waiting for delivery does not block.
+        dt_write_file("/data/jobs/job_live.json", "{\"id\":\"job_live\",\"kind\":\"builtin\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc1\",\"status\":\"running\",\"result\":{\"ok\":true},\"activity\":\"done\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")?
+
+        // Reservation blocks a concurrent delete of the same chat.
+        let held_ids: [str] = ["chat_1"]
+        let held = reserve_chat_deletion(resv, held_ids)
+        assert held.is_some()
+        match delete_chat_session(paths, bus, resv, "chat_1", "preserve") {
+            ChatDeleteOutcome.Err { error } => {
+                std.test.assert_eq("pending status", error.status, 409u16)
+                std.test.assert_eq_str("pending code", error.code, "chat_deletion_pending")
+            },
+            ChatDeleteOutcome.Ok { .. } => assert false,
+        }
+        match held {
+            .Some { value: r } => release_chat_deletion(resv, r),
+            .None => {},
+        }
+
+        let ok = delete_chat_response(paths, lock, bus, "chat_1", "/api/chats/chat_1?mode=preserve")
+        std.test.assert_eq("ok status", ok.status, 200u16)
+        assert !(try std.sys.Fs.exists("/data/chats/chat_1.json"))?
+    }
+}
+
+test "delete chat handles plugin record bindings properly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = dt_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus = core.new(8u64)
+        defer core.close(move bus)
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        dt_write_file("/data/chats/chat_p.json", "{\"id\":\"chat_p\",\"title\":\"Plugin\",\"kind\":\"acme:quiz\",\"version\":3,\"sessionKindBinding\":{\"shape\":\"teaching\",\"recordKindId\":\"acme:deck\"},\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[]}")?
+        let refused = delete_chat_response(paths, lock, bus, "chat_p", "/api/chats/chat_p?mode=purge")
+        std.test.assert_eq("plugin purge refused", refused.status, 409u16)
+        assert dt_body(refused).contains("record-kind-unavailable")
+        assert (try std.sys.Fs.exists("/data/chats/chat_p.json"))?
+
+        let preserved = delete_chat_response(paths, lock, bus, "chat_p", "/api/chats/chat_p?mode=preserve")
+        std.test.assert_eq("plugin preserve ok", preserved.status, 200u16)
+        let pbody = dt_body(preserved)
+        assert pbody.contains("\"possibly_partial\"")
+        assert pbody.contains("\"acme:deck\"")
+
+        dt_write_file("/data/chats/chat_nr.json", "{\"id\":\"chat_nr\",\"title\":\"NoRec\",\"kind\":\"acme:free\",\"version\":3,\"sessionKindBinding\":{\"shape\":\"free\"},\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[]}")?
+        dt_write_file("/data/graph/nodes.jsonl", "{\"id\":\"n_nr\",\"name\":\"Keep\",\"statement\":\"s\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"chat_nr\",\"messageId\":\"m1\"}]}\n")?
+        let nr = delete_chat_response(paths, lock, bus, "chat_nr", "/api/chats/chat_nr?mode=purge")
+        std.test.assert_eq("no-record purge ok", nr.status, 200u16)
+        assert dt_read_file("/data/graph/nodes.jsonl").contains("n_nr")
+    }
+}
+
+test "delete sources validates input and removes selected sources and empty folders" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = dt_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus = core.new(16u64)
+        let sub = core.subscribe(bus)
+        defer core.close(move bus)
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        let bad_json = delete_sources_response(paths, lock, bus, "{")
+        std.test.assert_eq("bad json", bad_json.status, 400u16)
+        assert !dt_body(bad_json).contains("\"code\"")
+
+        let missing_flag = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"src_1\"],\"folderIds\":[]}")
+        std.test.assert_eq("missing deleteSessions", missing_flag.status, 400u16)
+        std.test.assert_eq_str("missing flag body", dt_body(missing_flag), "{\"error\":\"Session deletion must be explicitly selected or declined.\",\"code\":\"invalid_source_deletion\"}")
+
+        let empty_sel = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[],\"folderIds\":[],\"deleteSessions\":false}")
+        std.test.assert_eq("empty selection", empty_sel.status, 400u16)
+        assert dt_body(empty_sel).contains("Select at least one source or folder.")
+
+        dt_seed_chat("chat_1", "One", "2026-01-01T00:00:00.000Z")?
+        dt_seed_chat("chat_2", "Two", "2026-01-02T00:00:00.000Z")?
+        dt_seed_graph()?
+        dt_write_file("/data/graph/sources.json", "{\"src_1\":{\"id\":\"src_1\",\"filePath\":\"/notes/alpha.md\",\"importedAt\":\"2026-01-01T00:00:00.000Z\"},\"src_2\":{\"id\":\"src_2\",\"filePath\":\"/notes/beta.md\",\"importedAt\":\"2026-01-01T00:00:00.000Z\"}}")?
+        dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[{\"id\":\"f_empty\",\"name\":\"EmptyAfter\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"},{\"id\":\"f_keep\",\"name\":\"KeepMe\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"chat_1\":{\"folderId\":\"f_empty\"},\"chat_2\":{\"folderId\":\"f_keep\"},\"src_1\":{\"folderId\":\"f_empty\"},\"src_2\":{\"folderId\":\"f_keep\"}}}")?
+
+        // Delete chat_1 traces only (deleteSessions: false) -> chat record remains, no report field.
+        let traces_only = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"chat_1\"],\"folderIds\":[],\"deleteSessions\":false}")
+        std.test.assert_eq("traces only", traces_only.status, 200u16)
+        assert !dt_body(traces_only).contains("\"report\"")
+        assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
+        assert !dt_read_file("/data/graph/nodes.jsonl").contains("n_only_c1")
+
+        // Delete chat_1 session + src_1 + f_empty (and request f_keep which still has entries).
+        let del = delete_sources_response(paths, lock, bus, "{\"sourceIds\":[\"chat_1\",\"src_1\"],\"folderIds\":[\"f_empty\",\"f_keep\"],\"deleteSessions\":true}")
+        std.test.assert_eq("del sources ok", del.status, 200u16)
+        assert dt_body(del).contains("\"report\"")
+        assert !(try std.sys.Fs.exists("/data/chats/chat_1.json"))?
+        assert (try std.sys.Fs.exists("/data/chats/chat_2.json"))?
+        let sources_json = dt_read_file("/data/graph/sources.json")
+        assert !sources_json.contains("src_1")
+        assert sources_json.contains("src_2")
+        let org_json = dt_read_file("/data/graph/source-organization.json")
+        assert !org_json.contains("f_empty")
+        assert org_json.contains("f_keep")
+        let evs = core.poll(bus, sub)
+        assert evs.len() >= 3u64
+    }
+}
+
+test "delete folder validates scope and preserves or purges within reviewed tree only" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = dt_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus = core.new(16u64)
+        defer core.close(move bus)
+        defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+        dt_seed_chat("chat_1", "Inside", "2026-01-01T00:00:00.000Z")?
+        dt_seed_chat("chat_2", "Outside", "2026-01-02T00:00:00.000Z")?
+        dt_seed_graph()?
+        dt_write_file("/data/graph/sources.json", "{\"src_in\":{\"id\":\"src_in\",\"filePath\":\"/notes/in.md\",\"importedAt\":\"2026-01-01T00:00:00.000Z\"}}")?
+        dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[{\"id\":\"f_parent\",\"name\":\"Parent\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"},{\"id\":\"f_root\",\"name\":\"Root\",\"parentId\":\"f_parent\",\"createdAt\":\"2026-01-01T00:00:00.000Z\"},{\"id\":\"f_child\",\"name\":\"Child\",\"parentId\":\"f_root\",\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"chat_1\":{\"folderId\":\"f_child\"},\"src_in\":{\"folderId\":\"f_child\"},\"chat_2\":{\"folderId\":\"f_parent\"}}}")?
+
+        let bad_scope = delete_folder_response(paths, lock, bus, "f_root", "/api/graph/sources/folders/f_root?mode=purge", "{}")
+        std.test.assert_eq("bad scope", bad_scope.status, 400u16)
+        std.test.assert_eq_str("bad scope body", dt_body(bad_scope), "{\"error\":\"A folder deletion must include the reviewed scope.\",\"code\":\"bad_folder_scope\"}")
+
+        let bad_mode = delete_folder_response(paths, lock, bus, "f_root", "/api/graph/sources/folders/f_root?mode=bogus", "{\"parentId\":\"f_parent\",\"folderIds\":[\"f_root\",\"f_child\"],\"chatIds\":[\"chat_1\"],\"noteIds\":[\"src_in\"]}")
+        std.test.assert_eq("bad mode", bad_mode.status, 400u16)
+        assert dt_body(bad_mode).contains("mode must be \\\"preserve\\\" or \\\"purge\\\"")
+
+        let missing = delete_folder_response(paths, lock, bus, "f_nope", "/api/graph/sources/folders/f_nope?mode=purge", "{\"parentId\":null,\"folderIds\":[\"f_nope\"],\"chatIds\":[],\"noteIds\":[]}")
+        std.test.assert_eq("missing folder", missing.status, 404u16)
+        std.test.assert_eq_str("missing folder body", dt_body(missing), "{\"error\":\"This folder no longer exists.\",\"code\":\"not_found\"}")
+
+        let stale = delete_folder_response(paths, lock, bus, "f_root", "/api/graph/sources/folders/f_root?mode=purge", "{\"parentId\":\"f_parent\",\"folderIds\":[\"f_root\"],\"chatIds\":[],\"noteIds\":[]}")
+        std.test.assert_eq("stale scope", stale.status, 409u16)
+        assert dt_body(stale).contains("folder_scope_changed")
+        assert (try std.sys.Fs.exists("/data/chats/chat_1.json"))?
+
+        let ok = delete_folder_response(paths, lock, bus, "f_root", "/api/graph/sources/folders/f_root?mode=purge", "{\"parentId\":\"f_parent\",\"folderIds\":[\"f_root\",\"f_child\"],\"chatIds\":[\"chat_1\"],\"noteIds\":[\"src_in\"]}")
+        std.test.assert_eq("folder purge ok", ok.status, 200u16)
+        let body = dt_body(ok)
+        assert body.starts_with("{\"ok\":true,")
+        assert body.contains("\"deletedChatIds\":[\"chat_1\"]")
+        assert !(try std.sys.Fs.exists("/data/chats/chat_1.json"))?
+        assert (try std.sys.Fs.exists("/data/chats/chat_2.json"))?
+        let nodes = dt_read_file("/data/graph/nodes.jsonl")
+        assert !nodes.contains("n_only_c1")
+        assert nodes.contains("n_shared")
+        assert nodes.contains("n_only_c2")
+        let org = core.parse_json(dt_read_file("/data/graph/source-organization.json")) ?? core.json_null()
+        let pls = core.obj_get_obj(org, "placements") ?? core.json_null()
+        let src_pl = core.obj_get_obj(pls, "src_in") ?? core.json_null()
+        assert core.obj_get_str(src_pl, "folderId") == .Some("f_parent")
+        assert core.obj_get(pls, "chat_1").is_none()
+        let c2_pl = core.obj_get_obj(pls, "chat_2") ?? core.json_null()
+        assert core.obj_get_str(c2_pl, "folderId") == .Some("f_parent")
+    }
+}
+
+test "active folder scope guard blocks conflicting org changes and record lock excludes re-entry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let paths = dt_paths()
+        let bus = core.new(8u64)
+        let scopes = folder_deletion_scopes_new()
+        let locks = record_locks_new()
+        defer record_locks_close(move locks)
+        defer folder_deletion_scopes_close(move scopes)
+        defer core.close(move bus)
+
+        dt_seed_chat("chat_1", "Inside", "2026-01-01T00:00:00.000Z")?
+        dt_write_file("/data/graph/format.json", "{\"version\":1}\n")?
+        dt_write_file("/data/graph/source-organization.json", "{\"version\":1,\"folders\":[{\"id\":\"f1\",\"name\":\"F1\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}],\"placements\":{\"chat_1\":{\"folderId\":\"f1\"}}}")?
+
+        let dir = match source_directory_read(paths.data) {
+            .Ok { value } => value,
+            .Err { .. } => { assert false; return },
+        }
+        let scope = match folder_deletion_scope(dir, "f1") {
+            .Some { value } => value,
+            .None => { assert false; return },
+        }
+        let tok = protect_folder_scope(scopes, "f1", scope)
+        let move_action = core.parse_json("{\"action\":\"move\",\"kind\":\"source\",\"id\":\"chat_1\",\"parentId\":null}") ?? core.json_null()
+        match source_directory_change(paths.data, bus, scopes, move_action) {
+            .Err { error } => match error {
+                SourceOrgError.Pending { error: pe } => std.test.assert_eq_str("pending code", pe.code, "folder_deletion_pending"),
+                _ => assert false,
+            },
+            .Ok { .. } => assert false,
+        }
+        release_folder_scope(scopes, tok)
+        match source_directory_change(paths.data, bus, scopes, move_action) {
+            .Ok { .. } => {},
+            .Err { .. } => assert false,
+        }
+
+        assert !inside_record_hook(locks)
+        let hook_ok = run_record_hook<bool>(locks, || -> bool { inside_record_hook(locks) })
+        assert hook_ok
+        assert !inside_record_hook(locks)
+        let lock_res = with_record_lock<bool>(locks, "acme:deck", || -> bool {
+            match with_record_lock<bool>(locks, "acme:deck", || -> bool { true }) {
+                .Err { .. } => true,
+                .Ok { .. } => false,
+            }
+        })
+        assert lock_res == .Ok(true)
+
+        std.test.assert_eq_str("label strip", source_file_label("/a/b/notes.v1.md"), "notes.v1")
+        std.test.assert_eq_str("label dotfile", source_file_label("/a/.md"), ".md")
+    }
+}
+
+test "delete routes dispatch through respond and node delete stays untouched" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let paths = dt_paths()
+            let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let bus = core.new(8u64)
+            let prices = core.load_price_catalog()
+            let static_cfg = resolve_config("/")
+            defer core.close(move bus)
+            defer { let _ = std.sync.Mutex.into_inner<()>(move lock) }
+
+            let chat_bad = respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/chats/c1", http.Method.Delete, [], "", .None)
+            std.test.assert_eq("chat bad mode", chat_bad.status, 400u16)
+
+            let src_bad = respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/sources", http.Method.Delete, [], "{}", .None)
+            std.test.assert_eq("sources bad", src_bad.status, 400u16)
+
+            let fld_bad = respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/sources/folders/f1?mode=purge", http.Method.Delete, [], "{}", .None)
+            std.test.assert_eq("folder bad", fld_bad.status, 400u16)
+
+            let node_404 = respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/nodes/n1", http.Method.Delete, [], "", .None)
+            std.test.assert_eq("node delete not added", node_404.status, 404u16)
+        }
+    }
+}

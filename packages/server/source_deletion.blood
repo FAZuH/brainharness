@@ -1,0 +1,745 @@
+namespace server
+
+// Multi-source and folder deletion orchestration matching old-ts
+// server/src/runtime/source-deletion.ts and the DELETE handlers in
+// routes/graph/sources/route.ts and routes/graph/sources/folders/[id]/route.ts.
+
+pub struct SourceDeletionError {
+    pub message: str,
+    pub status: u16,
+    pub code: str,
+    pub report: Option<DeletionReport>,
+}
+
+pub struct SourceDeletionRequest {
+    pub source_ids: Vec<str>,
+    pub folder_ids: Vec<str>,
+    pub delete_sessions: bool,
+}
+
+priv fn sd_err(message: str, status: u16, code: str) -> SourceDeletionError {
+    SourceDeletionError { message: message.clone(), status, code: code.clone(), report: .None }
+}
+
+priv fn sd_invalid(message: str) -> SourceDeletionError {
+    sd_err(message, 400u16, "invalid_source_deletion")
+}
+
+priv fn sd_parse_id_array(v_opt: Option<std.json.Value>, error_message: str, error_code: str) -> Result<Vec<str>, SourceDeletionError> {
+    let v = match v_opt {
+        .Some { value } => value,
+        .None => return .Err(sd_err(error_message, 400u16, error_code)),
+    }
+    let items = match v {
+        .List { items } => items,
+        _ => return .Err(sd_err(error_message, 400u16, error_code)),
+    }
+    let out: Vec<str> = Vec.new()
+    for i in 0..items.len() {
+        let s = match core.value_as_str(items.get(i)) {
+            .Some { value } => value,
+            .None => return .Err(sd_err(error_message, 400u16, error_code)),
+        }
+        if s.is_empty() {
+            return .Err(sd_err(error_message, 400u16, error_code))
+        }
+        out.push(s)
+    }
+    .Ok(out)
+}
+
+priv fn sd_dedupe(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let seen: std.Set<str> = std.Set.new<str>()
+    for s in items {
+        if !seen.contains(s) {
+            seen.insert(s.clone())
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+pub fn parse_source_deletion(raw: std.json.Value) -> Result<SourceDeletionRequest, SourceDeletionError> {
+    if !raw.is_object() {
+        return .Err(sd_invalid("Invalid source deletion request."))
+    }
+    let delete_sessions = match core.obj_get_bool(raw, "deleteSessions") {
+        .Some { value } => value,
+        .None => return .Err(sd_invalid("Session deletion must be explicitly selected or declined.")),
+    }
+    let source_ids = sd_dedupe(sd_parse_id_array(
+        core.obj_get(raw, "sourceIds"),
+        "Source and folder IDs must be arrays of non-empty strings.",
+        "invalid_source_deletion",
+    )?)
+    let folder_ids = sd_dedupe(sd_parse_id_array(
+        core.obj_get(raw, "folderIds"),
+        "Source and folder IDs must be arrays of non-empty strings.",
+        "invalid_source_deletion",
+    )?)
+    if source_ids.is_empty() && folder_ids.is_empty() {
+        return .Err(sd_invalid("Select at least one source or folder."))
+    }
+    .Ok(SourceDeletionRequest { source_ids, folder_ids, delete_sessions })
+}
+
+priv fn sd_source_label(dir: SourceDirectory, chat_id: Option<str>) -> str {
+    let want = match chat_id {
+        .Some { value } => core.encode_internal_str(value),
+        .None => return "Untitled",
+    }
+    for src in dir.sources {
+        if src.id == want {
+            match src.label {
+                .Some { value } => return core.decode_internal_str(value),
+                .None => return "Untitled",
+            }
+        }
+    }
+    "Untitled"
+}
+
+priv fn sd_map_chat_error(err: ChatDeletionError, dir: SourceDirectory) -> SourceDeletionError {
+    let name = "“${sd_source_label(dir, err.chat_id)}”"
+    let message = if err.code == "turn_in_flight" {
+        "A turn is running in ${name} — try again when it finishes"
+    } else if err.code == "jobs_running" {
+        "Background jobs are still running in ${name} — try again when they finish"
+    } else if err.code == "extraction_winding_down" {
+        "The extraction of ${name} is still winding down — try again in a moment"
+    } else {
+        err.message.clone()
+    }
+    SourceDeletionError {
+        message,
+        status: err.status,
+        code: err.code.clone(),
+        report: err.report.clone(),
+    }
+}
+
+priv fn sd_raw_folders(raw: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    match core.obj_get_list(raw, "folders") {
+        .Some { value: list } => match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    out.push(items.get(i).clone())
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn sd_without_selection(
+    dir: SourceDirectory,
+    req: SourceDeletionRequest,
+    removed: std.Set<str>,
+) -> SourceDirectory {
+    let state_raw = dir.organization.to_json()
+    let next_placements_entries: Vec<(str, std.json.Value)> = Vec.new()
+    match core.obj_get_obj(state_raw, "placements") {
+        .Some { value: placements } => {
+            for entry in core.object_entries(placements) {
+                if !removed.contains(entry.0) {
+                    next_placements_entries.push((entry.0.clone(), entry.1.clone()))
+                }
+            }
+        },
+        .None => {},
+    }
+    let state = core.SourceOrganization {
+        raw: core.object_set(state_raw, "placements", core.json_object(next_placements_entries)),
+    }
+    let sources: Vec<SourceEntry> = Vec.new()
+    let remaining_ids: std.Set<str> = std.Set.new<str>()
+    for s in dir.sources {
+        if !removed.contains(s.id) {
+            remaining_ids.insert(s.id.clone())
+            sources.push(s.clone())
+        }
+    }
+    // Bottom-up fixed point: remove selected empty descendants and ancestors.
+    let changed = true
+    while changed {
+        changed = false
+        for fid in req.folder_ids {
+            if state.folder(fid).is_some() && core.folder_is_empty(state, fid, remaining_ids) {
+                let folders = sd_raw_folders(state.raw)
+                let kept_folders: Vec<std.json.Value> = Vec.new()
+                for f in folders {
+                    if core.obj_get_str(f, "id") != .Some(fid.clone()) {
+                        kept_folders.push(f.clone())
+                    }
+                }
+                let next_raw = core.object_set(state.raw, "folders", core.json_list(kept_folders))
+                let kept_placements: Vec<(str, std.json.Value)> = Vec.new()
+                match core.obj_get_obj(next_raw, "placements") {
+                    .Some { value: pls } => {
+                        for entry in core.object_entries(pls) {
+                            if core.obj_get_str(entry.1, "folderId") != .Some(fid.clone()) {
+                                kept_placements.push((entry.0.clone(), entry.1.clone()))
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                state = core.SourceOrganization {
+                    raw: core.object_set(next_raw, "placements", core.json_object(kept_placements)),
+                }
+                changed = true
+            }
+        }
+    }
+    SourceDirectory { organization: state, sources }
+}
+
+priv fn sd_emit_all(bus: core.EventBus) {
+    let _ = core.emit(bus, core.EVENT_SOURCES_CHANGED, "{}")
+    let _ = core.emit(bus, core.EVENT_CHATS_CHANGED, "{}")
+    let _ = core.emit(bus, core.EVENT_ACTIVITY_CHANGED, "{}")
+}
+
+priv fn sd_error_response(err: SourceDeletionError) -> http.Response {
+    let o = std.json.object()
+    o.push("error", core.json_str(core.encode_plain_str(err.message)))
+    o.push("code", core.json_str(core.encode_plain_str(err.code)))
+    match err.report {
+        .Some { value: r } => o.push("report", deletion_report_to_json(r)),
+        .None => {},
+    }
+    json_response(err.status, o.finish())
+}
+
+pub fn delete_sources(
+    paths: core.Paths,
+    bus: core.EventBus,
+    res: view DeletionReservations,
+    scopes: view FolderDeletionScopes,
+    raw: std.json.Value,
+) -> Result<std.json.Value, SourceDeletionError> needs { std.sys.Fs, std.sys.Clock } {
+    let request = parse_source_deletion(raw)?
+    let selected: std.Set<str> = std.Set.new<str>()
+    for id in request.source_ids {
+        selected.insert(id.clone())
+    }
+    let initial = match source_directory_read(paths.data) {
+        .Ok { value } => value,
+        .Err { .. } => return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed")),
+    }
+    let ids_plain: Vec<str> = Vec.new()
+    if request.delete_sessions {
+        for s in initial.sources {
+            if selected.contains(s.id) && s.kind == "chat" {
+                ids_plain.push(core.decode_internal_str(s.id))
+            }
+        }
+    }
+    let reservation = match reserve_chat_deletion(res, ids_plain.view_of()) {
+        .Some { value } => value,
+        .None => return .Err(sd_err(DELETION_PENDING_ERROR, 409u16, DELETION_PENDING_CODE)),
+    }
+    defer release_chat_deletion(res, reservation)
+    let busy_err = sd_err("An extraction is running — try again when the activity dock drains.", 409u16, "extraction_running")
+    for id in ids_plain {
+        if seam_is_chat_extraction_running(id) {
+            return .Err(busy_err)
+        }
+    }
+    let targets: Vec<SourceEntry> = Vec.new()
+    for s in initial.sources {
+        if selected.contains(s.id) {
+            targets.push(s.clone())
+        }
+    }
+    if targets.len() > 0u64 && seam_extraction_statuses().len() > 0u64 {
+        return .Err(busy_err)
+    }
+    let saved: Vec<core.ChatRecord> = Vec.new()
+    for id in ids_plain {
+        let chat = match core.get_chat(paths.data, id) {
+            .Some { value } => value,
+            .None => return .Err(sd_err("Session no longer exists.", 404u16, "not_found")),
+        }
+        if !is_native_session_kind(chat.kind()) && !has_no_bound_record(chat) {
+            match chat_record_target(chat) {
+                ChatRecordTarget.Unavailable { .. } => {
+                    return .Err(sd_err("A selected session's saved record binding is unavailable. Nothing was deleted.", 409u16, "record-kind-unavailable"))
+                },
+                ChatRecordTarget.Graph { .. } => {
+                    return .Err(sd_err("A selected session's saved record binding is unavailable. Nothing was deleted.", 409u16, "record-kind-unavailable"))
+                },
+                ChatRecordTarget.None { .. } => {},
+            }
+        }
+        match running_work_blocker(paths.data, id) {
+            .Some { value: err } => return .Err(sd_map_chat_error(err, initial)),
+            .None => {},
+        }
+        saved.push(chat)
+    }
+    let existing_ids: std.Set<str> = std.Set.new<str>()
+    for s in initial.sources {
+        existing_ids.insert(s.id.clone())
+    }
+    let removed: std.Set<str> = std.Set.new<str>()
+    for id in request.source_ids {
+        if !existing_ids.contains(id) {
+            removed.insert(id.clone())
+        }
+    }
+    for entry in targets {
+        if entry.kind != "chat" || request.delete_sessions {
+            removed.insert(entry.id.clone())
+        }
+    }
+    let proposed = sd_without_selection(initial, request, removed)
+    match require_folder_scopes_unchanged(scopes, proposed) {
+        .Ok { .. } => {},
+        .Err { error } => return .Err(sd_err(error.message, error.status, error.code)),
+    }
+    let report = deletion_report(ids_plain.view_of())
+    let preserve_ids: std.Set<str> = std.Set.new<str>()
+    for t in targets {
+        if t.has_record == .Some(false) {
+            preserve_ids.insert(t.id.clone())
+        }
+    }
+    for chat in saved {
+        if has_no_bound_record(chat) {
+            match chat.id() {
+                .Some { value } => { preserve_ids.insert(value.clone()) },
+                .None => {},
+            }
+        }
+    }
+    let trace_ids: std.Set<str> = std.Set.new<str>()
+    let note_ids: std.Set<str> = std.Set.new<str>()
+    for t in targets {
+        if request.delete_sessions || !preserve_ids.contains(t.id) {
+            trace_ids.insert(t.id.clone())
+        }
+        if t.kind == "notes" {
+            note_ids.insert(t.id.clone())
+        }
+    }
+    report.graph = "possibly_partial"
+    match apply_delete_sources_traces(paths.data, trace_ids, "purge", .Some(preserve_ids)) {
+        .Ok { .. } => {},
+        .Err { .. } => {
+            if request.delete_sessions {
+                let err = deletion_io_failure(report)
+                return .Err(sd_map_chat_error(err, initial))
+            }
+            return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+        },
+    }
+    let _ = try { core.graph_store_delete_sources(paths.data, note_ids)? } catch {
+        core.GraphFormatError { .. } => {
+            if request.delete_sessions {
+                let err = deletion_io_failure(report)
+                return .Err(sd_map_chat_error(err, initial))
+            }
+            return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+        },
+        std.sys.IoError { .. } => {
+            if request.delete_sessions {
+                let err = deletion_io_failure(report)
+                return .Err(sd_map_chat_error(err, initial))
+            }
+            return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+        },
+    }
+    report.graph = "completed"
+    for i in 0..saved.len() {
+        match delete_reserved_chat_record(paths, bus, res, reservation, saved[i], mut report, i) {
+            .Ok { .. } => {},
+            .Err { .. } => {
+                let err = deletion_io_failure(report)
+                return .Err(sd_map_chat_error(err, initial))
+            },
+        }
+    }
+    let before_org = core.write_json_compact(initial.organization.to_json())
+    let after_org = core.write_json_compact(proposed.organization.to_json())
+    if after_org != before_org {
+        try {
+            core.graph_store_write_source_organization(paths.data, bus, proposed.organization.to_json())?
+        } catch {
+            core.GraphFormatError { .. } => {
+                if request.delete_sessions {
+                    let err = deletion_io_failure(report)
+                    return .Err(sd_map_chat_error(err, initial))
+                }
+                return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+            },
+            core.GraphStoreError { .. } => {
+                if request.delete_sessions {
+                    let err = deletion_io_failure(report)
+                    return .Err(sd_map_chat_error(err, initial))
+                }
+                return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+            },
+            std.sys.IoError { .. } => {
+                if request.delete_sessions {
+                    let err = deletion_io_failure(report)
+                    return .Err(sd_map_chat_error(err, initial))
+                }
+                return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+            },
+        }
+    }
+    let final_dir = match source_directory_read(paths.data) {
+        .Ok { value } => value,
+        .Err { .. } => {
+            if request.delete_sessions {
+                let err = deletion_io_failure(report)
+                return .Err(sd_map_chat_error(err, initial))
+            }
+            return .Err(sd_err("Could not finish source deletion. Some entries may already have been removed; refresh or retry.", 500u16, "deletion_failed"))
+        },
+    }
+    let out = source_directory_to_json(final_dir)
+    out = core.object_set(out, "graphRevision", del_json_f64(graph_revision(paths.data)))
+    if request.delete_sessions {
+        out = core.object_set(out, "report", deletion_report_to_json(report))
+    }
+    .Ok(out)
+}
+
+// ─── Folder deletion ─────────────────────────────────────────────────────────
+
+priv fn sd_bad_folder_scope() -> SourceDeletionError {
+    sd_err("A folder deletion must include the reviewed scope.", 400u16, "bad_folder_scope")
+}
+
+pub fn parse_folder_deletion_scope(raw: std.json.Value) -> Result<FolderDeletionScope, SourceDeletionError> {
+    if !raw.is_object() {
+        return .Err(sd_bad_folder_scope())
+    }
+    let parent_id: Option<str> = match core.obj_get(raw, "parentId") {
+        .Some { value: pv } => {
+            if pv.is_null() {
+                .None
+            } else {
+                match core.value_as_str(pv) {
+                    .Some { value: s } => {
+                        if s.is_empty() { return .Err(sd_bad_folder_scope()) }
+                        .Some(s)
+                    },
+                    .None => return .Err(sd_bad_folder_scope()),
+                }
+            }
+        },
+        .None => return .Err(sd_bad_folder_scope()),
+    }
+    let folder_ids = sd_parse_id_array(core.obj_get(raw, "folderIds"), "A folder deletion must include the reviewed scope.", "bad_folder_scope")?
+    let chat_ids = sd_parse_id_array(core.obj_get(raw, "chatIds"), "A folder deletion must include the reviewed scope.", "bad_folder_scope")?
+    let note_ids = sd_parse_id_array(core.obj_get(raw, "noteIds"), "A folder deletion must include the reviewed scope.", "bad_folder_scope")?
+    folder_ids.sort_by { a, b => core.utf16_cmp(a, b) }
+    chat_ids.sort_by { a, b => core.utf16_cmp(a, b) }
+    note_ids.sort_by { a, b => core.utf16_cmp(a, b) }
+    .Ok(FolderDeletionScope { parent_id, folder_ids, chat_ids, note_ids })
+}
+
+priv fn sd_require_folder_scope(
+    dir: SourceDirectory,
+    folder_id: str,
+    expected: FolderDeletionScope,
+) -> Result<FolderDeletionScope, SourceDeletionError> {
+    let actual = match folder_deletion_scope(dir, folder_id) {
+        .Some { value } => value,
+        .None => return .Err(sd_err("This folder no longer exists.", 404u16, "not_found")),
+    }
+    if !equal_folder_deletion_scopes(.Some(actual.clone()), expected) {
+        return .Err(sd_err("The folder changed. Nothing was deleted. Open Delete again to review its current contents.", 409u16, "folder_scope_changed"))
+    }
+    .Ok(actual)
+}
+
+priv fn sd_without_tree(dir: SourceDirectory, scope: FolderDeletionScope) -> SourceDirectory {
+    let folder_set: std.Set<str> = std.Set.new<str>()
+    for fid in scope.folder_ids {
+        folder_set.insert(fid.clone())
+    }
+    let chat_set: std.Set<str> = std.Set.new<str>()
+    for cid in scope.chat_ids {
+        chat_set.insert(cid.clone())
+    }
+    let state_raw = dir.organization.to_json()
+    let kept_folders: Vec<std.json.Value> = Vec.new()
+    for f in sd_raw_folders(state_raw) {
+        let fid = core.obj_get_str(f, "id") ?? ""
+        if !folder_set.contains(fid) {
+            kept_folders.push(f.clone())
+        }
+    }
+    let next_raw = core.object_set(state_raw, "folders", core.json_list(kept_folders))
+    let next_placements: Vec<(str, std.json.Value)> = Vec.new()
+    match core.obj_get_obj(next_raw, "placements") {
+        .Some { value: pls } => {
+            for entry in core.object_entries(pls) {
+                if chat_set.contains(entry.0) { continue }
+                let p = entry.1.clone()
+                match core.obj_get_str(p, "folderId") {
+                    .Some { value: fid } => {
+                        if folder_set.contains(fid) {
+                            let parent_val = match scope.parent_id {
+                                .Some { value: pid } => core.json_str(pid),
+                                .None => core.json_null(),
+                            }
+                            p = core.object_set(p, "folderId", parent_val)
+                        }
+                    },
+                    .None => {},
+                }
+                next_placements.push((entry.0.clone(), p))
+            }
+        },
+        .None => {},
+    }
+    next_raw = core.object_set(next_raw, "placements", core.json_object(next_placements))
+    let next_sources: Vec<SourceEntry> = Vec.new()
+    for s in dir.sources {
+        if !chat_set.contains(s.id) {
+            next_sources.push(s.clone())
+        }
+    }
+    SourceDirectory {
+        organization: core.SourceOrganization { raw: next_raw },
+        sources: next_sources,
+    }
+}
+
+priv fn sd_all_reviewed_chats_native(dir: SourceDirectory, expected: FolderDeletionScope) -> bool {
+    let chat_set: std.Set<str> = std.Set.new<str>()
+    for cid in expected.chat_ids {
+        chat_set.insert(cid.clone())
+    }
+    for s in dir.sources {
+        if s.kind == "chat" && chat_set.contains(s.id) {
+            if !is_native_session_kind(s.chat_kind) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn delete_folder_with_sessions(
+    paths: core.Paths,
+    bus: core.EventBus,
+    res: view DeletionReservations,
+    scopes: view FolderDeletionScopes,
+    folder_id: str,
+    mode: str,
+    raw_scope: std.json.Value,
+) -> Result<std.json.Value, SourceDeletionError> needs { std.sys.Fs, std.sys.Clock } {
+    if mode != "preserve" && mode != "purge" {
+        return .Err(sd_err("mode must be \"preserve\" or \"purge\"", 400u16, "bad_mode"))
+    }
+    let expected = parse_folder_deletion_scope(raw_scope)?
+    let initial = match source_directory_read(paths.data) {
+        .Ok { value } => value,
+        .Err { .. } => return .Err(sd_err("Could not finish deleting the folder. Some sessions may already have been removed; refresh or retry.", 500u16, "error")),
+    }
+    let before = sd_require_folder_scope(initial, folder_id, expected)?
+    let chat_ids_plain: Vec<str> = Vec.new()
+    for cid in before.chat_ids {
+        chat_ids_plain.push(core.decode_internal_str(cid))
+    }
+    let (reservation, plans, report) = match prepare_reserved_chats(paths.data, res, chat_ids_plain.view_of(), mode) {
+        .Ok { value } => value,
+        .Err { error } => {
+            if mode == "purge" && error.code == "not_found" && sd_all_reviewed_chats_native(initial, expected) {
+                let recheck_dir = match source_directory_read(paths.data) {
+                    .Ok { value } => value,
+                    .Err { .. } => return .Err(sd_map_chat_error(error, initial)),
+                }
+                let _ = sd_require_folder_scope(recheck_dir, folder_id, expected)?
+                return .Err(sd_err("A selected native session could not be read. Nothing was deleted.", 409u16, "purge-unsupported"))
+            }
+            return .Err(sd_map_chat_error(error, initial))
+        },
+    }
+    defer release_chat_deletion(res, reservation)
+    let cur_dir = match source_directory_read(paths.data) {
+        .Ok { value } => value,
+        .Err { .. } => return .Err(sd_err("Could not finish deleting the folder. Some sessions may already have been removed; refresh or retry.", 500u16, "error")),
+    }
+    let scope = sd_require_folder_scope(cur_dir, folder_id, expected)?
+    let proposed = sd_without_tree(cur_dir, scope)
+    match require_folder_scopes_unchanged(scopes, proposed) {
+        .Ok { .. } => {},
+        .Err { error } => return .Err(sd_err(error.message, error.status, error.code)),
+    }
+    match recheck_reserved_chats(paths.data, res, reservation, mut plans) {
+        .Ok { .. } => {},
+        .Err { error } => return .Err(sd_map_chat_error(error, initial)),
+    }
+    let fresh_dir = match source_directory_read(paths.data) {
+        .Ok { value } => value,
+        .Err { .. } => {
+            let err = deletion_io_failure(report)
+            return .Err(sd_map_chat_error(err, initial))
+        },
+    }
+    let next = sd_without_tree(fresh_dir, expected)
+    let trace_ids: std.Set<str> = std.Set.new<str>()
+    for cid in expected.chat_ids {
+        trace_ids.insert(cid.clone())
+    }
+    let preserve_ids: std.Set<str> = std.Set.new<str>()
+    for plan in plans {
+        if has_no_bound_record(plan.chat) {
+            match plan.chat.id() {
+                .Some { value } => { preserve_ids.insert(value.clone()) },
+                .None => {},
+            }
+        }
+    }
+    report.graph = "possibly_partial"
+    match apply_delete_sources_traces(paths.data, trace_ids, mode, .Some(preserve_ids)) {
+        .Ok { .. } => {},
+        .Err { .. } => {
+            let err = deletion_io_failure(report)
+            return .Err(sd_map_chat_error(err, initial))
+        },
+    }
+    report.graph = "completed"
+    for i in 0..plans.len() {
+        let plan = plans[i]
+        match delete_reserved_chat_record(paths, bus, res, reservation, plan.chat, mut report, plan.entry_index) {
+            .Ok { .. } => {},
+            .Err { .. } => {
+                let err = deletion_io_failure(report)
+                return .Err(sd_map_chat_error(err, initial))
+            },
+        }
+    }
+    try {
+        core.graph_store_write_source_organization(paths.data, bus, next.organization.to_json())?
+    } catch {
+        core.GraphFormatError { .. } => {
+            let err = deletion_io_failure(report)
+            return .Err(sd_map_chat_error(err, initial))
+        },
+        core.GraphStoreError { .. } => {
+            let err = deletion_io_failure(report)
+            return .Err(sd_map_chat_error(err, initial))
+        },
+        std.sys.IoError { .. } => {
+            let err = deletion_io_failure(report)
+            return .Err(sd_map_chat_error(err, initial))
+        },
+    }
+    let final_dir = match source_directory_read(paths.data) {
+        .Ok { value } => value,
+        .Err { .. } => {
+            let err = deletion_io_failure(report)
+            return .Err(sd_map_chat_error(err, initial))
+        },
+    }
+    let deleted_json: Vec<std.json.Value> = Vec.new()
+    for cid in expected.chat_ids {
+        deleted_json.push(core.json_str(cid))
+    }
+    let out = source_directory_to_json(final_dir)
+    out = core.object_set(out, "ok", core.json_bool(true))
+    out = core.object_set(out, "graphRevision", del_json_f64(graph_revision(paths.data)))
+    out = core.object_set(out, "deletedChatIds", core.json_list(deleted_json))
+    out = core.object_set(out, "report", deletion_report_to_json(report))
+    // Re-order so `ok` leads, matching old-ts `{ ok: true, ...result }`.
+    let ordered = std.json.object()
+    ordered.push("ok", core.json_bool(true))
+    for entry in core.object_entries(out) {
+        if entry.0 != "ok" {
+            ordered.push(entry.0, entry.1)
+        }
+    }
+    .Ok(ordered.finish())
+}
+
+// ─── HTTP handlers ───────────────────────────────────────────────────────────
+
+priv fn sd_run_delete_sources_locked(
+    paths: core.Paths,
+    bus: core.EventBus,
+    raw: std.json.Value,
+) -> Result<std.json.Value, SourceDeletionError> needs { std.sys.Fs, std.sys.Clock } {
+    let res = deletion_reservations_new()
+    let scopes = folder_deletion_scopes_new()
+    let out = delete_sources(paths, bus, res, scopes, raw)
+    folder_deletion_scopes_close(move scopes)
+    deletion_reservations_close(move res)
+    out
+}
+
+pub fn delete_sources_response(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    body: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let raw = match read_organization_action_body(body) {
+        .Ok { value } => value,
+        .Err { error } => {
+            sd_emit_all(bus)
+            return error_response(400u16, error)
+        },
+    }
+    let result = std.sync.Mutex.with<(), Result<std.json.Value, SourceDeletionError>>(data_lock, |mut _u: ()| -> Result<std.json.Value, SourceDeletionError> {
+        sd_run_delete_sources_locked(paths, bus, raw)
+    })
+    sd_emit_all(bus)
+    match result {
+        .Ok { value } => json_response(200u16, value),
+        .Err { error } => sd_error_response(error),
+    }
+}
+
+priv fn sd_run_delete_folder_locked(
+    paths: core.Paths,
+    bus: core.EventBus,
+    folder_id: str,
+    mode: str,
+    raw: std.json.Value,
+) -> Result<std.json.Value, SourceDeletionError> needs { std.sys.Fs, std.sys.Clock } {
+    let res = deletion_reservations_new()
+    let scopes = folder_deletion_scopes_new()
+    let out = delete_folder_with_sessions(paths, bus, res, scopes, folder_id, mode, raw)
+    folder_deletion_scopes_close(move scopes)
+    deletion_reservations_close(move res)
+    out
+}
+
+pub fn delete_folder_response(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    folder_id: str,
+    raw_path: str,
+    body: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let modes = cr_query_values(raw_path, "mode")
+    let mode = if modes.len() > 0u64 { modes[0].clone() } else { "" }
+    let raw = match read_organization_action_body(body) {
+        .Ok { value } => value,
+        .Err { error } => {
+            sd_emit_all(bus)
+            return cr_error_code(400u16, error, "bad_folder_scope")
+        },
+    }
+    let result = std.sync.Mutex.with<(), Result<std.json.Value, SourceDeletionError>>(data_lock, |mut _u: ()| -> Result<std.json.Value, SourceDeletionError> {
+        sd_run_delete_folder_locked(paths, bus, folder_id, mode, raw)
+    })
+    sd_emit_all(bus)
+    match result {
+        .Ok { value } => json_response(200u16, value),
+        .Err { error } => sd_error_response(error),
+    }
+}

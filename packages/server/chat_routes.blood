@@ -894,6 +894,8 @@ priv fn chat_route_response(
                 .Some(get_chat_response(paths, price_catalog, id, raw_path))
             } else if method is http.Method.Put {
                 .Some(rename_chat_response(paths, data_lock, bus, id, body))
+            } else if method is http.Method.Delete {
+                .Some(delete_chat_response(paths, data_lock, bus, id, raw_path))
             } else {
                 .None
             }

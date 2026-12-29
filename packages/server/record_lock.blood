@@ -1,0 +1,97 @@
+namespace server
+
+// Process-wide FIFO/exclusion guard for writes to one plugin record kind.
+// Blood has no async plugin record hooks yet; this module provides the
+// synchronous lock table and hook-scope seam matching old-ts record-lock.ts.
+
+priv struct RecordLockState {
+    held: std.Set<str>,
+    hook_depth: u64,
+}
+
+pub struct RecordLocks {
+    state: std.sync.Mutex<RecordLockState>,
+}
+
+pub fn record_locks_new() -> RecordLocks {
+    RecordLocks {
+        state: std.sync.Mutex.new(RecordLockState {
+            held: std.Set.new<str>(),
+            hook_depth: 0u64,
+        }),
+    }
+}
+
+pub fn record_locks_close(move locks: RecordLocks) {
+    let _ = std.sync.Mutex.into_inner(move locks.state)
+}
+
+pub fn inside_record_hook(locks: view RecordLocks) -> bool {
+    std.sync.Mutex.with<RecordLockState, bool>(locks.state, |mut st: RecordLockState| -> bool {
+        st.hook_depth > 0u64
+    })
+}
+
+pub fn with_record_lock<T>(locks: view RecordLocks, record_kind_id: str, write: () -> T) -> Result<T, str> {
+    let acquired = std.sync.Mutex.with<RecordLockState, bool>(locks.state, |mut st: RecordLockState| -> bool {
+        if st.held.contains(record_kind_id) {
+            false
+        } else {
+            st.held.insert(record_kind_id.clone())
+            true
+        }
+    })
+    if !acquired {
+        return .Err("Record lock already held for ${record_kind_id}")
+    }
+    defer std.sync.Mutex.with<RecordLockState, ()>(locks.state, |mut st: RecordLockState| -> () {
+        let _ = st.held.remove(record_kind_id)
+    })
+    .Ok(write())
+}
+
+pub fn with_record_locks<T>(locks: view RecordLocks, record_kind_ids: [str], run: () -> T) -> Result<T, str> {
+    if record_kind_ids.len == 0u64 {
+        return .Ok(run())
+    }
+    let sorted: Vec<str> = Vec.new()
+    for i in 0..record_kind_ids.len {
+        let id = record_kind_ids[i]
+        if !sorted.contains(id) {
+            sorted.push(id.clone())
+        }
+    }
+    sorted.sort_by { a, b => core.utf16_cmp(a, b) }
+    let acquired = std.sync.Mutex.with<RecordLockState, bool>(locks.state, |mut st: RecordLockState| -> bool {
+        for i in 0..sorted.len() {
+            if st.held.contains(sorted[i]) {
+                return false
+            }
+        }
+        for i in 0..sorted.len() {
+            st.held.insert(sorted[i].clone())
+        }
+        true
+    })
+    if !acquired {
+        return .Err("Record lock already held")
+    }
+    defer std.sync.Mutex.with<RecordLockState, ()>(locks.state, |mut st: RecordLockState| -> () {
+        for i in 0..sorted.len() {
+            let _ = st.held.remove(sorted[i])
+        }
+    })
+    .Ok(run())
+}
+
+pub fn run_record_hook<T>(locks: view RecordLocks, hook: () -> T) -> T {
+    std.sync.Mutex.with<RecordLockState, ()>(locks.state, |mut st: RecordLockState| -> () {
+        st.hook_depth += 1u64
+    })
+    defer std.sync.Mutex.with<RecordLockState, ()>(locks.state, |mut st: RecordLockState| -> () {
+        if st.hook_depth > 0u64 {
+            st.hook_depth -= 1u64
+        }
+    })
+    hook()
+}

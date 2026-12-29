@@ -589,6 +589,19 @@ priv fn respond_raw(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: 
     if method is http.Method.Put && path == "/api/graph/render-settings" {
         return put_render_settings_response(paths, data_lock, body)
     }
+    if method is http.Method.Delete && collapsed == "/api/graph/sources" {
+        return delete_sources_response(paths, data_lock, bus, body)
+    }
+    if method is http.Method.Delete && collapsed.starts_with("/api/graph/sources/folders/") {
+        let raw_id = collapsed["/api/graph/sources/folders/".len()..collapsed.len()]
+        if !raw_id.is_empty() && !raw_id.contains("/") {
+            match decode_strict(raw_id) {
+                .Some { value: id } => return delete_folder_response(paths, data_lock, bus, id, raw_path, body),
+                .None => return http.Response.empty(404u16),
+            }
+        }
+        return http.Response.empty(404u16)
+    }
     if !(method is http.Method.Get) && !(method is http.Method.Head) {
         return http.Response.empty(404u16)
     }

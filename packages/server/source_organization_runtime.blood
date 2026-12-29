@@ -1,0 +1,392 @@
+namespace server
+
+// Source directory runtime matching old-ts server/src/runtime/source-organization.ts
+// and util/src/source-label.ts. Strings in SourceEntry and SourceOrganization
+// follow the internal string form from core/jsonx.blood.
+
+pub const MAX_ORG_ACTION_BYTES: u64 = 65536u64
+
+pub struct SourceEntry {
+    pub id: str,
+    pub kind: str,
+    pub chat_kind: Option<str>,
+    pub label: Option<str>,
+    pub file_path: Option<str>,
+    pub created_at: Option<str>,
+    pub has_record: Option<bool>,
+}
+
+pub struct SourceDirectory {
+    pub organization: core.SourceOrganization,
+    pub sources: Vec<SourceEntry>,
+}
+
+pub enum SourceOrgError {
+    Input { message: str },
+    Pending { error: FolderDeletionPendingError },
+    Io { message: str },
+}
+
+pub fn source_file_label(file_path: str) -> str {
+    let bytes: [u8] = file_path
+    let sep: i64 = -1i64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == 47u8 || b == 92u8 {
+            sep = i.to_i64()
+        }
+        i += 1u64
+    }
+    let tail: str = if sep >= 0i64 {
+        file_path[(sep + 1i64).to_u64()..file_path.len()].clone()
+    } else {
+        file_path.clone()
+    }
+    let base: str = if tail.is_empty() { file_path.clone() } else { tail }
+    let bbytes: [u8] = base
+    let dot: i64 = -1i64
+    let j: u64 = 0u64
+    while j < bbytes.len {
+        if bbytes[j] == 46u8 {
+            dot = j.to_i64()
+        }
+        j += 1u64
+    }
+    if dot > 0i64 && dot.to_u64() + 1u64 < bbytes.len {
+        base[0u64..dot.to_u64()].clone()
+    } else {
+        base
+    }
+}
+
+pub fn source_entry_to_json(entry: SourceEntry) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", core.json_str(entry.id))
+    o.push("kind", core.json_str(entry.kind))
+    match entry.chat_kind {
+        .Some { value } => o.push("chatKind", core.json_str(value)),
+        .None => {},
+    }
+    match entry.label {
+        .Some { value } => o.push("label", core.json_str(value)),
+        .None => o.push("label", core.json_null()),
+    }
+    match entry.file_path {
+        .Some { value } => o.push("filePath", core.json_str(value)),
+        .None => {},
+    }
+    match entry.created_at {
+        .Some { value } => o.push("createdAt", core.json_str(value)),
+        .None => o.push("createdAt", core.json_null()),
+    }
+    match entry.has_record {
+        .Some { value } => if !value {
+            o.push("hasRecord", core.json_bool(false))
+        },
+        .None => {},
+    }
+    o.finish()
+}
+
+pub fn source_directory_to_json(dir: SourceDirectory) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for src in dir.sources {
+        items.push(source_entry_to_json(src))
+    }
+    let o = std.json.object()
+    o.push("organization", dir.organization.to_json())
+    o.push("sources", core.json_list(items))
+    o.finish()
+}
+
+pub fn read_organization_action_body(body: str) -> Result<std.json.Value, str> {
+    if body.len() > MAX_ORG_ACTION_BYTES {
+        return .Err("Source organization request is too large.")
+    }
+    match core.parse_json(body) {
+        .Some { value } => .Ok(value),
+        .None => .Err("Could not read source organization action."),
+    }
+}
+
+priv fn sor_put_entry(mut order: Vec<str>, mut map: std.Map<str, SourceEntry>, move entry: SourceEntry) {
+    let id = entry.id.clone()
+    if !map.contains(id) {
+        order.push(id.clone())
+    }
+    map.insert(id, move entry)
+}
+
+pub fn source_directory_read(data_dir: str) -> Result<SourceDirectory, str> needs { std.sys.Fs } {
+    let org = try { core.graph_store_read_source_organization(data_dir)? } catch {
+        core.GraphFormatError { .. } => return .Err("Unsupported graph format version"),
+        core.GraphStoreError { reason } => return .Err("Could not read source organization: ${reason}"),
+        std.sys.IoError { .. } => return .Err("Could not read source organization."),
+    }
+    let order: Vec<str> = Vec.new()
+    let map: std.Map<str, SourceEntry> = std.Map.new<str, SourceEntry>()
+    for c in core.list_chats(data_dir) {
+        let id = match c.id() {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let chat_kind = c.kind() ?? "teach"
+        let has_rec: Option<bool> = match core.obj_get_bool(c.raw, "hasRecord") {
+            .Some { value } => if !value { .Some(false) } else { .None },
+            .None => .None,
+        }
+        let entry = SourceEntry {
+            id,
+            kind: "chat",
+            chat_kind: .Some(chat_kind),
+            label: c.title(),
+            file_path: .None,
+            created_at: c.created_at(),
+            has_record: has_rec,
+        }
+        sor_put_entry(mut order, mut map, move entry)
+    }
+    let note_sources = try { core.graph_store_read_sources(data_dir)? } catch {
+        core.GraphFormatError { .. } => return .Err("Unsupported graph format version"),
+    }
+    for s in note_sources {
+        let id = match core.obj_get_str(s.raw, "id") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let file_path = core.obj_get_str(s.raw, "filePath") ?? ""
+        let label = match core.placement_of(org, id) {
+            .Some { value: p } => match p.name() {
+                .Some { value: n } => n,
+                .None => source_file_label(file_path),
+            },
+            .None => source_file_label(file_path),
+        }
+        let entry = SourceEntry {
+            id,
+            kind: "notes",
+            chat_kind: .None,
+            label: .Some(label),
+            file_path: .Some(file_path),
+            created_at: core.obj_get_str(s.raw, "importedAt"),
+            has_record: .None,
+        }
+        sor_put_entry(mut order, mut map, move entry)
+    }
+    let nodes = try { core.graph_store_read_nodes(data_dir)? } catch {
+        core.GraphFormatError { .. } => return .Err("Unsupported graph format version"),
+    }
+    let chains = try { core.graph_store_read_chains(data_dir)? } catch {
+        core.GraphFormatError { .. } => return .Err("Unsupported graph format version"),
+    }
+    let derived = core.get_graph(nodes, chains)
+    for node in derived.nodes {
+        for p in node.provenance() {
+            if !map.contains(p.chat_id) {
+                let entry = SourceEntry {
+                    id: p.chat_id.clone(),
+                    kind: "missing",
+                    chat_kind: .None,
+                    label: .None,
+                    file_path: .None,
+                    created_at: .None,
+                    has_record: .None,
+                }
+                sor_put_entry(mut order, mut map, move entry)
+            }
+        }
+    }
+    let sources: Vec<SourceEntry> = Vec.new()
+    for id in order {
+        match map.lookup(id) {
+            .Some { value } => sources.push(value.clone()),
+            .None => {},
+        }
+    }
+    .Ok(SourceDirectory { organization: org, sources })
+}
+
+priv fn sor_fresh_folder() -> core.FolderSeed needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    core.FolderSeed {
+        id: core.new_folder_id()?,
+        created_at: core.iso_now(),
+    }
+}
+
+priv fn sor_find_source(sources: [SourceEntry], id: str) -> Option<SourceEntry> {
+    for i in 0..sources.len {
+        if sources[i].id == id {
+            return .Some(sources[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn sor_write_org(data_dir: str, bus: core.EventBus, org: core.SourceOrganization) -> Result<(), SourceOrgError> needs { std.sys.Fs } {
+    try {
+        core.graph_store_write_source_organization(data_dir, bus, org.to_json())?
+    } catch {
+        core.GraphFormatError { .. } => return .Err(SourceOrgError.Io { message: "Unsupported graph format version" }),
+        core.GraphStoreError { .. } => return .Err(SourceOrgError.Io { message: "Could not save source organization." }),
+        std.sys.IoError { .. } => return .Err(SourceOrgError.Io { message: "Could not save source organization." }),
+    }
+    .Ok(())
+}
+
+pub fn source_directory_change(
+    data_dir: str,
+    bus: core.EventBus,
+    scopes: view FolderDeletionScopes,
+    raw: std.json.Value,
+) -> Result<(SourceDirectory, Option<str>), SourceOrgError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let action = match core.parse_organization_action(raw) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(SourceOrgError.Input { message: error }),
+    }
+    let directory = match source_directory_read(data_dir) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(SourceOrgError.Io { message: error }),
+    }
+    let created_folder_id: Option<str> = .None
+    match action {
+        core.OrganizationAction.RenameSource { id, name } => {
+            let entry = match sor_find_source(directory.sources.view_of(), id) {
+                .Some { value } => value,
+                .None => return .Err(SourceOrgError.Input { message: "Source no longer exists." }),
+            }
+            if entry.kind == "missing" {
+                return .Err(SourceOrgError.Input { message: "Source no longer exists." })
+            }
+            if entry.kind == "chat" {
+                let plain_id = core.decode_internal_str(entry.id)
+                let plain_name = core.decode_internal_str(name)
+                match core.rename_chat_internal_title(data_dir, bus, plain_id, name) {
+                    .Ok { .. } => {},
+                    .Err { .. } => return .Err(SourceOrgError.Io { message: "Could not rename session ${plain_name}." }),
+                }
+            } else {
+                let state = directory.organization.to_json()
+                let placements = match core.obj_get_obj(state, "placements") {
+                    .Some { value } => value,
+                    .None => core.json_object(Vec.new<(str, std.json.Value)>()),
+                }
+                let existing: std.json.Value = match core.placement_of(directory.organization, entry.id) {
+                    .Some { value: p } => p.to_json(),
+                    .None => {
+                        let base: Vec<(str, std.json.Value)> = Vec.new()
+                        base.push(("folderId", core.json_null()))
+                        core.json_object(base)
+                    },
+                }
+                let updated = core.object_set(existing, "name", core.json_str(name))
+                let next_placements = core.object_set(placements, entry.id, updated)
+                let next_state = core.object_set(state, "placements", next_placements)
+                sor_write_org(data_dir, bus, core.SourceOrganization { raw: next_state })?
+            }
+        },
+        _ => {
+            let is_create = action is core.OrganizationAction.CreateFolder { .. }
+            let fresh = try { sor_fresh_folder()? } catch {
+                std.os.Errno { .. } => return .Err(SourceOrgError.Io { message: "Could not save source organization." }),
+            }
+            let source_ids: std.Set<str> = std.Set.new<str>()
+            for s in directory.sources {
+                source_ids.insert(s.id.clone())
+            }
+            let next = match core.apply_organization_action(directory.organization, action, source_ids, fresh) {
+                .Ok { value } => value,
+                .Err { error } => return .Err(SourceOrgError.Input { message: error }),
+            }
+            let proposed = SourceDirectory {
+                organization: next.clone(),
+                sources: directory.sources.clone(),
+            }
+            match require_folder_scopes_unchanged(scopes, proposed) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(SourceOrgError.Pending { error }),
+            }
+            sor_write_org(data_dir, bus, next)?
+            if is_create {
+                created_folder_id = .Some(fresh.id)
+            }
+        },
+    }
+    let after = match source_directory_read(data_dir) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(SourceOrgError.Io { message: error }),
+    }
+    .Ok((after, created_folder_id))
+}
+
+pub fn source_directory_register_import(
+    data_dir: str,
+    bus: core.EventBus,
+    scopes: view FolderDeletionScopes,
+    file_path: str,
+) -> Result<(), SourceOrgError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let id = core.source_id(file_path)
+    let id_internal = core.encode_plain_str(id)
+    let state = try { core.graph_store_read_source_organization(data_dir)? } catch {
+        core.GraphFormatError { .. } => return .Err(SourceOrgError.Io { message: "Unsupported graph format version" }),
+        core.GraphStoreError { .. } => return .Err(SourceOrgError.Io { message: "Could not read source organization." }),
+        std.sys.IoError { .. } => return .Err(SourceOrgError.Io { message: "Could not read source organization." }),
+    }
+    let existing_sources = try { core.graph_store_read_sources(data_dir)? } catch {
+        core.GraphFormatError { .. } => return .Err(SourceOrgError.Io { message: "Unsupported graph format version" }),
+    }
+    let already_source: bool = for s in existing_sources {
+        if core.obj_get_str(s.raw, "id") == .Some(id_internal.clone()) {
+            break true
+        }
+    } else { false }
+    if core.placement_of(state, id_internal).is_none() && already_source {
+        let raw = state.to_json()
+        let placements = match core.obj_get_obj(raw, "placements") {
+            .Some { value } => value,
+            .None => core.json_object(Vec.new<(str, std.json.Value)>()),
+        }
+        let p_entries: Vec<(str, std.json.Value)> = Vec.new()
+        p_entries.push(("folderId", core.json_null()))
+        let next_placements = core.object_set(placements, id_internal, core.json_object(p_entries))
+        let next_state = core.object_set(raw, "placements", next_placements)
+        return sor_write_org(data_dir, bus, core.SourceOrganization { raw: next_state })
+    }
+    let next = core.place_imported_source(state, id_internal, file_path, || -> core.FolderSeed {
+        let fid = try { core.new_folder_id()? } catch {
+            std.os.Errno { .. } => "folder_fallback",
+        }
+        core.FolderSeed { id: fid, created_at: core.iso_now() }
+    })
+    let cur = match source_directory_read(data_dir) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(SourceOrgError.Io { message: error }),
+    }
+    let next_sources: Vec<SourceEntry> = Vec.new()
+    for src in cur.sources {
+        if src.id != id_internal {
+            next_sources.push(src.clone())
+        }
+    }
+    next_sources.push(SourceEntry {
+        id: id_internal.clone(),
+        kind: "notes",
+        chat_kind: .None,
+        label: .Some(source_file_label(core.encode_plain_str(file_path))),
+        file_path: .Some(core.encode_plain_str(file_path)),
+        created_at: .None,
+        has_record: .None,
+    })
+    let proposed = SourceDirectory {
+        organization: next.clone(),
+        sources: next_sources,
+    }
+    match require_folder_scopes_unchanged(scopes, proposed) {
+        .Ok { .. } => {},
+        .Err { error } => return .Err(SourceOrgError.Pending { error }),
+    }
+    if core.write_json_compact(next.to_json()) != core.write_json_compact(state.to_json()) {
+        sor_write_org(data_dir, bus, next)?
+    }
+    .Ok(())
+}
