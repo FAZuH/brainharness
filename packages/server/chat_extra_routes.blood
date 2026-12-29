@@ -1,0 +1,712 @@
+namespace server
+
+priv fn ce_ok_response() -> http.Response {
+    let o = std.json.object()
+    o.push("ok", core.json_bool(true))
+    json_response(200u16, o.finish())
+}
+
+priv fn ce_is_hex_lower_64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        let is_digit = b >= 0x30u8 && b <= 0x39u8
+        let is_lower_hex = b >= 0x61u8 && b <= 0x66u8
+        if !is_digit && !is_lower_hex { return false }
+    }
+    true
+}
+
+priv fn ce_json_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        .Number { .. } => match core.json_number_f64(v) {
+            .Some { value: x } => x != 0.0 && !std.f64.is_nan(x),
+            .None => false,
+        },
+        .List { .. } | .Object { .. } => true,
+    }
+}
+
+priv fn ce_is_unreserved_uri_byte(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5au8) ||
+    (b >= 0x61u8 && b <= 0x7au8) ||
+    (b >= 0x30u8 && b <= 0x39u8) ||
+    b == 0x2du8 || b == 0x5fu8 || b == 0x2eu8 ||
+    b == 0x21u8 || b == 0x7eu8 || b == 0x2au8 ||
+    b == 0x27u8 || b == 0x28u8 || b == 0x29u8
+}
+
+priv fn ce_upper_hex(n: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let i = (n & 0x0fu8).to_u64()
+    digits[i..i + 1u64].clone()
+}
+
+priv fn ce_encode_uri_component(s: str) -> str {
+    let bytes: [u8] = s
+    let out: str = ""
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b < 128u8 && ce_is_unreserved_uri_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x25u8)
+            out.push(ce_upper_hex(b >> 4u8))
+            out.push(ce_upper_hex(b & 0x0fu8))
+        }
+    }
+    out
+}
+
+priv fn ce_b64_index(b: u8) -> i32 {
+    if b >= 0x41u8 && b <= 0x5au8 { return (b - 0x41u8).to_i32() }
+    if b >= 0x61u8 && b <= 0x7au8 { return (b - 0x61u8 + 26u8).to_i32() }
+    if b >= 0x30u8 && b <= 0x39u8 { return (b - 0x30u8 + 52u8).to_i32() }
+    if b == 0x2bu8 { return 62i32 }
+    if b == 0x2fu8 { return 63i32 }
+    -1i32
+}
+
+priv fn ce_is_submission_image_mime(mime: str) -> bool {
+    mime == "image/png" || mime == "image/jpeg" || mime == "image/webp" || mime == "image/gif"
+}
+
+priv fn ce_validate_steer_image(item: std.json.Value) -> Result<(), str> {
+    if !item.is_object() {
+        return .Err("Submission must contain objects")
+    }
+    let entries = core.object_entries(item)
+    if entries.len() != 3u64 || !core.json_has(item, "type") || !core.json_has(item, "data") || !core.json_has(item, "mimeType") {
+        return .Err("Unexpected or missing submission fields")
+    }
+    let img_type = match core.obj_get_str(item, "type") {
+        .Some { value } => value,
+        .None => return .Err("Submission images require PNG, JPEG, WebP or GIF native base64 image blocks"),
+    }
+    let mime = match core.obj_get_str(item, "mimeType") {
+        .Some { value } => value,
+        .None => return .Err("Submission images require PNG, JPEG, WebP or GIF native base64 image blocks"),
+    }
+    let data = match core.obj_get_str(item, "data") {
+        .Some { value } => value,
+        .None => return .Err("Submission images require PNG, JPEG, WebP or GIF native base64 image blocks"),
+    }
+    let n = data.len()
+    if img_type != "image" || !ce_is_submission_image_mime(mime) || n == 0u64 || (n % 4u64) != 0u64 {
+        return .Err("Submission images require PNG, JPEG, WebP or GIF native base64 image blocks")
+    }
+    let pad: u64 = if data.byte(n - 1u64) == 0x3du8 {
+        if data.byte(n - 2u64) == 0x3du8 { 2u64 } else { 1u64 }
+    } else {
+        0u64
+    }
+    let body_len = n - pad
+    for i in 0..body_len {
+        if ce_b64_index(data.byte(i)) < 0i32 {
+            return .Err("Submission images require PNG, JPEG, WebP or GIF native base64 image blocks")
+        }
+    }
+    if pad == 2u64 {
+        let idx = ce_b64_index(data.byte(n - 3u64))
+        if (idx & 15i32) != 0i32 {
+            return .Err("Submission image data must be canonical base64")
+        }
+    } else if pad == 1u64 {
+        let idx = ce_b64_index(data.byte(n - 2u64))
+        if (idx & 3i32) != 0i32 {
+            return .Err("Submission image data must be canonical base64")
+        }
+    }
+    .Ok(())
+}
+
+priv fn ce_parse_steer_images(input: std.json.Value) -> Result<bool, str> {
+    let val = match core.obj_get(input, "images") {
+        .Some { value } => value,
+        .None => return .Ok(false),
+    }
+    if !val.is_array() {
+        return .Err("Submission images must be an array")
+    }
+    let items = core.json_items(val)
+    for item in items {
+        let _ = ce_validate_steer_image(item)?
+    }
+    .Ok(items.len() > 0u64)
+}
+
+priv fn ce_parse_user_steer_input(input: std.json.Value) -> Result<(), str> {
+    if !input.is_object() && !input.is_array() {
+        return .Err("input must be an object")
+    }
+    let t = match core.obj_get(input, "type") {
+        .Some { value } => core.qp_js_string_istr(value),
+        .None => core.json_undefined_string(),
+    }
+    if t != "steer" {
+        return .Err("unknown input type: ${t}")
+    }
+    let id = match core.json_get_istr(input, "id") {
+        .Some { value } => value,
+        .None => return .Err("steer input requires a client-minted id"),
+    }
+    if id.is_empty() {
+        return .Err("steer input requires a client-minted id")
+    }
+    let has_images = ce_parse_steer_images(input)?
+    let text = match core.json_get_istr(input, "text") {
+        .Some { value } => value,
+        .None => return .Err("steer input requires non-empty text or images"),
+    }
+    if core.js_trim(text).is_empty() && !has_images {
+        return .Err("steer input requires non-empty text or images")
+    }
+    .Ok(())
+}
+
+priv fn ce_extract_body_input(body: str) -> std.json.Value {
+    let parsed = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => return std.json.Value.Null,
+    }
+    if !parsed.is_object() { return std.json.Value.Null }
+    core.obj_get(parsed, "input") ?? std.json.Value.Null
+}
+
+priv fn ce_dismiss_locked(paths: core.Paths, id: str, body: str) -> (http.Response, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let chat = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return (error_response(404u16, "Unknown chat"), false),
+    }
+    let input_val = ce_extract_body_input(body)
+    let input = match core.parse_dismiss_input(input_val) {
+        .Ok { value } => value,
+        .Err { error } => return (error_response_raw(400u16, error), false),
+    }
+    let msg_id = try { core.new_message_id()? } catch {
+        std.os.Errno { code } => return (error_response(500u16, std.sys.io_of(code, "").kind.message()), false),
+    }
+    let now_ms: u64 = (std.time.wall_ns() / 1_000_000i64).to_u64()
+    let msgs = core.json_items(core.obj_get(chat.raw, "messages") ?? core.json_list([]))
+    let appends = match core.dismiss_appends_at(msgs.view_of(), input, msg_id, now_ms) {
+        .Ok { value } => value,
+        .Err { error } => return (error_response_raw(400u16, error), false),
+    }
+    let merged: Vec<std.json.Value> = Vec.with_capacity(msgs.len() + appends.len())
+    for m in msgs {
+        merged.push(m.clone())
+    }
+    for a in appends {
+        merged.push(a.clone())
+    }
+    match core.save_messages(paths.data, id, core.json_list(merged), false) {
+        .Ok { .. } => (ce_ok_response(), true),
+        .Err { error } => (error_response(500u16, error), false),
+    }
+}
+
+priv fn dismiss_chat_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, id: str, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (res, changed): (http.Response, bool) = std.sync.Mutex.with<(), (http.Response, bool)>(data_lock, |mut _u: ()| -> (http.Response, bool) {
+        ce_dismiss_locked(paths, id, body)
+    })
+    if changed {
+        let ev = std.json.object()
+        ev.push("chatId", core.json_str(core.encode_plain_str(id)))
+        let _ = core.emit(bus, core.EVENT_RECORD_CHANGED, core.write_json_compact(ev.finish()))
+    }
+    res
+}
+
+priv fn ce_artifact_ui_locked(paths: core.Paths, id: str, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let chat = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    let input_val = ce_extract_body_input(body)
+    let input = match core.parse_artifact_ui_input(input_val) {
+        .Ok { value } => value,
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+    let msgs = core.json_items(core.obj_get(chat.raw, "messages") ?? core.json_list([]))
+    let updated = match core.apply_artifact_ui_inverted(msgs.view_of(), input.message_id, input.inverted) {
+        .Ok { value } => value,
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+    match core.save_messages(paths.data, id, core.json_list(updated), false) {
+        .Ok { .. } => ce_ok_response(),
+        .Err { error } => error_response(500u16, error),
+    }
+}
+
+priv fn artifact_ui_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, id: str, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        ce_artifact_ui_locked(paths, id, body)
+    })
+}
+
+priv fn chat_image_response(paths: core.Paths, id: str, snapshot_id: str) -> http.Response needs { std.sys.Fs } {
+    if !ce_is_hex_lower_64(snapshot_id) {
+        return error_response(404u16, "Not found")
+    }
+    let chat = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Not found"),
+    }
+    let snaps = match chat.image_snapshots() {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Not found"),
+    }
+    let image = match core.obj_get(snaps, snapshot_id) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Not found"),
+    }
+    if !ce_json_truthy(image) {
+        return error_response(404u16, "Not found")
+    }
+    json_response(200u16, image).with_header("Cache-Control", "private, no-store")
+}
+
+priv fn chat_markdown_response(paths: core.Paths, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let record = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    let plain_title: str = match record.title() {
+        .Some { value } => core.decode_internal_str(value),
+        .None => "",
+    }
+    let created_at: Option<str> = match record.created_at() {
+        .Some { value } => .Some(core.decode_internal_str(value)),
+        .None => .None,
+    }
+    let msgs = core.json_items(record.messages_json() ?? core.json_list([]))
+    let opts = core.SessionMarkdownOptions {
+        title: if record.title().is_some() { .Some(plain_title.clone()) } else { .None },
+        anchors: false,
+        learner_record: true,
+        created_at,
+        tz_offset_secs: .None,
+    }
+    let markdown = core.session_markdown_local(msgs.view_of(), opts)
+    let ascii_slug = core.slugify_markdown_title(plain_title)
+    let unicode_slug = core.slugify_markdown_title_unicode(plain_title)
+    let encoded_unicode = ce_encode_uri_component(unicode_slug)
+    let disposition: str = "attachment; filename=\"${ascii_slug}.md\"; filename*=UTF-8''${encoded_unicode}.md"
+    http.Response.text(200u16, markdown)
+        .with_content_type("text/markdown; charset=utf-8")
+        .with_header("content-disposition", disposition)
+}
+
+priv fn steer_chat_response(paths: core.Paths, id: str, body: str) -> http.Response needs { std.sys.Fs } {
+    if core.get_chat(paths.data, id).is_none() {
+        return error_response(404u16, "unknown chat")
+    }
+    let parsed = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => return error_response(400u16, "Invalid JSON body"),
+    }
+    let input_val = if parsed.is_object() {
+        core.obj_get(parsed, "input") ?? std.json.Value.Null
+    } else {
+        std.json.Value.Null
+    }
+    match ce_parse_user_steer_input(input_val) {
+        .Ok { .. } => {},
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+    error_response(409u16, "no live turn to steer")
+}
+
+priv enum ChatExtraTarget {
+    Dismiss { id: str },
+    ArtifactUi { id: str },
+    Image { id: str, snapshot_id: str },
+    Markdown { id: str },
+    Steer { id: str },
+}
+
+priv fn parse_chat_extra_target(collapsed: str) -> Option<ChatExtraTarget> {
+    let prefix = "/api/chats/"
+    if !collapsed.starts_with(prefix) { return .None }
+    let tail = collapsed[prefix.len()..collapsed.len()]
+    let slash1: u64 = try { tail.find("/")? } catch { NotFound { .. } => return .None }
+    let raw_id = tail[0u64..slash1]
+    if raw_id.is_empty() { return .None }
+    let rest = tail[slash1 + 1u64..tail.len()]
+    let id = match decode_strict(raw_id) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if rest == "dismiss" {
+        return .Some(ChatExtraTarget.Dismiss { id })
+    }
+    if rest == "artifact-ui" {
+        return .Some(ChatExtraTarget.ArtifactUi { id })
+    }
+    if rest == "markdown" {
+        return .Some(ChatExtraTarget.Markdown { id })
+    }
+    if rest == "steer" {
+        return .Some(ChatExtraTarget.Steer { id })
+    }
+    let img_prefix = "images/"
+    if rest.starts_with(img_prefix) {
+        let raw_snap = rest[img_prefix.len()..rest.len()]
+        if raw_snap.is_empty() || raw_snap.contains("/") { return .None }
+        let snapshot_id = match decode_strict(raw_snap) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        return .Some(ChatExtraTarget.Image { id, snapshot_id })
+    }
+    .None
+}
+
+priv fn chat_extra_route_response(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    method: http.Method,
+    normalized_path: str,
+    body: str,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let collapsed = collapse_slashes(normalized_path)
+    let target = match parse_chat_extra_target(collapsed) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let is_get = (method is http.Method.Get) || (method is http.Method.Head)
+    match target {
+        ChatExtraTarget.Dismiss { id } => {
+            if method is http.Method.Post {
+                .Some(dismiss_chat_response(paths, data_lock, bus, id, body))
+            } else {
+                .None
+            }
+        },
+        ChatExtraTarget.ArtifactUi { id } => {
+            if method is http.Method.Post {
+                .Some(artifact_ui_response(paths, data_lock, id, body))
+            } else {
+                .None
+            }
+        },
+        ChatExtraTarget.Image { id, snapshot_id } => {
+            if is_get {
+                .Some(chat_image_response(paths, id, snapshot_id))
+            } else {
+                .None
+            }
+        },
+        ChatExtraTarget.Markdown { id } => {
+            if is_get {
+                .Some(chat_markdown_response(paths, id))
+            } else {
+                .None
+            }
+        },
+        ChatExtraTarget.Steer { id } => {
+            if method is http.Method.Post {
+                .Some(steer_chat_response(paths, id, body))
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn ce_setup_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+    std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+    std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+    std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+}
+
+priv fn ce_post_req(path: str, body: str) -> http.TestReq {
+    http.TestReq.post(path)
+        .header("Content-Type", "application/json")
+        .body_text(body)
+}
+
+priv fn ce_resp_text(res: http.Response) -> str {
+    match res.body {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.text.from_utf8_lossy(b.view_of()),
+        .SizedEmpty(_) => "",
+    }
+}
+
+priv fn ce_hex64(ch: str) -> str {
+    let out: str = ""
+    for _ in 0..64u64 {
+        out.push(ch)
+    }
+    out
+}
+
+test "ce_encode_uri_component matches ECMAScript encodeURIComponent" {
+    std.test.assert_eq_str("unreserved", ce_encode_uri_component("AZaz09-_.!~*'()"), "AZaz09-_.!~*'()")
+    std.test.assert_eq_str("space", ce_encode_uri_component("a b"), "a%20b")
+    std.test.assert_eq_str("unicode", ce_encode_uri_component("café-数学"), "caf%C3%A9-%E6%95%B0%E5%AD%A6")
+    std.test.assert_eq_str("reserved", ce_encode_uri_component("a/b;c=d"), "a%2Fb%3Bc%3Dd")
+}
+
+test "POST /api/chats/:id/dismiss validates, persists, and emits record-changed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ce_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let q_chat = "{\"version\":3,\"id\":\"chat_d1\",\"title\":\"Dismiss Q\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"q1\",\"name\":\"ask_user_question\",\"arguments\":{\"question\":\"What interests you?\"}}],\"timestamp\":1700000000000}]}"
+            std.sys.Fs.write("/data/chats/chat_d1.json", std.bytes.of_str(q_chat))?
+            let p_chat = "{\"version\":3,\"id\":\"chat_p1\",\"title\":\"Dismiss P\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"practice\",\"messages\":[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"p1\",\"name\":\"problem\",\"arguments\":{\"statement\":\"Solve x\",\"mode\":\"recall\",\"modelSolution\":\"x=1\"}}],\"timestamp\":1},{\"id\":\"r1\",\"role\":\"toolResult\",\"toolCallId\":\"p1\",\"toolName\":\"problem\",\"content\":[],\"details\":{},\"isError\":false,\"timestamp\":2}]}"
+            std.sys.Fs.write("/data/chats/chat_p1.json", std.bytes.of_str(p_chat))?
+            let paths = core.resolve_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let bus = core.new(8u64)
+            defer core.close(move bus)
+            let sub = core.subscribe(bus)
+
+            let missing = dismiss_chat_response(paths, data_lock, bus, "missing", "{}")
+            assert missing.status == 404u16
+            std.test.assert_eq_str("missing", ce_resp_text(missing), "{\"error\":\"Unknown chat\"}")
+
+            let bad_type = dismiss_chat_response(paths, data_lock, bus, "chat_d1", "{\"input\":{\"type\":\"x\\ud800y\"}}")
+            assert bad_type.status == 400u16
+            std.test.assert_eq_str("bad type", ce_resp_text(bad_type), "{\"error\":\"unknown input type: x\\ud800y\"}")
+
+            let bad_kind = dismiss_chat_response(paths, data_lock, bus, "chat_d1", "{\"input\":{\"type\":\"dismiss\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"text\",\"dismissed\":true}}}")
+            assert bad_kind.status == 400u16
+            std.test.assert_eq_str("bad kind", ce_resp_text(bad_kind), "{\"error\":\"dismiss input's answer kind does not match the question\"}")
+
+            let bad_plugin = dismiss_chat_response(paths, data_lock, bus, "chat_d1", "{\"input\":{\"type\":\"dismiss-plugin-question\",\"occurrence\":{}}}")
+            assert bad_plugin.status == 400u16
+            std.test.assert_eq_str("plugin dropped", ce_resp_text(bad_plugin), "{\"error\":\"unknown input type: dismiss-plugin-question\"}")
+
+            let bad_sel = dismiss_chat_response(paths, data_lock, bus, "chat_p1", "{\"input\":{\"type\":\"dismiss-problem\",\"problemCallId\":\"p1\",\"selected\":{}}}")
+            assert bad_sel.status == 400u16
+            std.test.assert_eq_str("selected dropped", ce_resp_text(bad_sel), "{\"error\":\"Selected practice dismissal is not supported\"}")
+
+            assert core.poll(bus, sub).len() == 0u64
+
+            let ok = dismiss_chat_response(paths, data_lock, bus, "chat_d1", "{\"input\":{\"type\":\"dismiss\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"ask\",\"dismissed\":true}}}")
+            assert ok.status == 200u16
+            std.test.assert_eq_str("ok", ce_resp_text(ok), "{\"ok\":true}")
+
+            let evs = core.poll(bus, sub)
+            assert evs.len() == 1u64
+            std.test.assert_eq_str("ev kind", evs[0].kind, core.EVENT_RECORD_CHANGED)
+            std.test.assert_eq_str("ev data", evs[0].data, "{\"chatId\":\"chat_d1\"}")
+
+            let saved = core.get_chat(paths.data, "chat_d1") ?? core.ChatRecord { raw: core.json_null() }
+            assert saved.message_count() == 2u64
+            let msgs = core.json_items(saved.messages_json() ?? core.json_list([]))
+            std.test.assert_eq_str("toolResult", core.json_get_plain(msgs[1], "role") ?? "", "toolResult")
+            std.test.assert_eq_str("toolCallId", core.json_get_plain(msgs[1], "toolCallId") ?? "", "q1")
+
+            let repeat = dismiss_chat_response(paths, data_lock, bus, "chat_d1", "{\"input\":{\"type\":\"dismiss\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"ask\",\"dismissed\":true}}}")
+            assert repeat.status == 400u16
+            std.test.assert_eq_str("repeat", ce_resp_text(repeat), "{\"error\":\"dismiss input targets no pending question call\"}")
+
+            let ok_prob = dismiss_chat_response(paths, data_lock, bus, "chat_p1", "{\"input\":{\"type\":\"dismiss-problem\",\"problemCallId\":\"p1\"}}")
+            assert ok_prob.status == 200u16
+            std.test.assert_eq_str("ok prob", ce_resp_text(ok_prob), "{\"ok\":true}")
+            let evs_p = core.poll(bus, sub)
+            assert evs_p.len() == 1u64
+            std.test.assert_eq_str("ev prob data", evs_p[0].data, "{\"chatId\":\"chat_p1\"}")
+            let saved_p = core.get_chat(paths.data, "chat_p1") ?? core.ChatRecord { raw: core.json_null() }
+            let msgs_p = core.json_items(saved_p.messages_json() ?? core.json_list([]))
+            assert msgs_p.len() == 3u64
+            std.test.assert_eq_str("prob marker", core.json_get_plain(msgs_p[2], "customType") ?? "", "problem-dismissed")
+
+            let _ = std.sync.Mutex.into_inner<()>(move data_lock)
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let via_http = http.call_exchange(ce_post_req("/api/chats/chat_d1/dismiss", "{\"input\":{\"type\":\"dismiss\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"ask\",\"dismissed\":true}}}"))
+                assert via_http.status == 400u16
+                std.test.assert_eq_str("via http", via_http.body_text()?, "{\"error\":\"dismiss input targets no pending question call\"}")
+                let via_http_ui = http.call_exchange(ce_post_req("/api/chats/nope/artifact-ui", "{}"))
+                assert via_http_ui.status == 404u16
+                std.test.assert_eq_str("via http ui", via_http_ui.body_text()?, "{\"error\":\"Unknown chat\"}")
+            }
+        }
+    }
+}
+
+test "POST /api/chats/:id/artifact-ui validates, updates inverted, and emits no events" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ce_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat_json = "{\"version\":3,\"id\":\"chat_a1\",\"title\":\"Artifact\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[{\"id\":\"s1\",\"role\":\"custom\",\"customType\":\"steer\",\"content\":\"\",\"details\":{\"kind\":\"demo\",\"label\":\"x\"}},{\"id\":\"s2\",\"role\":\"user\",\"content\":\"hi\"},{\"id\":\"s\\ud800\",\"role\":\"custom\",\"customType\":\"steer\",\"content\":\"\",\"details\":{\"kind\":\"visual\",\"note\":\"\\ue000\"}}]}"
+            std.sys.Fs.write("/data/chats/chat_a1.json", std.bytes.of_str(chat_json))?
+            let paths = core.resolve_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let bus = core.new(8u64)
+            let sub = core.subscribe(bus)
+            defer core.close(move bus)
+
+            let missing = artifact_ui_response(paths, data_lock, "nope", "{}")
+            assert missing.status == 404u16
+            std.test.assert_eq_str("missing", ce_resp_text(missing), "{\"error\":\"Unknown chat\"}")
+
+            let bad_body = artifact_ui_response(paths, data_lock, "chat_a1", "{\"input\":{\"messageId\":\"s1\"}}")
+            assert bad_body.status == 400u16
+            std.test.assert_eq_str("bad body", ce_resp_text(bad_body), "{\"error\":\"input must be { messageId: string, inverted: boolean }\"}")
+
+            let bad_target = artifact_ui_response(paths, data_lock, "chat_a1", "{\"input\":{\"messageId\":\"s2\",\"inverted\":true}}")
+            assert bad_target.status == 400u16
+            std.test.assert_eq_str("bad target", ce_resp_text(bad_target), "{\"error\":\"No demo/figure steer with that message id\"}")
+
+            let ok = artifact_ui_response(paths, data_lock, "chat_a1", "{\"input\":{\"messageId\":\"s1\",\"inverted\":true}}")
+            assert ok.status == 200u16
+            std.test.assert_eq_str("ok", ce_resp_text(ok), "{\"ok\":true}")
+
+            let ok_sur = artifact_ui_response(paths, data_lock, "chat_a1", "{\"input\":{\"messageId\":\"s\\ud800\",\"inverted\":true}}")
+            assert ok_sur.status == 200u16
+            assert core.poll(bus, sub).len() == 0u64
+
+            let saved = core.get_chat(paths.data, "chat_a1") ?? core.ChatRecord { raw: core.json_null() }
+            let msgs = core.json_items(saved.messages_json() ?? core.json_list([]))
+            let d0 = core.obj_get_obj(msgs[0], "details") ?? core.json_null()
+            let ui0 = core.obj_get_obj(d0, "ui") ?? core.json_null()
+            assert core.obj_get_bool(ui0, "inverted") == .Some(true)
+            let d2 = core.obj_get_obj(msgs[2], "details") ?? core.json_null()
+            let ui2 = core.obj_get_obj(d2, "ui") ?? core.json_null()
+            assert core.obj_get_bool(ui2, "inverted") == .Some(true)
+            assert core.json_get_plain(d2, "note") == .Some("\u{E000}")
+            let _ = std.sync.Mutex.into_inner<()>(move data_lock)
+        }
+    }
+}
+
+test "GET /api/chats/:id/images/:snapshotId validates hash and sets Cache-Control" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ce_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let hash = ce_hex64("a")
+            let null_hash = ce_hex64("b")
+            let chat_json = "{\"version\":3,\"id\":\"chat_i1\",\"title\":\"Img\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[],\"imageSnapshots\":{\"${hash}\":{\"mimeType\":\"image/png\",\"data\":\"AA==\",\"width\":1,\"height\":1},\"${null_hash}\":null}}"
+            std.sys.Fs.write("/data/chats/chat_i1.json", std.bytes.of_str(chat_json))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let bad_len = http.call_exchange(http.TestReq.get("/api/chats/chat_i1/images/abcd"))
+                assert bad_len.status == 404u16
+                std.test.assert_eq_str("bad len", bad_len.body_text()?, "{\"error\":\"Not found\"}")
+
+                let upper = http.call_exchange(http.TestReq.get("/api/chats/chat_i1/images/${ce_hex64("A")}"))
+                assert upper.status == 404u16
+
+                let missing_chat = http.call_exchange(http.TestReq.get("/api/chats/nope/images/${hash}"))
+                assert missing_chat.status == 404u16
+
+                let missing_snap = http.call_exchange(http.TestReq.get("/api/chats/chat_i1/images/${ce_hex64("c")}"))
+                assert missing_snap.status == 404u16
+
+                let falsy = http.call_exchange(http.TestReq.get("/api/chats/chat_i1/images/${null_hash}"))
+                assert falsy.status == 404u16
+
+                let ok = http.call_exchange(http.TestReq.get("/api/chats/chat_i1/images/${hash}"))
+                assert ok.status == 200u16
+                std.test.assert_eq_str("cc", ok.header("cache-control") ?? "", "private, no-store")
+                std.test.assert_eq_str("body", ok.body_text()?, "{\"mimeType\":\"image/png\",\"data\":\"AA==\",\"width\":1,\"height\":1}")
+            }
+        }
+    }
+}
+
+test "GET /api/chats/:id/markdown returns headers and rendered markdown" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test } {
+        ce_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat_json = "{\"version\":3,\"id\":\"chat_m1\",\"title\":\"数学入門 Intro!\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[{\"id\":\"u1\",\"role\":\"user\",\"content\":\"hello\",\"timestamp\":1767225600000}]}"
+            std.sys.Fs.write("/data/chats/chat_m1.json", std.bytes.of_str(chat_json))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let missing = http.call_exchange(http.TestReq.get("/api/chats/nope/markdown"))
+                assert missing.status == 404u16
+                std.test.assert_eq_str("missing", missing.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let ok = http.call_exchange(http.TestReq.get("/api/chats/chat_m1/markdown"))
+                assert ok.status == 200u16
+                std.test.assert_eq_str("ct", ok.header("content-type") ?? "", "text/markdown; charset=utf-8")
+                std.test.assert_eq_str(
+                    "cd",
+                    ok.header("content-disposition") ?? "",
+                    "attachment; filename=\"intro.md\"; filename*=UTF-8''%E6%95%B0%E5%AD%A6%E5%85%A5%E9%96%80-intro.md",
+                )
+                std.test.assert_eq_str(
+                    "body",
+                    ok.body_text()?,
+                    "# 数学入門 Intro!\n\n**Created:** 2026-01-01T00:00:00+00:00\n\n### Learner · 2026-01-01T00:00:00+00:00\n\n> hello",
+                )
+            }
+        }
+    }
+}
+
+test "POST /api/chats/:id/steer validates input and returns 409 when no live turn" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ce_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat_json = "{\"version\":3,\"id\":\"chat_s1\",\"title\":\"Steer\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_s1.json", std.bytes.of_str(chat_json))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let missing = http.call_exchange(ce_post_req("/api/chats/nope/steer", "{}"))
+                assert missing.status == 404u16
+                std.test.assert_eq_str("missing", missing.body_text()?, "{\"error\":\"unknown chat\"}")
+
+                let bad_json = http.call_exchange(ce_post_req("/api/chats/chat_s1/steer", "{bad"))
+                assert bad_json.status == 400u16
+                std.test.assert_eq_str("bad json", bad_json.body_text()?, "{\"error\":\"Invalid JSON body\"}")
+
+                let not_obj = http.call_exchange(ce_post_req("/api/chats/chat_s1/steer", "null"))
+                assert not_obj.status == 400u16
+                std.test.assert_eq_str("not obj", not_obj.body_text()?, "{\"error\":\"input must be an object\"}")
+
+                let arr_input = http.call_exchange(ce_post_req("/api/chats/chat_s1/steer", "{\"input\":[]}"))
+                assert arr_input.status == 400u16
+                std.test.assert_eq_str("arr input", arr_input.body_text()?, "{\"error\":\"unknown input type: undefined\"}")
+
+                let bad_type = http.call_exchange(ce_post_req("/api/chats/chat_s1/steer", "{\"input\":{\"type\":\"x\\ud800\"}}"))
+                assert bad_type.status == 400u16
+                std.test.assert_eq_str("bad type", bad_type.body_text()?, "{\"error\":\"unknown input type: x\\ud800\"}")
+
+                let no_id = http.call_exchange(ce_post_req("/api/chats/chat_s1/steer", "{\"input\":{\"type\":\"steer\",\"id\":\"\",\"text\":\"hi\"}}"))
+                assert no_id.status == 400u16
+                std.test.assert_eq_str("no id", no_id.body_text()?, "{\"error\":\"steer input requires a client-minted id\"}")
+
+                let blank = http.call_exchange(ce_post_req("/api/chats/chat_s1/steer", "{\"input\":{\"type\":\"steer\",\"id\":\"st1\",\"text\":\"   \"}}"))
+                assert blank.status == 400u16
+                std.test.assert_eq_str("blank", blank.body_text()?, "{\"error\":\"steer input requires non-empty text or images\"}")
+
+                let bad_imgs = http.call_exchange(ce_post_req("/api/chats/chat_s1/steer", "{\"input\":{\"type\":\"steer\",\"id\":\"st1\",\"text\":\"hi\",\"images\":null}}"))
+                assert bad_imgs.status == 400u16
+                std.test.assert_eq_str("bad imgs", bad_imgs.body_text()?, "{\"error\":\"Submission images must be an array\"}")
+
+                let bad_b64 = http.call_exchange(ce_post_req("/api/chats/chat_s1/steer", "{\"input\":{\"type\":\"steer\",\"id\":\"st1\",\"text\":\"\",\"images\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AB==\"}]}}"))
+                assert bad_b64.status == 400u16
+                std.test.assert_eq_str("bad b64 msg", bad_b64.body_text()?, "{\"error\":\"Submission image data must be canonical base64\"}")
+
+                let bad_extra_key = http.call_exchange(ce_post_req("/api/chats/chat_s1/steer", "{\"input\":{\"type\":\"steer\",\"id\":\"st1\",\"text\":\"hi\",\"images\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\",\"extra\":1}]}}"))
+                assert bad_extra_key.status == 400u16
+                std.test.assert_eq_str("extra key", bad_extra_key.body_text()?, "{\"error\":\"Unexpected or missing submission fields\"}")
+
+                let ok_text = http.call_exchange(ce_post_req("/api/chats/chat_s1/steer", "{\"input\":{\"type\":\"steer\",\"id\":\"st1\",\"text\":\"hello\"}}"))
+                assert ok_text.status == 409u16
+                std.test.assert_eq_str("ok text", ok_text.body_text()?, "{\"error\":\"no live turn to steer\"}")
+
+                let ok_img = http.call_exchange(ce_post_req("/api/chats/chat_s1/steer", "{\"input\":{\"type\":\"steer\",\"id\":\"st1\",\"text\":\"  \",\"images\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}}"))
+                assert ok_img.status == 409u16
+                std.test.assert_eq_str("ok img", ok_img.body_text()?, "{\"error\":\"no live turn to steer\"}")
+            }
+        }
+    }
+}

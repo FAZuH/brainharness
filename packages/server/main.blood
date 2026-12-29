@@ -517,6 +517,10 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core
         .Some { value } => return value,
         .None => {},
     }
+    match chat_extra_route_response(paths, data_lock, bus, method, path, body) {
+        .Some { value } => return value,
+        .None => {},
+    }
     let collapsed = collapse_slashes(path)
     if method is http.Method.Post && collapsed == "/api/themes" {
         return std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
