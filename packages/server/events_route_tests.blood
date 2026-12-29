@@ -223,9 +223,10 @@ test "events_pull bounds bytes per pull across many events and preserves order" 
 test "events_pull splits a single oversized event without wedging the stream" {
     let state = events_state_new(core.new(8u64))
     let (_, flight) = events_expect_pull(events_handle(state, events_meta(32u64), 0u64))
+    // Repeat a 3-byte UTF-8 character ("中") so 65_536 cuts mid-character.
     let big: str = ""
-    for _ in 0..30_000u64 {
-        big.push("0123456789")
+    for _ in 0..100_000u64 {
+        big.push("中")
     }
     let data = "{\"p\":\"$big\"}"
     let expected = core.sse_frame(core.EVENT_PLUGIN_MESSAGE, data)
@@ -233,14 +234,100 @@ test "events_pull splits a single oversized event without wedging the stream" {
     let _ = core.emit(state.bus, core.EVENT_PLUGIN_MESSAGE, data)
     let _ = core.emit(state.bus, core.EVENT_CHATS_CHANGED, "{}")
     expected.push("event: chats-changed\ndata: {}\n\n")
+    let expected_bytes = std.bytes.of_str(expected)
 
-    let collected: str = ""
+    let collected = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
     let pulls = 0u64
     let done = false
     while !done && pulls < 32u64 {
         out.clear()
         let step = events_pull(state, events_meta(32u64), flight, 10u64, mut out)
+        assert out.len() <= 65_536u64
+        // Each individual chunk must remain valid UTF-8.
+        let chunk_ok = try {
+            let _ = std.text.from_utf8_slice(out.view_of())?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        assert chunk_ok
+        collected.push_bytes(out.view_of())
+        pulls += 1u64
+        if step is http.PullStep.Wait {
+            done = true
+        } else {
+            assert step is http.PullStep.More
+        }
+    }
+    assert done
+    assert pulls > 4u64
+    let got_bytes = collected.view_of()
+    let want_bytes = expected_bytes.view_of()
+    std.test.assert_eq("byte len", got_bytes.len(), want_bytes.len())
+    for i in 0..want_bytes.len() {
+        assert got_bytes[i] == want_bytes[i]
+    }
+    events_state_close(move state)
+}
+
+test "events_pull returns More when draining last pending slice with queued bus events" {
+    let state = events_state_new(core.new(8u64))
+    let (_, flight) = events_expect_pull(events_handle(state, events_meta(61u64), 0u64))
+    let big: str = ""
+    for _ in 0..7_000u64 {
+        big.push("0123456789")
+    }
+    let data1 = "{\"p\":\"$big\"}"
+    let _ = core.emit(state.bus, core.EVENT_PLUGIN_MESSAGE, data1)
+
+    let out = std.bytes.Bytes.new()
+    assert events_pull(state, events_meta(61u64), flight, 10u64, mut out) is http.PullStep.More
+    let collected = std.bytes.Bytes.new()
+    collected.push_bytes(out.view_of())
+
+    // Queue a second event while the tail of the first is still in pending.
+    let _ = core.emit(state.bus, core.EVENT_CHATS_CHANGED, "{}")
+    out.clear()
+    let step2 = events_pull(state, events_meta(61u64), flight, 10u64, mut out)
+    assert step2 is http.PullStep.More
+    collected.push_bytes(out.view_of())
+
+    out.clear()
+    let step3 = events_pull(state, events_meta(61u64), flight, 10u64, mut out)
+    assert step3 is http.PullStep.Wait
+    collected.push_bytes(out.view_of())
+
+    let expected = core.sse_frame(core.EVENT_PLUGIN_MESSAGE, data1)
+    expected.push("event: chats-changed\ndata: {}\n\n")
+    let got_bytes = collected.view_of()
+    let want_bytes = std.bytes.of_str(expected)
+    std.test.assert_eq("byte len", got_bytes.len(), want_bytes.len())
+    for i in 0..want_bytes.len() {
+        assert got_bytes[i] == want_bytes[i]
+    }
+    events_state_close(move state)
+}
+
+test "events_pull emits heartbeat under continuous large events" {
+    let state = events_state_new(core.new(8u64))
+    let (_, flight) = events_expect_pull(events_handle(state, events_meta(62u64), 0u64))
+    let big: str = ""
+    for _ in 0..6_600u64 {
+        big.push("abcdefghij")
+    }
+    let data = "{\"p\":\"$big\"}"
+    let _ = core.emit(state.bus, core.EVENT_PLUGIN_MESSAGE, data)
+    let out = std.bytes.Bytes.new()
+    assert events_pull(state, events_meta(62u64), flight, 0u64, mut out) is http.PullStep.More
+
+    let _ = core.emit(state.bus, core.EVENT_PLUGIN_MESSAGE, "{\"q\":\"$big\"}")
+    let collected: str = ""
+    let pulls = 0u64
+    let done = false
+    while !done && pulls < 16u64 {
+        out.clear()
+        let step = events_pull(state, events_meta(62u64), flight, 25_000u64, mut out)
         assert out.len() <= 65_536u64
         collected.push(std.text.from_utf8_lossy(out.view_of()))
         pulls += 1u64
@@ -251,8 +338,69 @@ test "events_pull splits a single oversized event without wedging the stream" {
         }
     }
     assert done
-    assert pulls > 4u64
-    std.test.assert_eq_str("reassembled", collected, expected)
+    assert std.text.contains(collected, ": ping\n\n")
+    events_state_close(move state)
+}
+
+test "events_finish_poll and ownership guards protect replacement subscriber" {
+    let state = events_state_new(core.new(1u64))
+    let (_, _) = events_expect_pull(events_handle(state, events_meta(88u64), 0u64))
+    let sub1 = state.maps.with { mut m => m.subs.get_cloned(88u64) } ?? 0u64
+
+    // Replace key 88 with a healthy subscriber that has pending bytes.
+    let (_, _) = events_expect_pull(events_handle(state, events_meta(88u64), 100u64))
+    let sub2 = state.maps.with { mut m => m.subs.get_cloned(88u64) } ?? 0u64
+    assert sub1 != sub2
+    state.maps.with { mut m =>
+        let _ = m.pending.put(88u64, EventsPending { data: std.bytes.of_str("event: x\ndata: 1\n\n"), off: 0u64 })
+    }
+
+    // Stale remove_if must leave sub2, its ping, and its pending intact.
+    events_remove_if(state, 88u64, sub1)
+    std.test.assert_eq("sub2 still mapped after remove_if", state.maps.with { mut m => m.subs.get_cloned(88u64) } ?? 0u64, sub2)
+    std.test.assert_eq("sub2 pending intact after remove_if", state.maps.with { mut m => m.pending.contains(88u64) }, true)
+    std.test.assert_eq("sub2 still subscribed after remove_if", core.subscriber_count(state.bus), 1u64)
+
+    // Stale take_if_owner must not steal or drop sub2's pending data.
+    let (owner1, stolen, _) = events_take_if_owner(state, 88u64, sub1)
+    assert !owner1
+    assert stolen.is_none()
+    std.test.assert_eq("sub2 pending still intact", state.maps.with { mut m => m.pending.contains(88u64) }, true)
+
+    // Stale finish_poll must return Done without touching sub2 or emitting a ping.
+    let out = std.bytes.Bytes.new()
+    let step = events_finish_poll(state, 88u64, sub1, Vec.new(), 30_000u64, mut out)
+    assert step is http.PullStep.Done
+    std.test.assert_eq("no bytes from stale", out.len(), 0u64)
+    std.test.assert_eq("replacement still mapped", state.maps.with { mut m => m.subs.get_cloned(88u64) } ?? 0u64, sub2)
+    std.test.assert_eq("replacement pending intact", state.maps.with { mut m => m.pending.contains(88u64) }, true)
+    std.test.assert_eq("replacement still subscribed", core.subscriber_count(state.bus), 1u64)
+
+    // Current owner can still take its pending bytes.
+    let (owner2, mine, _) = events_take_if_owner(state, 88u64, sub2)
+    assert owner2
+    assert mine.is_some()
+    events_state_close(move state)
+}
+
+test "events_pull closes immediately if subscriber lost while draining pending tail" {
+    let state = events_state_new(core.new(2u64))
+    let (_, flight) = events_expect_pull(events_handle(state, events_meta(63u64), 0u64))
+    let big: str = ""
+    for _ in 0..7_000u64 {
+        big.push("0123456789")
+    }
+    let _ = core.emit(state.bus, core.EVENT_PLUGIN_MESSAGE, "{\"p\":\"$big\"}")
+    let out = std.bytes.Bytes.new()
+    assert events_pull(state, events_meta(63u64), flight, 10u64, mut out) is http.PullStep.More
+
+    let _ = core.emit(state.bus, core.EVENT_ACTIVITY_CHANGED, "{\"n\":1}")
+    let _ = core.emit(state.bus, core.EVENT_ACTIVITY_CHANGED, "{\"n\":2}")
+    let _ = core.emit(state.bus, core.EVENT_ACTIVITY_CHANGED, "{\"n\":3}")
+    out.clear()
+    let step2 = events_pull(state, events_meta(63u64), flight, 30_000u64, mut out)
+    assert step2 is http.PullStep.Done
+    std.test.assert_eq("removed", core.subscriber_count(state.bus), 0u64)
     events_state_close(move state)
 }
 

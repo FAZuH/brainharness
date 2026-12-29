@@ -72,7 +72,7 @@ pub fn events_handle(state: EventsState, meta: http.RequestMeta, now_ms: u64) ->
 }
 
 fn events_remove(state: EventsState, key: u64) {
-    let sub = state.maps.with { mut m =>
+    let sub: Option<u64> = state.maps.with { mut m =>
         let _ = m.pings.remove(key)
         let _ = m.pending.remove(key)
         m.subs.remove(key)
@@ -83,6 +83,72 @@ fn events_remove(state: EventsState, key: u64) {
         },
         .None => {},
     }
+}
+
+fn events_remove_if(state: EventsState, key: u64, sub_id: u64) {
+    let sub: Option<u64> = state.maps.with { mut m =>
+        let same = match m.subs.get_cloned(key) {
+            .Some { value } => value == sub_id,
+            .None => false,
+        }
+        if same {
+            let _ = m.pings.remove(key)
+            let _ = m.pending.remove(key)
+            m.subs.remove(key)
+        } else {
+            .None
+        }
+    }
+    match sub {
+        .Some { value } => {
+            let _ = core.unsubscribe(state.bus, value)
+        },
+        .None => {},
+    }
+}
+
+fn events_take_if_owner(state: EventsState, key: u64, sub_id: u64) -> (bool, Option<EventsPending>, Option<u64>) {
+    state.maps.with { mut m =>
+        let same = match m.subs.get_cloned(key) {
+            .Some { value } => value == sub_id,
+            .None => false,
+        }
+        if !same {
+            return (false, .None, .None)
+        }
+        let pending = m.pending.remove(key)
+        let last = m.pings.get_cloned(key)
+        (true, move pending, last)
+    }
+}
+
+fn events_owner_ping(state: EventsState, key: u64, sub_id: u64) -> (bool, Option<u64>) {
+    state.maps.with { mut m =>
+        let same = match m.subs.get_cloned(key) {
+            .Some { value } => value == sub_id,
+            .None => false,
+        }
+        if !same {
+            return (false, .None)
+        }
+        (true, m.pings.get_cloned(key))
+    }
+}
+
+fn events_ping_due(last: Option<u64>, now_ms: u64) -> bool {
+    let prev = last ?? now_ms
+    now_ms >= prev && now_ms - prev >= EVENTS_HEARTBEAT_MS
+}
+
+fn events_max_chunk_bytes(out_len: u64, ping_due: bool) -> u64 {
+    if out_len >= EVENTS_MAX_PULL_BYTES { return 0u64 }
+    let cap = EVENTS_MAX_PULL_BYTES - out_len
+    if ping_due {
+        let ping_len = core.ping_frame().len()
+        if cap > ping_len { return cap - ping_len }
+        return 0u64
+    }
+    cap
 }
 
 fn events_split_end(bytes: [u8], start: u64, max_bytes: u64) -> u64 {
@@ -97,10 +163,13 @@ fn events_split_end(bytes: [u8], start: u64, max_bytes: u64) -> u64 {
     if safe > start { safe } else { end }
 }
 
-fn events_emit_chunk(state: EventsState, key: u64, sub_id: u64, move buf: Vec<u8>, start: u64, mut out: std.bytes.Bytes) -> bool {
+fn events_emit_chunk(state: EventsState, key: u64, sub_id: u64, move buf: Vec<u8>, start: u64, max_bytes: u64, mut out: std.bytes.Bytes) -> bool {
     let view = buf.view_of()
-    let end = events_split_end(view, start, EVENTS_MAX_PULL_BYTES)
-    out.push_bytes(view[start..end])
+    if start >= view.len() { return false }
+    let end = if max_bytes == 0u64 { start } else { events_split_end(view, start, max_bytes) }
+    if end > start {
+        out.push_bytes(view[start..end])
+    }
     if end < view.len() {
         state.maps.with { mut m =>
             let same = match m.subs.get_cloned(key) {
@@ -116,13 +185,16 @@ fn events_emit_chunk(state: EventsState, key: u64, sub_id: u64, move buf: Vec<u8
     false
 }
 
-fn events_maybe_ping(state: EventsState, key: u64, sub_id: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+fn events_after_frame(state: EventsState, key: u64, sub_id: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
     if core.is_lost(state.bus, sub_id) {
-        events_remove(state, key)
+        events_remove_if(state, key, sub_id)
         return http.PullStep.Done
     }
-    let last = state.maps.with { mut m => m.pings.get_cloned(key) } ?? now_ms
-    if now_ms >= last && now_ms - last >= EVENTS_HEARTBEAT_MS {
+    let (is_owner, last) = events_owner_ping(state, key, sub_id)
+    if !is_owner {
+        return http.PullStep.Done
+    }
+    if events_ping_due(last, now_ms) {
         let ping = core.ping_frame()
         if out.len() + ping.len() > EVENTS_MAX_PULL_BYTES {
             return http.PullStep.More
@@ -138,12 +210,23 @@ fn events_maybe_ping(state: EventsState, key: u64, sub_id: u64, now_ms: u64, mut
             }
         }
     }
+    if core.is_lost(state.bus, sub_id) {
+        events_remove_if(state, key, sub_id)
+        return http.PullStep.Done
+    }
+    if core.pending(state.bus, sub_id) > 0u64 {
+        return http.PullStep.More
+    }
     http.PullStep.Wait
 }
 
 fn events_finish_poll(state: EventsState, key: u64, sub_id: u64, events: Vec<core.Event>, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
     if core.is_lost(state.bus, sub_id) {
-        events_remove(state, key)
+        events_remove_if(state, key, sub_id)
+        return http.PullStep.Done
+    }
+    let (is_owner, last) = events_owner_ping(state, key, sub_id)
+    if !is_owner {
         return http.PullStep.Done
     }
     if events.len() > 0u64 {
@@ -152,11 +235,12 @@ fn events_finish_poll(state: EventsState, key: u64, sub_id: u64, events: Vec<cor
             buf.push_str(core.event_sse_frame(ev))
         }
         let raw = std.bytes.Bytes.into_vec(move buf)
-        if events_emit_chunk(state, key, sub_id, move raw, 0u64, mut out) {
+        let max_bytes = events_max_chunk_bytes(out.len(), events_ping_due(last, now_ms))
+        if events_emit_chunk(state, key, sub_id, move raw, 0u64, max_bytes, mut out) {
             return http.PullStep.More
         }
     }
-    events_maybe_ping(state, key, sub_id, now_ms, mut out)
+    events_after_frame(state, key, sub_id, now_ms, mut out)
 }
 
 pub fn events_pull(state: EventsState, meta: http.RequestMeta, flight: http.FlightId, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -168,16 +252,20 @@ pub fn events_pull(state: EventsState, meta: http.RequestMeta, flight: http.Flig
         .None => return http.PullStep.Done,
     }
     if core.is_lost(state.bus, sub_id) {
-        events_remove(state, key)
+        events_remove_if(state, key, sub_id)
         return http.PullStep.Done
     }
-    let pending = state.maps.with { mut m => m.pending.remove(key) }
+    let (is_owner, pending, last) = events_take_if_owner(state, key, sub_id)
+    if !is_owner {
+        return http.PullStep.Done
+    }
     match pending {
         .Some { value: p } => {
-            if events_emit_chunk(state, key, sub_id, move p.data, p.off, mut out) {
+            let max_bytes = events_max_chunk_bytes(out.len(), events_ping_due(last, now_ms))
+            if events_emit_chunk(state, key, sub_id, move p.data, p.off, max_bytes, mut out) {
                 return http.PullStep.More
             }
-            return events_maybe_ping(state, key, sub_id, now_ms, mut out)
+            return events_after_frame(state, key, sub_id, now_ms, mut out)
         },
         .None => {},
     }
