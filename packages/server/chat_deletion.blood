@@ -746,10 +746,7 @@ pub fn delete_chat_response(
     }
     let mode = modes[0].clone()
     let outcome: ChatDeleteOutcome = std.sync.Mutex.with<(), ChatDeleteOutcome>(data_lock, |mut _u: ()| -> ChatDeleteOutcome {
-        let res = deletion_reservations_new()
-        let out = delete_chat_session(paths, bus, job_runtime, res, id, mode)
-        deletion_reservations_close(move res)
-        out
+        delete_chat_session(paths, bus, job_runtime, job_runtime.reservations, id, mode)
     })
     del_chat_outcome_response(outcome)
 }

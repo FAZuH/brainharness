@@ -63,6 +63,7 @@ priv struct JobRuntimeState {
 
 pub struct JobRuntime {
     state: std.sync.Mutex<JobRuntimeState>,
+    reservations: DeletionReservations,
 }
 
 pub fn job_runtime_new() -> JobRuntime {
@@ -77,11 +78,14 @@ pub fn job_runtime_new() -> JobRuntime {
             last_sweep_ms: 0u64,
             last_sweep_set: false,
         }),
+        reservations: deletion_reservations_new(),
     }
 }
 
 pub fn job_runtime_close(move rt: JobRuntime) {
-    let _ = std.sync.Mutex.into_inner(move rt.state)
+    let JobRuntime { state, reservations } = move rt
+    let _ = std.sync.Mutex.into_inner(move state)
+    deletion_reservations_close(move reservations)
 }
 
 priv fn rj_now_ms() -> u64 needs { std.sys.Clock } {

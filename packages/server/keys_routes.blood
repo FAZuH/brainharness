@@ -907,8 +907,11 @@ priv fn custom_provider_mutation_phase1(paths: core.Paths, key_store: core.KeySt
         .None => return .Done { response: error_response(409u16, CUSTOM_STALE_ERROR_MSG) },
     }
     if method is http.Method.Delete {
+        let bind_id = try { core.random_hex32()? } catch {
+            std.os.Errno { code } => return .Done { response: error_response(500u16, std.sys.io_of(code, "").kind.message()) },
+        }
         let disabled = core.CustomAuthBinding {
-            id: core.random_hex32(),
+            id: bind_id,
             auth_mode: "disabled",
             base_url: .None,
             file_key_base_url: .None,
@@ -1066,7 +1069,9 @@ priv fn custom_provider_mutation_phase3(paths: core.Paths, key_store: core.KeySt
         core.json_null()
     }
     let overrides = core.sanitize_custom_model_overrides_for(prev_overrides, .Some(custom_model_ids(models)))
-    let id = core.random_hex32()
+    let id = try { core.random_hex32()? } catch {
+        std.os.Errno { code } => return error_response(500u16, std.sys.io_of(code, "").kind.message()),
+    }
     let file_key: Option<str> = if prep.auth_mode == "keyless" {
         .None
     } else if prep.supplied_nonempty && !prep.env_owned {

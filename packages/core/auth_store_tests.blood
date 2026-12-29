@@ -153,7 +153,7 @@ test "KeyStore tracks realEnv shadowing and fill-gap across save/delete" {
         std.sys.Env.Test.unset("OPENAI_API_KEY")
         std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENAI_API_KEY\":\"file-openai-1234\"}\n"))?
 
-        let store = key_store_new()
+        let store = key_store_new()?
         defer key_store_close(move store)
         key_store_init_env(store, paths)
 
@@ -225,5 +225,44 @@ test "write_stored_auth_map creates missing directories with 0700 and preserves 
         assert (std.sys.Fs.stat(mid)?.mode & 4095u16) == 448u16
         assert (std.sys.Fs.stat(leaf)?.mode & 4095u16) == 448u16
         assert (std.sys.Fs.stat(file)?.mode & 4095u16) == 384u16
+    }
+}
+
+priv layer AuthFailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5i32 }
+    }
+}
+
+priv layer AuthShortRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        [1u8, 2u8]
+    }
+}
+
+test "random_hex32 and key_store_new fail closed when random source fails or returns short" {
+    provide { AuthFailRandom } {
+        let hex_failed = try { let _ = random_hex32()?; false } catch { std.os.Errno { .. } => true }
+        assert hex_failed
+        let ks_failed = try {
+            let store = key_store_new()?
+            key_store_close(move store)
+            false
+        } catch {
+            std.os.Errno { .. } => true,
+        }
+        assert ks_failed
+    }
+    provide { AuthShortRandom } {
+        let hex_short = try { let _ = random_hex32()?; false } catch { std.os.Errno { .. } => true }
+        assert hex_short
+        let ks_short = try {
+            let store = key_store_new()?
+            key_store_close(move store)
+            false
+        } catch {
+            std.os.Errno { .. } => true,
+        }
+        assert ks_short
     }
 }

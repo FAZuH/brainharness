@@ -500,7 +500,7 @@ test "POST /api/custom-provider releases data_lock during discovery and detects 
             let paths = core.resolve_paths()
             let data_lock = std.sync.Mutex.new<()>(())
             defer { let _ = std.sync.Mutex.into_inner(move data_lock) }
-            let key_store = core.key_store_new()
+            let key_store = core.key_store_new()?
             core.key_store_init_env(key_store, paths)
             defer core.key_store_close(move key_store)
 

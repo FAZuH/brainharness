@@ -214,6 +214,14 @@ test "side-chat watch, patch, stop and ask validation via ServerExchange" {
                 assert a_no_model.status == 503u16
                 std.test.assert_eq_str("ask no model", a_no_model.body_text()?, "{\"error\":\"No model configured — set up your models first\",\"code\":\"models_not_configured\",\"missing\":[\"strong\"]}")
 
+                // Without OPENROUTER_API_KEY, key check refuses with 503 before target/anchor/citation/retry validation.
+                let a_no_key = http.call_exchange(ce_post_req("/api/chats/chat_sc_ok/side-chats", "{\"anchor\":{\"messageId\":\"msg_nope\",\"partId\":\"msg_nope-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"text\":\"hi\"}"))
+                assert a_no_key.status == 503u16
+                std.test.assert_eq_str("ask no key", a_no_key.body_text()?, "{\"error\":\"No OpenRouter key is set — add one in Settings → Providers\",\"code\":\"provider_key_missing\",\"provider\":\"openrouter\",\"slots\":[\"strong\"]}")
+
+                // Seed a fake key in MemFs /auth.json to exercise post-key validation paths.
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENROUTER_API_KEY\":\"sk-fake-test-key-0000\"}\n"))?
+
                 let a_bad_anchor = http.call_exchange(ce_post_req("/api/chats/chat_sc_ok/side-chats", "{\"anchor\":{\"messageId\":\"msg_nope\",\"partId\":\"msg_nope-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"text\":\"hi\"}"))
                 assert a_bad_anchor.status == 400u16
                 std.test.assert_eq_str("ask bad anchor", a_bad_anchor.body_text()?, "{\"error\":\"The source is not a teaching segment in this session\"}")
@@ -251,11 +259,15 @@ test "side_chat_patch_response emits side-chats-changed and side_chat_ask_with_r
             std.sys.Fs.write("/data/chats/chat_ev1.json", std.bytes.of_str(chat_json))?
             let paths = core.resolve_paths()
             let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner<()>(move data_lock) }
             let bus = core.new(8u64)
             defer core.close(move bus)
             let sub = core.subscribe(bus)
-            let res = deletion_reservations_new()
-            defer deletion_reservations_close(move res)
+            let key_store = core.key_store_new()?
+            defer core.key_store_close(move key_store)
+            core.key_store_init_env(key_store, paths)
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
 
             let patched = side_chat_patch_response(paths, data_lock, bus, "chat_ev1", "side_a1", "{\"open\":false}")
             assert patched.status == 200u16
@@ -265,15 +277,18 @@ test "side_chat_patch_response emits side-chats-changed and side_chat_ask_with_r
             std.test.assert_eq_str("ev data", evs[0].data, "{\"chatId\":\"chat_ev1\"}")
 
             let ids: [str] = ["chat_ev1"]
-            let held = match reserve_chat_deletion(res, ids) {
+            let held = match reserve_chat_deletion(rt.reservations, ids) {
                 .Some { value } => value,
-                .None => { assert false; let _ = std.sync.Mutex.into_inner<()>(move data_lock); return },
+                .None => { assert false; return },
             }
-            let pending = side_chat_ask_with_reservations(paths, data_lock, bus, res, "chat_ev1", "{\"threadId\":\"side_a1\",\"text\":\"hi\"}")
+            // Shared registry blocks both chat deletion and side-chat ask with 409 chat_deletion_pending.
+            let del_blocked = delete_chat_response(paths, data_lock, bus, rt, "chat_ev1", "/api/chats/chat_ev1?mode=preserve")
+            assert del_blocked.status == 409u16
+            std.test.assert_eq_str("del pending body", ce_resp_text(del_blocked), "{\"error\":\"This session is being deleted — try again when deletion finishes.\",\"code\":\"chat_deletion_pending\"}")
+            let pending = side_chat_ask_with_reservations(paths, data_lock, key_store, bus, rt.reservations, "chat_ev1", "{\"threadId\":\"side_a1\",\"text\":\"hi\"}")
             assert pending.status == 409u16
             std.test.assert_eq_str("pending body", ce_resp_text(pending), "{\"error\":\"This session is being deleted — try again when deletion finishes.\",\"code\":\"chat_deletion_pending\"}")
-            release_chat_deletion(res, held)
-            let _ = std.sync.Mutex.into_inner<()>(move data_lock)
+            release_chat_deletion(rt.reservations, held)
         }
     }
 }

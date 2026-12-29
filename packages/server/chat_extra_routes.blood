@@ -403,11 +403,13 @@ priv fn parse_chat_extra_target(collapsed: str) -> Option<ChatExtraTarget> {
 priv fn chat_extra_route_response(
     paths: core.Paths,
     data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
     bus: core.EventBus,
+    job_runtime: JobRuntime,
     method: http.Method,
     normalized_path: str,
     body: str,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let collapsed = collapse_slashes(normalized_path)
     let target = match parse_chat_extra_target(collapsed) {
         .Some { value } => value,
@@ -454,7 +456,7 @@ priv fn chat_extra_route_response(
             if is_get {
                 .Some(side_chats_list_response(paths, id))
             } else if method is http.Method.Post {
-                .Some(side_chat_ask_response(paths, data_lock, bus, id, body))
+                .Some(side_chat_ask_with_reservations(paths, data_lock, key_store, bus, job_runtime.reservations, id, body))
             } else {
                 .None
             }

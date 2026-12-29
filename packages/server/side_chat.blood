@@ -7,12 +7,10 @@ namespace server
 // - seam_side_chat_await_compaction: compaction does not run in Blood yet.
 // - seam_side_chat_answering / seam_side_chat_active_run / seam_side_chat_stop:
 //   no live side-chat model answers run in Blood yet.
-// - seam_side_chat_provider_key_check: another worker is adding the key store.
+// - seam_side_chat_provider_key_check: wired to core.key_store_provider_key_present.
 // - seam_side_chat_model_metadata_check: model catalog / context-window check.
 // - seam_side_chat_start_answer: starting and streaming a model answer.
-// - Note on deletion reservations: DeletionReservations in chat_deletion.blood
-//   is currently created per delete call, not shared process-wide;
-//   side_chat_ask_with_reservations accepts one so the 409 path is testable.
+// - Deletion reservations are shared process-wide via job_runtime.reservations.
 
 pub const SIDE_QUESTION_MAX_CHARS: u64 = 8_000u64
 pub const SIDE_QUOTES_MAX: u64 = 5u64
@@ -566,10 +564,47 @@ pub fn seam_side_chat_session_kind_check(record: core.ChatRecord) -> Option<http
     .Some(json_response(409u16, o.finish()))
 }
 
-// Seam: another worker is adding the provider key store. Return .None here so
-// target/anchor/quote/retry validation remains reachable until the key store lands.
-pub fn seam_side_chat_provider_key_check(_paths: core.Paths, _settings: Option<std.json.Value>, _provider: str) -> Option<http.Response> {
-    .None
+// Seam: filled now that the provider key store exists (packages/core/auth_store.blood).
+pub fn seam_side_chat_provider_key_check(
+    key_store: core.KeyStore,
+    paths: core.Paths,
+    settings: Option<std.json.Value>,
+    provider: str,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env } {
+    if core.key_store_provider_key_present(key_store, paths, settings, provider) {
+        return .None
+    }
+    .Some(provider_key_missing_response(provider, ["strong"]))
+}
+
+pub fn provider_key_missing_error_text(provider: str) -> str {
+    if provider == "claude-code" {
+        return core.encode_plain_str("Claude Code is unavailable. Enable and set it up in Settings → Providers.")
+    }
+    if provider == "antigravity" {
+        return core.encode_plain_str("Antigravity (ACP) is unavailable. Enable and set it up in Settings → Providers.")
+    }
+    let label = match core.find_provider_key(provider) {
+        .Some { value } => core.encode_plain_str(value.label),
+        .None => provider.clone(),
+    }
+    let msg = core.encode_plain_str("No ")
+    msg.push(label)
+    msg.push(core.encode_plain_str(" key is set — add one in Settings → Providers"))
+    msg
+}
+
+pub fn provider_key_missing_response(provider: str, slots: [str]) -> http.Response {
+    let slot_items: Vec<std.json.Value> = Vec.new()
+    for i in 0..slots.len {
+        slot_items.push(core.json_str(slots[i]))
+    }
+    let o = std.json.object()
+    o.push("error", std.json.Value.Str { value: provider_key_missing_error_text(provider) })
+    o.push("code", core.json_str("provider_key_missing"))
+    o.push("provider", std.json.Value.Str { value: provider.clone() })
+    o.push("slots", core.json_list(slot_items))
+    json_response(503u16, o.finish())
 }
 
 // Seam: model catalog metadata / context-window validation is part of the LLM step.
@@ -763,22 +798,24 @@ pub fn side_chat_stop_response(id: str, thread_id: str) -> http.Response {
 pub fn side_chat_ask_response(
     paths: core.Paths,
     data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
     bus: core.EventBus,
     id: str,
     body: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    side_chat_ask_core(paths, data_lock, bus, .None, id, body)
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    side_chat_ask_core(paths, data_lock, key_store, bus, .None, id, body)
 }
 
 pub fn side_chat_ask_with_reservations(
     paths: core.Paths,
     data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
     bus: core.EventBus,
     reservations: view DeletionReservations,
     id: str,
     body: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    side_chat_ask_core(paths, data_lock, bus, .Some(reservations), id, body)
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    side_chat_ask_core(paths, data_lock, key_store, bus, .Some(reservations), id, body)
 }
 
 priv fn sc_is_deletion_reserved(reservations: Option<view DeletionReservations>, id: str) -> bool {
@@ -791,11 +828,12 @@ priv fn sc_is_deletion_reserved(reservations: Option<view DeletionReservations>,
 priv fn side_chat_ask_core(
     paths: core.Paths,
     _data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
     _bus: core.EventBus,
     reservations: Option<view DeletionReservations>,
     id: str,
     body: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let parsed = core.parse_json(body) ?? std.json.Value.Null
     let input = match parse_side_ask_input(parsed) {
         .Ok { value } => value,
@@ -822,7 +860,7 @@ priv fn side_chat_ask_core(
         .Some { value } => value,
         .None => return models_not_configured_strong_response(),
     }
-    match seam_side_chat_provider_key_check(paths, user_settings, spec.provider) {
+    match seam_side_chat_provider_key_check(key_store, paths, user_settings, spec.provider) {
         .Some { value } => return value,
         .None => {},
     }

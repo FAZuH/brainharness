@@ -680,11 +680,9 @@ priv fn sd_run_delete_sources_locked(
     job_runtime: JobRuntime,
     raw: std.json.Value,
 ) -> Result<std.json.Value, SourceDeletionError> needs { std.sys.Fs, std.sys.Clock } {
-    let res = deletion_reservations_new()
     let scopes = folder_deletion_scopes_new()
-    let out = delete_sources(paths, bus, job_runtime, res, scopes, raw)
+    let out = delete_sources(paths, bus, job_runtime, job_runtime.reservations, scopes, raw)
     folder_deletion_scopes_close(move scopes)
-    deletion_reservations_close(move res)
     out
 }
 
@@ -720,11 +718,9 @@ priv fn sd_run_delete_folder_locked(
     mode: str,
     raw: std.json.Value,
 ) -> Result<std.json.Value, SourceDeletionError> needs { std.sys.Fs, std.sys.Clock } {
-    let res = deletion_reservations_new()
     let scopes = folder_deletion_scopes_new()
-    let out = delete_folder_with_sessions(paths, bus, job_runtime, res, scopes, folder_id, mode, raw)
+    let out = delete_folder_with_sessions(paths, bus, job_runtime, job_runtime.reservations, scopes, folder_id, mode, raw)
     folder_deletion_scopes_close(move scopes)
-    deletion_reservations_close(move res)
     out
 }
 

@@ -1,0 +1,222 @@
+namespace server
+
+priv fn ch_test_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+    std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+    std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+    std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+}
+
+priv fn ch_json_val(text: str) -> std.json.Value {
+    core.parse_json(text) ?? std.json.Value.Null
+}
+
+priv fn ch_assert_parse_err(raw: str, expected: str) needs { std.test.Asserts } {
+    match parse_chat_input(ch_json_val(raw)) {
+        .Ok { .. } => assert false,
+        .Err { error } => std.test.assert_eq_str("parse_chat_input err", error, expected),
+    }
+}
+
+priv fn ch_assert_parse_ok(raw: str) needs { std.test.Asserts } {
+    assert parse_chat_input(ch_json_val(raw)).is_ok()
+}
+
+test "parse_chat_input enforces strict JS types, null vs absent, images, and occurrences" {
+    ch_assert_parse_err("null", "input must be an object")
+    ch_assert_parse_err("\"hi\"", "input must be an object")
+    ch_assert_parse_err("[]", "unknown input type: undefined")
+    ch_assert_parse_err("{}", "unknown input type: undefined")
+    ch_assert_parse_err("{\"type\":\"bogus\"}", "unknown input type: bogus")
+    ch_assert_parse_err("{\"type\":\"x\\ud800\"}", "unknown input type: x\u{E000}\u{E001}")
+
+    // text
+    ch_assert_parse_err("{\"type\":\"text\"}", "text input requires non-empty text or images")
+    ch_assert_parse_err("{\"type\":\"text\",\"text\":null}", "text input requires non-empty text or images")
+    ch_assert_parse_err("{\"type\":\"text\",\"text\":\"   \"}", "text input requires non-empty text or images")
+    ch_assert_parse_err("{\"type\":\"text\",\"text\":\"hi\",\"images\":null}", "Submission images must be an array")
+    ch_assert_parse_err("{\"type\":\"text\",\"text\":\"\",\"images\":[]}", "text input requires non-empty text or images")
+    ch_assert_parse_err("{\"type\":\"text\",\"text\":\"hi\",\"images\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AB==\"}]}", "Submission image data must be canonical base64")
+    ch_assert_parse_ok("{\"type\":\"text\",\"text\":\"hi\"}")
+    ch_assert_parse_ok("{\"type\":\"text\",\"text\":\"   \",\"images\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}")
+
+    // answer
+    ch_assert_parse_err("{\"type\":\"answer\"}", "answer input requires toolCallId")
+    ch_assert_parse_err("{\"type\":\"answer\",\"toolCallId\":\"\"}", "answer input requires toolCallId")
+    ch_assert_parse_err("{\"type\":\"answer\",\"toolCallId\":\"t1\",\"answer\":null}", "answer input requires the graded answer object")
+    ch_assert_parse_err("{\"type\":\"answer\",\"toolCallId\":\"t1\",\"answer\":\"x\"}", "answer input requires the graded answer object")
+    ch_assert_parse_ok("{\"type\":\"answer\",\"toolCallId\":\"t1\",\"answer\":[]}")
+    ch_assert_parse_err("{\"type\":\"answer\",\"toolCallId\":\"t1\",\"answer\":{\"images\":null}}", "Submission must contain objects")
+    ch_assert_parse_err("{\"type\":\"answer\",\"toolCallId\":\"t1\",\"answer\":{\"images\":{\"bad\":[]}}}", "Unexpected or missing submission fields")
+    ch_assert_parse_err("{\"type\":\"answer\",\"toolCallId\":\"t1\",\"answer\":{\"images\":{\"answer\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}}}", "Image-bearing submissions require an exact occurrence")
+    ch_assert_parse_err("{\"type\":\"answer\",\"toolCallId\":\"t1\",\"answer\":{},\"occurrence\":null}", "Plugin question input requires an exact occurrence")
+    ch_assert_parse_ok("{\"type\":\"answer\",\"toolCallId\":\"t1\",\"answer\":{\"images\":{\"answer\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}},\"occurrence\":{\"messageId\":\"m1\",\"contentIndex\":0,\"toolCallId\":\"t1\",\"toolName\":\"quiz\"}}")
+
+    // continue, retry, next
+    ch_assert_parse_ok("{\"type\":\"continue\"}")
+    ch_assert_parse_ok("{\"type\":\"retry\"}")
+    ch_assert_parse_ok("{\"type\":\"next\"}")
+
+    // retry-question
+    ch_assert_parse_err("{\"type\":\"retry-question\",\"messageId\":\"m1\",\"toolCallId\":\"t1\",\"contentIndex\":-1}", "retry-question input requires an exact question occurrence")
+    ch_assert_parse_err("{\"type\":\"retry-question\",\"messageId\":\"m1\",\"toolCallId\":\"t1\",\"contentIndex\":1.5}", "retry-question input requires an exact question occurrence")
+    ch_assert_parse_ok("{\"type\":\"retry-question\",\"messageId\":\"m1\",\"toolCallId\":\"t1\",\"contentIndex\":0}")
+
+    // thinking
+    ch_assert_parse_err("{\"type\":\"thinking\"}", "thinking input requires problemCallId")
+    ch_assert_parse_err("{\"type\":\"thinking\",\"problemCallId\":\"p1\",\"text\":\"   \"}", "thinking input requires non-empty text or images")
+    ch_assert_parse_err("{\"type\":\"thinking\",\"problemCallId\":\"p1\",\"text\":\"\",\"images\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}", "Image-bearing submissions require an exact occurrence")
+    ch_assert_parse_ok("{\"type\":\"thinking\",\"problemCallId\":\"p1\",\"text\":\"my work\"}")
+
+    // plugin inputs
+    ch_assert_parse_err("{\"type\":\"plugin-problem-submission\"}", "plugin-problem-submission requires problemId")
+    ch_assert_parse_err("{\"type\":\"plugin-problem-submission\",\"problemId\":\"p1\"}", "plugin-problem-submission requires finite JSON submission")
+    ch_assert_parse_err("{\"type\":\"plugin-problem-submission\",\"problemId\":\"p1\",\"submission\":{},\"thinking\":1}", "Problem thinking must be text")
+    ch_assert_parse_err("{\"type\":\"plugin-problem-submission\",\"problemId\":\"p1\",\"submission\":{},\"images\":null}", "Invalid problem submission images")
+    ch_assert_parse_err("{\"type\":\"plugin-problem-submission\",\"problemId\":\"p1\",\"submission\":{}}", "Plugin question input requires an exact occurrence")
+
+    ch_assert_parse_err("{\"type\":\"plugin-question-answer\"}", "plugin-question-answer requires questionId")
+    ch_assert_parse_err("{\"type\":\"plugin-question-answer\",\"questionId\":\"q1\"}", "plugin-question-answer requires finite JSON answer")
+    ch_assert_parse_err("{\"type\":\"plugin-question-answer\",\"questionId\":\"q1\",\"answer\":null,\"readingThinking\":false}", "Plugin question thinking must be text")
+}
+
+test "POST /api/chat validation order, BYOK/key gates, and no writes on refusal via ServerExchange" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ch_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat_nomodel = "{\"version\":2,\"id\":\"chat_ch_nomodel\",\"title\":\"No Model\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_ch_nomodel.json", std.bytes.of_str(chat_nomodel))?
+
+            let chat_plugin = "{\"version\":2,\"id\":\"chat_ch_plugin\",\"title\":\"Plugin\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"acme:lesson\",\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_ch_plugin.json", std.bytes.of_str(chat_plugin))?
+
+            let chat_or = "{\"version\":2,\"id\":\"chat_ch_or\",\"title\":\"OpenRouter\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"settings\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"test/model\"}},\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_ch_or.json", std.bytes.of_str(chat_or))?
+
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let bad_json = http.call_exchange(ce_post_req("/api/chat", "{bad"))
+                assert bad_json.status == 400u16
+                std.test.assert_eq_str("bad json", bad_json.body_text()?, "{\"error\":\"Invalid JSON body\"}")
+
+                let null_body = http.call_exchange(ce_post_req("/api/chat", "null"))
+                assert null_body.status == 400u16
+                std.test.assert_eq_str("null body", null_body.body_text()?, "{\"error\":\"Invalid JSON body\"}")
+
+                let missing_chat_id = http.call_exchange(ce_post_req("/api/chat", "{}"))
+                assert missing_chat_id.status == 404u16
+                std.test.assert_eq_str("missing chatId", missing_chat_id.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let array_body = http.call_exchange(ce_post_req("/api/chat", "[]"))
+                assert array_body.status == 404u16
+                std.test.assert_eq_str("array body", array_body.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                // Input parsing runs BEFORE chat lookup.
+                let missing_input = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"nope\"}"))
+                assert missing_input.status == 400u16
+                std.test.assert_eq_str("missing input", missing_input.body_text()?, "{\"error\":\"input must be an object\"}")
+
+                let blank_text = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"nope\",\"input\":{\"type\":\"text\",\"text\":\"   \"}}"))
+                assert blank_text.status == 400u16
+                std.test.assert_eq_str("blank text", blank_text.body_text()?, "{\"error\":\"text input requires non-empty text or images\"}")
+
+                let unknown_chat = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"nope\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}"))
+                assert unknown_chat.status == 404u16
+                std.test.assert_eq_str("unknown chat", unknown_chat.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                // Unavailable plugin session kind refuses with 409.
+                let plugin_409 = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"chat_ch_plugin\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}"))
+                assert plugin_409.status == 409u16
+                std.test.assert_eq_str("plugin 409", plugin_409.body_text()?, "{\"error\":\"This older plugin session has no saved binding.\",\"code\":\"session-kind-unavailable\",\"sessionKindId\":\"acme:lesson\",\"pluginId\":\"acme\",\"pluginName\":\"acme\"}")
+
+                // Retry eligibility runs BEFORE BYOK models_not_configured.
+                let bad_retry = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"chat_ch_nomodel\",\"input\":{\"type\":\"retry\"}}"))
+                assert bad_retry.status == 400u16
+                std.test.assert_eq_str("bad retry", bad_retry.body_text()?, "{\"error\":\"retry input requires a failed turn to retry\"}")
+
+                // Missing model -> 503 models_not_configured.
+                let no_model = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"chat_ch_nomodel\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}"))
+                assert no_model.status == 503u16
+                std.test.assert_eq_str("no model", no_model.body_text()?, "{\"error\":\"No model configured — set up your models first\",\"code\":\"models_not_configured\",\"missing\":[\"strong\"]}")
+
+                // Missing provider key -> 503 provider_key_missing.
+                let no_key = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"chat_ch_or\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}"))
+                assert no_key.status == 503u16
+                std.test.assert_eq_str("no key", no_key.body_text()?, "{\"error\":\"No OpenRouter key is set — add one in Settings → Providers\",\"code\":\"provider_key_missing\",\"provider\":\"openrouter\",\"slots\":[\"strong\"]}")
+
+                // Seed fake OpenRouter key -> next input validation and seam run.
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENROUTER_API_KEY\":\"sk-fake-test-key-0000\"}\n"))?
+
+                let bad_next = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"chat_ch_or\",\"input\":{\"type\":\"next\"}}"))
+                assert bad_next.status == 400u16
+                std.test.assert_eq_str("bad next", bad_next.body_text()?, "{\"error\":\"next input is a practice-session affordance\"}")
+
+                let seam_res = http.call_exchange(ce_post_req("/api/chat", "{\"chatId\":\"chat_ch_or\",\"input\":{\"type\":\"text\",\"text\":\"hello\"}}"))
+                assert seam_res.status == 501u16
+
+                // Nothing was saved when hitting refusals or the seam.
+                let paths = core.resolve_paths()
+                let after = core.get_chat(paths.data, "chat_ch_or") ?? core.ChatRecord { raw: core.json_null() }
+                assert after.message_count() == 0u64
+            }
+        }
+    }
+}
+
+test "POST /api/chat returns 409 for deletion pending and running turn, and persists parallel question answer" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ch_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat_par = "{\"version\":2,\"id\":\"chat_ch_par\",\"title\":\"Par\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"settings\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"test/model\"}},\"messages\":[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"q1\",\"name\":\"ask_user_question\",\"arguments\":{\"question\":\"One?\"}},{\"type\":\"toolCall\",\"id\":\"q2\",\"name\":\"ask_user_question\",\"arguments\":{\"question\":\"Two?\"}}],\"timestamp\":1700000000000}]}"
+            std.sys.Fs.write("/data/chats/chat_ch_par.json", std.bytes.of_str(chat_par))?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENROUTER_API_KEY\":\"sk-fake-test-key-0000\"}\n"))?
+
+            let paths = core.resolve_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner<()>(move data_lock) }
+            let key_store = core.key_store_new()?
+            defer core.key_store_close(move key_store)
+            core.key_store_init_env(key_store, paths)
+            let bus = core.new(8u64)
+            defer core.close(move bus)
+            let sub = core.subscribe(bus)
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
+
+            // 1. Deletion reservation -> 409 chat_deletion_pending.
+            let held = match reserve_chat_deletion(rt.reservations, ["chat_ch_par"]) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
+            let del_409 = post_chat_response(paths, data_lock, key_store, bus, rt, "{\"chatId\":\"chat_ch_par\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}")
+            assert del_409.status == 409u16
+            std.test.assert_eq_str("del 409", ce_resp_text(del_409), "{\"error\":\"This session is being deleted — try again when deletion finishes.\",\"code\":\"chat_deletion_pending\"}")
+            release_chat_deletion(rt.reservations, held)
+
+            // 2. Turn already running -> 409.
+            runtime_register_turn(rt, "chat_ch_par")
+            let busy_409 = post_chat_response(paths, data_lock, key_store, bus, rt, "{\"chatId\":\"chat_ch_par\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}")
+            assert busy_409.status == 409u16
+            std.test.assert_eq_str("busy 409", ce_resp_text(busy_409), "{\"error\":\"A turn is already running for this session\"}")
+            runtime_unregister_turn(rt, "chat_ch_par")
+
+            // 3. Parallel question gate: answering q1 while q2 remains dangling saves q1 and settles.
+            let ans1 = post_chat_response(paths, data_lock, key_store, bus, rt, "{\"chatId\":\"chat_ch_par\",\"input\":{\"type\":\"answer\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"ask\",\"text\":\"A\"}}}")
+            assert ans1.status == 200u16
+            std.test.assert_eq_str("ans1 sse", ce_resp_text(ans1), "data: {\"type\":\"turn-settled\"}\n\ndata: [DONE]\n\n")
+            let evs = core.poll(bus, sub)
+            assert evs.len() == 1u64
+            std.test.assert_eq_str("ev kind", evs[0].kind, core.EVENT_RECORD_CHANGED)
+            let saved = core.get_chat(paths.data, "chat_ch_par") ?? core.ChatRecord { raw: core.json_null() }
+            assert saved.message_count() == 2u64
+
+            // Answering the LAST question (q2) does NOT save and hits the model-turn seam (501).
+            let ans2 = post_chat_response(paths, data_lock, key_store, bus, rt, "{\"chatId\":\"chat_ch_par\",\"input\":{\"type\":\"answer\",\"toolCallId\":\"q2\",\"answer\":{\"kind\":\"ask\",\"text\":\"B\"}}}")
+            assert ans2.status == 501u16
+            let saved2 = core.get_chat(paths.data, "chat_ch_par") ?? core.ChatRecord { raw: core.json_null() }
+            assert saved2.message_count() == 2u64
+        }
+    }
+}

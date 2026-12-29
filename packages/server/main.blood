@@ -491,8 +491,18 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core
     respond_raw(paths, data_lock, bus, price_catalog, static_config, url_host, scheme, raw_path, method, headers, std.bytes.of_str(body), if_none_match)
 }
 
+priv fn close_key_store_cell(move cell: std.sync.Mutex<Result<core.KeyStore, std.os.Errno>>) {
+    let inner = std.sync.Mutex.into_inner(move cell)
+    match move inner {
+        .Ok { value } => core.key_store_close(move value),
+        .Err { .. } => {},
+    }
+}
+
 priv fn respond_raw(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, price_catalog: core.PriceCatalog, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let key_store = core.key_store_new()
+    let key_store = try { core.key_store_new()? } catch {
+        std.os.Errno { code } => return error_response(500u16, std.sys.io_of(code, "").kind.message()),
+    }
     core.key_store_init_env(key_store, paths)
     defer core.key_store_close(move key_store)
     let sub_store = core.subscription_store_new()
@@ -567,7 +577,10 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
         .Some { value } => return value,
         .None => {},
     }
-    match chat_extra_route_response(paths, data_lock, bus, method, path, body) {
+    if method is http.Method.Post && path == "/api/chat" {
+        return post_chat_response(paths, data_lock, key_store, bus, job_runtime, body)
+    }
+    match chat_extra_route_response(paths, data_lock, key_store, bus, job_runtime, method, path, body) {
         .Some { value } => return value,
         .None => {},
     }
@@ -926,6 +939,7 @@ priv fn register_server_routes(mut b: http.RouterBuilder) fails { http.RouteConf
     b.add(http.Method.Post, "/api/chats/{id}/artifact-ui", 15u32, chat_extra_policy)?
     b.add(http.Method.Post, "/api/chats/{id}/steer", 16u32, chat_extra_policy)?
     b.add(http.Method.Post, "/api/chats/{id}/side-chats", 18u32, chat_extra_policy)?
+    b.add(http.Method.Post, "/api/chat", 21u32, chat_extra_policy)?
 }
 
 priv fn load_server_paths() -> core.Paths needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -934,12 +948,10 @@ priv fn load_server_paths() -> core.Paths needs { std.sys.Fs, std.sys.Env, std.s
     paths
 }
 
-priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig, streams: view EventStreams): http.StreamApp needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, http.Client } {
+priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig, streams: view EventStreams, key_store: view core.KeyStore): http.StreamApp needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, http.Client } {
     let paths: core.Paths = load_server_paths()
     let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
-    let key_store: core.KeyStore = core.key_store_new()
     let key_store_ready: () = core.key_store_init_env(key_store, paths)
-    defer core.key_store_close(move key_store)
     let sub_store: core.SubscriptionStore = core.subscription_store_new()
     defer core.subscription_store_close(move sub_store)
     let price_catalog: core.PriceCatalog = core.load_price_catalog()
@@ -1021,12 +1033,67 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
     }
 }
 
+priv fn open_key_store_or_err(paths: core.Paths) -> std.sync.Mutex<Result<core.KeyStore, std.os.Errno>> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let res: Result<core.KeyStore, std.os.Errno> = try {
+        let ks = core.key_store_new()?
+        core.key_store_init_env(ks, paths)
+        .Ok(move ks)
+    } catch {
+        e => .Err(e),
+    }
+    std.sync.Mutex.new(move res)
+}
+
+priv fn dispatch_exchange_key_store(
+    cell: view std.sync.Mutex<Result<core.KeyStore, std.os.Errno>>,
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    sub_store: core.SubscriptionStore,
+    bus: core.EventBus,
+    price_catalog: core.PriceCatalog,
+    model_catalog_cache: ModelCatalogCache,
+    job_runtime: JobRuntime,
+    static_config: StaticConfig,
+    scheme: str,
+    raw_path: str,
+    method: http.Method,
+    headers: [Header],
+    body_bytes: [u8],
+    if_none_match: Option<str>,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+    let taken = std.sync.Mutex.with<Result<core.KeyStore, std.os.Errno>, Result<core.KeyStore, std.os.Errno>>(cell, |mut slot: Result<core.KeyStore, std.os.Errno>| -> Result<core.KeyStore, std.os.Errno> {
+        std.mem.replace(mut slot, .Err(std.os.Errno { code: 0i32 }))
+    })
+    match move taken {
+        .Ok { value: ks } => {
+            let resp = respond_raw_with_runtime(paths, data_lock, ks, sub_store, bus, price_catalog, model_catalog_cache, job_runtime, static_config, "", scheme, raw_path, method, headers, body_bytes, if_none_match)
+            let prev = std.sync.Mutex.with<Result<core.KeyStore, std.os.Errno>, Result<core.KeyStore, std.os.Errno>>(cell, |mut slot: Result<core.KeyStore, std.os.Errno>| -> Result<core.KeyStore, std.os.Errno> {
+                std.mem.replace(mut slot, .Ok(move ks))
+            })
+            match move prev {
+                .Ok { value: old } => core.key_store_close(move old),
+                .Err { .. } => {},
+            }
+            resp
+        },
+        .Err { error } => {
+            let prev = std.sync.Mutex.with<Result<core.KeyStore, std.os.Errno>, Result<core.KeyStore, std.os.Errno>>(cell, |mut slot: Result<core.KeyStore, std.os.Errno>| -> Result<core.KeyStore, std.os.Errno> {
+                std.mem.replace(mut slot, .Err(error))
+            })
+            match move prev {
+                .Ok { value: old } => core.key_store_close(move old),
+                .Err { .. } => {},
+            }
+            error_response(500u16, std.sys.io_of(error.code, "").kind.message())
+        },
+    }
+}
+
 priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let paths: core.Paths = load_server_paths()
     let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
-    let key_store: core.KeyStore = core.key_store_new()
-    let key_store_ready: () = core.key_store_init_env(key_store, paths)
-    defer core.key_store_close(move key_store)
+    let key_store_res: std.sync.Mutex<Result<core.KeyStore, std.os.Errno>> = open_key_store_or_err(paths)
+    defer close_key_store_cell(move key_store_res)
     let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
     defer core.close(move bus)
     let sub_store: core.SubscriptionStore = core.subscription_store_new()
@@ -1050,6 +1117,7 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         b.add(http.Method.Post, "/api/chats/{id}/artifact-ui", 15u32, chat_extra_policy)?
         b.add(http.Method.Post, "/api/chats/{id}/steer", 16u32, chat_extra_policy)?
         b.add(http.Method.Post, "/api/chats/{id}/side-chats", 18u32, chat_extra_policy)?
+        b.add(http.Method.Post, "/api/chat", 21u32, chat_extra_policy)?
         b.add(http.Method.Put, "/api/graph/positions", 17u32, chat_extra_policy)?
         b.add(http.Method.Post, "/api/stt/transcribe/{engine}", 20u32, http.RoutePolicy { encoding: http.ParamEncoding.Encoded, max_body: .Some(DICTATION_MAX_PCM_BYTES + 1u64) })?
     }
@@ -1064,7 +1132,7 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         let headers = request_headers(wire, rx)
         let scheme = request_scheme(wire.head, rx)
         let response = provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-            respond_raw_with_runtime(paths, data_lock, key_store, sub_store, bus, price_catalog, model_catalog_cache, job_runtime, static_config, "", scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
+            dispatch_exchange_key_store(key_store_res, paths, data_lock, sub_store, bus, price_catalog, model_catalog_cache, job_runtime, static_config, scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
         }
         http.Outcome.Reply(response)
     }
@@ -1185,12 +1253,12 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
     .Ok(0u8)
 }
 
-priv fn run_server(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32, move url_host: str, move static_config: StaticConfig, streams: view EventStreams) -> Result<u8, str>
+priv fn run_server(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32, move url_host: str, move static_config: StaticConfig, streams: view EventStreams, key_store: view core.KeyStore) -> Result<u8, str>
     needs { std.sys.Host }
     fails { std.sys.IoError }
 {
     let fetch_config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { http.DnsLookup, http.ClientFetch(fetch_config), ServerStreamApp(move url_host, move static_config, streams) } {
+    provide { http.DnsLookup, http.ClientFetch(fetch_config), ServerStreamApp(move url_host, move static_config, streams, key_store) } {
         serve_loop(listener, watcher, addr, streams)?
     }
 }
@@ -1206,6 +1274,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     defer close_watch_quiet(move watcher)
     let paths = load_server_paths()
+    let key_store = try { core.key_store_new()? } catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("[brainharness-server] could not initialize random source: ${std.sys.io_of(code, "").kind.message()}")
+            return 1u8
+        },
+    }
+    defer core.key_store_close(move key_store)
     let bound = match bind_server() {
         .Ok { value } => value,
         .Err { error } => {
@@ -1221,7 +1296,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let streams = event_streams_new(core.new(core.SUBSCRIBER_CAPACITY))
     defer event_streams_close(move streams)
     let outcome: Result<u8, str> = try {
-        run_server(bound.listener, watcher, bound.addr, move bound.url_host, move static_config, streams)?
+        run_server(bound.listener, watcher, bound.addr, move bound.url_host, move static_config, streams, key_store)?
     } catch {
         std.sys.IoError { kind, .. } => .Err("$kind"),
     }
@@ -1512,7 +1587,7 @@ test "event_streams assigns unique request ids and removes closed streams" {
     event_streams_close(move streams)
 }
 
-priv fn check_stream_head(url_host: str, static_config: StaticConfig, streams: view EventStreams, raw: [u8]) -> http.HeadVerdict needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.NotFound, http.Rejected } {
+priv fn check_stream_head(url_host: str, static_config: StaticConfig, streams: view EventStreams, key_store: view core.KeyStore, raw: [u8]) -> http.HeadVerdict needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.NotFound, http.Rejected } {
     let rx = std.bytes.Bytes.new()
     rx.push_bytes(raw)
     let scan = 0u64
@@ -1520,7 +1595,7 @@ priv fn check_stream_head(url_host: str, static_config: StaticConfig, streams: v
     let head = http.parse_head(rx.view_of(), end)?
     let wire = http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: 0u32 }, trailers: std.bytes.Span { off: 0u32, len: 0u32 } }
     let req = http.Request.from_wire(wire, move rx)
-    provide { http.Client.Stub(http.ClientStubConfig.empty()), ServerStreamApp(url_host.clone(), static_config.clone(), streams) } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), ServerStreamApp(url_host.clone(), static_config.clone(), streams, key_store) } {
         http.StreamApp.check_head(req)
     }
 }
@@ -1535,12 +1610,14 @@ test "ServerStreamApp check_head enforces url_host fallback" {
             let static_config = resolve_config("/")
             let streams = event_streams_new(core.new(4u64))
             defer event_streams_close(move streams)
-            let denied = check_stream_head("evil.example:3001", static_config, streams, b"POST /api/chats HTTP/1.0\r\nContent-Length: 999\r\n\r\n")?
+            let key_store = core.key_store_new()?
+            defer core.key_store_close(move key_store)
+            let denied = check_stream_head("evil.example:3001", static_config, streams, key_store, b"POST /api/chats HTTP/1.0\r\nContent-Length: 999\r\n\r\n")?
             match denied {
                 .Reply(response) => assert response.status == 403u16,
                 _ => assert false,
             }
-            let allowed = check_stream_head("127.0.0.1:3001", static_config, streams, b"POST /api/chats HTTP/1.0\r\nContent-Length: 5\r\n\r\n")?
+            let allowed = check_stream_head("127.0.0.1:3001", static_config, streams, key_store, b"POST /api/chats HTTP/1.0\r\nContent-Length: 5\r\n\r\n")?
             assert allowed is http.HeadVerdict.Proceed
         }
     }
@@ -1569,6 +1646,8 @@ test "ServerStreamApp check_head fails closed on non-UTF-8 path" {
             let static_config = resolve_config("/")
             let streams = event_streams_new(core.new(4u64))
             defer event_streams_close(move streams)
+            let key_store = core.key_store_new()?
+            defer core.key_store_close(move key_store)
             let rx = std.bytes.Bytes.new()
             rx.push_bytes(b"/api/\xff")
             let head = http.RequestHead {
@@ -1588,7 +1667,7 @@ test "ServerStreamApp check_head fails closed on non-UTF-8 path" {
                 trailers: std.bytes.Span { off: 0u32, len: 0u32 },
             }
             let req = http.Request.from_wire(wire, move rx)
-            let denied = provide { http.Client.Stub(http.ClientStubConfig.empty()), ServerStreamApp("127.0.0.1:3001", static_config.clone(), streams) } {
+            let denied = provide { http.Client.Stub(http.ClientStubConfig.empty()), ServerStreamApp("127.0.0.1:3001", static_config.clone(), streams, key_store) } {
                 http.StreamApp.check_head(req)
             }
             match denied {

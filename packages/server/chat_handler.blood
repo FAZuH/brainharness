@@ -1,0 +1,946 @@
+namespace server
+
+// POST /api/chat validation and refusal pipeline matching old-ts
+// runtime/chat-handler.ts (handleChatRequest + handleChatInput) and
+// util/input-events.ts (parseChatInput + inputAppends + guards), in the
+// exact old order, up to the point where a model turn would start.
+//
+// Seams left for unported subsystems:
+// - seam_chat_await_compaction: compaction does not run in Blood yet.
+// - seam_compaction_in_flight: compaction does not run in Blood yet.
+// - seam_turn_requires_foreground: no live ACP replay refusal notices yet.
+// - seam_chat_start_turn: starting and streaming a model turn (LLM step).
+
+pub struct ChatOccurrence {
+    pub message_id: str,
+    pub content_index: u64,
+    pub tool_call_id: str,
+    pub tool_name: str,
+}
+
+pub enum ChatInput {
+    Text { text: str, has_images: bool },
+    Answer { tool_call_id: str, answer: std.json.Value, has_images: bool, occurrence: Option<ChatOccurrence> },
+    Continue,
+    Retry,
+    RetryQuestion { message_id: str, content_index: u64, tool_call_id: str },
+    Thinking { problem_call_id: str, text: str, has_images: bool, occurrence: Option<ChatOccurrence> },
+    Next,
+    PluginQuestionAnswer { question_id: str, occurrence: ChatOccurrence },
+    PluginProblemSubmission { problem_id: str, occurrence: ChatOccurrence },
+}
+
+priv fn ch_is_js_obj(v: std.json.Value) -> bool {
+    v.is_object() || v.is_array()
+}
+
+priv fn ch_is_plain_obj(v: std.json.Value) -> bool {
+    v.is_object()
+}
+
+priv fn ch_same_occurrence(a: ChatOccurrence, b: ChatOccurrence) -> bool {
+    a.message_id == b.message_id &&
+    a.content_index == b.content_index &&
+    a.tool_call_id == b.tool_call_id &&
+    a.tool_name == b.tool_name
+}
+
+priv fn ch_parse_occurrence(val: std.json.Value) -> Result<ChatOccurrence, str> {
+    if !ch_is_js_obj(val) {
+        return .Err("Plugin question input requires an exact occurrence")
+    }
+    let message_id = match core.json_get_istr(val, "messageId") {
+        .Some { value } => if value.is_empty() { return .Err("Plugin question input requires an exact occurrence") } else { value },
+        .None => return .Err("Plugin question input requires an exact occurrence"),
+    }
+    let tool_call_id = match core.json_get_istr(val, "toolCallId") {
+        .Some { value } => if value.is_empty() { return .Err("Plugin question input requires an exact occurrence") } else { value },
+        .None => return .Err("Plugin question input requires an exact occurrence"),
+    }
+    let tool_name = match core.json_get_istr(val, "toolName") {
+        .Some { value } => if value.is_empty() { return .Err("Plugin question input requires an exact occurrence") } else { value },
+        .None => return .Err("Plugin question input requires an exact occurrence"),
+    }
+    let content_index = match core.obj_get(val, "contentIndex") {
+        .Some { value } => match sc_is_safe_nonneg_int(value) {
+            .Some { value: idx } => idx,
+            .None => return .Err("Plugin question input requires an exact occurrence"),
+        },
+        .None => return .Err("Plugin question input requires an exact occurrence"),
+    }
+    .Ok(ChatOccurrence { message_id, content_index, tool_call_id, tool_name })
+}
+
+priv fn ch_parse_optional_occurrence(input: std.json.Value, has_images: bool) -> Result<Option<ChatOccurrence>, str> {
+    match core.obj_get(input, "occurrence") {
+        .Some { value } => .Ok(.Some(ch_parse_occurrence(value)?)),
+        .None => {
+            if has_images {
+                return .Err("Image-bearing submissions require an exact occurrence")
+            }
+            .Ok(.None)
+        },
+    }
+}
+
+priv fn ch_validate_image_channels(val: std.json.Value, allowed: [str]) -> Result<bool, str> {
+    if !ch_is_plain_obj(val) {
+        return .Err("Submission must contain objects")
+    }
+    let entries = core.object_entries(val)
+    for entry in entries {
+        let ok = false
+        for i in 0..allowed.len {
+            if entry.0 == allowed[i] {
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            return .Err("Unexpected or missing submission fields")
+        }
+    }
+    let has_any = false
+    for i in 0..allowed.len {
+        let key = allowed[i]
+        match core.obj_get(val, key) {
+            .Some { value: arr } => {
+                if !arr.is_array() {
+                    return .Err("Submission images must be an array")
+                }
+                let items = core.json_items(arr)
+                for item in items {
+                    let _ = ce_validate_steer_image(item)?
+                }
+                if items.len() > 0u64 {
+                    has_any = true
+                }
+            },
+            .None => {},
+        }
+    }
+    .Ok(has_any)
+}
+
+priv fn ch_parse_image_channels_opt(obj: std.json.Value) -> Result<bool, str> {
+    match core.obj_get(obj, "images") {
+        .Some { value } => ch_validate_image_channels(value, ["answer", "thinking", "readingThinking"]),
+        .None => .Ok(false),
+    }
+}
+
+priv fn ch_parse_problem_image_channels_opt(obj: std.json.Value) -> Result<(), str> {
+    match core.obj_get(obj, "images") {
+        .Some { value } => match ch_validate_image_channels(value, ["submission", "thinking"]) {
+            .Ok { .. } => .Ok(()),
+            .Err { .. } => .Err("Invalid problem submission images"),
+        },
+        .None => .Ok(()),
+    }
+}
+
+priv fn ch_strip_empty_answer_images(answer: std.json.Value) -> std.json.Value {
+    let base = core.object_without(answer, "images")
+    let raw_imgs = match core.obj_get(answer, "images") {
+        .Some { value } => value,
+        .None => return base,
+    }
+    let out = std.json.object()
+    let non_empty = false
+    for key in ["answer", "thinking", "readingThinking"] {
+        match core.obj_get(raw_imgs, key) {
+            .Some { value: arr } => {
+                let items = core.json_items(arr)
+                if items.len() > 0u64 {
+                    out.push(key, arr)
+                    non_empty = true
+                }
+            },
+            .None => {},
+        }
+    }
+    if non_empty {
+        core.object_set(base, "images", out.finish())
+    } else {
+        base
+    }
+}
+
+// Exact port of old-ts parseChatInput (util/src/input-events.ts).
+pub fn parse_chat_input(input: std.json.Value) -> Result<ChatInput, str> {
+    if !ch_is_js_obj(input) {
+        return .Err("input must be an object")
+    }
+    let t = match core.obj_get(input, "type") {
+        .Some { value } => core.qp_js_string_istr(value),
+        .None => core.json_undefined_string(),
+    }
+    if t == "plugin-problem-submission" {
+        let problem_id = match core.json_get_istr(input, "problemId") {
+            .Some { value } => if value.is_empty() { return .Err("plugin-problem-submission requires problemId") } else { value },
+            .None => return .Err("plugin-problem-submission requires problemId"),
+        }
+        if core.obj_get(input, "submission").is_none() {
+            return .Err("plugin-problem-submission requires finite JSON submission")
+        }
+        match core.obj_get(input, "thinking") {
+            .Some { value } => if value.as_str().is_none() { return .Err("Problem thinking must be text") },
+            .None => {},
+        }
+        ch_parse_problem_image_channels_opt(input)?
+        let occ_val = core.obj_get(input, "occurrence") ?? std.json.Value.Null
+        let occurrence = ch_parse_occurrence(occ_val)?
+        return .Ok(ChatInput.PluginProblemSubmission { problem_id, occurrence })
+    }
+    if t == "plugin-question-answer" {
+        let question_id = match core.json_get_istr(input, "questionId") {
+            .Some { value } => if value.is_empty() { return .Err("plugin-question-answer requires questionId") } else { value },
+            .None => return .Err("plugin-question-answer requires questionId"),
+        }
+        if core.obj_get(input, "answer").is_none() {
+            return .Err("plugin-question-answer requires finite JSON answer")
+        }
+        match core.obj_get(input, "thinking") {
+            .Some { value } => if value.as_str().is_none() { return .Err("Plugin question thinking must be text") },
+            .None => {},
+        }
+        match core.obj_get(input, "readingThinking") {
+            .Some { value } => if value.as_str().is_none() { return .Err("Plugin question thinking must be text") },
+            .None => {},
+        }
+        let _ = ch_parse_image_channels_opt(input)?
+        let occ_val = core.obj_get(input, "occurrence") ?? std.json.Value.Null
+        let occurrence = ch_parse_occurrence(occ_val)?
+        return .Ok(ChatInput.PluginQuestionAnswer { question_id, occurrence })
+    }
+    if t == "text" {
+        let has_images = ce_parse_steer_images(input)?
+        let text = match core.json_get_istr(input, "text") {
+            .Some { value } => value,
+            .None => return .Err("text input requires non-empty text or images"),
+        }
+        if core.js_trim(text).is_empty() && !has_images {
+            return .Err("text input requires non-empty text or images")
+        }
+        return .Ok(ChatInput.Text { text, has_images })
+    }
+    if t == "answer" {
+        let tool_call_id = match core.json_get_istr(input, "toolCallId") {
+            .Some { value } => if value.is_empty() { return .Err("answer input requires toolCallId") } else { value },
+            .None => return .Err("answer input requires toolCallId"),
+        }
+        let raw_answer = match core.obj_get(input, "answer") {
+            .Some { value } => if !ch_is_js_obj(value) { return .Err("answer input requires the graded answer object") } else { value },
+            .None => return .Err("answer input requires the graded answer object"),
+        }
+        let has_images = ch_parse_image_channels_opt(raw_answer)?
+        let occurrence = ch_parse_optional_occurrence(input, has_images)?
+        let answer = ch_strip_empty_answer_images(raw_answer)
+        return .Ok(ChatInput.Answer { tool_call_id, answer, has_images, occurrence })
+    }
+    if t == "continue" {
+        return .Ok(ChatInput.Continue)
+    }
+    if t == "retry" {
+        return .Ok(ChatInput.Retry)
+    }
+    if t == "retry-question" {
+        let message_id = match core.json_get_istr(input, "messageId") {
+            .Some { value } => if value.is_empty() { return .Err("retry-question input requires an exact question occurrence") } else { value },
+            .None => return .Err("retry-question input requires an exact question occurrence"),
+        }
+        let tool_call_id = match core.json_get_istr(input, "toolCallId") {
+            .Some { value } => if value.is_empty() { return .Err("retry-question input requires an exact question occurrence") } else { value },
+            .None => return .Err("retry-question input requires an exact question occurrence"),
+        }
+        let content_index = match core.obj_get(input, "contentIndex") {
+            .Some { value } => match sc_is_safe_nonneg_int(value) {
+                .Some { value: idx } => idx,
+                .None => return .Err("retry-question input requires an exact question occurrence"),
+            },
+            .None => return .Err("retry-question input requires an exact question occurrence"),
+        }
+        return .Ok(ChatInput.RetryQuestion { message_id, content_index, tool_call_id })
+    }
+    if t == "thinking" {
+        let problem_call_id = match core.json_get_istr(input, "problemCallId") {
+            .Some { value } => if value.is_empty() { return .Err("thinking input requires problemCallId") } else { value },
+            .None => return .Err("thinking input requires problemCallId"),
+        }
+        let has_images = ce_parse_steer_images(input)?
+        let occurrence = ch_parse_optional_occurrence(input, has_images)?
+        let text = match core.json_get_istr(input, "text") {
+            .Some { value } => value,
+            .None => return .Err("thinking input requires non-empty text or images"),
+        }
+        if core.js_trim(text).is_empty() && !has_images {
+            return .Err("thinking input requires non-empty text or images")
+        }
+        return .Ok(ChatInput.Thinking { problem_call_id, text, has_images, occurrence })
+    }
+    if t == "next" {
+        return .Ok(ChatInput.Next)
+    }
+    .Err("unknown input type: ${t}")
+}
+
+// ─── Conversation model resolution (settings-resolution.ts) ──────────────────
+
+pub fn resolve_conversation_spec(
+    chat_settings: Option<std.json.Value>,
+    user_settings: Option<std.json.Value>,
+) -> Option<core.EffectiveModelSpec> {
+    let cs: std.json.Value = chat_settings ?? std.json.Value.Null
+    let us: std.json.Value = user_settings ?? std.json.Value.Null
+    let models = core.obj_get_obj(us, "models") ?? std.json.Value.Null
+    let strong = core.obj_get_obj(models, "strong") ?? std.json.Value.Null
+    let chat_model = sc_valid_model_pair(core.obj_get(cs, "model"))
+    let strong_model = sc_valid_model_pair(core.obj_get(strong, "model"))
+    let (provider, id) = match chat_model {
+        .Some { value } => value,
+        .None => match strong_model {
+            .Some { value } => value,
+            .None => return .None,
+        },
+    }
+    let thinking_level: Option<str> = match sc_valid_thinking(core.obj_get_str(cs, "thinkingLevel")) {
+        .Some { value } => Option<str>.Some(value),
+        .None => sc_valid_thinking(core.obj_get_str(strong, "thinkingLevel")),
+    }
+    .Some(core.EffectiveModelSpec { provider, id, thinking_level })
+}
+
+// ─── Transcript guards (util/input-events.ts & native-messages.ts) ──────────
+
+priv fn ch_is_side_question_marker(m: std.json.Value) -> bool {
+    if (core.json_get_plain(m, "role") ?? "") != "custom" { return false }
+    let ct = core.json_get_plain(m, "customType") ?? ""
+    ct == "side-question" || ct == "side-question-told"
+}
+
+priv fn ch_result_matches_occ(result: std.json.Value, occ: ChatOccurrence) -> bool {
+    if (core.json_get_plain(result, "role") ?? "") != "toolResult" { return false }
+    let ro = match core.obj_get_obj(result, "lhQuestionOccurrence") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    match ch_parse_occurrence(ro) {
+        .Ok { value } => ch_same_occurrence(value, occ),
+        .Err { .. } => false,
+    }
+}
+
+// Conservative check matching pluginQuestionCallsOf().some(c => answerable || unreadable).
+// Blood does not host plugins, so any unresolved non-failed lhQuestions annotation
+// blocks non-plugin-question inputs with the old 400 error.
+priv fn ch_has_pending_plugin_question(messages: [std.json.Value]) -> bool {
+    let mi = messages.len
+    while mi > 0u64 {
+        mi -= 1u64
+        let m = messages[mi]
+        if (core.json_get_plain(m, "role") ?? "") != "assistant" { continue }
+        let lhq = match core.obj_get_obj(m, "lhQuestions") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let blocks = match core.obj_get(m, "content") {
+            .Some { value } => core.json_items(value),
+            .None => Vec.new<std.json.Value>(),
+        }
+        let mid = core.json_get_istr(m, "id") ?? ""
+        let tail = messages[(mi + 1u64)..messages.len]
+        let is_blocked = core.native_pose_blocked(m, tail)
+        for ci in 0..blocks.len() {
+            let block = blocks[ci]
+            if (core.json_get_plain(block, "type") ?? "") != "toolCall" { continue }
+            let key: str = ""
+            std.text.push_u64(mut key, ci)
+            if core.obj_get(lhq, key).is_none() { continue }
+            let tid = core.json_get_istr(block, "id") ?? ""
+            let tname = core.json_get_istr(block, "name") ?? ""
+            let occ = ChatOccurrence { message_id: mid.clone(), content_index: ci, tool_call_id: tid, tool_name: tname }
+            let answered = false
+            for j in (mi + 1u64)..messages.len {
+                if ch_result_matches_occ(messages[j], occ) {
+                    answered = true
+                    break
+                }
+            }
+            if answered || is_blocked { continue }
+            let ann = core.obj_get(lhq, key) ?? std.json.Value.Null
+            let status = core.json_get_plain(ann, "status") ?? ""
+            if status == "posed" || status == "unreadable" || ann.is_object() {
+                if status != "attempt" {
+                    return true
+                }
+            } else {
+                // Non-object annotation is unreadable.
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ch_assert_plugin_question_input_allowed(messages: [std.json.Value], input: ChatInput) -> Result<(), str> {
+    if input is ChatInput.PluginQuestionAnswer { .. } {
+        return .Ok(())
+    }
+    if ch_has_pending_plugin_question(messages) {
+        return .Err("Answer or dismiss the pending plugin question first")
+    }
+    .Ok(())
+}
+
+priv fn ch_has_pending_acp_learner_write_failure(messages: [std.json.Value]) -> bool {
+    let i = messages.len
+    while i > 1u64 {
+        i -= 1u64
+        let m = messages[i]
+        if (core.json_get_plain(m, "role") ?? "") != "assistant" { continue }
+        let stop = core.json_get_plain(m, "stopReason") ?? ""
+        if stop != "error" && stop != "aborted" { return false }
+        let provider = core.json_get_plain(m, "provider") ?? ""
+        let err_msg = core.json_get_plain(m, "errorMessage") ?? ""
+        let content_len = match core.obj_get(m, "content") {
+            .Some { value } => core.json_items(value).len(),
+            .None => 0u64,
+        }
+        let prev_role = core.json_get_plain(messages[i - 1u64], "role") ?? ""
+        if stop == "error" &&
+           provider == core.antigravity_provider() &&
+           err_msg == "Antigravity could not send your input." &&
+           content_len == 0u64 &&
+           prev_role == "user" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ch_failed_response_at_end(messages: [std.json.Value]) -> Option<std.json.Value> {
+    let i = messages.len
+    while i > 0u64 {
+        i -= 1u64
+        let m = messages[i]
+        let role = core.json_get_plain(m, "role") ?? ""
+        if role == "custom" {
+            let ct = core.json_get_plain(m, "customType") ?? ""
+            if ct == "plan-block" || ct == "compaction" || ch_is_side_question_marker(m) {
+                continue
+            }
+        }
+        if role == "assistant" && (core.json_get_plain(m, "stopReason") ?? "") == "error" {
+            return .Some(m.clone())
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn ch_check_retry_eligible(messages: [std.json.Value]) -> Result<(), str> {
+    let failed_count: u64 = 0u64
+    let before: Option<std.json.Value> = .None
+    let i = messages.len
+    while i > 0u64 {
+        i -= 1u64
+        let m = messages[i]
+        let role = core.json_get_plain(m, "role") ?? ""
+        let stop = core.json_get_plain(m, "stopReason") ?? ""
+        if role == "assistant" && stop == "error" {
+            failed_count += 1u64
+        } else if role == "custom" && ((core.json_get_plain(m, "customType") ?? "") == "plan-block" || ch_is_side_question_marker(m)) {
+            continue
+        } else {
+            before = .Some(m.clone())
+            break
+        }
+    }
+    if failed_count == 0u64 {
+        match ch_failed_response_at_end(messages) {
+            .Some { value: failure } => {
+                let err_msg = core.json_get_istr(failure, "errorMessage") ?? core.encode_plain_str("An error occurred.")
+                let out = err_msg.clone()
+                out.push(core.encode_plain_str("\n\nThis response cannot be retried after compaction. Send a new message to continue."))
+                return .Err(out)
+            },
+            .None => return .Err("retry input requires a failed turn to retry"),
+        }
+    }
+    match before {
+        .None => return .Err("retry input leaves no input to continue from"),
+        .Some { value: b } => {
+            if (core.json_get_plain(b, "role") ?? "") == "assistant" {
+                return .Err("retry input leaves no input to continue from")
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn ch_question_recovery_ok(
+    messages: [std.json.Value],
+    message_id: str,
+    content_index: u64,
+    tool_call_id: str,
+) -> Result<(), str> {
+    if ch_has_pending_plugin_question(messages) {
+        return .Err("Answer or dismiss the pending plugin question first")
+    }
+    let calls = core.question_calls_of(messages)
+    let target_ok = false
+    let has_answerable = false
+    for c in calls {
+        if c.status == "answerable" {
+            has_answerable = true
+        }
+        if c.message_id == message_id && c.content_index == content_index && c.tool_call_id == tool_call_id {
+            if c.status == "malformed" {
+                target_ok = true
+            }
+        }
+    }
+    if !target_ok {
+        return .Err("This malformed question is no longer available to retry. Refresh the session.")
+    }
+    if has_answerable {
+        return .Err("Answer or discard the remaining question before retrying this one.")
+    }
+    .Ok(())
+}
+
+priv fn ch_assert_native_submission_target(messages: [std.json.Value], input: ChatInput) -> Result<(), str> {
+    match input {
+        ChatInput.Answer { tool_call_id, has_images, occurrence } => {
+            let occ = match occurrence {
+                .Some { value } => value,
+                .None => {
+                    if has_images {
+                        return .Err("Image-bearing submissions require an exact occurrence")
+                    }
+                    return .Ok(())
+                },
+            }
+            let calls = core.question_calls_of(messages)
+            for c in calls {
+                if c.status == "answerable" && c.tool_call_id == tool_call_id {
+                    if c.message_id == occ.message_id &&
+                       c.content_index == occ.content_index &&
+                       c.tool_call_id == occ.tool_call_id &&
+                       core.encode_plain_str(c.tool) == occ.tool_name {
+                        return .Ok(())
+                    }
+                    break
+                }
+            }
+            .Err("Submission target is no longer active. Refresh the session.")
+        },
+        ChatInput.Thinking { problem_call_id, has_images, occurrence, .. } => {
+            let occ = match occurrence {
+                .Some { value } => value,
+                .None => {
+                    if has_images {
+                        return .Err("Image-bearing submissions require an exact occurrence")
+                    }
+                    return .Ok(())
+                },
+            }
+            match core.active_problem_of(messages, false) {
+                .Some { value: active } => {
+                    if active.tool_call_id == problem_call_id && active.message_index < messages.len {
+                        let m = messages[active.message_index]
+                        let mid = core.json_get_istr(m, "id") ?? ""
+                        let blocks = match core.obj_get(m, "content") {
+                            .Some { value } => core.json_items(value),
+                            .None => Vec.new<std.json.Value>(),
+                        }
+                        let bi = blocks.len()
+                        while bi > 0u64 {
+                            bi -= 1u64
+                            let b = blocks[bi]
+                            if (core.json_get_plain(b, "type") ?? "") == "toolCall" &&
+                               (core.json_get_istr(b, "id") ?? "") == problem_call_id {
+                                let bname = core.json_get_istr(b, "name") ?? ""
+                                if mid == occ.message_id &&
+                                   bi == occ.content_index &&
+                                   problem_call_id == occ.tool_call_id &&
+                                   bname == occ.tool_name {
+                                    return .Ok(())
+                                }
+                                break
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+            .Err("Submission target is no longer active. Refresh the session.")
+        },
+        _ => .Ok(()),
+    }
+}
+
+priv fn ch_shape_of_record(record: core.ChatRecord) -> str {
+    match record.kind() {
+        .Some { value: "practice" } => "practice",
+        _ => "teach",
+    }
+}
+
+priv fn ch_validate_input_targets(record: core.ChatRecord, messages: [std.json.Value], input: ChatInput) -> Result<Option<(str, std.json.Value)>, str> {
+    ch_assert_plugin_question_input_allowed(messages, input)?
+    ch_assert_native_submission_target(messages, input)?
+    match input {
+        ChatInput.Text { .. } | ChatInput.Continue => .Ok(.None),
+        ChatInput.Answer { tool_call_id, answer, .. } => {
+            let pending = match core.dangling_question_of(messages) {
+                .Some { value } => value,
+                .None => return .Err("answer input targets no pending question call"),
+            }
+            if pending.tool_call_id != tool_call_id {
+                return .Err("answer input targets no pending question call")
+            }
+            .Ok(.Some((pending.tool.clone(), answer.clone())))
+        },
+        ChatInput.Retry => {
+            ch_check_retry_eligible(messages)?
+            .Ok(.None)
+        },
+        ChatInput.RetryQuestion { message_id, content_index, tool_call_id } => {
+            ch_question_recovery_ok(messages, message_id, content_index, tool_call_id)?
+            .Ok(.None)
+        },
+        ChatInput.Thinking { problem_call_id, .. } => {
+            let active = match core.active_problem_of(messages, false) {
+                .Some { value } => value,
+                .None => return .Err("thinking input targets no active problem"),
+            }
+            if active.tool_call_id != problem_call_id {
+                return .Err("thinking input targets no active problem")
+            }
+            .Ok(.None)
+        },
+        ChatInput.Next => {
+            if ch_shape_of_record(record) != "practice" {
+                return .Err("next input is a practice-session affordance")
+            }
+            if core.active_problem_of(messages, false).is_some() {
+                return .Err("next input requires no active problem")
+            }
+            .Ok(.None)
+        },
+        ChatInput.PluginProblemSubmission { .. } => {
+            .Err("This problem is no longer active. Sync the saved session before trying again.")
+        },
+        ChatInput.PluginQuestionAnswer { .. } => {
+            .Err("This question is no longer pending. Sync the saved session before trying again.")
+        },
+    }
+}
+
+// ─── Seams for unported subsystems ───────────────────────────────────────────
+
+pub fn seam_chat_await_compaction(_chat_id: str) {}
+
+pub fn seam_compaction_in_flight(_chat_id: str) -> bool {
+    false
+}
+
+pub fn seam_turn_requires_foreground(_chat_id: str) -> bool {
+    false
+}
+
+// Seam: starting and streaming a model turn is part of the LLM step.
+pub fn seam_chat_start_turn(
+    _paths: core.Paths,
+    _chat_id: str,
+    _spec: core.EffectiveModelSpec,
+    _input: ChatInput,
+) -> http.Response {
+    error_response(501u16, "Chat model turns are not implemented.")
+}
+
+// ─── Wire helpers ────────────────────────────────────────────────────────────
+
+priv fn ch_deletion_pending_response() -> http.Response {
+    let o = std.json.object()
+    o.push("error", core.json_str(core.encode_plain_str(DELETION_PENDING_ERROR)))
+    o.push("code", core.json_str(core.encode_plain_str(DELETION_PENDING_CODE)))
+    json_response(409u16, o.finish())
+}
+
+priv fn ch_stale_submission_response() -> http.Response {
+    let o = std.json.object()
+    o.push("code", core.json_str("submission-stale"))
+    o.push("error", core.json_str("The submission target or selected model changed. Your input has been kept."))
+    json_response(412u16, o.finish())
+}
+
+priv fn ch_turn_in_flight_response() -> http.Response {
+    error_response(409u16, "A turn is already running for this session")
+}
+
+priv fn ch_is_fresh_submission(input: ChatInput) -> bool {
+    match input {
+        ChatInput.Text { .. } | ChatInput.Thinking { .. } | ChatInput.Answer { .. } |
+        ChatInput.PluginQuestionAnswer { .. } | ChatInput.PluginProblemSubmission { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn ch_same_spec(a: core.EffectiveModelSpec, b: core.EffectiveModelSpec) -> bool {
+    a.provider == b.provider && a.id == b.id && a.thinking_level == b.thinking_level
+}
+
+priv fn ch_same_json_opt(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match a {
+        .None => b.is_none(),
+        .Some { value: av } => match b {
+            .None => false,
+            .Some { value: bv } => core.write_json_compact(av) == core.write_json_compact(bv),
+        },
+    }
+}
+
+priv fn ch_save_parallel_answer_locked(
+    paths: core.Paths,
+    chat_id_plain: str,
+    tool_call_id: str,
+    tool_name: str,
+    answer: std.json.Value,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let current = match core.get_chat(paths.data, chat_id_plain) {
+        .Some { value } => value,
+        .None => return .Some(error_response(404u16, "Unknown chat")),
+    }
+    let msgs = core.json_items(current.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
+    let msg_id = try { core.new_message_id()? } catch {
+        std.os.Errno { .. } => return .Some(http.Response.text(500u16, "Your input could not be saved. Please try again.")),
+    }
+    let now_ms: u64 = (std.time.wall_ns() / 1_000_000i64).to_u64()
+    let appended = core.new_answer_result_at(msg_id, now_ms, tool_call_id, tool_name, answer)
+    let merged: Vec<std.json.Value> = Vec.with_capacity(msgs.len() + 1u64)
+    for m in msgs {
+        merged.push(m.clone())
+    }
+    merged.push(appended)
+    if !has_unresolved_question(merged.view_of()) && !ch_has_pending_plugin_question(merged.view_of()) {
+        return .None
+    }
+    match core.save_messages(paths.data, chat_id_plain, core.json_list(merged), false) {
+        .Ok { .. } => .Some(settled_turn_response(.None)),
+        .Err { .. } => .Some(http.Response.text(500u16, "Your input could not be saved. Please try again.")),
+    }
+}
+
+// ─── HTTP handler for POST /api/chat ─────────────────────────────────────────
+
+pub fn post_chat_response(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
+    bus: core.EventBus,
+    job_runtime: JobRuntime,
+    body: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    // 1. handleChatRequest: JSON parse, null check, chatId check, parseChatInput.
+    let parsed = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => return error_response(400u16, "Invalid JSON body"),
+    }
+    if parsed.is_null() {
+        return error_response(400u16, "Invalid JSON body")
+    }
+    let chat_id_internal = if parsed.is_object() {
+        match core.obj_get(parsed, "chatId") {
+            .Some { value } => core.value_as_str(value) ?? "",
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    if chat_id_internal.is_empty() {
+        return error_response(404u16, "Unknown chat")
+    }
+    let input_val = if parsed.is_object() {
+        core.obj_get(parsed, "input") ?? std.json.Value.Null
+    } else {
+        std.json.Value.Null
+    }
+    let input = match parse_chat_input(input_val) {
+        .Ok { value } => value,
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+
+    let chat_id_plain = core.decode_internal_str(chat_id_internal)
+
+    // 2. handleChatInput: chat lookup, deletion reservation, session kind check.
+    let saved = match core.get_chat(paths.data, chat_id_plain) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    if chat_deletion_reserved(job_runtime.reservations, chat_id_plain) {
+        return ch_deletion_pending_response()
+    }
+    match seam_side_chat_session_kind_check(saved) {
+        .Some { value } => return value,
+        .None => {},
+    }
+    if chat_deletion_reserved(job_runtime.reservations, chat_id_plain) {
+        return ch_deletion_pending_response()
+    }
+
+    // Re-read after session-kind/reconciliation seam.
+    let record = match core.get_chat(paths.data, chat_id_plain) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    if chat_deletion_reserved(job_runtime.reservations, chat_id_plain) {
+        return ch_deletion_pending_response()
+    }
+    let captured_created_at = record.created_at_raw()
+    let captured_kind = record.kind_raw()
+    if !ch_same_json_opt(saved.created_at_raw(), captured_created_at) ||
+       !ch_same_json_opt(saved.kind_raw(), captured_kind) {
+        return error_response(409u16, "The saved session changed.")
+    }
+
+    let msgs = core.json_items(record.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
+    let is_background = input is ChatInput.Continue
+    if is_background && ch_has_pending_acp_learner_write_failure(msgs.view_of()) {
+        return error_response(403u16, "Antigravity could not send your input.")
+    }
+
+    // 3. Input target & eligibility validation (before BYOK/key gates).
+    match ch_assert_plugin_question_input_allowed(msgs.view_of(), input) {
+        .Ok { .. } => {},
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+    match ch_assert_native_submission_target(msgs.view_of(), input) {
+        .Ok { .. } => {},
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+    match input {
+        ChatInput.PluginProblemSubmission { .. } => {
+            return error_response(400u16, "This problem is no longer active. Sync the saved session before trying again.")
+        },
+        ChatInput.PluginQuestionAnswer { .. } => {
+            return error_response(400u16, "This question is no longer pending. Sync the saved session before trying again.")
+        },
+        ChatInput.Retry => match ch_check_retry_eligible(msgs.view_of()) {
+            .Ok { .. } => {},
+            .Err { error } => return error_response_raw(400u16, error),
+        },
+        ChatInput.RetryQuestion { message_id, content_index, tool_call_id } => {
+            match ch_question_recovery_ok(msgs.view_of(), message_id, content_index, tool_call_id) {
+                .Ok { .. } => {},
+                .Err { error } => return error_response_raw(400u16, error),
+            }
+        },
+        _ => {},
+    }
+
+    // 4. Universal turn gate (BYOK): chat.model over strong slot.
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let user_settings = core.read_settings(paths, dictation)
+    let conversation = match resolve_conversation_spec(record.settings(), user_settings) {
+        .Some { value } => value,
+        .None => return models_not_configured_strong_response(),
+    }
+
+    // 5. Key-presence gate.
+    let refreshed = match core.get_chat(paths.data, chat_id_plain) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    if !core.key_store_provider_key_present(key_store, paths, user_settings, conversation.provider) {
+        return provider_key_missing_response(conversation.provider, ["strong"])
+    }
+
+    // 6. Compaction gate seam.
+    seam_chat_await_compaction(chat_id_plain)
+    let post_compaction = match core.get_chat(paths.data, chat_id_plain) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    if !ch_same_json_opt(captured_created_at, post_compaction.created_at_raw()) ||
+       !ch_same_json_opt(captured_kind, post_compaction.kind_raw()) {
+        return error_response(409u16, "The saved session changed.")
+    }
+    let post_msgs = core.json_items(post_compaction.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
+    if is_background && ch_has_pending_acp_learner_write_failure(post_msgs.view_of()) {
+        return error_response(403u16, "Antigravity could not send your input.")
+    }
+
+    // 7. Submission staleness check (412).
+    if ch_is_fresh_submission(input) {
+        let fresh_settings = core.read_settings(paths, dictation)
+        let current_spec = match resolve_conversation_spec(post_compaction.settings(), fresh_settings) {
+            .Some { value } => value,
+            .None => return ch_stale_submission_response(),
+        }
+        if !ch_same_spec(conversation, current_spec) {
+            return ch_stale_submission_response()
+        }
+        if ch_assert_plugin_question_input_allowed(post_msgs.view_of(), input).is_err() ||
+           ch_assert_native_submission_target(post_msgs.view_of(), input).is_err() {
+            return ch_stale_submission_response()
+        }
+    }
+
+    // 8. Final structural checks before ownership / parallel-question save / turn start.
+    if chat_deletion_reserved(job_runtime.reservations, chat_id_plain) {
+        return ch_deletion_pending_response()
+    }
+    if seam_compaction_in_flight(chat_id_plain) {
+        return ch_turn_in_flight_response()
+    }
+    let answer_to_save = match ch_validate_input_targets(post_compaction, post_msgs.view_of(), input) {
+        .Ok { value } => value,
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+
+    // 9. Parallel-question gate: an answer leaving a sibling question dangling
+    // saves write-ahead and settles without starting a model turn.
+    match answer_to_save {
+        .Some { value: (tool_name, answer_json) } => {
+            let tool_call_id = match input {
+                ChatInput.Answer { tool_call_id: tid, .. } => tid,
+                _ => "",
+            }
+            let saved_res = std.sync.Mutex.with<(), Option<http.Response>>(data_lock, |mut _u: ()| -> Option<http.Response> {
+                ch_save_parallel_answer_locked(paths, chat_id_plain, tool_call_id, tool_name, answer_json)
+            })
+            match saved_res {
+                .Some { value: resp } => {
+                    if resp.status == 200u16 {
+                        let ev = std.json.object()
+                        ev.push("chatId", core.json_str(chat_id_internal))
+                        let _ = core.emit(bus, core.EVENT_RECORD_CHANGED, core.write_json_compact(ev.finish()))
+                    }
+                    return resp
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    // 10. Foreground-turn requirement gate (continue).
+    if is_background && seam_turn_requires_foreground(chat_id_plain) {
+        let refusal = match ch_failed_response_at_end(post_msgs.view_of()) {
+            .Some { value: failure } => core.json_get_istr(failure, "errorMessage") ?? "Switch this lesson to another provider to continue.",
+            .None => "Switch this lesson to another provider to continue.",
+        }
+        return http.Response.text(403u16, core.decode_internal_str(refusal))
+    }
+
+    // 11. Single-turn-per-session 409 gate.
+    if runtime_is_turn_running(job_runtime, chat_id_internal) {
+        return ch_turn_in_flight_response()
+    }
+
+    // 12. Named seam where the model turn would start (no writes, no turn claim).
+    let _ = refreshed
+    seam_chat_start_turn(paths, chat_id_plain, conversation, input)
+}
