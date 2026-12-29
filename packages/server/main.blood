@@ -578,6 +578,8 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core
         json_response(200u16, themes_response(paths))
     } else if path == "/api/settings/prompts" {
         json_response(200u16, prompts_response(paths))
+    } else if path == "/api/jobs" {
+        jobs_response(paths, raw_path)
     } else if path == "/openapi.json" {
         match openapi_response(paths) {
             .Some { value } => value,
@@ -588,41 +590,303 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core
     }
 }
 
-priv layer ServerHandler(move url_host: str, move static_config: StaticConfig): http.ConnHandler needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+const EVENTS_MAX_QUEUE_BYTES: u64 = 262_144u64
+const EVENTS_FLUSH_STEPS: u64 = 16u64
+const NO_FD_SIGNAL_POLL_MS: u64 = 50u64
+
+@derive(Copy)
+priv struct EventStreamEntry {
+    id: http.ConnId,
+    request_id: u64,
+    flight: http.FlightId,
+    next_ping_ms: u64,
+}
+
+priv struct EventStreamsInner {
+    next_id: u64,
+    active: std.Map<u64, EventStreamEntry>,
+}
+
+priv struct EventStreams {
+    events: EventsState,
+    inner: std.sync.Mutex<EventStreamsInner>,
+}
+
+priv fn event_streams_new(move bus: core.EventBus) -> EventStreams {
+    EventStreams {
+        events: events_state_new(move bus),
+        inner: std.sync.Mutex.new(EventStreamsInner {
+            next_id: 1u64,
+            active: std.Map.new<u64, EventStreamEntry>(),
+        }),
+    }
+}
+
+priv fn event_streams_close(move s: EventStreams) {
+    let EventStreams { events, inner } = move s
+    let _ = std.sync.Mutex.into_inner(move inner)
+    events_state_close(move events)
+}
+
+priv fn event_streams_open(s: EventStreams, id: http.ConnId, now_ms: u64) -> http.FlightId {
+    let req_id: u64 = s.inner.with { mut st =>
+        let v = st.next_id
+        st.next_id = if v == std.u64.MAX { 1u64 } else { v + 1u64 }
+        v
+    }
+    let meta = http.RequestMeta { request_id: req_id, conn_id: id }
+    let flight: http.FlightId = match events_handle(s.events, meta, now_ms) {
+        .Pull { flight, .. } => flight,
+        _ => http.FlightId.new(req_id),
+    }
+    let entry = EventStreamEntry {
+        id,
+        request_id: req_id,
+        flight,
+        next_ping_ms: if now_ms > std.u64.MAX - EVENTS_HEARTBEAT_MS { std.u64.MAX } else { now_ms + EVENTS_HEARTBEAT_MS },
+    }
+    let raw_id = id.raw()
+    let prev: Option<EventStreamEntry> = s.inner.with { mut st =>
+        let old = st.active.remove(raw_id)
+        let _ = st.active.put(raw_id, entry)
+        old
+    }
+    match prev {
+        .Some { value } => events_on_close(s.events, http.RequestMeta { request_id: value.request_id }),
+        .None => {},
+    }
+    flight
+}
+
+priv fn event_streams_remove(s: EventStreams, raw_id: u64) {
+    let entry: Option<EventStreamEntry> = s.inner.with { mut st =>
+        st.active.remove(raw_id)
+    }
+    match entry {
+        .Some { value } => events_on_close(s.events, http.RequestMeta { request_id: value.request_id }),
+        .None => {},
+    }
+}
+
+priv fn event_streams_snapshot(s: EventStreams) -> Vec<EventStreamEntry> {
+    s.inner.with { mut st =>
+        let out: Vec<EventStreamEntry> = Vec.with_capacity(st.active.len())
+        for entry in st.active.values_view() {
+            out.push(EventStreamEntry {
+                id: entry.id,
+                request_id: entry.request_id,
+                flight: entry.flight,
+                next_ping_ms: entry.next_ping_ms,
+            })
+        }
+        out
+    }
+}
+
+priv fn event_streams_set_next_ping(s: EventStreams, raw_id: u64, request_id: u64, next_ping_ms: u64) {
+    s.inner.with { mut st =>
+        match st.active.remove(raw_id) {
+            .Some { value } => {
+                if value.request_id == request_id {
+                    let _ = st.active.put(raw_id, EventStreamEntry {
+                        id: value.id,
+                        request_id: value.request_id,
+                        flight: value.flight,
+                        next_ping_ms,
+                    })
+                } else {
+                    let _ = st.active.put(raw_id, value)
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn cap_wait_ms(wait: Option<u64>, cap_ms: u64) -> Option<u64> {
+    match wait {
+        .Some { value } => .Some(if value < cap_ms { value } else { cap_ms }),
+        .None => .Some(cap_ms),
+    }
+}
+
+priv fn next_event_wait_ms(r: http.Reactor, s: EventStreams, now_ms: u64) -> Option<u64> {
+    let entries = event_streams_snapshot(s)
+    let best: Option<u64> = .None
+    for entry in entries {
+        match r.stream_queued(entry.id) {
+            .Some { value: queued } => {
+                if queued >= EVENTS_MAX_PULL_BYTES { continue }
+                let rem = if now_ms >= entry.next_ping_ms { 0u64 } else { entry.next_ping_ms - now_ms }
+                best = match best {
+                    .Some { value } => .Some(if rem < value { rem } else { value }),
+                    .None => .Some(rem),
+                }
+            },
+            .None => {},
+        }
+    }
+    best
+}
+
+priv fn flush_event_streams(mut r: http.Reactor, t: http.SocketTransport, s: EventStreams, now_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let entries = event_streams_snapshot(s)
+    if entries.len() == 0u64 { return false }
+    let chunk = std.bytes.Bytes.new()
+    let has_more = false
+    for entry in entries {
+        let raw_id = entry.id.raw()
+        let queued: u64 = match r.stream_queued(entry.id) {
+            .Some { value } => value,
+            .None => {
+                event_streams_remove(s, raw_id)
+                continue
+            },
+        }
+        if queued >= EVENTS_MAX_PULL_BYTES { continue }
+        let meta = http.RequestMeta { request_id: entry.request_id, conn_id: entry.id }
+        let stopped = false
+        let queued_blocked = false
+        for _step in 0u64..EVENTS_FLUSH_STEPS {
+            chunk.clear()
+            let step = events_pull(s.events, meta, entry.flight, now_ms, mut chunk)
+            if chunk.len() > 0u64 {
+                match r.push_sse_raw_sockets(t, entry.id, chunk.view_of(), now_ms) {
+                    http.SsePush.Sent => {},
+                    http.SsePush.Queued => { queued_blocked = true },
+                    http.SsePush.Overflow | http.SsePush.Stale | http.SsePush.Closed => {
+                        event_streams_remove(s, raw_id)
+                        stopped = true
+                        break
+                    },
+                }
+            }
+            match step {
+                http.PullStep.More => {
+                    if queued_blocked {
+                        stopped = true
+                        break
+                    }
+                },
+                http.PullStep.Wait => {
+                    if now_ms >= entry.next_ping_ms {
+                        let next_ping = if now_ms > std.u64.MAX - EVENTS_HEARTBEAT_MS { std.u64.MAX } else { now_ms + EVENTS_HEARTBEAT_MS }
+                        event_streams_set_next_ping(s, raw_id, entry.request_id, next_ping)
+                    }
+                    stopped = true
+                    break
+                },
+                http.PullStep.Done | http.PullStep.Abort => {
+                    let _ = r.close_stream_sockets(t, entry.id)
+                    event_streams_remove(s, raw_id)
+                    stopped = true
+                    break
+                },
+            }
+        }
+        if !stopped && !queued_blocked && r.is_stream_alive(entry.id) {
+            has_more = true
+        }
+    }
+    has_more
+}
+
+priv fn drain_closed_event_streams(mut r: http.Reactor, s: EventStreams) {
+    let closed = r.take_closed_streams()
+    for ev in closed {
+        event_streams_remove(s, ev.id.raw())
+    }
+}
+
+priv fn register_server_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    // Setting ParamEncoding.Encoded on a param route enables %2F/%2f in Router.match_target_bytes.
+    let encoded_policy = http.RoutePolicy { encoding: http.ParamEncoding.Encoded }
+    b.add(http.Method.Put, "/api/settings/prompts/{segment}", 1u32, encoded_policy)?
+    b.add(http.Method.Delete, "/api/settings/prompts/{segment}", 2u32, encoded_policy)?
+    b.add(http.Method.Get, "/*rest", 3u32)?
+    b.add(http.Method.Head, "/*rest", 4u32)?
+    b.add(http.Method.Post, "/*rest", 5u32)?
+    b.add(http.Method.Put, "/*rest", 6u32)?
+    b.add(http.Method.Delete, "/*rest", 7u32)?
+    b.add(http.Method.Patch, "/*rest", 8u32)?
+    b.add(http.Method.Options, "/*rest", 9u32)?
+    b.add(http.Method.Trace, "/*rest", 10u32)?
+    b.add(http.Method.Query, "/*rest", 11u32)?
+}
+
+priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig, streams: view EventStreams): http.StreamApp needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let paths: core.Paths = core.resolve_paths()
     let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
-    let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
-    defer core.close(move bus)
     let price_catalog: core.PriceCatalog = core.load_price_catalog()
 
-    fn check_head(head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
-        let raw_path = std.bytes.to_str(http.path_bytes(rx, head)) ?? ""
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_server_routes(mut b)?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        let rx = req.rx.view_of()
+        let raw_path = std.bytes.to_str(http.path_bytes(rx, req.head)) ?? ""
         let path = normalize_api_path(raw_path)
         let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
-        if !is_api { return true }
-        let headers = headers_from_head(head, rx)
+        if !is_api { return http.HeadVerdict.for_head(req.head) }
+        let headers = headers_from_head(req.head, rx)
         let config = config_from_env()
         config.url_host = url_host.clone()
-        config.scheme = request_scheme(head, rx)
-        match check(method_name(head.method), path, headers, config) {
-            .Some { value } => {
-                let response = refusal_response(value)
-                let mode = if head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
-                http.write_response(mut tx, response, date, true, mode)
-                false
-            },
-            .None => true,
+        config.scheme = request_scheme(req.head, rx)
+        match check(method_name(req.head.method), path, headers, config) {
+            .Some { value } => http.HeadVerdict.Reply(refusal_response(value)),
+            .None => http.HeadVerdict.for_head(req.head),
         }
     }
 
-    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-        let raw_path = cr_request_target(req.head, rx)
-        let headers = request_headers(req, rx)
-        let scheme = request_scheme(req.head, rx)
-        let body = wire_body_text(req, rx)
-        let response = respond(paths, data_lock, bus, price_catalog, static_config, url_host, scheme, raw_path, req.head.method, headers, body, http.request_header(req, rx, "if-none-match"))
-        let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+    fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let wire = http.Request.wire(req)
+        let rx = req.rx.view_of()
+        let raw_path = cr_request_target(wire.head, rx)
+        let path = normalize_api_path(raw_path)
+        let headers = request_headers(wire, rx)
+        let scheme = request_scheme(wire.head, rx)
+        if wire.head.method is http.Method.Get && path == "/api/events" {
+            let config = config_from_env()
+            config.url_host = url_host.clone()
+            config.scheme = scheme.clone()
+            match check(method_name(wire.head.method), path, headers, config) {
+                .Some { value } => {
+                    http.write_response(mut tx, refusal_response(value), date, close, http.BodyMode.Full)
+                    return http.StreamAction.Respond
+                },
+                .None => {},
+            }
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            let _ = event_streams_open(streams, id, now_ms)
+            let rw = http.begin_response_minor(mut tx, 200u16, date, wire.head.minor)
+            http.push_header_lines(
+                mut tx,
+                rw,
+                "Content-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\n",
+            )
+            http.finish_headers(mut tx, move rw)
+            return http.StreamAction.StartSse {
+                config: http.SseConfig {
+                    max_queue_bytes: EVENTS_MAX_QUEUE_BYTES,
+                    heartbeat_ms: 0u64,
+                    write_timeout_ms: 0u64,
+                },
+            }
+        }
+        let body_text = std.text.from_utf8_lossy(http.Request.body_bytes(req))
+        let response = respond(paths, data_lock, streams.events.bus, price_catalog, static_config, url_host, scheme, raw_path, wire.head.method, headers, body_text, http.Request.header(req, "if-none-match"))
+        let mode = if wire.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
         http.write_response(mut tx, response, date, close, mode)
+        http.StreamAction.Respond
+    }
+
+    fn on_stream_close(id: http.ConnId, _reason: http.StreamCloseReason) {
+        event_streams_remove(streams, id.raw())
+    }
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        detached.close()
     }
 }
 
@@ -731,22 +995,52 @@ priv fn bind_server() -> Result<Bound, str> needs { std.sys.Env, std.sys.Net, st
     .Ok(Bound { listener, addr, url_host })
 }
 
-priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32) -> Result<u8, str>
-    needs { std.sys.Host, http.ConnHandler }
+priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32, streams: EventStreams) -> Result<u8, str>
+    needs { std.sys.Host, http.StreamApp }
     fails { std.sys.IoError }
 {
+    let router = try { http.compile_stream_app()? } catch {
+        err => return .Err("failed to compile routes: $err"),
+    }
     let options = http.ServeOptions { addr, tick_ms: .None, drain_ms: 500u64 }
     let (cycle, reactor, transport) = http.SignalCycle.open(listener, watcher, options)?
     defer {
         cycle.close(mut reactor)
         reactor.close_sockets(transport)
+        drain_closed_event_streams(mut reactor, streams)
     }
+    let has_more = false
     while !reactor.is_drained() && !std.tasks.scope_cancelled() {
-        let now = cycle.begin(mut reactor, mut transport, watcher)?
-        reactor.dispatch_handler_service_sockets(transport, now)?
-        cycle.end(mut reactor, mut transport, now, http.TickAction.Continue)
+        let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let wait_cap: Option<u64> = if has_more {
+            .Some(0u64)
+        } else if reactor.is_draining() {
+            .None
+        } else {
+            let ping_cap = next_event_wait_ms(reactor, streams, before_ms)
+            if cycle.sig_fd is .None { cap_wait_ms(ping_cap, NO_FD_SIGNAL_POLL_MS) } else { ping_cap }
+        }
+        reactor.wait_until(before_ms, wait_cap)?
+        if !reactor.is_draining() {
+            if std.sys.Signals.try_recv(watcher)? is .Some(_) {
+                if cycle.sig_fd is .Some(sfd) { reactor.unwatch_signal_fd(sfd) }
+                reactor.begin_drain_sockets(transport, std.sys.Clock.now() / 1_000_000u64, cycle.drain_ms)
+            }
+        }
+        let now = cycle.date.now()
+        reactor.dispatch_stream_service_sockets(transport, router, now)?
+        has_more = flush_event_streams(mut reactor, transport, streams, now.ms)
     }
     .Ok(0u8)
+}
+
+priv fn run_server(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32, move url_host: str, move static_config: StaticConfig, streams: view EventStreams) -> Result<u8, str>
+    needs { std.sys.Host }
+    fails { std.sys.IoError }
+{
+    provide { ServerStreamApp(move url_host, move static_config, streams) } {
+        serve_loop(listener, watcher, addr, streams)?
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
@@ -772,10 +1066,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     let paths = core.resolve_paths()
     let static_config = resolve_config(paths.root)
+    let streams = event_streams_new(core.new(core.SUBSCRIBER_CAPACITY))
+    defer event_streams_close(move streams)
     let outcome: Result<u8, str> = try {
-        provide { ServerHandler(bound.url_host, static_config) } {
-            serve_loop(bound.listener, watcher, bound.addr)?
-        }
+        run_server(bound.listener, watcher, bound.addr, move bound.url_host, move static_config, streams)?
     } catch {
         std.sys.IoError { kind, .. } => .Err("$kind"),
     }
@@ -975,6 +1269,95 @@ test "absolute-form https target sets origin scheme" {
                 let body = res.body_text()?
                 assert body.contains("Cross-site requests")
             }
+        }
+    }
+}
+
+test "jobs route is wired through respond and ServerExchange" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            let static_config = resolve_config("/")
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
+                let missing = http.call_exchange(http.TestReq.get("/api/jobs"))
+                assert missing.status == 400u16
+                let ok = http.call_exchange(http.TestReq.get("/api/jobs?chatId=chat_1"))
+                assert ok.status == 200u16
+                std.test.assert_eq_str("body", ok.body_text()?, "{\"jobs\":[],\"turnInFlight\":false}")
+            }
+        }
+    }
+}
+
+test "server routes compile and allow encoded slashes" {
+    let b = http.RouterBuilder.new()
+    register_server_routes(mut b)?
+    let router = b.compile()?
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let enc = router.match_target_bytes(http.Method.Put, b"/api/settings/prompts/shared%2F10-voice.md", mut spans)
+    assert !(enc is http.TargetMatch.BadTarget)
+    let ev = router.match_target_bytes(http.Method.Get, b"/api/events", mut spans)
+    assert ev is http.TargetMatch.Found { .. }
+    let root = router.match_target_bytes(http.Method.Get, b"/", mut spans)
+    assert root is http.TargetMatch.Found { .. }
+    let head = router.match_target_bytes(http.Method.Head, b"/api/boot", mut spans)
+    assert head is http.TargetMatch.Found { .. }
+    let patch = router.match_target_bytes(http.Method.Patch, b"/api/boot", mut spans)
+    assert patch is http.TargetMatch.Found { .. }
+}
+
+test "event_streams assigns unique request ids and removes closed streams" {
+    let streams = event_streams_new(core.new(8u64))
+    let c1 = http.ConnId { slot: 1u32, gen: 1u32 }
+    let c2 = http.ConnId { slot: 2u32, gen: 1u32 }
+    let f1 = event_streams_open(streams, c1, 100u64)
+    let f2 = event_streams_open(streams, c2, 200u64)
+    assert f1.raw() != f2.raw()
+    std.test.assert_eq("two subscribers", core.subscriber_count(streams.events.bus), 2u64)
+    event_streams_remove(streams, c1.raw())
+    std.test.assert_eq("one subscriber", core.subscriber_count(streams.events.bus), 1u64)
+    // Idempotent remove.
+    event_streams_remove(streams, c1.raw())
+    std.test.assert_eq("still one subscriber", core.subscriber_count(streams.events.bus), 1u64)
+    event_streams_remove(streams, c2.raw())
+    std.test.assert_eq("zero subscribers", core.subscriber_count(streams.events.bus), 0u64)
+    event_streams_close(move streams)
+}
+
+priv fn check_stream_head(url_host: str, static_config: StaticConfig, streams: view EventStreams, raw: [u8]) -> http.HeadVerdict needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.NotFound, http.Rejected } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(raw)
+    let scan = 0u64
+    let end = http.scan_head(rx.view_of(), mut scan)?
+    let head = http.parse_head(rx.view_of(), end)?
+    let wire = http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: 0u32 }, trailers: std.bytes.Span { off: 0u32, len: 0u32 } }
+    let req = http.Request.from_wire(wire, move rx)
+    provide { ServerStreamApp(url_host.clone(), static_config.clone(), streams) } {
+        http.StreamApp.check_head(req)
+    }
+}
+
+test "ServerStreamApp check_head enforces url_host fallback" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live } {
+            let static_config = resolve_config("/")
+            let streams = event_streams_new(core.new(4u64))
+            defer event_streams_close(move streams)
+            let denied = check_stream_head("evil.example:3001", static_config, streams, b"POST /api/chats HTTP/1.0\r\nContent-Length: 999\r\n\r\n")?
+            match denied {
+                .Reply(response) => assert response.status == 403u16,
+                _ => assert false,
+            }
+            let allowed = check_stream_head("127.0.0.1:3001", static_config, streams, b"POST /api/chats HTTP/1.0\r\nContent-Length: 5\r\n\r\n")?
+            assert allowed is http.HeadVerdict.Proceed
         }
     }
 }
