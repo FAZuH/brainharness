@@ -1,0 +1,629 @@
+namespace server
+
+priv fn stt_test_dictation_fixture() -> str {
+    "{\"engines\":[{\"id\":\"deepgram\",\"label\":\"Deepgram\",\"keyId\":\"DEEPGRAM_API_KEY\"},{\"id\":\"custom\",\"label\":\"Custom\"},{\"id\":\"openai\",\"label\":\"OpenAI\",\"keyId\":\"OPENAI_API_KEY\"},{\"id\":\"groq\",\"label\":\"Groq\",\"keyId\":\"GROQ_API_KEY\"}],\"groqModels\":[\"whisper-large-v3-turbo\",\"whisper-large-v3\"],\"languages\":[{\"code\":\"multi\",\"label\":\"Multilingual\"},{\"code\":\"en\",\"label\":\"English\"},{\"code\":\"en-US\",\"label\":\"English (en-US)\"}],\"batchLanguages\":[{\"code\":\"multi\",\"label\":\"Automatic\"},{\"code\":\"en\",\"label\":\"English\"}]}"
+}
+
+priv fn stt_test_defaults_fixture() -> str {
+    "{\"version\":1,\"factory\":{\"dictation\":{\"engine\":\"deepgram\",\"language\":\"en\",\"customBaseUrl\":\"\",\"customModel\":\"\",\"groqModel\":\"whisper-large-v3-turbo\"},\"agent\":{\"workerRequestConcurrency\":1,\"models\":{},\"tools\":{},\"prompts\":{}},\"general\":{\"autoUpdate\":true},\"appearance\":{\"theme\":\"default\",\"colors\":{},\"proseFontSize\":16,\"codeLigatures\":false,\"sessionNameSerif\":false,\"compactSessionList\":false,\"adaptiveQuestions\":true,\"headingWeight\":600,\"expandByDefault\":{}},\"graph\":{\"enabled\":true,\"rendering\":true,\"extractionChunkTokens\":10000},\"compaction\":{\"thresholdTokens\":100000,\"includeReasoning\":false},\"models\":{}},\"modelSlots\":[],\"backgroundModelRoles\":[],\"roleSlot\":{},\"disclosures\":{},\"defaultThinkingOrder\":[],\"cacheRetentions\":[],\"transcriptWidth\":{\"minRem\":30,\"maxRem\":80,\"stepRem\":2},\"extractionChunkTokensFloor\":1000,\"compactionThresholdFloor\":1000}"
+}
+
+priv fn stt_test_paths() -> core.Paths {
+    core.Paths {
+        root: "/",
+        data: "/data",
+        settings_file: "/data/settings.json",
+        prompts_override_dir: "/data/prompts",
+        themes_dir: "/data/themes",
+        auth_file: "/auth.json",
+        prompts_dir: "/prompts",
+        shared_data_dir: "/schema-data",
+    }
+}
+
+priv fn stt_test_setup_fixtures() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/data")?
+    std.sys.Fs.make_dir_all("/schema-data")?
+    std.sys.Fs.write("/schema-data/dictation.json", std.bytes.of_str(stt_test_dictation_fixture()))?
+    std.sys.Fs.write("/schema-data/settings-defaults.json", std.bytes.of_str(stt_test_defaults_fixture()))?
+}
+
+priv fn stt_res_body(res: http.Response) -> str {
+    match res.body {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_lossy(v),
+        .SizedEmpty(_) => "",
+    }
+}
+
+priv fn stt_res_header(res: http.Response, name: str) -> Option<str> {
+    http.Response.header(res, name)
+}
+
+priv fn stt_test_header_list(pairs: [(str, str)]) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new()
+    for p in pairs {
+        out.push(Header { name: p.0.clone(), value: p.1.clone() })
+    }
+    out
+}
+
+test "search status covers empty, auto order, pinned, missing pinned, and empty-string key" {
+    let empty: std.Map<str, str> = std.Map.new<str, str>()
+    let none_res = resolve_search_engine_for(.None, empty.clone())
+    assert !none_res.available
+    assert none_res.engine is .None
+    std.test.assert_eq_str("no engine reason", none_res.reason, "no search engine configured — set a search API key for Tavily, Brave, Exa, Firecrawl, Ollama, or DeepSeek Search")
+
+    // Empty string key counts as missing (JS truthiness).
+    let blank_key: std.Map<str, str> = std.Map.new<str, str>()
+    blank_key.insert("tavily", "")
+    let blank_res = resolve_search_engine_for(.None, blank_key)
+    assert !blank_res.available
+    assert blank_res.engine is .None
+
+    // Auto preference order: tavily > brave > exa > firecrawl > ollama > deepseek-search.
+    let all_keys: std.Map<str, str> = std.Map.new<str, str>()
+    all_keys.insert("deepseek-search", "ds-key-123456")
+    all_keys.insert("ollama", "ol-key-123456")
+    assert resolve_search_engine_for(.None, all_keys.clone()).engine == .Some("ollama")
+    all_keys.insert("firecrawl", "fc-key-123456")
+    assert resolve_search_engine_for(.None, all_keys.clone()).engine == .Some("firecrawl")
+    all_keys.insert("exa", "ex-key-123456")
+    assert resolve_search_engine_for(.None, all_keys.clone()).engine == .Some("exa")
+    all_keys.insert("brave", "br-key-123456")
+    assert resolve_search_engine_for(.None, all_keys.clone()).engine == .Some("brave")
+    all_keys.insert("tavily", "tvly-key-123456")
+    let auto = resolve_search_engine_for(.None, all_keys.clone())
+    assert auto.available
+    assert auto.engine == .Some("tavily")
+    std.test.assert_eq_str("auto reason", auto.reason, "search engine: tavily (auto)")
+
+    // Explicit pin wins.
+    let pinned = resolve_search_engine_for(.Some("deepseek-search"), all_keys.clone())
+    assert pinned.available
+    assert pinned.engine == .Some("deepseek-search")
+    std.test.assert_eq_str("chosen reason", pinned.reason, "search engine: deepseek-search (chosen)")
+
+    // Explicit pin with missing key does NOT fall back.
+    let only_tavily: std.Map<str, str> = std.Map.new<str, str>()
+    only_tavily.insert("tavily", "tvly-12345678901234567890")
+    let missing_pin = resolve_search_engine_for(.Some("brave"), only_tavily)
+    assert !missing_pin.available
+    assert missing_pin.engine is .None
+    std.test.assert_eq_str("missing pin reason", missing_pin.reason, "search engine is set to \"brave\" but its API key is missing — set the BRAVE_API_KEY key")
+
+    // Named search seam fails cleanly without network.
+    assert search_provider_seam("tavily", "hello", 5u64).is_err()
+}
+
+test "GET/HEAD/POST /api/search route behavior and env precedence" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            stt_test_setup_fixtures()?
+            let paths = stt_test_paths()
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let ks = core.key_store_new()
+                defer core.key_store_close(move ks)
+                // Initially unavailable, no Cache-Control header.
+                let get_res = search_route_response(paths, ks, http.Method.Get, "/api/search")
+                match get_res {
+                    .Some { value: r } => {
+                        assert r.status == 200u16
+                        assert stt_res_header(r, "cache-control") is .None
+                        std.test.assert_eq_str("empty search", stt_res_body(r), "{\"available\":false,\"engine\":null,\"reason\":\"no search engine configured — set a search API key for Tavily, Brave, Exa, Firecrawl, Ollama, or DeepSeek Search\"}")
+                    },
+                    .None => assert false,
+                }
+                // Trailing slash accepted, HEAD accepted, POST -> 404.
+                match search_route_response(paths, ks, http.Method.Get, "/api/search/") {
+                    .Some { value: r } => assert r.status == 200u16,
+                    .None => assert false,
+                }
+                match search_route_response(paths, ks, http.Method.Head, "/api/search") {
+                    .Some { value: r } => assert r.status == 200u16,
+                    .None => assert false,
+                }
+                match search_route_response(paths, ks, http.Method.Post, "/api/search") {
+                    .Some { value: r } => assert r.status == 404u16,
+                    .None => assert false,
+                }
+                // File key activates auto-detection immediately.
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"EXA_API_KEY\":\"exa-secret-12345\"}"))?
+                match search_route_response(paths, ks, http.Method.Get, "/api/search") {
+                    .Some { value: r } => {
+                        assert r.status == 200u16
+                        std.test.assert_eq_str("exa auto", stt_res_body(r), "{\"available\":true,\"engine\":\"exa\",\"reason\":\"search engine: exa (auto)\"}")
+                    },
+                    .None => assert false,
+                }
+                // Empty file key treated as missing (JS truthiness).
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"EXA_API_KEY\":\"\"}"))?
+                match search_route_response(paths, ks, http.Method.Get, "/api/search") {
+                    .Some { value: r } => {
+                        assert r.status == 200u16
+                        let v = core.parse_json(stt_res_body(r)) ?? core.json_null()
+                        assert core.obj_get_bool(v, "available") == .Some(false)
+                    },
+                    .None => assert false,
+                }
+                // Pinned engine without key reports missing key.
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"TAVILY_API_KEY\":\"tvly-12345678901234567890\"}"))?
+                std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"agent\":{\"search\":{\"engine\":\"firecrawl\"}}}"))?
+                match search_route_response(paths, ks, http.Method.Get, "/api/search") {
+                    .Some { value: r } => {
+                        assert r.status == 200u16
+                        std.test.assert_eq_str("pin missing", stt_res_body(r), "{\"available\":false,\"engine\":null,\"reason\":\"search engine is set to \\\"firecrawl\\\" but its API key is missing — set the FIRECRAWL_API_KEY key\"}")
+                    },
+                    .None => assert false,
+                }
+                // Env var ignored when LH_IGNORE_ENV_KEYS=1.
+                std.sys.Env.Test.set("FIRECRAWL_API_KEY", "fc-env-12345678901234567890")
+                match search_route_response(paths, ks, http.Method.Get, "/api/search") {
+                    .Some { value: r } => {
+                        let v = core.parse_json(stt_res_body(r)) ?? core.json_null()
+                        assert core.obj_get_bool(v, "available") == .Some(false)
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "search env key shadows file key when LH_IGNORE_ENV_KEYS is unset" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("BRAVE_API_KEY", "")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            stt_test_setup_fixtures()?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"BRAVE_API_KEY\":\"brave-file-123456789012\"}"))?
+            let paths = stt_test_paths()
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let ks = core.key_store_new()
+                defer core.key_store_close(move ks)
+                // Env "" wins via ?? over file value, then JS truthiness treats "" as missing.
+                match search_route_response(paths, ks, http.Method.Get, "/api/search") {
+                    .Some { value: r } => {
+                        let v = core.parse_json(stt_res_body(r)) ?? core.json_null()
+                        assert core.obj_get_bool(v, "available") == .Some(false)
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "custom-key GET, PUT, DELETE cover validation, size limits, modes, and corrupt auth.json" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            stt_test_setup_fixtures()?
+            let static_config = resolve_config("/")
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
+                // Initially absent with Cache-Control: no-store.
+                let init = http.call_exchange(http.TestReq.get("/api/stt/custom-key"))
+                assert init.status == 200u16
+                std.test.assert_eq_str("init cc", init.header("cache-control") ?? "", "no-store")
+                std.test.assert_eq_str("init body", init.body_text()?, "{\"keyPresent\":false}")
+
+                // Non-JSON content-type -> 415.
+                let wrong_ct = http.call_exchange(http.TestReq.put("/api/stt/custom-key")
+                    .header("content-type", "text/plain")
+                    .body_text("abc"))
+                assert wrong_ct.status == 415u16
+                std.test.assert_eq_str("wrong ct cc", wrong_ct.header("cache-control") ?? "", "no-store")
+                std.test.assert_eq_str("wrong ct body", wrong_ct.body_text()?, "{\"message\":\"Expected JSON.\"}")
+
+                // Malformed / empty JSON -> 400 Invalid JSON.
+                let bad_json = http.call_exchange(http.TestReq.put("/api/stt/custom-key")
+                    .header("content-type", "application/json")
+                    .body_text("{bad"))
+                assert bad_json.status == 400u16
+                std.test.assert_eq_str("bad json", bad_json.body_text()?, "{\"message\":\"Invalid JSON.\"}")
+
+                let empty_del = http.call_exchange(http.TestReq.delete("/api/stt/custom-key")
+                    .header("content-type", "application/json")
+                    .body_text(""))
+                assert empty_del.status == 400u16
+                std.test.assert_eq_str("empty del", empty_del.body_text()?, "{\"message\":\"Invalid JSON.\"}")
+
+                // Non-object JSON -> 400 Invalid credential request.
+                let arr_put = http.call_exchange(http.TestReq.put("/api/stt/custom-key")
+                    .header("content-type", "application/json")
+                    .body_text("[]"))
+                assert arr_put.status == 400u16
+                std.test.assert_eq_str("arr put", arr_put.body_text()?, "{\"message\":\"Invalid credential request.\"}")
+
+                // Missing / mismatched URL -> 409.
+                let no_url = http.call_exchange(http.TestReq.put("/api/stt/custom-key")
+                    .header("content-type", "application/json")
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"key\":\"abc\"}"))
+                assert no_url.status == 409u16
+                std.test.assert_eq_str("no url", no_url.body_text()?, "{\"message\":\"Save the custom transcription URL first, then enter its key.\"}")
+
+                // Save dictation settings and auth.json with an unrelated key.
+                std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"dictation\":{\"engine\":\"custom\",\"language\":\"en\",\"customBaseUrl\":\"http://127.0.0.1:9/v1\",\"customModel\":\"whisper-1\"}}"))?
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OTHER_KEY\":\"keep-me\"}"))?
+
+                // Invalid keys -> 400.
+                let empty_key = http.call_exchange(http.TestReq.put("/api/stt/custom-key")
+                    .header("content-type", "application/json; charset=utf-8")
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"key\":\"   \"}"))
+                assert empty_key.status == 400u16
+                std.test.assert_eq_str("empty key", empty_key.body_text()?, "{\"message\":\"Enter a valid non-empty API key.\"}")
+
+                let space_key = http.call_exchange(http.TestReq.put("/api/stt/custom-key")
+                    .header("content-type", "application/json")
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"key\":\"ab cd\"}"))
+                assert space_key.status == 400u16
+
+                let non_ascii_key = http.call_exchange(http.TestReq.put("/api/stt/custom-key")
+                    .header("content-type", "application/json")
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"key\":\"abcé\"}"))
+                assert non_ascii_key.status == 400u16
+
+                // Trailing slash normalized and whitespace around key trimmed; preserves OTHER_KEY.
+                let saved = http.call_exchange(http.TestReq.put("/api/stt/custom-key")
+                    .header("content-type", "application/json; charset=utf-8")
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1/\",\"key\":\"  secret-key  \"}"))
+                assert saved.status == 200u16
+                std.test.assert_eq_str("saved cc", saved.header("cache-control") ?? "", "no-store")
+                std.test.assert_eq_str("saved body", saved.body_text()?, "{\"keyPresent\":true}")
+                let auth_after_put = core.parse_json(core.read_text_file("/auth.json") ?? "") ?? core.json_null()
+                std.test.assert_eq_str("other kept", core.obj_get_str(auth_after_put, "OTHER_KEY") ?? "", "keep-me")
+                let stt_entry = core.obj_get_obj(auth_after_put, core.CUSTOM_STT_AUTH) ?? core.json_null()
+                std.test.assert_eq_str("bound url", core.obj_get_str(stt_entry, "baseUrl") ?? "", "http://127.0.0.1:9/v1")
+                std.test.assert_eq_str("trimmed key", core.obj_get_str(stt_entry, "key") ?? "", "secret-key")
+
+                // GET reports true now.
+                let present = http.call_exchange(http.TestReq.get("/api/stt/custom-key/"))
+                assert present.status == 200u16
+                std.test.assert_eq_str("present body", present.body_text()?, "{\"keyPresent\":true}")
+
+                // POST -> 404.
+                let post_res = http.call_exchange(http.TestReq.post("/api/stt/custom-key")
+                    .header("content-type", "application/json")
+                    .body_text("{}"))
+                assert post_res.status == 404u16
+
+                // DELETE removes LH_CUSTOM_STT_AUTH and keeps OTHER_KEY.
+                let deleted = http.call_exchange(http.TestReq.delete("/api/stt/custom-key")
+                    .header("content-type", "application/json")
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1\"}"))
+                assert deleted.status == 200u16
+                std.test.assert_eq_str("del body", deleted.body_text()?, "{\"keyPresent\":false}")
+                let auth_after_del = core.parse_json(core.read_text_file("/auth.json") ?? "") ?? core.json_null()
+                std.test.assert_eq_str("other still kept", core.obj_get_str(auth_after_del, "OTHER_KEY") ?? "", "keep-me")
+                assert core.obj_get(auth_after_del, core.CUSTOM_STT_AUTH).is_none()
+
+                // DELETE when LH_CUSTOM_STT_AUTH is null removes it.
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"LH_CUSTOM_STT_AUTH\":null,\"OTHER_KEY\":\"keep-me\"}"))?
+                let del_null = http.call_exchange(http.TestReq.delete("/api/stt/custom-key")
+                    .header("content-type", "application/json")
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1\"}"))
+                assert del_null.status == 200u16
+                let auth_after_null = core.parse_json(core.read_text_file("/auth.json") ?? "") ?? core.json_null()
+                assert core.obj_get(auth_after_null, core.CUSTOM_STT_AUTH).is_none()
+
+                // Corrupt auth.json -> 500 on PUT/DELETE, GET returns keyPresent: false.
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{broken"))?
+                let corrupt_get = http.call_exchange(http.TestReq.get("/api/stt/custom-key"))
+                assert corrupt_get.status == 200u16
+                std.test.assert_eq_str("corrupt get", corrupt_get.body_text()?, "{\"keyPresent\":false}")
+                let corrupt_put = http.call_exchange(http.TestReq.put("/api/stt/custom-key")
+                    .header("content-type", "application/json")
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"key\":\"abc\"}"))
+                assert corrupt_put.status == 500u16
+                std.test.assert_eq_str("corrupt put", corrupt_put.body_text()?, "{\"message\":\"Unable to save the custom transcription credential.\"}")
+            }
+        }
+    }
+}
+
+test "custom-key enforces 32 KiB limit via content-length header" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            stt_test_setup_fixtures()?
+            let paths = stt_test_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner(move data_lock) }
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let ks = core.key_store_new()
+                defer core.key_store_close(move ks)
+                let headers = stt_test_header_list([
+                    ("content-type", "application/json"),
+                    ("content-length", "32769"),
+                ])
+                let res = stt_route_response(paths, data_lock, ks, http.Method.Put, "/api/stt/custom-key", headers.view_of(), b"{}")
+                match res {
+                    .Some { value: r } => {
+                        assert r.status == 413u16
+                        std.test.assert_eq_str("413 cc", stt_res_header(r, "cache-control") ?? "", "no-store")
+                        std.test.assert_eq_str("413 body", stt_res_body(r), "{\"message\":\"Credential request is too large.\"}")
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "GET/HEAD/POST /api/stt/token and format_deepgram_token_grant_error" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            stt_test_setup_fixtures()?
+            let paths = stt_test_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner(move data_lock) }
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let ks = core.key_store_new()
+                defer core.key_store_close(move ks)
+                // Missing key -> 503 with no Cache-Control header.
+                match stt_route_response(paths, data_lock, ks, http.Method.Get, "/api/stt/token", [], []) {
+                    .Some { value: r } => {
+                        assert r.status == 503u16
+                        assert stt_res_header(r, "cache-control") is .None
+                        std.test.assert_eq_str("missing dg", stt_res_body(r), "{\"message\":\"No DEEPGRAM_API_KEY — add it to auth.json (desktop) or .env.local (dev).\"}")
+                    },
+                    .None => assert false,
+                }
+                // Trailing slash and HEAD accepted, POST -> 404.
+                match stt_route_response(paths, data_lock, ks, http.Method.Head, "/api/stt/token/", [], []) {
+                    .Some { value: r } => assert r.status == 503u16,
+                    .None => assert false,
+                }
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/token", [], []) {
+                    .Some { value: r } => assert r.status == 404u16,
+                    .None => assert false,
+                }
+                // Empty string key treated as missing.
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"DEEPGRAM_API_KEY\":\"\"}"))?
+                match stt_route_response(paths, data_lock, ks, http.Method.Get, "/api/stt/token", [], []) {
+                    .Some { value: r } => assert r.status == 503u16,
+                    .None => assert false,
+                }
+                // Present key hits named seam -> 502 Deepgram unreachable.
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"DEEPGRAM_API_KEY\":\"dg-12345678901234567890\"}"))?
+                match stt_route_response(paths, data_lock, ks, http.Method.Get, "/api/stt/token", [], []) {
+                    .Some { value: r } => {
+                        assert r.status == 502u16
+                        assert stt_res_header(r, "cache-control") is .None
+                        std.test.assert_eq_str("seam dg", stt_res_body(r), "{\"message\":\"Deepgram unreachable\"}")
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+    }
+    std.test.assert_eq_str("dg 403", format_deepgram_token_grant_error(403u16, "nope"), "Deepgram rejected token minting (403 Forbidden): check that your API key has the Member role (or higher) in the Deepgram console, as required to mint temporary dictation tokens.")
+    std.test.assert_eq_str("dg 401", format_deepgram_token_grant_error(401u16, "nope"), "Deepgram rejected authentication (401): check your Deepgram API key in Settings → Providers → Dictation and replace it if invalid or revoked.")
+    let long_detail: str = ""
+    for _ in 0..250u64 { long_detail.push("x") }
+    let formatted = format_deepgram_token_grant_error(500u16, long_detail)
+    assert formatted.starts_with("Deepgram token grant failed (500): ")
+    assert formatted.len() == "Deepgram token grant failed (500): ".len() + 200u64
+}
+
+test "POST /api/stt/transcribe/:engine validates engine, headers, settings, PCM, limits, and keys" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            stt_test_setup_fixtures()?
+            let paths = stt_test_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner(move data_lock) }
+            let cfg_custom = "%7B%22engine%22%3A%22custom%22%2C%22language%22%3A%22en-US%22%2C%22customBaseUrl%22%3A%22http%3A%2F%2F127.0.0.1%3A9%2Fv1%22%2C%22customModel%22%3A%22whisper-1%22%2C%22groqModel%22%3A%22whisper-large-v3-turbo%22%7D"
+            let cfg_unconfigured = "%7B%22engine%22%3A%22custom%22%2C%22language%22%3A%22en-US%22%2C%22customBaseUrl%22%3A%22%22%2C%22customModel%22%3A%22%22%2C%22groqModel%22%3A%22whisper-large-v3-turbo%22%7D"
+            let cfg_openai = "%7B%22engine%22%3A%22openai%22%2C%22language%22%3A%22en%22%2C%22customBaseUrl%22%3A%22%22%2C%22customModel%22%3A%22%22%2C%22groqModel%22%3A%22whisper-large-v3-turbo%22%7D"
+            let cfg_groq = "%7B%22engine%22%3A%22groq%22%2C%22language%22%3A%22en%22%2C%22customBaseUrl%22%3A%22%22%2C%22customModel%22%3A%22%22%2C%22groqModel%22%3A%22whisper-large-v3-turbo%22%7D"
+            let pcm = b"\x01\x00\x02\x00"
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let ks = core.key_store_new()
+                defer core.key_store_close(move ks)
+
+                // Unknown / deepgram / parakeet / wrong-case engine -> 404.
+                let bad_engines: Vec<str> = Vec.new()
+                bad_engines.push("/api/stt/transcribe/bogus")
+                bad_engines.push("/api/stt/transcribe/deepgram")
+                bad_engines.push("/api/stt/transcribe/parakeet")
+                bad_engines.push("/api/stt/transcribe/CUSTOM")
+                for p in bad_engines {
+                    match stt_route_response(paths, data_lock, ks, http.Method.Post, p, [], pcm) {
+                        .Some { value: r } => {
+                            assert r.status == 404u16
+                            std.test.assert_eq_str("bad engine cc", stt_res_header(r, "cache-control") ?? "", "no-store")
+                            std.test.assert_eq_str("bad engine body", stt_res_body(r), "{\"message\":\"Unknown batch dictation engine.\"}")
+                        },
+                        .None => assert false,
+                    }
+                }
+                // Wrong method -> 404 empty.
+                match stt_route_response(paths, data_lock, ks, http.Method.Get, "/api/stt/transcribe/custom", [], []) {
+                    .Some { value: r } => assert r.status == 404u16,
+                    .None => assert false,
+                }
+                // Percent-encoded engine decoded to custom; strict content-type check -> 415.
+                let ct_params = stt_test_header_list([
+                    ("content-type", "application/octet-stream; charset=binary"),
+                    ("x-dictation-config", cfg_custom.clone()),
+                ])
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/%63ustom/", ct_params.view_of(), pcm) {
+                    .Some { value: r } => {
+                        assert r.status == 415u16
+                        std.test.assert_eq_str("415 body", stt_res_body(r), "{\"message\":\"Expected PCM audio.\"}")
+                    },
+                    .None => assert false,
+                }
+                // Missing / invalid x-dictation-config -> 400.
+                let ok_ct = stt_test_header_list([("content-type", "application/octet-stream")])
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/custom", ok_ct.view_of(), pcm) {
+                    .Some { value: r } => {
+                        assert r.status == 400u16
+                        std.test.assert_eq_str("missing cfg", stt_res_body(r), "{\"message\":\"Invalid recording settings.\"}")
+                    },
+                    .None => assert false,
+                }
+                let bad_pct = stt_test_header_list([
+                    ("content-type", "application/octet-stream"),
+                    ("x-dictation-config", "%E0%A4%A"),
+                ])
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/custom", bad_pct.view_of(), pcm) {
+                    .Some { value: r } => assert r.status == 400u16,
+                    .None => assert false,
+                }
+                // Mismatched engine in header -> 400.
+                let h_custom = stt_test_header_list([
+                    ("content-type", "application/octet-stream"),
+                    ("x-dictation-config", cfg_custom.clone()),
+                ])
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/openai", h_custom.view_of(), pcm) {
+                    .Some { value: r } => assert r.status == 400u16,
+                    .None => assert false,
+                }
+                // Stale settings -> 409.
+                std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"dictation\":{\"engine\":\"custom\",\"language\":\"en-US\",\"customBaseUrl\":\"http://127.0.0.1:9/v1\",\"customModel\":\"other\"}}"))?
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/custom", h_custom.view_of(), pcm) {
+                    .Some { value: r } => {
+                        assert r.status == 409u16
+                        std.test.assert_eq_str("stale", stt_res_body(r), "{\"message\":\"Dictation settings changed during recording. Record again with the current settings.\"}")
+                    },
+                    .None => assert false,
+                }
+                // Unconfigured custom -> 503.
+                std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"dictation\":{\"engine\":\"custom\",\"language\":\"en-US\",\"customBaseUrl\":\"\",\"customModel\":\"\"}}"))?
+                let h_unconf = stt_test_header_list([
+                    ("content-type", "application/octet-stream"),
+                    ("x-dictation-config", cfg_unconfigured),
+                ])
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/custom", h_unconf.view_of(), pcm) {
+                    .Some { value: r } => {
+                        assert r.status == 503u16
+                        std.test.assert_eq_str("unconf", stt_res_body(r), "{\"message\":\"Configure the custom transcription server and model in Settings first.\"}")
+                    },
+                    .None => assert false,
+                }
+                // Configured custom: 413 oversized, 400 empty/odd/cl-mismatch, 502 seam.
+                std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"dictation\":{\"engine\":\"custom\",\"language\":\"en-US\",\"customBaseUrl\":\"http://127.0.0.1:9/v1\",\"customModel\":\"whisper-1\"}}"))?
+                let h_big = stt_test_header_list([
+                    ("content-type", "application/octet-stream"),
+                    ("x-dictation-config", cfg_custom.clone()),
+                    ("content-length", "19200001"),
+                ])
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/custom", h_big.view_of(), pcm) {
+                    .Some { value: r } => {
+                        assert r.status == 413u16
+                        std.test.assert_eq_str("413", stt_res_body(r), "{\"message\":\"Recording exceeds the ten-minute limit.\"}")
+                    },
+                    .None => assert false,
+                }
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/custom", h_custom.view_of(), []) {
+                    .Some { value: r } => {
+                        assert r.status == 400u16
+                        std.test.assert_eq_str("empty pcm", stt_res_body(r), "{\"message\":\"Invalid PCM audio.\"}")
+                    },
+                    .None => assert false,
+                }
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/custom", h_custom.view_of(), b"\x01\x02\x03") {
+                    .Some { value: r } => assert r.status == 400u16,
+                    .None => assert false,
+                }
+                let h_cl_bad = stt_test_header_list([
+                    ("content-type", "application/octet-stream"),
+                    ("x-dictation-config", cfg_custom.clone()),
+                    ("content-length", "6"),
+                ])
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/custom", h_cl_bad.view_of(), pcm) {
+                    .Some { value: r } => assert r.status == 400u16,
+                    .None => assert false,
+                }
+                // Valid keyless custom request reaches seam -> 502.
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/custom", h_custom.view_of(), pcm) {
+                    .Some { value: r } => {
+                        assert r.status == 502u16
+                        std.test.assert_eq_str("seam", stt_res_body(r), "{\"message\":\"Transcription could not be completed. Check your dictation provider settings and try again.\"}")
+                    },
+                    .None => assert false,
+                }
+                // OpenAI / Groq missing (or blank) key -> 503.
+                std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"dictation\":{\"engine\":\"openai\",\"language\":\"en\"}}"))?
+                let h_openai = stt_test_header_list([
+                    ("content-type", "application/octet-stream"),
+                    ("x-dictation-config", cfg_openai),
+                ])
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/openai", h_openai.view_of(), pcm) {
+                    .Some { value: r } => {
+                        assert r.status == 503u16
+                        std.test.assert_eq_str("openai key", stt_res_body(r), "{\"message\":\"OpenAI dictation needs an API key in Settings.\"}")
+                    },
+                    .None => assert false,
+                }
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENAI_API_KEY\":\"   \"}"))?
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/openai", h_openai.view_of(), pcm) {
+                    .Some { value: r } => assert r.status == 503u16,
+                    .None => assert false,
+                }
+                std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"dictation\":{\"engine\":\"groq\",\"language\":\"en\",\"groqModel\":\"whisper-large-v3-turbo\"}}"))?
+                let h_groq = stt_test_header_list([
+                    ("content-type", "application/octet-stream"),
+                    ("x-dictation-config", cfg_groq),
+                ])
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/groq", h_groq.view_of(), pcm) {
+                    .Some { value: r } => {
+                        assert r.status == 503u16
+                        std.test.assert_eq_str("groq key", stt_res_body(r), "{\"message\":\"Groq dictation needs an API key in Settings.\"}")
+                    },
+                    .None => assert false,
+                }
+                // Groq with key reaches seam -> 502.
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"GROQ_API_KEY\":\"gsk_123456789012345\"}"))?
+                match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/groq", h_groq.view_of(), pcm) {
+                    .Some { value: r } => assert r.status == 502u16,
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "build_wav_pcm16_mono_16khz and format_openai_transcription_error" {
+    let pcm = b"\x01\x00\x02\x00"
+    let wav = build_wav_pcm16_mono_16khz(pcm)
+    assert wav.len() == 48u64
+    assert wav[0] == 82u8 && wav[1] == 73u8 && wav[2] == 70u8 && wav[3] == 70u8 // RIFF
+    assert wav[4] == 40u8 && wav[5] == 0u8 && wav[6] == 0u8 && wav[7] == 0u8 // 36 + 4
+    assert wav[8] == 87u8 && wav[9] == 65u8 && wav[10] == 86u8 && wav[11] == 69u8 // WAVE
+    assert wav[24] == 0x80u8 && wav[25] == 0x3eu8 && wav[26] == 0u8 && wav[27] == 0u8 // 16000 LE
+    assert wav[40] == 4u8 && wav[41] == 0u8 && wav[42] == 0u8 && wav[43] == 0u8 // data len
+    assert wav[44] == 1u8 && wav[45] == 0u8 && wav[46] == 2u8 && wav[47] == 0u8
+
+    std.test.assert_eq_str("model_not_found", format_openai_transcription_error(404u16, "{\"error\":{\"code\":\"model_not_found\"}}"), "OpenAI transcription model is unavailable (404). Check that your API project has access to gpt-transcribe; the free API tier is not supported.")
+    std.test.assert_eq_str("non-429", format_openai_transcription_error(403u16, "{}"), "OpenAI transcription failed (403).")
+    std.test.assert_eq_str("credit", format_openai_transcription_error(429u16, "{\"error\":{\"code\":\"credit_balance_exhausted\"}}"), "OpenAI API credits exhausted (429). Add credits to your API billing account before recording again.")
+    std.test.assert_eq_str("org spend", format_openai_transcription_error(429u16, "{\"error\":{\"code\":\"organization_spend_limit_exceeded\"}}"), "OpenAI organization API spend limit reached (429). Check your organization’s API spend limits.")
+    std.test.assert_eq_str("quota", format_openai_transcription_error(429u16, "{\"error\":{\"code\":\"insufficient_quota\"}}"), "OpenAI API quota exhausted (429). Check API credits, billing and spend limits for the API project; ChatGPT subscription access alone does not guarantee API quota.")
+    std.test.assert_eq_str("rate type", format_openai_transcription_error(429u16, "{\"error\":{\"type\":\"rate_limit_error\"}}"), "OpenAI API rate limit reached (429). Wait before recording again and check your gpt-transcribe rate limits; the free API tier is not supported.")
+    std.test.assert_eq_str("fallback 429", format_openai_transcription_error(429u16, "not json"), "OpenAI rejected transcription (429). Check API credits, billing, rate limits and project access to gpt-transcribe; the free API tier is not supported.")
+}

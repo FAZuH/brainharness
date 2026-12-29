@@ -1,0 +1,731 @@
+namespace server
+
+// Routes for /api/search and /api/stt/* (custom-key, token, transcribe/:engine).
+// Matches old TS commit 3257b4e:
+//   - packages/schema/src/search.ts
+//   - packages/server/src/runtime/search.ts
+//   - packages/server/src/handlers/routes/search/route.ts
+//   - packages/server/src/runtime/custom-stt-key.ts
+//   - packages/server/src/handlers/routes/stt/custom-key/route.ts
+//   - packages/server/src/handlers/routes/stt/token/route.ts
+//   - packages/server/src/runtime/batch-stt.ts
+//   - packages/server/src/handlers/routes/stt/transcribe/[engine]/route.ts
+//
+// Calls to real search or speech providers are NOT approved in this step;
+// validation and error paths stay intact in front of clearly named seams.
+// Local speech-to-text (parakeet / /api/stt/local*) is dropped.
+
+pub const CUSTOM_STT_MAX_BODY_BYTES: u64 = 32_768u64
+pub const DICTATION_SAMPLE_RATE: u64 = 16_000u64
+pub const DICTATION_MAX_PCM_BYTES: u64 = 19_200_000u64
+const DICTATION_HEADER_LIMIT: u64 = 8_192u64
+
+const SEARCH_NO_ENGINE_REASON: str = "no search engine configured — set a search API key for Tavily, Brave, Exa, Firecrawl, Ollama, or DeepSeek Search"
+const DEEPGRAM_MISSING_KEY_MSG: str = "No DEEPGRAM_API_KEY — add it to auth.json (desktop) or .env.local (dev)."
+const STT_STALE_MSG: str = "Dictation settings changed during recording. Record again with the current settings."
+const STT_CUSTOM_UNCONFIGURED_MSG: str = "Configure the custom transcription server and model in Settings first."
+const STT_GENERIC_FAILURE_MSG: str = "Transcription could not be completed. Check your dictation provider settings and try again."
+
+// ─── Shared response / parsing helpers ───────────────────────────────────────
+
+priv fn stt_strip_trailing_slash(path: str) -> str {
+    if path.len() > 1u64 && path.byte(path.len() - 1u64) == 47u8 {
+        return path[0u64..path.len() - 1u64].clone()
+    }
+    path.clone()
+}
+
+priv fn stt_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn stt_to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for i in 0..b.len {
+        out.push_byte(stt_ascii_lower(b[i]))
+    }
+    out.into_str_lossy()
+}
+
+priv fn stt_is_json_content_type(headers: [Header]) -> bool {
+    let ct = match access_header_value(headers, "content-type") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let semi = try { ct.find(";")? } catch { NotFound { .. } => ct.len() }
+    let mime = core.settings_js_trim(ct[0u64..semi])
+    stt_to_ascii_lower(mime) == "application/json"
+}
+
+priv fn stt_json_no_store(status: u16, value: std.json.Value) -> http.Response {
+    json_response(status, value).with_header("Cache-Control", "no-store")
+}
+
+priv fn stt_message_no_store(status: u16, message: str) -> http.Response {
+    let o = std.json.object()
+    o.push("message", core.json_str(core.encode_plain_str(message)))
+    stt_json_no_store(status, o.finish())
+}
+
+priv fn stt_message_plain(status: u16, message: str) -> http.Response {
+    let o = std.json.object()
+    o.push("message", core.json_str(core.encode_plain_str(message)))
+    json_response(status, o.finish())
+}
+
+priv fn stt_js_number(raw: str) -> Option<f64> {
+    let trimmed = core.settings_js_trim(raw)
+    if trimmed.len() == 0u64 { return .Some(0.0f64) }
+    try {
+        .Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn stt_content_length_exceeds(headers: [Header], limit: u64) -> bool {
+    let raw = match access_header_value(headers, "content-length") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let trimmed = core.settings_js_trim(raw)
+    if trimmed == "Infinity" || trimmed == "+Infinity" { return true }
+    if trimmed == "-Infinity" { return false }
+    match stt_js_number(raw) {
+        .Some { value: n } => n > limit.to_f64(),
+        .None => false,
+    }
+}
+
+priv fn stt_content_length_matches(headers: [Header], expected: u64) -> bool {
+    let raw = match access_header_value(headers, "content-length") {
+        .Some { value } => value,
+        .None => return true,
+    }
+    match stt_js_number(raw) {
+        .Some { value: n } => n == expected.to_f64(),
+        .None => false,
+    }
+}
+
+priv fn stt_slice_utf16(internal_s: str, max_units: u64) -> str {
+    let out: str = ""
+    let units: u64 = 0u64
+    let pending_e000 = false
+    for c in std.text.chars(internal_s) {
+        if pending_e000 {
+            pending_e000 = false
+            if units >= max_units { return out }
+            if c == 0xe000u32 {
+                std.text.push_scalar(mut out, 0xe000u32)
+                std.text.push_scalar(mut out, 0xe000u32)
+                units += 1u64
+                continue
+            }
+            if c >= 0xe001u32 && c <= 0xe800u32 {
+                std.text.push_scalar(mut out, 0xe000u32)
+                std.text.push_scalar(mut out, c)
+                units += 1u64
+                continue
+            }
+            std.text.push_scalar(mut out, 0xe000u32)
+            units += 1u64
+            if units >= max_units { return out }
+        }
+        if c == 0xe000u32 {
+            pending_e000 = true
+        } else if c <= 0xffffu32 {
+            if units >= max_units { return out }
+            std.text.push_scalar(mut out, c)
+            units += 1u64
+        } else {
+            if units + 2u64 > max_units { return out }
+            std.text.push_scalar(mut out, c)
+            units += 2u64
+        }
+    }
+    if pending_e000 && units < max_units {
+        std.text.push_scalar(mut out, 0xe000u32)
+    }
+    out
+}
+
+priv fn stt_is_valid_key(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0u64 || b.len > 8_192u64 { return false }
+    for i in 0..b.len {
+        if b[i] < 33u8 || b[i] > 126u8 { return false }
+    }
+    true
+}
+
+// ─── /api/search ─────────────────────────────────────────────────────────────
+
+pub struct SearchEngineInfo {
+    pub id: str,
+    pub label: str,
+    pub env_var: str,
+}
+
+pub struct SearchStatus {
+    pub available: bool,
+    pub engine: Option<str>,
+    pub reason: str,
+}
+
+pub struct SearchHit {
+    pub title: str,
+    pub url: str,
+    pub snippet: str,
+}
+
+pub fn search_engines() -> Vec<SearchEngineInfo> {
+    let out: Vec<SearchEngineInfo> = Vec.new()
+    out.push(SearchEngineInfo { id: "tavily", label: "Tavily", env_var: "TAVILY_API_KEY" })
+    out.push(SearchEngineInfo { id: "brave", label: "Brave", env_var: "BRAVE_API_KEY" })
+    out.push(SearchEngineInfo { id: "exa", label: "Exa", env_var: "EXA_API_KEY" })
+    out.push(SearchEngineInfo { id: "firecrawl", label: "Firecrawl", env_var: "FIRECRAWL_API_KEY" })
+    out.push(SearchEngineInfo { id: "ollama", label: "Ollama", env_var: "OLLAMA_API_KEY" })
+    out.push(SearchEngineInfo { id: "deepseek-search", label: "DeepSeek Search", env_var: "DEEPSEEK_SEARCH_API_KEY" })
+    out
+}
+
+priv fn search_engine_env_var(id: str) -> Option<str> {
+    for info in search_engines() {
+        if info.id == id { return .Some(info.env_var.clone()) }
+    }
+    .None
+}
+
+// Seam for remote search provider execution. Real network calls to search
+// providers are not approved in this step.
+pub fn search_provider_seam(_engine: str, _query: str, _count: u64) -> Result<Vec<SearchHit>, str> {
+    .Err("Search provider network calls are not enabled.")
+}
+
+pub fn resolve_search_engine_for(pinned: Option<str>, keys: std.Map<str, str>) -> SearchStatus {
+    match pinned {
+        .Some { value: id } => {
+            if id.len() > 0u64 {
+                let has_key = match keys.lookup(id) {
+                    .Some { value } => value.len() > 0u64,
+                    .None => false,
+                }
+                if !has_key {
+                    let env_var = search_engine_env_var(id) ?? "undefined"
+                    return SearchStatus {
+                        available: false,
+                        engine: .None,
+                        reason: "search engine is set to \"${id}\" but its API key is missing — set the ${env_var} key",
+                    }
+                }
+                return SearchStatus {
+                    available: true,
+                    engine: .Some(id.clone()),
+                    reason: "search engine: ${id} (chosen)",
+                }
+            }
+        },
+        .None => {},
+    }
+    for info in search_engines() {
+        let has_key = match keys.lookup(info.id) {
+            .Some { value } => value.len() > 0u64,
+            .None => false,
+        }
+        if has_key {
+            return SearchStatus {
+                available: true,
+                engine: .Some(info.id.clone()),
+                reason: "search engine: ${info.id} (auto)",
+            }
+        }
+    }
+    SearchStatus {
+        available: false,
+        engine: .None,
+        reason: SEARCH_NO_ENGINE_REASON,
+    }
+}
+
+priv fn search_status_json(status: SearchStatus) -> std.json.Value {
+    let o = std.json.object()
+    o.push("available", core.json_bool(status.available))
+    match status.engine {
+        .Some { value } => o.push("engine", core.json_str(core.encode_plain_str(value))),
+        .None => o.push("engine", core.json_null()),
+    }
+    o.push("reason", core.json_str(core.encode_plain_str(status.reason)))
+    o.finish()
+}
+
+pub fn search_status(paths: core.Paths, key_store: core.KeyStore) -> SearchStatus needs { std.sys.Fs, std.sys.Env } {
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let defaults = load_defaults_or_empty(paths.shared_data_dir)
+    let record = core.read_settings(paths, dictation)
+    let eff = core.resolve_settings(record, defaults, dictation)
+    let keys: std.Map<str, str> = std.Map.new<str, str>()
+    for info in search_engines() {
+        match core.key_store_key_value(key_store, paths, info.env_var) {
+            .Some { value } => {
+                if value.len() > 0u64 {
+                    keys.insert(info.id.clone(), value)
+                }
+            },
+            .None => {},
+        }
+    }
+    resolve_search_engine_for(eff.agent.search_engine, keys)
+}
+
+pub fn search_route_response(paths: core.Paths, key_store: core.KeyStore, method: http.Method, path: str) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env } {
+    if stt_strip_trailing_slash(path) != "/api/search" { return .None }
+    if !(method is http.Method.Get) && !(method is http.Method.Head) {
+        return .Some(http.Response.empty(404u16))
+    }
+    .Some(json_response(200u16, search_status_json(search_status(paths, key_store))))
+}
+
+// ─── /api/stt/custom-key ─────────────────────────────────────────────────────
+
+priv fn current_stt_base_url(paths: core.Paths) -> str needs { std.sys.Fs } {
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let record = match core.read_settings(paths, dictation) {
+        .Some { value } => value,
+        .None => return "",
+    }
+    let d = match core.obj_get_obj(record, "dictation") {
+        .Some { value } => value,
+        .None => return "",
+    }
+    core.obj_get_str(d, "customBaseUrl") ?? ""
+}
+
+priv fn custom_stt_key(paths: core.Paths, base_url: str) -> Option<str> needs { std.sys.Fs } {
+    if base_url.len() == 0u64 { return .None }
+    let cred = match core.read_custom_stt_auth(paths) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if cred.base_url == base_url { .Some(cred.key) } else { .None }
+}
+
+priv fn stt_key_present_response(present: bool) -> http.Response {
+    let o = std.json.object()
+    o.push("keyPresent", core.json_bool(present))
+    stt_json_no_store(200u16, o.finish())
+}
+
+priv fn custom_stt_key_get(paths: core.Paths) -> http.Response needs { std.sys.Fs } {
+    let base_url = current_stt_base_url(paths)
+    stt_key_present_response(custom_stt_key(paths, base_url).is_some())
+}
+
+priv fn custom_stt_key_mutation_inner(paths: core.Paths, method: http.Method, headers: [Header], body_bytes: [u8]) -> http.Response needs { std.sys.Fs } {
+    if !stt_is_json_content_type(headers) {
+        return stt_message_no_store(415u16, "Expected JSON.")
+    }
+    if stt_content_length_exceeds(headers, CUSTOM_STT_MAX_BODY_BYTES) || body_bytes.len > CUSTOM_STT_MAX_BODY_BYTES {
+        return stt_message_no_store(413u16, "Credential request is too large.")
+    }
+    let body_text: str = if body_bytes.len == 0u64 { "" } else { std.text.from_utf8_lossy(body_bytes) }
+    let parsed = match core.parse_json(body_text) {
+        .Some { value } => value,
+        .None => return stt_message_no_store(400u16, "Invalid JSON."),
+    }
+    if !parsed.is_object() {
+        return stt_message_no_store(400u16, "Invalid credential request.")
+    }
+    let normalized = match core.obj_get_str(parsed, "baseUrl") {
+        .Some { value } => core.settings_normalize_base_url(value),
+        .None => "",
+    }
+    if normalized.len() == 0u64 || normalized != current_stt_base_url(paths) {
+        return stt_message_no_store(409u16, "Save the custom transcription URL first, then enter its key.")
+    }
+    if method is http.Method.Put {
+        let raw_key = core.obj_get_str(parsed, "key") ?? ""
+        let trimmed = core.settings_js_trim(raw_key)
+        if !stt_is_valid_key(trimmed) {
+            return stt_message_no_store(400u16, "Enter a valid non-empty API key.")
+        }
+        let saved: Result<(), core.AuthStorageError> = try {
+            core.write_custom_stt_auth(paths, .Some(core.CustomSttAuth { base_url: normalized.clone(), key: trimmed }))?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match saved {
+            .Ok { .. } => {},
+            .Err { .. } => return stt_message_no_store(500u16, "Unable to save the custom transcription credential."),
+        }
+    } else if method is http.Method.Delete {
+        let cleared: Result<(), core.AuthStorageError> = try {
+            core.write_custom_stt_auth(paths, .None)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match cleared {
+            .Ok { .. } => {},
+            .Err { .. } => return stt_message_no_store(500u16, "Unable to save the custom transcription credential."),
+        }
+    } else {
+        return stt_message_no_store(405u16, "Unsupported method.")
+    }
+    stt_key_present_response(custom_stt_key(paths, normalized).is_some())
+}
+
+// ─── /api/stt/token ──────────────────────────────────────────────────────────
+
+pub enum DeepgramGrantResult {
+    Token { token: str },
+    HttpError { status: u16, detail: str },
+    EmptyToken,
+    Unreachable { detail: str },
+}
+
+// Seam for POST https://api.deepgram.com/v1/auth/grant. Real network calls
+// to speech providers are not approved in this step.
+priv fn deepgram_grant_token_seam(_api_key: str) -> DeepgramGrantResult {
+    DeepgramGrantResult.Unreachable { detail: "" }
+}
+
+pub fn format_deepgram_token_grant_error(status: u16, detail: str) -> str {
+    if status == 403u16 {
+        return "Deepgram rejected token minting (403 Forbidden): check that your API key has the Member role (or higher) in the Deepgram console, as required to mint temporary dictation tokens."
+    }
+    if status == 401u16 {
+        return "Deepgram rejected authentication (401): check your Deepgram API key in Settings → Providers → Dictation and replace it if invalid or revoked."
+    }
+    let clipped = stt_slice_utf16(detail, 200u64)
+    "Deepgram token grant failed (${status}): ${clipped}"
+}
+
+priv fn stt_token_from_result(result: DeepgramGrantResult) -> http.Response {
+    match result {
+        .Token { token } => {
+            let o = std.json.object()
+            o.push("token", core.json_str(core.encode_plain_str(token)))
+            json_response(200u16, o.finish())
+        },
+        .HttpError { status, detail } => {
+            stt_message_plain(502u16, format_deepgram_token_grant_error(status, detail))
+        },
+        .EmptyToken => stt_message_plain(502u16, "Deepgram grant returned no token"),
+        .Unreachable { detail } => {
+            let msg = if detail.len() > 0u64 { "Deepgram unreachable (${detail})" } else { "Deepgram unreachable" }
+            stt_message_plain(502u16, msg)
+        },
+    }
+}
+
+priv fn stt_token_get(paths: core.Paths, key_store: core.KeyStore) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let key = match core.key_store_key_value(key_store, paths, "DEEPGRAM_API_KEY") {
+        .Some { value } => value,
+        .None => return stt_message_plain(503u16, DEEPGRAM_MISSING_KEY_MSG),
+    }
+    if key.len() == 0u64 {
+        return stt_message_plain(503u16, DEEPGRAM_MISSING_KEY_MSG)
+    }
+    stt_token_from_result(deepgram_grant_token_seam(key))
+}
+
+// ─── /api/stt/transcribe/:engine ─────────────────────────────────────────────
+
+priv struct RecordingConfig {
+    engine: str,
+    language: str,
+    custom_base_url: str,
+    custom_model: str,
+    groq_model: str,
+}
+
+pub enum BatchSttResult {
+    Text { text: str },
+    HttpError { status: u16, body: str },
+    InvalidResponse,
+    Timeout,
+    Failed,
+}
+
+// Seam for OpenAI/Groq/custom POST /audio/transcriptions. Real network calls
+// to speech providers are not approved in this step.
+priv fn transcribe_batch_seam(_engine: str, _endpoint: str, _model: str, _language_hint: Option<str>, _api_key: Option<str>, _pcm: [u8]) -> BatchSttResult {
+    BatchSttResult.Failed
+}
+
+pub fn format_openai_transcription_error(status: u16, error_body: str) -> str {
+    let code: Option<str> = .None
+    let typ: Option<str> = .None
+    match core.parse_json(error_body) {
+        .Some { value } => {
+            if value.is_object() {
+                match core.obj_get_obj(value, "error") {
+                    .Some { value: err_obj } => {
+                        code = core.obj_get_str(err_obj, "code")
+                        typ = core.obj_get_str(err_obj, "type")
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    if code == .Some("model_not_found") {
+        return "OpenAI transcription model is unavailable (${status}). Check that your API project has access to gpt-transcribe; the free API tier is not supported."
+    }
+    if status != 429u16 {
+        return "OpenAI transcription failed (${status})."
+    }
+    match code {
+        .Some { value } => {
+            if value == "credit_balance_exhausted" {
+                return "OpenAI API credits exhausted (429). Add credits to your API billing account before recording again."
+            }
+            if value == "organization_spend_limit_exceeded" {
+                return "OpenAI organization API spend limit reached (429). Check your organization’s API spend limits."
+            }
+            if value == "project_spend_limit_exceeded" {
+                return "OpenAI project API spend limit reached (429). Check your project’s API spend limits."
+            }
+            if value == "api_key_spend_limit_exceeded" {
+                return "OpenAI API key spend limit reached (429). Check the key’s API spend limit."
+            }
+            if value == "organization_usage_limit_exceeded" {
+                return "OpenAI organization API usage limit reached (429). Check your organization’s approved API usage limit."
+            }
+        },
+        .None => {},
+    }
+    let quota = "OpenAI API quota exhausted (429). Check API credits, billing and spend limits for the API project; ChatGPT subscription access alone does not guarantee API quota."
+    let rate = "OpenAI API rate limit reached (429). Wait before recording again and check your gpt-transcribe rate limits; the free API tier is not supported."
+    if code == .Some("insufficient_quota") { return quota }
+    if code == .Some("rate_limit_exceeded") || code == .Some("slow_down") { return rate }
+    if typ == .Some("insufficient_quota") { return quota }
+    if typ == .Some("rate_limit_error") || typ == .Some("rate_limit_exceeded") { return rate }
+    "OpenAI rejected transcription (429). Check API credits, billing, rate limits and project access to gpt-transcribe; the free API tier is not supported."
+}
+
+pub fn build_wav_pcm16_mono_16khz(pcm: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(44u64 + pcm.len)
+    out.push_str("RIFF")
+    out.push_u32_le((36u64 + pcm.len).to_u32())
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(DICTATION_SAMPLE_RATE.to_u32())
+    out.push_u32_le((DICTATION_SAMPLE_RATE * 2u64).to_u32())
+    out.push_u16_le(2u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(pcm.len.to_u32())
+    out.push_bytes(pcm)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_recording_config(headers: [Header], dictation: core.DictationData) -> Option<RecordingConfig> {
+    let raw_header = match access_header_value(headers, "x-dictation-config") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if raw_header.len() == 0u64 || core.js_utf16_len(raw_header) > DICTATION_HEADER_LIMIT {
+        return .None
+    }
+    let decoded = match decode_strict(raw_header) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let raw = match core.parse_json(decoded) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !raw.is_object() { return .None }
+    let engine = match core.obj_get_str(raw, "engine") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let language = match core.obj_get_str(raw, "language") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let groq_model = match core.obj_get_str(raw, "groqModel") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !core.is_dictation_engine_id(dictation, engine) || !core.is_dictation_language(dictation, language) || !core.is_groq_dictation_model(dictation, groq_model) {
+        return .None
+    }
+    let custom_base_url = match core.obj_get_str(raw, "customBaseUrl") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if core.js_utf16_len(custom_base_url) > 2_048u64 || core.settings_normalize_base_url(custom_base_url) != custom_base_url {
+        return .None
+    }
+    let custom_model = match core.obj_get_str(raw, "customModel") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if core.js_utf16_len(custom_model) > 256u64 || core.settings_js_trim(custom_model) != custom_model {
+        return .None
+    }
+    .Some(RecordingConfig {
+        engine,
+        language,
+        custom_base_url,
+        custom_model,
+        groq_model,
+    })
+}
+
+priv fn recording_config_current(paths: core.Paths, dictation: core.DictationData, config: RecordingConfig) -> bool needs { std.sys.Fs } {
+    let defaults = load_defaults_or_empty(paths.shared_data_dir)
+    let record = core.read_settings(paths, dictation)
+    let current = core.resolve_settings(record, defaults, dictation).dictation
+    if config.engine != current.engine { return false }
+    if config.language != current.language { return false }
+    if config.engine == "groq" && config.groq_model != current.groq_model { return false }
+    if config.engine == "custom" && (config.custom_base_url != current.custom_base_url || config.custom_model != current.custom_model) {
+        return false
+    }
+    true
+}
+
+priv fn batch_engine_label(engine: str) -> str {
+    if engine == "openai" { return "OpenAI" }
+    if engine == "groq" { return "Groq" }
+    "Custom transcription server"
+}
+
+priv fn batch_engine_endpoint(engine: str, custom_base_url: str) -> str {
+    if engine == "openai" { return "https://api.openai.com/v1/audio/transcriptions" }
+    if engine == "groq" { return "https://api.groq.com/openai/v1/audio/transcriptions" }
+    "${custom_base_url}/audio/transcriptions"
+}
+
+priv fn batch_engine_model(engine: str, config: RecordingConfig) -> str {
+    if engine == "openai" { return "gpt-transcribe" }
+    if engine == "groq" { return config.groq_model.clone() }
+    config.custom_model.clone()
+}
+
+priv fn batch_result_response(engine: str, label: str, result: BatchSttResult) -> http.Response {
+    match result {
+        .Text { text } => {
+            let o = std.json.object()
+            o.push("text", core.json_str(core.encode_plain_str(text)))
+            stt_json_no_store(200u16, o.finish())
+        },
+        .HttpError { status, body } => {
+            if engine == "openai" && (status == 403u16 || status == 404u16 || status == 429u16) {
+                return stt_message_no_store(502u16, format_openai_transcription_error(status, body))
+            }
+            stt_message_no_store(502u16, "${label} transcription failed (${status}).")
+        },
+        .InvalidResponse => stt_message_no_store(502u16, "${label} returned an invalid transcription."),
+        .Timeout => stt_message_no_store(504u16, "Transcription timed out."),
+        .Failed => stt_message_no_store(502u16, STT_GENERIC_FAILURE_MSG),
+    }
+}
+
+priv fn stt_transcribe_post(paths: core.Paths, key_store: core.KeyStore, engine: str, headers: [Header], body_bytes: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    if engine == "parakeet" || engine == "deepgram" || !core.is_dictation_engine_id(dictation, engine) {
+        return stt_message_no_store(404u16, "Unknown batch dictation engine.")
+    }
+    let ct_ok = match access_header_value(headers, "content-type") {
+        .Some { value } => value == "application/octet-stream",
+        .None => false,
+    }
+    if !ct_ok {
+        return stt_message_no_store(415u16, "Expected PCM audio.")
+    }
+    let config = match parse_recording_config(headers, dictation) {
+        .Some { value } => value,
+        .None => return stt_message_no_store(400u16, "Invalid recording settings."),
+    }
+    if config.engine != engine {
+        return stt_message_no_store(400u16, "Invalid recording settings.")
+    }
+    if !recording_config_current(paths, dictation, config) {
+        return stt_message_no_store(409u16, STT_STALE_MSG)
+    }
+    if engine == "custom" && (config.custom_base_url.len() == 0u64 || config.custom_model.len() == 0u64) {
+        return stt_message_no_store(503u16, STT_CUSTOM_UNCONFIGURED_MSG)
+    }
+    if stt_content_length_exceeds(headers, DICTATION_MAX_PCM_BYTES) || body_bytes.len > DICTATION_MAX_PCM_BYTES {
+        return stt_message_no_store(413u16, "Recording exceeds the ten-minute limit.")
+    }
+    if body_bytes.len == 0u64 || body_bytes.len % 2u64 != 0u64 || !stt_content_length_matches(headers, body_bytes.len) {
+        return stt_message_no_store(400u16, "Invalid PCM audio.")
+    }
+    if !recording_config_current(paths, dictation, config) {
+        return stt_message_no_store(409u16, STT_STALE_MSG)
+    }
+    let raw_key: Option<str> = if engine == "custom" {
+        custom_stt_key(paths, config.custom_base_url)
+    } else if engine == "openai" {
+        core.key_store_key_value(key_store, paths, "OPENAI_API_KEY")
+    } else {
+        core.key_store_key_value(key_store, paths, "GROQ_API_KEY")
+    }
+    let label = batch_engine_label(engine)
+    let api_key: Option<str> = match raw_key {
+        .Some { value } => {
+            let trimmed = core.settings_js_trim(value)
+            if trimmed.len() > 0u64 { .Some(trimmed) } else { .None }
+        },
+        .None => .None,
+    }
+    if engine != "custom" && api_key.is_none() {
+        return stt_message_no_store(503u16, "${label} dictation needs an API key in Settings.")
+    }
+    let endpoint = batch_engine_endpoint(engine, config.custom_base_url)
+    let model = batch_engine_model(engine, config)
+    let language_hint = core.batch_dictation_language_hint(config.language)
+    let result = transcribe_batch_seam(engine, endpoint, model, language_hint, api_key, body_bytes)
+    batch_result_response(engine, label, result)
+}
+
+// ─── Route dispatch ──────────────────────────────────────────────────────────
+
+pub fn stt_route_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, method: http.Method, path: str, headers: [Header], body_bytes: [u8]) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env } {
+    let stripped = stt_strip_trailing_slash(path)
+    if stripped == "/api/stt/custom-key" {
+        if method is http.Method.Get || method is http.Method.Head {
+            return .Some(custom_stt_key_get(paths))
+        }
+        if method is http.Method.Put || method is http.Method.Delete {
+            return .Some(std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+                custom_stt_key_mutation_inner(paths, method, headers, body_bytes)
+            }))
+        }
+        return .Some(http.Response.empty(404u16))
+    }
+    if stripped == "/api/stt/token" {
+        if method is http.Method.Get || method is http.Method.Head {
+            return .Some(stt_token_get(paths, key_store))
+        }
+        return .Some(http.Response.empty(404u16))
+    }
+    let prefix = "/api/stt/transcribe/"
+    if stripped.starts_with(prefix) {
+        let raw_engine = stripped[prefix.len()..stripped.len()]
+        if raw_engine.len() == 0u64 || raw_engine.contains("/") {
+            return .Some(http.Response.empty(404u16))
+        }
+        if !(method is http.Method.Post) {
+            return .Some(http.Response.empty(404u16))
+        }
+        let engine = match decode_strict(raw_engine) {
+            .Some { value } => value,
+            .None => return .Some(http.Response.empty(404u16)),
+        }
+        return .Some(stt_transcribe_post(paths, key_store, engine, headers, body_bytes))
+    }
+    .None
+}

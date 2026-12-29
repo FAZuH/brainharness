@@ -549,6 +549,14 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
         .Some { value } => return value,
         .None => {},
     }
+    match search_route_response(paths, key_store, method, path) {
+        .Some { value } => return value,
+        .None => {},
+    }
+    match stt_route_response(paths, data_lock, key_store, method, path, headers, body_bytes) {
+        .Some { value } => return value,
+        .None => {},
+    }
     match chat_route_response(paths, data_lock, bus, price_catalog, job_runtime, method, raw_path, path, body) {
         .Some { value } => return value,
         .None => {},
@@ -896,6 +904,7 @@ priv fn register_server_routes(mut b: http.RouterBuilder) fails { http.RouteConf
     b.add(http.Method.Post, "/api/graph/sources", 12u32, http.RoutePolicy { max_body: .Some(SOURCE_ORG_MAX_BODY_BYTES) })?
     b.add(http.Method.Post, "/api/graph/import", 13u32, http.RoutePolicy { max_body: .Some(IMPORT_MAX_BODY_BYTES) })?
     b.add(http.Method.Put, "/api/graph/positions", 17u32, http.RoutePolicy { max_body: .Some(IMPORT_MAX_BODY_BYTES) })?
+    b.add(http.Method.Post, "/api/stt/transcribe/{engine}", 20u32, http.RoutePolicy { encoding: http.ParamEncoding.Encoded, max_body: .Some(DICTATION_MAX_PCM_BYTES + 1u64) })?
     b.add(http.Method.Get, "/*rest", 3u32)?
     b.add(http.Method.Head, "/*rest", 4u32)?
     b.add(http.Method.Post, "/*rest", 5u32)?
@@ -1032,6 +1041,7 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         b.add(http.Method.Post, "/api/chats/{id}/steer", 16u32, chat_extra_policy)?
         b.add(http.Method.Post, "/api/chats/{id}/side-chats", 18u32, chat_extra_policy)?
         b.add(http.Method.Put, "/api/graph/positions", 17u32, chat_extra_policy)?
+        b.add(http.Method.Post, "/api/stt/transcribe/{engine}", 20u32, http.RoutePolicy { encoding: http.ParamEncoding.Encoded, max_body: .Some(DICTATION_MAX_PCM_BYTES + 1u64) })?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
