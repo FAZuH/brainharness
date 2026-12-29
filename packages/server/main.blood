@@ -487,7 +487,7 @@ priv fn refusal_response(refusal: AccessRefusal) -> http.Response {
         .with_header("Cache-Control", refusal.cache_control)
 }
 
-priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body: str, if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, price_catalog: core.PriceCatalog, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body: str, if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let path = normalize_api_path(raw_path)
     let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
     if !is_api {
@@ -510,6 +510,10 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, static_co
         .None => {},
     }
     match dropped_response(DroppedRequest { method: method_name(method), path: path.clone(), body: body.clone() }) {
+        .Some { value } => return value,
+        .None => {},
+    }
+    match chat_route_response(paths, data_lock, bus, price_catalog, method, raw_path, path, body) {
         .Some { value } => return value,
         .None => {},
     }
@@ -584,9 +588,12 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, static_co
     }
 }
 
-priv layer ServerHandler(move url_host: str, move static_config: StaticConfig): http.ConnHandler needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv layer ServerHandler(move url_host: str, move static_config: StaticConfig): http.ConnHandler needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let paths: core.Paths = core.resolve_paths()
     let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
+    defer core.close(move bus)
+    let price_catalog: core.PriceCatalog = core.load_price_catalog()
 
     fn check_head(head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
         let raw_path = std.bytes.to_str(http.path_bytes(rx, head)) ?? ""
@@ -609,19 +616,22 @@ priv layer ServerHandler(move url_host: str, move static_config: StaticConfig): 
     }
 
     fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-        let raw_path = std.bytes.to_str(http.path_bytes(rx, req.head)) ?? ""
+        let raw_path = cr_request_target(req.head, rx)
         let headers = request_headers(req, rx)
         let scheme = request_scheme(req.head, rx)
         let body = wire_body_text(req, rx)
-        let response = respond(paths, data_lock, static_config, url_host, scheme, raw_path, req.head.method, headers, body, http.request_header(req, rx, "if-none-match"))
+        let response = respond(paths, data_lock, bus, price_catalog, static_config, url_host, scheme, raw_path, req.head.method, headers, body, http.request_header(req, rx, "if-none-match"))
         let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
         http.write_response(mut tx, response, date, close, mode)
     }
 }
 
-priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let paths: core.Paths = core.resolve_paths()
     let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
+    defer core.close(move bus)
+    let price_catalog: core.PriceCatalog = core.load_price_catalog()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/api/*rest", 1u32)?
@@ -637,10 +647,10 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         let wire = http.Request.wire(req)
         let body_text = std.text.from_utf8_lossy(http.Request.body_bytes(req))
         let rx = req.rx.view_of()
-        let raw_path = std.bytes.to_str(http.path_bytes(rx, wire.head)) ?? ""
+        let raw_path = cr_request_target(wire.head, rx)
         let headers = request_headers(wire, rx)
         let scheme = request_scheme(wire.head, rx)
-        let response = respond(paths, data_lock, static_config, "", scheme, raw_path, wire.head.method, headers, body_text, http.Request.header(req, "if-none-match"))
+        let response = respond(paths, data_lock, bus, price_catalog, static_config, "", scheme, raw_path, wire.head.method, headers, body_text, http.Request.header(req, "if-none-match"))
         http.Outcome.Reply(response)
     }
 }
@@ -872,7 +882,7 @@ test "settings route preserves lone surrogate and literal U+E000" {
             std.sys.Fs.make_dir_all("/data")?
             std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"unknown\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}}"))?
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let res = http.call_exchange(http.TestReq.get("/api/settings"))
                 let body = res.body_text()?
                 std.test.assert_eq_str("body", body, "{\"settings\":{\"version\":1,\"unknown\":{\"\\ud800\":\"key\",\"note\":\"\\ud800 \u{E000}\"}},\"dictationEngine\":null}")
@@ -892,7 +902,7 @@ test "themes and boot routes preserve lone surrogate in theme names" {
             std.sys.Fs.write("/data/themes/a-b.json", std.bytes.of_str("{\"name\":\"A\\ud800B\",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}"))?
             std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"appearance\":{\"theme\":\"a-b\"}}"))?
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let themes = http.call_exchange(http.TestReq.get("/api/themes"))
                 let themes_body = themes.body_text()?
                 assert themes_body.contains("\"name\":\"A\\ud800B\"")
@@ -920,7 +930,7 @@ test "static boot injection preserves lone surrogate and escapes script content"
             std.sys.Fs.write("/data/themes/a-b.json", std.bytes.of_str("{\"name\":\"A</script>\\u2028\\ud800B\",\"mode\":\"dark\",\"colors\":{\"background\":\"#111\",\"accent\":\"#222\",\"surface\":\"#333\",\"bold\":\"#444\",\"border\":\"#555\",\"italic\":\"#666\",\"text\":\"#777\",\"code\":\"#888\",\"textMuted\":\"#999\",\"error\":\"#aaa\",\"success\":\"#bbb\",\"warning\":\"#ccc\"}}"))?
             std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"appearance\":{\"theme\":\"a-b\"}}"))?
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let res = http.call_exchange(http.TestReq.get("/"))
                 let body = res.body_text()?
                 assert body.contains("\"name\":\"A\\u003c/script\\u003e\\u2028\\ud800B\"")
@@ -940,7 +950,7 @@ test "absolute-form target uses Host header for browser host check" {
         provide { std.sys.Process.Test, std.sys.MemFs } {
             std.sys.Fs.make_dir_all("/data")?
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let res = http.call_exchange(http.TestReq.get("http://localhost/api/settings").header("Host", "evil.com"))
                 assert res.status == 403u16
                 let body = res.body_text()?
@@ -959,7 +969,7 @@ test "absolute-form https target sets origin scheme" {
         provide { std.sys.Process.Test, std.sys.MemFs } {
             std.sys.Fs.make_dir_all("/data")?
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let res = http.call_exchange(http.TestReq.post("https://localhost/api/settings").header("Host", "localhost").header("Origin", "http://localhost"))
                 assert res.status == 403u16
                 let body = res.body_text()?

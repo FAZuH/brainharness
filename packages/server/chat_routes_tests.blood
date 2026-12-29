@@ -1,0 +1,234 @@
+namespace server
+
+priv fn cr_setup_env() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+    std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+    std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+    std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+}
+
+priv fn cr_test_levels() -> core.ModelLevels {
+    let models: std.Map<str, Vec<str>> = std.Map.new<str, Vec<str>>()
+    models.insert("deepseek/deepseek-v4.1-flash", ["off", "low", "high", "max"])
+    models.insert("no-thinking", ["off"])
+    let providers: std.Map<str, std.Map<str, Vec<str>>> = std.Map.new<str, std.Map<str, Vec<str>>>()
+    providers.insert("openrouter", models)
+    core.ModelLevels { providers }
+}
+
+priv fn cr_write_model_levels() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(
+        "/schema-data/model-levels.json",
+        std.bytes.of_str("{\"openrouter\":{\"deepseek/deepseek-v4.1-flash\":[\"off\",\"low\",\"high\",\"max\"]}}"),
+    )?
+}
+
+priv fn cr_post_req(path: str, body: str) -> http.TestReq {
+    http.TestReq.post(path)
+        .header("Content-Type", "application/json")
+        .body_text(body)
+}
+
+priv fn cr_put_req(path: str, body: str) -> http.TestReq {
+    http.TestReq.put(path)
+        .header("Content-Type", "application/json")
+        .body_text(body)
+}
+
+test "title_from_prompt collapses whitespace and truncates on word boundary" {
+    std.test.assert_eq_str("short", cr_title_from_prompt("  hello\t\nworld  "), "hello world")
+    let exact72 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    std.test.assert_eq_str("exact72", cr_title_from_prompt(exact72), exact72)
+    let long_word = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaXYZ"
+    std.test.assert_eq_str("long_word", cr_title_from_prompt(long_word), "${exact72}…")
+    let words = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
+    let got = cr_title_from_prompt(words)
+    assert got.ends_with("…")
+    assert !got.ends_with(" …")
+    assert got.len() <= 75u64
+}
+
+test "validate_chat_settings, clamp_chat_level, and first_composer_model" {
+    let levels = cr_test_levels()
+    let good = core.parse_json("{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"high\"}") ?? std.json.Value.Null
+    assert validate_chat_settings(levels, good).is_ok()
+
+    let bad_provider = core.parse_json("{\"model\":{\"provider\":\"nope\",\"id\":\"x\"}}") ?? std.json.Value.Null
+    match validate_chat_settings(levels, bad_provider) {
+        .Err { error } => assert error.starts_with("Unknown provider \"nope\""),
+        .Ok { .. } => assert false,
+    }
+
+    let bad_model = core.parse_json("{\"model\":{\"provider\":\"openrouter\",\"id\":\"missing\"}}") ?? std.json.Value.Null
+    match validate_chat_settings(levels, bad_model) {
+        .Err { error } => std.test.assert_eq_str("bad_model", error, "No model \"missing\" in the openrouter catalog"),
+        .Ok { .. } => assert false,
+    }
+
+    let bogus = core.parse_json("{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"bogus\"}") ?? std.json.Value.Null
+    let clamped_bogus = clamp_chat_level(levels, bogus, .None)
+    std.test.assert_eq_str("bogus->off", core.obj_get_str(clamped_bogus, "thinkingLevel") ?? "", "off")
+
+    let medium = core.parse_json("{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"medium\"}") ?? std.json.Value.Null
+    let clamped_medium = clamp_chat_level(levels, medium, .None)
+    std.test.assert_eq_str("medium->high", core.obj_get_str(clamped_medium, "thinkingLevel") ?? "", "high")
+
+    let strong = core.parse_json("{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"low\"}") ?? std.json.Value.Null
+    let bare_level = core.parse_json("{\"thinkingLevel\":\"medium\"}") ?? std.json.Value.Null
+    let clamped_bare = clamp_chat_level(levels, bare_level, .Some(strong))
+    std.test.assert_eq_str("strong fallback clamp", core.obj_get_str(clamped_bare, "thinkingLevel") ?? "", "high")
+
+    let models = core.parse_json("{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"low\"}}") ?? std.json.Value.Null
+    let session = core.parse_json("{\"thinkingLevel\":\"high\"}") ?? std.json.Value.Null
+    let display = first_composer_model(.Some(models), .Some(session), levels)
+    match display.model {
+        .Some { value } => {
+            std.test.assert_eq_str("provider", value.provider, "openrouter")
+            std.test.assert_eq_str("id", value.id, "deepseek/deepseek-v4.1-flash")
+        },
+        .None => assert false,
+    }
+    std.test.assert_eq_str("level", display.thinking_level ?? "", "high")
+    match display.levels {
+        .Some { value } => assert value.len() == 4u64,
+        .None => assert false,
+    }
+}
+
+test "POST, GET, list, rename chats and validation" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        cr_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/schema-data")?
+            cr_write_model_levels()?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let untitled = http.call_exchange(cr_post_req("/api/chats", "{}"))
+                assert untitled.status == 200u16
+                let ub = core.parse_json(untitled.body_text()?) ?? std.json.Value.Null
+                let uid = core.obj_get_str(ub, "id") ?? ""
+                assert uid.starts_with("chat_")
+                std.test.assert_eq_str("untitled", core.obj_get_str(ub, "title") ?? "", "Untitled session")
+
+                let fetched = http.call_exchange(http.TestReq.get("/api/chats/${uid}"))
+                assert fetched.status == 200u16
+                let fb = core.parse_json(fetched.body_text()?) ?? std.json.Value.Null
+                std.test.assert_eq_str("fetched title", core.obj_get_str(fb, "title") ?? "", "Untitled session")
+                assert core.obj_get_bool(fb, "hasRecord") == .Some(true)
+                assert core.obj_get_bool(fb, "turnInFlight") == .Some(false)
+                assert core.obj_get_bool(fb, "compacting") == .Some(false)
+                assert core.obj_get(fb, "pricing").is_some()
+
+                let stats = http.call_exchange(http.TestReq.get("/api/chats/${uid}?view=stats"))
+                assert stats.status == 200u16
+                let sb = core.parse_json(stats.body_text()?) ?? std.json.Value.Null
+                assert core.obj_get(sb, "pricing").is_some()
+                assert core.obj_get(sb, "title").is_none()
+                assert core.obj_get(sb, "messages").is_none()
+
+                let malformed_create = http.call_exchange(cr_post_req("/api/chats", "{bad"))
+                assert malformed_create.status == 200u16
+                let mcb = core.parse_json(malformed_create.body_text()?) ?? std.json.Value.Null
+                std.test.assert_eq_str("malformed create", core.obj_get_str(mcb, "title") ?? "", "Untitled session")
+
+                let null_create = http.call_exchange(cr_post_req("/api/chats", "null"))
+                assert null_create.status == 400u16
+                std.test.assert_eq_str("null create", null_create.body_text()?, "{\"error\":\"Invalid JSON body\"}")
+
+                let bad_kind = http.call_exchange(cr_post_req("/api/chats", "{\"kind\":\"bogus\"}"))
+                assert bad_kind.status == 400u16
+                std.test.assert_eq_str("bad kind", bad_kind.body_text()?, "{\"error\":\"Unknown or unavailable session kind\",\"code\":\"session-kind-unavailable\"}")
+
+                let practice = http.call_exchange(cr_post_req("/api/chats", "{\"title\":\"  Practice  \",\"kind\":\"practice\"}"))
+                assert practice.status == 200u16
+                let pb = core.parse_json(practice.body_text()?) ?? std.json.Value.Null
+                let pid = core.obj_get_str(pb, "id") ?? ""
+                std.test.assert_eq_str("practice title", core.obj_get_str(pb, "title") ?? "", "Practice")
+                let pf = http.call_exchange(http.TestReq.get("/api/chats/${pid}"))
+                let pfb = core.parse_json(pf.body_text()?) ?? std.json.Value.Null
+                std.test.assert_eq_str("practice kind", core.obj_get_str(pfb, "kind") ?? "", "practice")
+                assert core.obj_get_bool(pfb, "hasRecord") == .Some(false)
+
+                let renamed = http.call_exchange(cr_put_req("/api/chats/${pid}", "{\"title\":\"  Renamed  \"}"))
+                assert renamed.status == 200u16
+                std.test.assert_eq_str("renamed", renamed.body_text()?, "{\"title\":\"Renamed\"}")
+
+                let bad_rename = http.call_exchange(cr_put_req("/api/chats/${pid}", "{\"title\":\"   \"}"))
+                assert bad_rename.status == 400u16
+                std.test.assert_eq_str("bad rename", bad_rename.body_text()?, "{\"error\":\"title must be a non-empty string\"}")
+
+                let missing_rename = http.call_exchange(cr_put_req("/api/chats/nope", "{\"title\":\"x\"}"))
+                assert missing_rename.status == 404u16
+                std.test.assert_eq_str("missing rename", missing_rename.body_text()?, "{\"error\":\"Not found\"}")
+
+                let list = http.call_exchange(http.TestReq.get("/api/chats"))
+                assert list.status == 200u16
+                let lb = core.parse_json(list.body_text()?) ?? std.json.Value.Null
+                let chats = core.obj_get_list(lb, "chats") ?? std.json.Value.Null
+                assert core.list_len(chats) == 3u64
+                let first = core.list_at(chats, 0u64) ?? std.json.Value.Null
+                assert core.obj_get_bool(first, "busy") == .Some(false)
+                assert core.obj_get_bool(first, "compacting") == .Some(false)
+                assert core.obj_get(first, "phase").is_none()
+                assert core.obj_get(first, "pendingQuestion").is_none()
+                assert core.obj_get(first, "pendingProblem").is_none()
+            }
+        }
+    }
+}
+
+test "PUT /api/chats/:id/settings validates and clamps thinkingLevel" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        cr_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/schema-data")?
+            cr_write_model_levels()?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let created = http.call_exchange(cr_post_req("/api/chats", "{\"title\":\"Settings Chat\"}"))
+                let cb = core.parse_json(created.body_text()?) ?? std.json.Value.Null
+                let id = core.obj_get_str(cb, "id") ?? ""
+
+                let cleared = http.call_exchange(cr_put_req("/api/chats/${id}/settings", "{}"))
+                assert cleared.status == 200u16
+                std.test.assert_eq_str("cleared", cleared.body_text()?, "{\"settings\":{}}")
+
+                let saved = http.call_exchange(cr_put_req(
+                    "/api/chats/${id}/settings",
+                    "{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"high\"}",
+                ))
+                assert saved.status == 200u16
+                std.test.assert_eq_str(
+                    "saved",
+                    saved.body_text()?,
+                    "{\"settings\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"high\"}}",
+                )
+
+                let clamped = http.call_exchange(cr_put_req(
+                    "/api/chats/${id}/settings",
+                    "{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"bogus\"}",
+                ))
+                assert clamped.status == 200u16
+                std.test.assert_eq_str(
+                    "clamped",
+                    clamped.body_text()?,
+                    "{\"settings\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"deepseek/deepseek-v4.1-flash\"},\"thinkingLevel\":\"off\"}}",
+                )
+
+                let unknown = http.call_exchange(cr_put_req("/api/chats/${id}/settings", "{\"model\":{\"provider\":\"nope\",\"id\":\"nope\"}}"))
+                assert unknown.status == 400u16
+                assert (unknown.body_text()?).contains("Unknown provider \\\"nope\\\"")
+
+                let malformed = http.call_exchange(cr_put_req("/api/chats/${id}/settings", "{bad"))
+                assert malformed.status == 400u16
+                std.test.assert_eq_str("malformed", malformed.body_text()?, "{\"error\":\"Invalid JSON body\"}")
+
+                let missing = http.call_exchange(cr_put_req("/api/chats/nope/settings", "{}"))
+                assert missing.status == 404u16
+                std.test.assert_eq_str("missing", missing.body_text()?, "{\"error\":\"Not found\"}")
+            }
+        }
+    }
+}

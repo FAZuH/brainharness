@@ -6,12 +6,12 @@ test "theme write routes create and remove custom themes" {
         std.sys.Env.Test.set("LH_DATA_DIR", "/data")
         std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
-        provide { std.sys.Process.Test, std.sys.MemFs } {
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             std.sys.Fs.make_dir_all("/data/themes")?
             std.sys.Fs.make_dir_all("/packages/schema/data")?
             std.sys.Fs.write("/packages/schema/data/themes.json", std.bytes.of_str("{\"colorKeys\":[\"background\",\"accent\",\"surface\",\"bold\",\"border\",\"italic\",\"text\",\"code\",\"textMuted\",\"error\",\"success\",\"warning\"],\"overrideKeys\":[\"surface\",\"border\",\"text\",\"textMuted\",\"accent\",\"code\",\"error\",\"success\",\"warning\"],\"themes\":[{\"id\":\"default\",\"name\":\"Default\",\"mode\":\"dark\",\"builtin\":true,\"colors\":{\"background\":\"#141414\",\"surface\":\"#1c1c1c\",\"border\":\"#434343\",\"text\":\"#e6e6e6\",\"textMuted\":\"#8d8d8d\",\"accent\":\"#8d8d8d\",\"bold\":\"#e6e6e6\",\"italic\":\"#e6e6e6\",\"code\":\"#e6e6e6\",\"error\":\"#ef4444\",\"success\":\"#22c55e\",\"warning\":\"#f59e0b\"}}]}"))?
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let body = "{\"name\":\"Contract Theme\",\"mode\":\"dark\",\"colors\":{\"background\":\"#000000\",\"surface\":\"#111111\",\"border\":\"#222222\",\"text\":\"#ffffff\",\"textMuted\":\"#aaaaaa\",\"accent\":\"#ff0000\",\"bold\":\"#ffffff\",\"italic\":\"#ffffff\",\"code\":\"#00ff00\",\"error\":\"#ff0000\",\"success\":\"#00ff00\",\"warning\":\"#ffff00\"}}"
                 let created = http.call_exchange(http.TestReq.post("/api/themes").body_json(body))
                 assert created.status == 201u16
@@ -57,7 +57,7 @@ test "prompt override write routes validate and persist" {
             std.sys.Fs.write("/packages/core/prompts/shared/10-voice.md", std.bytes.of_str("voice"))?
             std.sys.Fs.write("/packages/core/prompts/teacher/20-teaching.md", std.bytes.of_str("teach"))?
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let saved = http.call_exchange(http.TestReq.put("/api/settings/prompts/shared/10-voice.md").body_json("{\"text\":\"override text\"}"))
                 assert saved.status == 200u16
                 assert saved.body_text()? == "{\"path\":\"shared/10-voice.md\",\"text\":\"override text\"}"
@@ -95,7 +95,7 @@ test "write routes decode percent-encoded path segments" {
         std.sys.Env.Test.set("LH_DATA_DIR", "/data")
         std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
-        provide { std.sys.Process.Test, std.sys.MemFs } {
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             std.sys.Fs.make_dir_all("/data/themes")?
             std.sys.Fs.make_dir_all("/packages/schema/data")?
             std.sys.Fs.make_dir_all("/packages/core/prompts/shared")?
@@ -106,15 +106,18 @@ test "write routes decode percent-encoded path segments" {
             let paths = core.resolve_paths()
             let static_config = resolve_config("/")
             let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
-            let malformed_id = respond(paths, lock, static_config, "localhost", "http", "/api/themes/%zz", http.Method.Delete, [], "", .None)
+            let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
+            let price_catalog: core.PriceCatalog = core.load_price_catalog()
+            let malformed_id = respond(paths, lock, bus, price_catalog, static_config, "localhost", "http", "/api/themes/%zz", http.Method.Delete, [], "", .None)
             assert malformed_id.status == 404u16
             assert std.text.from_utf8_lossy(http.Body.as_bytes(malformed_id.body)) == ""
-            let invalid = respond(paths, lock, static_config, "localhost", "http", "/api/settings/prompts/..%2f..%2fetc%2fpasswd", http.Method.Put, [], "{\"text\":\"x\"}", .None)
+            let invalid = respond(paths, lock, bus, price_catalog, static_config, "localhost", "http", "/api/settings/prompts/..%2f..%2fetc%2fpasswd", http.Method.Put, [], "{\"text\":\"x\"}", .None)
             assert invalid.status == 400u16
             assert std.text.from_utf8_lossy(http.Body.as_bytes(invalid.body)) == "{\"error\":\"invalid segment path\"}"
-            let encoded = respond(paths, lock, static_config, "localhost", "http", "/api/settings/prompts/shared%2F10-voice.md", http.Method.Put, [], "{\"text\":\"encoded\"}", .None)
+            let encoded = respond(paths, lock, bus, price_catalog, static_config, "localhost", "http", "/api/settings/prompts/shared%2F10-voice.md", http.Method.Put, [], "{\"text\":\"encoded\"}", .None)
             assert encoded.status == 200u16
             assert std.text.from_utf8_lossy(http.Body.as_bytes(encoded.body)) == "{\"path\":\"shared/10-voice.md\",\"text\":\"encoded\"}"
+            core.close(move bus)
             let _ = std.sync.Mutex.into_inner<()>(move lock)
         }
     }
@@ -126,13 +129,13 @@ test "deleting active theme resets appearance.theme to default and preserves ove
         std.sys.Env.Test.set("LH_DATA_DIR", "/data")
         std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
-        provide { std.sys.Process.Test, std.sys.MemFs } {
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             std.sys.Fs.make_dir_all("/data/themes")?
             std.sys.Fs.make_dir_all("/packages/schema/data")?
             std.sys.Fs.write("/packages/schema/data/themes.json", std.bytes.of_str("{\"colorKeys\":[\"background\",\"accent\",\"surface\",\"bold\",\"border\",\"italic\",\"text\",\"code\",\"textMuted\",\"error\",\"success\",\"warning\"],\"overrideKeys\":[\"surface\",\"border\",\"text\",\"textMuted\",\"accent\",\"code\",\"error\",\"success\",\"warning\"],\"themes\":[{\"id\":\"default\",\"name\":\"Default\",\"mode\":\"dark\",\"builtin\":true,\"colors\":{\"background\":\"#141414\",\"surface\":\"#1c1c1c\",\"border\":\"#434343\",\"text\":\"#e6e6e6\",\"textMuted\":\"#8d8d8d\",\"accent\":\"#8d8d8d\",\"bold\":\"#e6e6e6\",\"italic\":\"#e6e6e6\",\"code\":\"#e6e6e6\",\"error\":\"#ef4444\",\"success\":\"#22c55e\",\"warning\":\"#f59e0b\"}}]}"))?
             std.sys.Fs.write("/packages/schema/data/dictation.json", std.bytes.of_str("{\"engines\":[{\"id\":\"openai\",\"label\":\"OpenAI\",\"keyId\":\"OPENAI_API_KEY\"}],\"groqModels\":[\"whisper-large-v3-turbo\"],\"languages\":[{\"code\":\"en\",\"label\":\"English\"}],\"batchLanguages\":[{\"code\":\"en\",\"label\":\"English\"}]}"))?
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let body = "{\"name\":\"Active Theme\",\"mode\":\"dark\",\"colors\":{\"background\":\"#000000\",\"surface\":\"#111111\",\"border\":\"#222222\",\"text\":\"#ffffff\",\"textMuted\":\"#aaaaaa\",\"accent\":\"#ff0000\",\"bold\":\"#ffffff\",\"italic\":\"#ffffff\",\"code\":\"#00ff00\",\"error\":\"#ff0000\",\"success\":\"#00ff00\",\"warning\":\"#ffff00\"}}"
                 let created = http.call_exchange(http.TestReq.post("/api/themes").body_json(body))
                 assert created.status == 201u16
@@ -165,7 +168,7 @@ test "deleting prompt override clears agent.prompts switch and reports switchCle
             std.sys.Fs.write("/packages/core/prompts/shared/10-voice.md", std.bytes.of_str("voice"))?
             std.sys.Fs.write("/packages/core/prompts/teacher/20-teaching.md", std.bytes.of_str("teach"))?
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let saved = http.call_exchange(http.TestReq.put("/api/settings/prompts/shared/10-voice.md").body_json("{\"text\":\"custom\"}"))
                 assert saved.status == 200u16
                 std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"agent\":{\"prompts\":{\"shared/10-voice.md\":true,\"teacher/20-teaching.md\":false}}}"))?
@@ -188,7 +191,7 @@ test "PUT /api/settings/:section validates sections, heals orphans/themes, clamp
         std.sys.Env.Test.set("LH_DATA_DIR", "/data")
         std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
-        provide { std.sys.Process.Test, std.sys.MemFs } {
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             std.sys.Fs.make_dir_all("/data/themes")?
             std.sys.Fs.make_dir_all("/packages/schema/data")?
             std.sys.Fs.make_dir_all("/packages/core/prompts/shared")?
@@ -200,7 +203,7 @@ test "PUT /api/settings/:section validates sections, heals orphans/themes, clamp
             std.sys.Fs.write("/packages/core/prompts/system-prompt.md", std.bytes.of_str("base"))?
             std.sys.Fs.write("/packages/core/prompts/shared/10-voice.md", std.bytes.of_str("voice"))?
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let unknown = http.call_exchange(http.TestReq.put("/api/settings/nope").body_text("{bad"))
                 assert unknown.status == 404u16
                 assert unknown.body_text()? == "{\"error\":\"unknown settings section \\\"nope\\\"\",\"supported\":[\"general\",\"chat\",\"agent\",\"appearance\",\"graph\",\"records\",\"compaction\",\"models\",\"dictation\",\"claudeCode\",\"antigravity\"]}"
@@ -340,7 +343,7 @@ test "compaction includeReasoning rejects non-boolean with exact message" {
             std.sys.Fs.make_dir_all("/packages/schema/data")?
             std.sys.Fs.write("/packages/schema/data/settings-defaults.json", std.bytes.of_str("{\"version\":1,\"factory\":{\"version\":1},\"modelSlots\":[\"strong\",\"cheap\",\"vision\"],\"backgroundModelRoles\":[\"researcher\",\"demoBuilder\",\"visualMaker\",\"extractor\",\"auditor\",\"sideQuestion\"],\"roleSlot\":{\"prober\":\"strong\"},\"disclosures\":{\"userThinking\":{\"expandByDefault\":true,\"action\":\"a\",\"label\":\"l\"}},\"defaultThinkingOrder\":[\"medium\"],\"cacheRetentions\":[\"none\",\"short\",\"long\"],\"transcriptWidth\":{\"minRem\":46,\"maxRem\":120,\"stepRem\":2},\"extractionChunkTokensFloor\":500,\"compactionThresholdFloor\":32000}"))?
             let static_config = resolve_config("/")
-            provide { ServerExchange(static_config) } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
                 let res = http.call_exchange(http.TestReq.put("/api/settings/compaction").body_json("{\"includeReasoning\":\"yes\"}"))
                 assert res.status == 400u16
                 assert res.body_text()? == "{\"error\":\"includeReasoning must be true or false\"}"

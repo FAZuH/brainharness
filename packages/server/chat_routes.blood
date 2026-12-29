@@ -1,0 +1,839 @@
+namespace server
+
+priv const CHAT_TITLE_MAX_CHARS: u64 = 72u64
+priv const CHAT_MAX_GRAPH_PICKS: u64 = 64u64
+
+priv fn cr_is_js_ws(cp: u32) -> bool {
+    (cp >= 0x09u32 && cp <= 0x0Du32) || cp == 0x20u32 || cp == 0xA0u32 ||
+    cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) ||
+    cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 ||
+    cp == 0x205Fu32 || cp == 0x3000u32 || cp == 0xFEFFu32
+}
+
+priv fn cr_utf16_width(cp: u32) -> u64 {
+    if cp > 0xFFFFu32 { 2u64 } else { 1u64 }
+}
+
+priv fn cr_title_from_prompt(prompt: str) -> str {
+    let one_line: str = ""
+    let in_ws = false
+    for cp in prompt.chars() {
+        if cr_is_js_ws(cp) {
+            if !in_ws {
+                one_line.push(" ")
+                in_ws = true
+            }
+        } else {
+            std.text.push_scalar(mut one_line, cp)
+            in_ws = false
+        }
+    }
+    let trimmed = core.js_trim(one_line)
+    let total_u16: u64 = 0u64
+    let last_space_byte: Option<u64> = .None
+    let u16_pos: u64 = 0u64
+    let byte_pos: u64 = 0u64
+    let limit_exceeded = false
+    while byte_pos < trimmed.len() {
+        let dec = std.text.decode_char(trimmed, byte_pos)
+        let cp = dec.c
+        let w = cr_utf16_width(cp)
+        if !limit_exceeded {
+            if u16_pos + w > CHAT_TITLE_MAX_CHARS {
+                limit_exceeded = true
+            } else if cp == 0x20u32 {
+                last_space_byte = .Some(byte_pos)
+            }
+        }
+        u16_pos += w
+        total_u16 += w
+        byte_pos += dec.len
+    }
+    if total_u16 <= CHAT_TITLE_MAX_CHARS {
+        return trimmed.clone()
+    }
+    match last_space_byte {
+        .Some { value: cut } => {
+            let head: str = ""
+            head.push(trimmed[0u64..cut])
+            head.push("…")
+            head
+        },
+        .None => {
+            let head: str = ""
+            let acc: u64 = 0u64
+            for cp in trimmed.chars() {
+                let w = cr_utf16_width(cp)
+                if acc + w > CHAT_TITLE_MAX_CHARS { break }
+                std.text.push_scalar(mut head, cp)
+                acc += w
+            }
+            if head.is_empty() { "" } else {
+                head.push("…")
+                head
+            }
+        },
+    }
+}
+
+priv fn cr_request_target(head: http.RequestHead, rx: [u8]) -> str {
+    let base = std.bytes.to_str(http.path_bytes(rx, head)) ?? ""
+    let off = head.target.off.to_u64()
+    let path_end = off + head.path_len.to_u64()
+    let target_end = off + head.target.len.to_u64()
+    if path_end < target_end && target_end <= rx.len {
+        let q = std.bytes.to_str(rx[path_end..target_end]) ?? ""
+        if !q.is_empty() {
+            let out: str = base.clone()
+            out.push(q)
+            return out
+        }
+    }
+    base.clone()
+}
+
+priv fn cr_query_decode(raw: str) -> Option<str> {
+    let bytes: Vec<u8> = Vec.new()
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 43u8 {
+            bytes.push(32u8)
+            i += 1u64
+        } else if b == 37u8 {
+            if i + 2u64 >= n { return .None }
+            let hi = match hex_val(raw.byte(i + 1u64)) {
+                .Some { value } => value,
+                .None => return .None,
+            }
+            let lo = match hex_val(raw.byte(i + 2u64)) {
+                .Some { value } => value,
+                .None => return .None,
+            }
+            bytes.push(hi * 16u8 + lo)
+            i += 3u64
+        } else {
+            bytes.push(b)
+            i += 1u64
+        }
+    }
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn cr_query_param(raw_path: str, name: str) -> Option<str> {
+    let qpos: u64 = try { raw_path.find("?")? } catch { NotFound { .. } => return .None }
+    let rest = raw_path[qpos + 1u64..raw_path.len()]
+    let end = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == 35u8 {
+            end = i
+            break
+        }
+    }
+    let query: str = rest[0u64..end].clone()
+    for part in std.text.split(query, "&") {
+        if part.is_empty() { continue }
+        let eq: Option<u64> = try { .Some(part.find("=")?) } catch { NotFound { .. } => .None }
+        let (raw_k, raw_v): (str, str) = match eq {
+            .Some { value: idx } => (part[0u64..idx].clone(), part[idx + 1u64..part.len()].clone()),
+            .None => (part.clone(), ""),
+        }
+        let k = match cr_query_decode(raw_k) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        if k == name {
+            return cr_query_decode(raw_v)
+        }
+    }
+    .None
+}
+
+priv fn cr_error_code(status: u16, message: str, code: str) -> http.Response {
+    let o = std.json.object()
+    o.push("error", core.json_str(core.encode_plain_str(message)))
+    o.push("code", core.json_str(core.encode_plain_str(code)))
+    json_response(status, o.finish())
+}
+
+// ─── Model catalog helpers (over core.models + settings_routes ss_clamp_level) ─
+
+pub fn validate_chat_settings(levels: core.ModelLevels, settings: std.json.Value) -> Result<(), str> {
+    let providers = ss_connection_provider_ids(levels)
+    match core.obj_get_obj(settings, "model") {
+        .Some { value: mv } => {
+            let provider = core.obj_get_str(mv, "provider") ?? ""
+            let id = core.obj_get_str(mv, "id") ?? ""
+            ss_validate_model_pair(levels, providers, provider, id)
+        },
+        .None => .Ok(()),
+    }
+}
+
+pub fn clamp_chat_level(levels: core.ModelLevels, settings: std.json.Value, strong: Option<std.json.Value>) -> std.json.Value {
+    let level = match core.obj_get_str(settings, "thinkingLevel") {
+        .Some { value } => value,
+        .None => return settings.clone(),
+    }
+    let model_pair: Option<(str, str)> = match core.obj_get_obj(settings, "model") {
+        .Some { value: mv } => match (core.obj_get_str(mv, "provider"), core.obj_get_str(mv, "id")) {
+            (.Some { value: p }, .Some { value: id }) => .Some((p, id)),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let pair: Option<(str, str)> = match model_pair {
+        .Some { value } => .Some(value),
+        .None => match strong {
+            .Some { value: sv } => {
+                let inner = match core.obj_get_obj(sv, "model") {
+                    .Some { value: mv } => mv,
+                    .None => sv,
+                }
+                match (core.obj_get_str(inner, "provider"), core.obj_get_str(inner, "id")) {
+                    (.Some { value: p }, .Some { value: id }) => .Some((p, id)),
+                    _ => .None,
+                }
+            },
+            .None => .None,
+        },
+    }
+    match pair {
+        .Some { value: (provider, id) } => match core.supported_levels(levels, provider, id) {
+            .Some { value: sup } => {
+                let clamped = ss_clamp_level(sup, level)
+                core.object_set(settings, "thinkingLevel", std.json.Value.Str { value: clamped })
+            },
+            .None => settings.clone(),
+        },
+        .None => settings.clone(),
+    }
+}
+
+pub fn first_composer_model(models: Option<std.json.Value>, session: Option<std.json.Value>, levels: core.ModelLevels) -> core.ModelDisplay {
+    let sess: Option<std.json.Value> = match session {
+        .Some { value } => if value.is_object() { .Some(value.clone()) } else { .None },
+        .None => .None,
+    }
+    let s = match sess {
+        .Some { value } => value,
+        .None => return core.first_composer_model(models, levels),
+    }
+    let strong: Option<std.json.Value> = match models {
+        .Some { value } => if value.is_object() { core.obj_get_obj(value, "strong") } else { .None },
+        .None => .None,
+    }
+    let model_obj: Option<std.json.Value> = match core.obj_get_obj(s, "model") {
+        .Some { value } => .Some(value),
+        .None => match strong {
+            .Some { value: st } => core.obj_get_obj(st, "model"),
+            .None => .None,
+        },
+    }
+    let thinking_level: Option<str> = match core.obj_get_str(s, "thinkingLevel") {
+        .Some { value } => if core.is_thinking_level(value) { .Some(value) } else { .None },
+        .None => match strong {
+            .Some { value: st } => match core.obj_get_str(st, "thinkingLevel") {
+                .Some { value } => if core.is_thinking_level(value) { .Some(value) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+    let mv = match model_obj {
+        .Some { value } => value,
+        .None => return core.ModelDisplay { model: .None, thinking_level, levels: .None },
+    }
+    let provider = match core.obj_get_str(mv, "provider") {
+        .Some { value } => value,
+        .None => return core.ModelDisplay { model: .None, thinking_level, levels: .None },
+    }
+    let id = match core.obj_get_str(mv, "id") {
+        .Some { value } => value,
+        .None => return core.ModelDisplay { model: .None, thinking_level, levels: .None },
+    }
+    let lv = core.supported_levels(levels, provider, id)
+    core.ModelDisplay {
+        model: .Some(core.ModelRef { provider, id }),
+        thinking_level,
+        levels: lv,
+    }
+}
+
+pub fn model_display(paths: core.Paths, session: Option<std.json.Value>) -> core.ModelDisplay needs { std.sys.Fs } {
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let record = core.read_settings(paths, dictation)
+    let models: Option<std.json.Value> = match record {
+        .Some { value } => core.obj_get_obj(value, "models"),
+        .None => .None,
+    }
+    let levels = core.load_model_levels(paths.shared_data_dir)
+    first_composer_model(models, session, levels)
+}
+
+// ─── Graph context marker helper (for POST /api/chats) ───────────────────────
+
+priv struct GraphContextPick {
+    id: str,
+    name: str,
+    statement: str,
+}
+
+priv fn cr_extract_graph_picks(body: std.json.Value) -> Vec<GraphContextPick> {
+    let out: Vec<GraphContextPick> = Vec.new()
+    let gc = match core.obj_get_obj(body, "graphContext") {
+        .Some { value } => value,
+        .None => return out,
+    }
+    let props = match core.obj_get_list(gc, "propositions") {
+        .Some { value } => value,
+        .None => return out,
+    }
+    let n = core.list_len(props)
+    for i in 0..n {
+        if out.len() >= CHAT_MAX_GRAPH_PICKS { break }
+        let item = match core.list_at(props, i) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        if !item.is_object() { continue }
+        let id = match core.obj_get_str(item, "id") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let name = match core.obj_get_str(item, "name") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let statement = match core.obj_get_str(item, "statement") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        out.push(GraphContextPick { id, name, statement })
+    }
+    out
+}
+
+priv struct SelectionChain {
+    id: str,
+    premises: Vec<str>,
+    conclusion: str,
+}
+
+priv fn cr_chains_for_selection(picked_ids: Vec<str>, chains: Vec<core.GraphChain>) -> Vec<SelectionChain> {
+    let selected: std.Set<str> = std.Set.new<str>()
+    for id in picked_ids {
+        let _ = selected.insert(id.clone())
+    }
+    let chained: std.Set<str> = std.Set.new<str>()
+    let included: Vec<SelectionChain> = Vec.new()
+    for chain in chains {
+        let id = match chain.id() {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let conclusion = match chain.conclusion() {
+            .Some { value } => value,
+            .None => continue,
+        }
+        if !selected.contains(conclusion) { continue }
+        let premises = chain.premises()
+        let all_in = for p in premises {
+            if !selected.contains(p) { break false }
+        } else {
+            true
+        }
+        if !all_in { continue }
+        let sorted_premises: Vec<str> = Vec.new()
+        for p in premises {
+            sorted_premises.push(p.clone())
+            let _ = chained.insert(p.clone())
+        }
+        sorted_premises.sort_by { a, b => std.text.cmp(a, b) }
+        let _ = chained.insert(conclusion.clone())
+        included.push(SelectionChain { id, premises: sorted_premises, conclusion })
+    }
+    for id in picked_ids {
+        if !chained.contains(id) {
+            included.push(SelectionChain { id: id.clone(), premises: Vec.new<str>(), conclusion: id.clone() })
+        }
+    }
+    included.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    included
+}
+
+priv fn cr_build_graph_context_message(data_dir: str, picks: Vec<GraphContextPick>) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let nodes = try { core.graph_store_read_nodes(data_dir)? } catch { core.GraphFormatError { .. } => Vec.new<core.GraphNode>() }
+    let chains = try { core.graph_store_read_chains(data_dir)? } catch { core.GraphFormatError { .. } => Vec.new<core.GraphChain>() }
+    let names: std.Map<str, str> = std.Map.new<str, str>()
+    for node in nodes {
+        match (node.id(), node.name()) {
+            (.Some { value: nid }, .Some { value: nname }) => names.insert(nid, nname),
+            _ => {},
+        }
+    }
+    let picked_ids: Vec<str> = Vec.new()
+    for p in picks {
+        if names.contains(p.id) && !vec_has_str(picked_ids, p.id) {
+            picked_ids.push(p.id.clone())
+        }
+    }
+    let sel_chains = cr_chains_for_selection(picked_ids, chains)
+    let chain_lines: Vec<str> = Vec.new()
+    for c in sel_chains {
+        chain_lines.push(core.format_chain_line(c.premises, c.conclusion, names))
+    }
+    let content: str = ""
+    content.push("[Session context] — picked from the learner's knowledge map when starting this session:\n\n")
+    content.push("Propositions (id — name: statement; the problem tool's target field uses these ids):")
+    for p in picks {
+        content.push("\n- [${p.id}] ${p.name}: ${p.statement}")
+    }
+    if chain_lines.len() > 0u64 {
+        content.push("\n\nReasoning chains among them (premises → conclusion):")
+        for line in chain_lines {
+            content.push("\n- ${line}")
+        }
+    }
+    let props_json: Vec<std.json.Value> = Vec.new()
+    for p in picks {
+        let po = std.json.object()
+        po.push("id", std.json.Value.Str { value: p.id.clone() })
+        po.push("name", std.json.Value.Str { value: p.name.clone() })
+        po.push("statement", std.json.Value.Str { value: p.statement.clone() })
+        props_json.push(po.finish())
+    }
+    let chains_json: Vec<std.json.Value> = Vec.new()
+    for line in chain_lines {
+        chains_json.push(std.json.Value.Str { value: line.clone() })
+    }
+    let details = std.json.object()
+    details.push("propositions", core.json_list(props_json))
+    details.push("chains", core.json_list(chains_json))
+    let msg_id = try { core.new_message_id()? } catch { std.os.Errno { .. } => "msg_0" }
+    let now_ms: u64 = (std.time.wall_ns() / 1_000_000i64).to_u64()
+    let msg = std.json.object()
+    msg.push("id", core.json_str(core.encode_plain_str(msg_id)))
+    msg.push("role", core.json_str("custom"))
+    msg.push("customType", core.json_str("graph-context"))
+    msg.push("content", std.json.Value.Str { value: content })
+    msg.push("display", core.json_bool(true))
+    msg.push("details", details.finish())
+    msg.push("timestamp", core.json_u64(now_ms))
+    msg.finish()
+}
+
+// ─── GET /api/chats/:id helpers ──────────────────────────────────────────────
+
+priv fn cr_is_plugin_kind(kind: str) -> bool {
+    kind != "teach" && kind != "practice"
+}
+
+priv fn cr_has_record(chat: core.ChatRecord) -> bool {
+    let kind = chat.kind() ?? "teach"
+    if kind == "practice" { return false }
+    if !cr_is_plugin_kind(kind) { return true }
+    match chat.session_kind_binding() {
+        .Some { value: binding } => match core.obj_get_str(binding, "recordKindId") {
+            .Some { value } => !value.is_empty(),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn cr_plugin_record_bound_practice(chat: core.ChatRecord) -> bool {
+    let kind = chat.kind() ?? "teach"
+    if !cr_is_plugin_kind(kind) { return false }
+    match chat.session_kind_binding() {
+        .Some { value: binding } => {
+            let shape = core.obj_get_str(binding, "shape") ?? ""
+            let rec = core.obj_get_str(binding, "recordKindId")
+            shape == "practice" && rec.is_some()
+        },
+        .None => false,
+    }
+}
+
+priv fn cr_session_coverage_json(data_dir: str, chat: core.ChatRecord) -> std.json.Value needs { std.sys.Fs } {
+    let id = match chat.id() {
+        .Some { value } => value,
+        .None => return core.json_null(),
+    }
+    let kind = chat.kind() ?? "teach"
+    let plugin_kind = cr_is_plugin_kind(kind)
+    let entries: Vec<core.CoverageEntry> = if plugin_kind || kind == "practice" {
+        Vec.new<core.CoverageEntry>()
+    } else {
+        try { core.graph_store_read_coverage(data_dir)? } catch { core.GraphFormatError { .. } => return core.json_null() }
+    }
+    let cov = core.coverage_of(chat.messages(), entries, id)
+    let last_folded_at: Option<str> = .None
+    for entry in entries {
+        let cid = match entry.chat_id() {
+            .Some { value } => value,
+            .None => continue,
+        }
+        if cid != id { continue }
+        match entry.folded_at() {
+            .Some { value: at } => match last_folded_at {
+                .None => last_folded_at = .Some(at),
+                .Some { value: prev } => {
+                    if std.text.cmp(at, prev) is Ordering.Greater {
+                        last_folded_at = .Some(at)
+                    }
+                },
+            },
+            .None => {},
+        }
+    }
+    let o = std.json.object()
+    o.push("totalMessages", core.json_u64(cov.slots.len()))
+    o.push("coveredCount", core.json_u64(cov.covered_count))
+    o.push("uncoveredCount", core.json_u64(cov.uncovered_count))
+    o.push("coveredTokens", core.json_u64(cov.covered_tokens))
+    o.push("uncoveredTokens", core.json_u64(cov.uncovered_tokens))
+    o.push("running", core.json_bool(false))
+    match last_folded_at {
+        .Some { value } => o.push("lastFoldedAt", std.json.Value.Str { value }),
+        .None => o.push("lastFoldedAt", core.json_null()),
+    }
+    o.push("lastError", core.json_null())
+    o.finish()
+}
+
+priv fn cr_dispatch_jobs_json(data_dir: str, chat_id: str) -> std.json.Value needs { std.sys.Fs } {
+    let jobs = core.job_store_list(data_dir, chat_id)
+    let items: Vec<std.json.Value> = Vec.new()
+    for job in jobs {
+        let o = std.json.object()
+        match job.id() { .Some { value } => o.push("id", std.json.Value.Str { value }), .None => {} }
+        match job.kind() { .Some { value } => o.push("kind", std.json.Value.Str { value }), .None => {} }
+        match job.tool_call_id() { .Some { value } => o.push("toolCallId", std.json.Value.Str { value }), .None => {} }
+        match job.status() { .Some { value } => o.push("status", std.json.Value.Str { value }), .None => {} }
+        match job.activity() { .Some { value } => o.push("activity", std.json.Value.Str { value }), .None => {} }
+        match job.created_at() { .Some { value } => o.push("createdAt", std.json.Value.Str { value }), .None => {} }
+        match job.error() { .Some { value } => o.push("error", std.json.Value.Str { value }), .None => {} }
+        match job.plugin() {
+            .Some { value: pv } => if pv.is_object() {
+                let po = std.json.object()
+                match core.obj_get(pv, "label") { .Some { value } => po.push("label", value), .None => {} }
+                match core.obj_get(pv, "toolName") { .Some { value } => po.push("toolName", value), .None => {} }
+                o.push("plugin", po.finish())
+            },
+            .None => {},
+        }
+        items.push(o.finish())
+    }
+    core.json_list(items)
+}
+
+// ─── Route handlers ──────────────────────────────────────────────────────────
+
+priv fn list_chats_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>) -> http.Response needs { std.sys.Fs } {
+    let summaries = std.sync.Mutex.with<(), Vec<core.ChatRecord>>(data_lock, |mut _u: ()| -> Vec<core.ChatRecord> {
+        core.list_chats(paths.data)
+    })
+    let items: Vec<std.json.Value> = Vec.new()
+    for summary in summaries {
+        let obj = core.object_set(summary.raw, "busy", core.json_bool(false))
+        obj = core.object_set(obj, "compacting", core.json_bool(false))
+        items.push(obj)
+    }
+    let o = std.json.object()
+    o.push("chats", core.json_list(items))
+    json_response(200u16, o.finish())
+}
+
+priv fn cr_create_chat_locked(paths: core.Paths, bus: core.EventBus, chat_title: str, kind_arg: Option<str>, picks: Vec<GraphContextPick>) -> Result<core.ChatRecord, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let chat = match core.create_chat(paths.data, bus, chat_title, kind_arg, .None) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let plain_id = core.decode_internal_str(chat.id() ?? "")
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let settings_rec = core.read_settings(paths, dictation)
+    match settings_rec {
+        .Some { value: sr } => match core.obj_get_obj(sr, "models") {
+            .Some { value: models } => match core.obj_get_obj(models, "strong") {
+                .Some { value: strong } => match core.obj_get_obj(strong, "model") {
+                    .Some { value: mv } => match (core.obj_get_str(mv, "provider"), core.obj_get_str(mv, "id")) {
+                        (.Some { value: provider }, .Some { value: model_id }) => {
+                            let mo = std.json.object()
+                            mo.push("provider", std.json.Value.Str { value: provider })
+                            mo.push("id", std.json.Value.Str { value: model_id })
+                            let cs = std.json.object()
+                            cs.push("model", mo.finish())
+                            match core.obj_get_str(strong, "thinkingLevel") {
+                                .Some { value: tl } => cs.push("thinkingLevel", std.json.Value.Str { value: tl }),
+                                .None => {},
+                            }
+                            let _ = core.save_settings(paths.data, plain_id, cs.finish())
+                        },
+                        _ => {},
+                    },
+                    .None => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    if picks.len() > 0u64 {
+        let msg = cr_build_graph_context_message(paths.data, picks)
+        let msgs: Vec<std.json.Value> = Vec.new()
+        msgs.push(msg)
+        let _ = core.save_messages(paths.data, plain_id, core.json_list(msgs), false)
+    }
+    .Ok(chat)
+}
+
+priv fn create_chat_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let parsed: std.json.Value = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => std.json.object().finish(),
+    }
+    if parsed is std.json.Value.Null {
+        return error_response(400u16, "Invalid JSON body")
+    }
+    let raw_title: str = if parsed.is_object() {
+        core.obj_get_str(parsed, "title") ?? ""
+    } else {
+        ""
+    }
+    let title_input: str = if raw_title.is_empty() {
+        "Untitled session"
+    } else {
+        core.decode_internal_str(raw_title)
+    }
+    let chat_title: str = cr_title_from_prompt(title_input)
+    let kind_arg: Option<str> = if parsed.is_object() {
+        match core.obj_get(parsed, "kind") {
+            .None => .None,
+            .Some { value } => match value.as_str() {
+                .Some { value: k } => {
+                    if k == "teach" {
+                        .None
+                    } else if k == "practice" {
+                        .Some("practice")
+                    } else {
+                        return cr_error_code(400u16, "Unknown or unavailable session kind", "session-kind-unavailable")
+                    }
+                },
+                .None => return cr_error_code(400u16, "Unknown or unavailable session kind", "session-kind-unavailable"),
+            },
+        }
+    } else {
+        .None
+    }
+    let picks: Vec<GraphContextPick> = if parsed.is_object() {
+        cr_extract_graph_picks(parsed)
+    } else {
+        Vec.new<GraphContextPick>()
+    }
+    let created: Result<core.ChatRecord, str> = std.sync.Mutex.with<(), Result<core.ChatRecord, str>>(data_lock, |mut _u: ()| -> Result<core.ChatRecord, str> {
+        cr_create_chat_locked(paths, bus, chat_title, kind_arg, picks)
+    })
+    match created {
+        .Ok { value: chat } => {
+            let o = std.json.object()
+            match chat.id() { .Some { value } => o.push("id", std.json.Value.Str { value }), .None => {} }
+            match chat.title() { .Some { value } => o.push("title", std.json.Value.Str { value }), .None => {} }
+            json_response(200u16, o.finish())
+        },
+        .Err { error } => error_response(500u16, error),
+    }
+}
+
+priv fn get_chat_response(paths: core.Paths, price_catalog: core.PriceCatalog, id: str, raw_path: str) -> http.Response needs { std.sys.Fs } {
+    let chat = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Not found"),
+    }
+    let pricing = core.session_cost(price_catalog, chat)
+    match cr_query_param(raw_path, "view") {
+        .Some { value: view_mode } => {
+            if view_mode == "stats" {
+                let o = std.json.object()
+                match core.obj_get(chat.raw, "turns") {
+                    .Some { value } => o.push("turns", value),
+                    .None => {},
+                }
+                o.push("pricing", core.SessionPricing.to_json(pricing))
+                return json_response(200u16, o.finish())
+            }
+        },
+        .None => {},
+    }
+    let projected = core.object_without(chat.raw, "imageSnapshots")
+    projected = core.object_without(projected, "sessionKindBinding")
+    projected = core.object_without(projected, "antigravityResume")
+    projected = core.object_set(projected, "pricing", core.SessionPricing.to_json(pricing))
+    projected = core.object_set(projected, "turnInFlight", core.json_bool(false))
+    projected = core.object_set(projected, "compacting", core.json_bool(false))
+    projected = core.object_set(projected, "coverage", cr_session_coverage_json(paths.data, chat))
+    projected = core.object_set(projected, "hasRecord", core.json_bool(cr_has_record(chat)))
+    projected = core.object_set(projected, "pluginRecordBoundPractice", core.json_bool(cr_plugin_record_bound_practice(chat)))
+    projected = core.object_set(projected, "jobs", cr_dispatch_jobs_json(paths.data, id))
+    projected = core.object_set(projected, "modelDisplay", model_display_json(model_display(paths, chat.settings())))
+    json_response(200u16, projected)
+}
+
+priv fn cr_rename_chat_locked(paths: core.Paths, bus: core.EventBus, id: str, body: str) -> http.Response needs { std.sys.Fs } {
+    if core.get_chat(paths.data, id).is_none() {
+        return error_response(404u16, "Not found")
+    }
+    let parsed = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => return error_response(400u16, "title must be a non-empty string"),
+    }
+    let raw_title = if parsed.is_object() {
+        match core.obj_get_str(parsed, "title") {
+            .Some { value } => value,
+            .None => return error_response(400u16, "title must be a non-empty string"),
+        }
+    } else {
+        return error_response(400u16, "title must be a non-empty string")
+    }
+    let plain_title = core.js_trim(core.decode_internal_str(raw_title))
+    if plain_title.is_empty() {
+        return error_response(400u16, "title must be a non-empty string")
+    }
+    match core.rename_chat(paths.data, bus, id, plain_title) {
+        .Ok { value: record } => {
+            let o = std.json.object()
+            match record.title() { .Some { value } => o.push("title", std.json.Value.Str { value }), .None => {} }
+            json_response(200u16, o.finish())
+        },
+        .Err { error } => error_response(500u16, error),
+    }
+}
+
+priv fn rename_chat_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, id: str, body: str) -> http.Response needs { std.sys.Fs } {
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        cr_rename_chat_locked(paths, bus, id, body)
+    })
+}
+
+priv fn cr_put_chat_settings_locked(paths: core.Paths, id: str, body: str) -> http.Response needs { std.sys.Fs } {
+    if core.get_chat(paths.data, id).is_none() {
+        return error_response(404u16, "Not found")
+    }
+    let parsed_body: std.json.Value = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => std.json.Value.Null,
+    }
+    let settings = match ss_parse_chat(parsed_body) {
+        .Ok { value } => value,
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+    let levels = core.load_model_levels(paths.shared_data_dir)
+    match validate_chat_settings(levels, settings) {
+        .Ok { .. } => {},
+        .Err { error } => return error_response_raw(400u16, error),
+    }
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let strong: Option<std.json.Value> = match core.read_settings(paths, dictation) {
+        .Some { value: sr } => match core.obj_get_obj(sr, "models") {
+            .Some { value: models } => core.obj_get_obj(models, "strong"),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let clamped = clamp_chat_level(levels, settings, strong)
+    match core.save_settings(paths.data, id, clamped) {
+        .Ok { .. } => {
+            let o = std.json.object()
+            o.push("settings", clamped)
+            json_response(200u16, o.finish())
+        },
+        .Err { error } => error_response(500u16, error),
+    }
+}
+
+priv fn put_chat_settings_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, id: str, body: str) -> http.Response needs { std.sys.Fs } {
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        cr_put_chat_settings_locked(paths, id, body)
+    })
+}
+
+priv enum ChatRouteTarget {
+    Collection,
+    Item { id: str },
+    Settings { id: str },
+}
+
+priv fn parse_chat_route_target(collapsed: str) -> Option<ChatRouteTarget> {
+    if collapsed == "/api/chats" {
+        return .Some(ChatRouteTarget.Collection)
+    }
+    let prefix = "/api/chats/"
+    if !collapsed.starts_with(prefix) { return .None }
+    let tail = collapsed[prefix.len()..collapsed.len()]
+    if tail.is_empty() { return .Some(ChatRouteTarget.Collection) }
+    let slash_pos: Option<u64> = try { .Some(tail.find("/")?) } catch { NotFound { .. } => .None }
+    match slash_pos {
+        .None => match decode_strict(tail) {
+            .Some { value: id } => .Some(ChatRouteTarget.Item { id }),
+            .None => .None,
+        },
+        .Some { value: slash } => {
+            let raw_id = tail[0u64..slash]
+            let rest = tail[slash + 1u64..tail.len()]
+            if raw_id.is_empty() || rest != "settings" { return .None }
+            match decode_strict(raw_id) {
+                .Some { value: id } => .Some(ChatRouteTarget.Settings { id }),
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn chat_route_response(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    price_catalog: core.PriceCatalog,
+    method: http.Method,
+    raw_path: str,
+    normalized_path: str,
+    body: str,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let collapsed = collapse_slashes(normalized_path)
+    let target = match parse_chat_route_target(collapsed) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let is_get = (method is http.Method.Get) || (method is http.Method.Head)
+    match target {
+        ChatRouteTarget.Collection => {
+            if is_get {
+                .Some(list_chats_response(paths, data_lock))
+            } else if method is http.Method.Post {
+                .Some(create_chat_response(paths, data_lock, bus, body))
+            } else {
+                .None
+            }
+        },
+        ChatRouteTarget.Item { id } => {
+            if is_get {
+                .Some(get_chat_response(paths, price_catalog, id, raw_path))
+            } else if method is http.Method.Put {
+                .Some(rename_chat_response(paths, data_lock, bus, id, body))
+            } else {
+                .None
+            }
+        },
+        ChatRouteTarget.Settings { id } => {
+            if method is http.Method.Put {
+                .Some(put_chat_settings_response(paths, data_lock, id, body))
+            } else {
+                .None
+            }
+        },
+    }
+}
