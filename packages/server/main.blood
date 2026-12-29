@@ -583,6 +583,10 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core
         json_response(200u16, prompts_response(paths))
     } else if path == "/api/jobs" {
         jobs_response(paths, raw_path)
+    } else if path == "/api/graph" {
+        get_graph_response(paths, data_lock)
+    } else if path == "/api/graph/sources" {
+        get_graph_sources_response(paths, data_lock)
     } else if path == "/api/graph/render-settings" {
         get_render_settings_response(paths)
     } else if path == "/api/graph/status" {

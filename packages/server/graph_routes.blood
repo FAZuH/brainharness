@@ -29,6 +29,297 @@ pub fn graph_status_response() -> http.Response {
     json_response(200u16, o.finish())
 }
 
+priv fn json_internal_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn json_f64_value(x: f64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: core.js_number(x) } }
+}
+
+priv fn graph_edges_to_json(edges: Vec<core.GraphEdge>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for e in edges {
+        let o = std.json.object()
+        o.push("from", json_internal_str(e.from))
+        o.push("to", json_internal_str(e.to))
+        items.push(o.finish())
+    }
+    core.json_list(items)
+}
+
+priv fn graph_str_list_to_json(values: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for v in values {
+        items.push(json_internal_str(v))
+    }
+    core.json_list(items)
+}
+
+priv fn graph_snapshot_to_json(snap: core.GraphSnapshot) -> std.json.Value {
+    let nodes: Vec<std.json.Value> = Vec.new()
+    for n in snap.nodes {
+        nodes.push(n.to_json())
+    }
+    let propositions: Vec<std.json.Value> = Vec.new()
+    for p in snap.propositions {
+        propositions.push(p.to_json())
+    }
+    let imp_links: Vec<std.json.Value> = Vec.new()
+    for link in snap.imp_links {
+        let lo = std.json.object()
+        lo.push("id", json_internal_str(link.id))
+        lo.push("premises", graph_str_list_to_json(link.premises))
+        lo.push("conclusion", json_internal_str(link.conclusion))
+        imp_links.push(lo.finish())
+    }
+    let chains: Vec<std.json.Value> = Vec.new()
+    for c in snap.chains {
+        chains.push(c.to_json())
+    }
+    let sessions = std.json.object()
+    for k in snap.sessions.keys_view() {
+        match snap.sessions.lookup(k.clone()) {
+            .Some { value } => sessions.push(k.clone(), json_internal_str(value)),
+            .None => {},
+        }
+    }
+    let file_sources = std.json.object()
+    for k in snap.file_sources.keys_view() {
+        match snap.file_sources.lookup(k.clone()) {
+            .Some { value } => file_sources.push(k.clone(), json_internal_str(value)),
+            .None => {},
+        }
+    }
+    let node_sessions = std.json.object()
+    for k in snap.node_sessions.keys_view() {
+        match snap.node_sessions.lookup(k.clone()) {
+            .Some { value } => node_sessions.push(k.clone(), graph_str_list_to_json(value)),
+            .None => {},
+        }
+    }
+    let clusters: Vec<std.json.Value> = Vec.new()
+    for c in snap.clusters {
+        let co = std.json.object()
+        co.push("id", json_internal_str(c.id))
+        match c.label {
+            .Some { value } => co.push("label", json_internal_str(value)),
+            .None => co.push("label", core.json_null()),
+        }
+        co.push("members", graph_str_list_to_json(c.members))
+        clusters.push(co.finish())
+    }
+    let o = std.json.object()
+    o.push("nodes", core.json_list(nodes))
+    o.push("propositions", core.json_list(propositions))
+    o.push("edges", graph_edges_to_json(snap.edges))
+    o.push("logicalEdges", graph_edges_to_json(snap.logical_edges))
+    o.push("impLinks", core.json_list(imp_links))
+    o.push("chains", core.json_list(chains))
+    o.push("sessions", sessions.finish())
+    o.push("fileSources", file_sources.finish())
+    o.push("nodeSessions", node_sessions.finish())
+    o.push("clusters", core.json_list(clusters))
+    match snap.positions {
+        .Some { value: pos_map } => {
+            if pos_map.len() > 0u64 {
+                let po = std.json.object()
+                for k in pos_map.keys_view() {
+                    match pos_map.lookup(k.clone()) {
+                        .Some { value: pos } => {
+                            let xy = std.json.object()
+                            xy.push("x", json_f64_value(pos.x))
+                            xy.push("y", json_f64_value(pos.y))
+                            po.push(k.clone(), xy.finish())
+                        },
+                        .None => {},
+                    }
+                }
+                o.push("positions", po.finish())
+            }
+        },
+        .None => {},
+    }
+    o.finish()
+}
+
+priv fn graph_source_file_label(file_path: str) -> str {
+    let bytes: [u8] = file_path
+    let sep: i64 = -1i64
+    let i = 0u64
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == 47u8 || b == 92u8 { sep = i.to_i64() }
+        i += 1u64
+    }
+    let base: str = if sep >= 0i64 { file_path[(sep + 1i64).to_u64()..].clone() } else { file_path.clone() }
+    let base2: str = if base.is_empty() { file_path.clone() } else { base }
+    let bbytes: [u8] = base2
+    let dot: i64 = -1i64
+    let j = 0u64
+    while j < bbytes.len {
+        if bbytes[j] == 46u8 { dot = j.to_i64() }
+        j += 1u64
+    }
+    if dot >= 0i64 && (dot + 1i64) < bbytes.len.to_i64() {
+        let stripped = base2[0u64..dot.to_u64()].clone()
+        if stripped.is_empty() { base2 } else { stripped }
+    } else {
+        base2
+    }
+}
+
+priv fn source_entry_set(mut vals: Vec<std.json.Value>, mut idx: std.Map<str, u64>, id: str, value: std.json.Value) {
+    match idx.lookup(id.clone()) {
+        .Some { value: pos } => {
+            vals[pos] = value.clone()
+        },
+        .None => {
+            idx.insert(id.clone(), vals.len())
+            vals.push(value.clone())
+        },
+    }
+}
+
+pub fn get_graph_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>) -> http.Response needs { std.sys.Fs } {
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        let nodes = try { core.graph_store_read_nodes(paths.data)? } catch {
+            core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+        }
+        let chains = try { core.graph_store_read_chains(paths.data)? } catch {
+            core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+        }
+        let sources = try { core.graph_store_read_sources(paths.data)? } catch {
+            core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+        }
+        let organization = try { core.graph_store_read_source_organization(paths.data)? } catch {
+            core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+            core.GraphStoreError { .. } => return error_response(500u16, "Could not read source organization."),
+            std.sys.IoError { .. } => return error_response(500u16, "Could not read source organization."),
+        }
+        let source_names: std.Map<str, str> = std.Map.new<str, str>()
+        for entry in organization.placements() {
+            match entry.1.name() {
+                .Some { value: name } => source_names.insert(entry.0.clone(), name),
+                .None => {},
+            }
+        }
+        let graph = core.get_graph(nodes, chains)
+        let seen_chats: std.Set<str> = std.Set.new<str>()
+        let chats: Vec<core.ChatRecord> = Vec.new()
+        for node in graph.nodes {
+            for pt in node.provenance() {
+                if !seen_chats.contains(pt.chat_id.clone()) {
+                    seen_chats.insert(pt.chat_id.clone())
+                    match core.get_chat(paths.data, core.decode_internal_str(pt.chat_id)) {
+                        .Some { value } => chats.push(value),
+                        .None => {},
+                    }
+                }
+            }
+        }
+        for chain in graph.chains {
+            for pt in chain.provenance() {
+                if !seen_chats.contains(pt.chat_id.clone()) {
+                    seen_chats.insert(pt.chat_id.clone())
+                    match core.get_chat(paths.data, core.decode_internal_str(pt.chat_id)) {
+                        .Some { value } => chats.push(value),
+                        .None => {},
+                    }
+                }
+            }
+        }
+        let positions: std.Map<str, core.Position> = std.Map.new<str, core.Position>()
+        for entry in core.graph_store_read_positions(paths.data) {
+            positions.insert(entry.0.clone(), entry.1)
+        }
+        let snapshot = core.graph_snapshot(graph, chats, sources, positions, source_names)
+        json_response(200u16, graph_snapshot_to_json(snapshot))
+    })
+}
+
+pub fn get_graph_sources_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>) -> http.Response needs { std.sys.Fs } {
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        let organization = try { core.graph_store_read_source_organization(paths.data)? } catch {
+            core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+            core.GraphStoreError { .. } => return error_response(500u16, "Could not read source organization."),
+            std.sys.IoError { .. } => return error_response(500u16, "Could not read source organization."),
+        }
+        let sources_list = try { core.graph_store_read_sources(paths.data)? } catch {
+            core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+        }
+        let nodes = try { core.graph_store_read_nodes(paths.data)? } catch {
+            core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+        }
+        let chains = try { core.graph_store_read_chains(paths.data)? } catch {
+            core.GraphFormatError { .. } => return error_response(500u16, "Unsupported graph format version"),
+        }
+        let chats = core.list_chats(paths.data)
+        let vals: Vec<std.json.Value> = Vec.new()
+        let idx: std.Map<str, u64> = std.Map.new<str, u64>()
+        for c in chats {
+            let id = c.id() ?? ""
+            let o = std.json.object()
+            o.push("id", json_internal_str(id))
+            o.push("kind", json_internal_str("chat"))
+            o.push("chatKind", match c.kind() {
+                .Some { value } => json_internal_str(value),
+                .None => core.json_null(),
+            })
+            o.push("label", match c.title() {
+                .Some { value } => json_internal_str(value),
+                .None => core.json_null(),
+            })
+            o.push("createdAt", match c.created_at() {
+                .Some { value } => json_internal_str(value),
+                .None => core.json_null(),
+            })
+            match core.obj_get_bool(c.raw, "hasRecord") {
+                .Some { value: false } => o.push("hasRecord", core.json_bool(false)),
+                _ => {},
+            }
+            source_entry_set(mut vals, mut idx, id, o.finish())
+        }
+        for s in sources_list {
+            let id = s.id() ?? ""
+            let file_path = s.file_path() ?? ""
+            let label = match core.placement_of(organization, id) {
+                .Some { value: p } => match p.name() {
+                    .Some { value: n } => n,
+                    .None => graph_source_file_label(file_path),
+                },
+                .None => graph_source_file_label(file_path),
+            }
+            let o = std.json.object()
+            o.push("id", json_internal_str(id))
+            o.push("kind", json_internal_str("notes"))
+            o.push("label", json_internal_str(label))
+            o.push("filePath", json_internal_str(file_path))
+            o.push("createdAt", match s.imported_at() {
+                .Some { value } => json_internal_str(value),
+                .None => core.json_null(),
+            })
+            source_entry_set(mut vals, mut idx, id, o.finish())
+        }
+        for node in core.get_graph(nodes, chains).nodes {
+            for p in node.provenance() {
+                if !idx.contains(p.chat_id) {
+                    let o = std.json.object()
+                    o.push("id", json_internal_str(p.chat_id))
+                    o.push("kind", json_internal_str("missing"))
+                    o.push("label", core.json_null())
+                    o.push("createdAt", core.json_null())
+                    source_entry_set(mut vals, mut idx, p.chat_id, o.finish())
+                }
+            }
+        }
+        let out = std.json.object()
+        out.push("organization", organization.to_json())
+        out.push("sources", core.json_list(vals))
+        json_response(200u16, out.finish())
+    })
+}
+
 fn graph_test_paths() -> core.Paths {
     core.Paths {
         root: "/",
@@ -123,6 +414,12 @@ test "graph routes dispatch through respond" {
             let status = respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/status", http.Method.Get, [], "", .None)
             graph_assert_json(status, 200u16, "{\"runs\":[]}")
 
+            let empty_graph = respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph", http.Method.Get, [], "", .None)
+            graph_assert_json(empty_graph, 200u16, "{\"nodes\":[],\"propositions\":[],\"edges\":[],\"logicalEdges\":[],\"impLinks\":[],\"chains\":[],\"sessions\":{},\"fileSources\":{},\"nodeSessions\":{},\"clusters\":[]}")
+
+            let empty_sources = respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/sources", http.Method.Get, [], "", .None)
+            graph_assert_json(empty_sources, 200u16, "{\"organization\":{\"version\":1,\"folders\":[],\"placements\":{}},\"sources\":[]}")
+
             let missing = respond(paths, lock, bus, prices, static_cfg, "localhost", "http", "/api/graph/render-settings", http.Method.Get, [], "", .None)
             graph_assert_json(missing, 200u16, "null")
 
@@ -139,5 +436,108 @@ test "graph routes dispatch through respond" {
             core.close(move bus)
             let _ = std.sync.Mutex.into_inner<()>(move lock)
         }
+    }
+}
+
+test "graph get returns snapshot with source organization names and positions" {
+    provide { std.sys.MemFs } {
+        let paths = graph_test_paths()
+        std.sys.Fs.make_dir_all("/data/graph")?
+        std.sys.Fs.make_dir_all("/data/chats")?
+
+        let chat = "{\"id\":\"chat_1\",\"title\":\"Linear Algebra\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-02T00:00:00Z\",\"messages\":[]}"
+        std.sys.Fs.write("/data/chats/chat_1.json", std.bytes.of_str(chat))?
+
+        let sources = "{\"src_1\":{\"id\":\"src_1\",\"filePath\":\"/notes/calculus.md\",\"importedAt\":\"2026-01-03T00:00:00Z\"}}"
+        std.sys.Fs.write("/data/graph/sources.json", std.bytes.of_str(sources))?
+
+        let org = "{\"version\":1,\"folders\":[{\"id\":\"folder_1\",\"name\":\"Math\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00Z\"}],\"placements\":{\"src_1\":{\"folderId\":\"folder_1\",\"name\":\"Renamed Calculus\"}}}"
+        std.sys.Fs.write("/data/graph/source-organization.json", std.bytes.of_str(org))?
+
+        let nodes = "{\"id\":\"n1\",\"name\":\"A\",\"statement\":\"s1\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"src_1\",\"messageId\":\"m1\"}]}\n{\"id\":\"n2\",\"name\":\"B\",\"statement\":\"s2\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"src_1\",\"messageId\":\"m2\"}]}\n{\"id\":\"n3\",\"name\":\"C\",\"statement\":\"s3\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"src_1\",\"messageId\":\"m3\"}]}\n{\"id\":\"n4\",\"name\":\"D\",\"statement\":\"s4\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"chat_1\",\"messageId\":\"m4\"}]}\n"
+        std.sys.Fs.write("/data/graph/nodes.jsonl", std.bytes.of_str(nodes))?
+
+        let chains = "{\"id\":\"c1\",\"premises\":[\"n1\",\"n2\"],\"conclusion\":\"n3\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"provenance\":[{\"chatId\":\"src_1\",\"messageId\":\"m5\"}]}\n"
+        std.sys.Fs.write("/data/graph/chains.jsonl", std.bytes.of_str(chains))?
+
+        let positions = "{\"positions\":{\"n1\":{\"x\":1.5,\"y\":-2}},\"updatedAt\":\"2026-01-04T00:00:00Z\"}"
+        std.sys.Fs.write("/data/graph/positions.json", std.bytes.of_str(positions))?
+
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let res = get_graph_response(paths, lock)
+        std.test.assert_eq("status", res.status, 200u16)
+        std.test.assert_eq_str("content-type", http.Response.header(res, "Content-Type") ?? "", "application/json")
+        assert http.Response.header(res, "Cache-Control").is_none()
+        let body = graph_body_text(res)
+        let parsed = core.parse_json(body) ?? core.json_null()
+        let clusters = core.obj_get_list(parsed, "clusters") ?? core.json_list(Vec.new<std.json.Value>())
+        match clusters {
+            .List { items } => {
+                std.test.assert_eq("cluster count", items.len(), 1u64)
+                std.test.assert_eq_str("cluster label", core.obj_get_str(items.get(0), "label") ?? "", "Renamed Calculus")
+            },
+            _ => std.test.assert_eq("clusters is list", false, true),
+        }
+        let pos_obj = core.obj_get_obj(parsed, "positions") ?? core.json_null()
+        let n1_pos = core.obj_get_obj(pos_obj, "n1") ?? core.json_null()
+        std.test.assert_eq("n1 x", core.obj_get_f64(n1_pos, "x") ?? 0.0, 1.5)
+        std.test.assert_eq("n1 y", core.obj_get_f64(n1_pos, "y") ?? 0.0, -2.0)
+        let sessions = core.obj_get_obj(parsed, "sessions") ?? core.json_null()
+        std.test.assert_eq_str("session title", core.obj_get_str(sessions, "chat_1") ?? "", "Linear Algebra")
+        let file_sources = core.obj_get_obj(parsed, "fileSources") ?? core.json_null()
+        std.test.assert_eq_str("file source path", core.obj_get_str(file_sources, "src_1") ?? "", "/notes/calculus.md")
+        let imp_links = core.obj_get_list(parsed, "impLinks") ?? core.json_list(Vec.new<std.json.Value>())
+        match imp_links {
+            .List { items } => std.test.assert_eq("impLinks count", items.len(), 1u64),
+            _ => std.test.assert_eq("impLinks is list", false, true),
+        }
+
+        let _ = std.sync.Mutex.into_inner<()>(move lock)
+    }
+}
+
+test "graph sources returns organization and chat, notes, missing entries" {
+    provide { std.sys.MemFs } {
+        let paths = graph_test_paths()
+        std.sys.Fs.make_dir_all("/data/graph")?
+        std.sys.Fs.make_dir_all("/data/chats")?
+
+        let chat = "{\"id\":\"chat_1\",\"title\":\"Algebra\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-02T00:00:00Z\",\"messages\":[]}"
+        std.sys.Fs.write("/data/chats/chat_1.json", std.bytes.of_str(chat))?
+
+        let sources = "{\"src_1\":{\"id\":\"src_1\",\"filePath\":\"/notes/renamed.md\",\"importedAt\":\"2026-01-03T00:00:00Z\"},\"src_2\":{\"id\":\"src_2\",\"filePath\":\"/notes/raw.notes.txt\",\"importedAt\":\"2026-01-04T00:00:00Z\"}}"
+        std.sys.Fs.write("/data/graph/sources.json", std.bytes.of_str(sources))?
+
+        let org = "{\"version\":1,\"folders\":[{\"id\":\"folder_1\",\"name\":\"Docs\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00Z\"}],\"placements\":{\"src_1\":{\"folderId\":\"folder_1\",\"name\":\"Custom Name\"}}}"
+        std.sys.Fs.write("/data/graph/source-organization.json", std.bytes.of_str(org))?
+
+        let nodes = "{\"id\":\"n1\",\"name\":\"A\",\"statement\":\"s1\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"aliases\":[],\"provenance\":[{\"chatId\":\"gone_1\",\"messageId\":\"m1\"},{\"chatId\":\"chat_1\",\"messageId\":\"m2\"}]}\n"
+        std.sys.Fs.write("/data/graph/nodes.jsonl", std.bytes.of_str(nodes))?
+
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let res = get_graph_sources_response(paths, lock)
+        let expected = "{\"organization\":{\"version\":1,\"folders\":[{\"id\":\"folder_1\",\"name\":\"Docs\",\"parentId\":null,\"createdAt\":\"2026-01-01T00:00:00Z\"}],\"placements\":{\"src_1\":{\"folderId\":\"folder_1\",\"name\":\"Custom Name\"}}},\"sources\":[{\"id\":\"chat_1\",\"kind\":\"chat\",\"chatKind\":\"teach\",\"label\":\"Algebra\",\"createdAt\":\"2026-01-01T00:00:00Z\"},{\"id\":\"src_1\",\"kind\":\"notes\",\"label\":\"Custom Name\",\"filePath\":\"/notes/renamed.md\",\"createdAt\":\"2026-01-03T00:00:00Z\"},{\"id\":\"src_2\",\"kind\":\"notes\",\"label\":\"raw.notes\",\"filePath\":\"/notes/raw.notes.txt\",\"createdAt\":\"2026-01-04T00:00:00Z\"},{\"id\":\"gone_1\",\"kind\":\"missing\",\"label\":null,\"createdAt\":null}]}"
+        graph_assert_json(res, 200u16, expected)
+
+        let _ = std.sync.Mutex.into_inner<()>(move lock)
+    }
+}
+
+test "graph get and sources refuse newer format version and corrupt organization" {
+    provide { std.sys.MemFs } {
+        let paths = graph_test_paths()
+        std.sys.Fs.make_dir_all("/data/graph")?
+        std.sys.Fs.write("/data/graph/format.json", std.bytes.of_str("{\"version\":999}"))?
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        graph_assert_json(get_graph_response(paths, lock), 500u16, "{\"error\":\"Unsupported graph format version\"}")
+        graph_assert_json(get_graph_sources_response(paths, lock), 500u16, "{\"error\":\"Unsupported graph format version\"}")
+        let _ = std.sync.Mutex.into_inner<()>(move lock)
+
+        std.sys.Fs.write("/data/graph/format.json", std.bytes.of_str("{\"version\":1}"))?
+        std.sys.Fs.write("/data/graph/source-organization.json", std.bytes.of_str("{bad"))?
+        let lock2: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        graph_assert_json(get_graph_sources_response(paths, lock2), 500u16, "{\"error\":\"Could not read source organization.\"}")
+
+        let _ = std.sync.Mutex.into_inner<()>(move lock2)
     }
 }
