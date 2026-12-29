@@ -435,3 +435,108 @@ test "title_from_prompt cuts at grapheme boundaries" {
     let prefix70 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     std.test.assert_eq_str("zwj emoji kept whole", cr_title_from_prompt("${prefix70}👨\u{200D}👩\u{200D}👧"), "${prefix70}…")
 }
+
+test "title_from_prompt clusters internal escape pairs as what they represent" {
+    let a69 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a70 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a71 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let e000 = "\u{E000}\u{E000}"
+    let d800 = "\u{E000}\u{E001}"
+    let marks72 = "\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}"
+
+    // Combining marks attach to escape pairs.
+    std.test.assert_eq_str("a71+E000+0301+b", cr_title_from_prompt("${a71}${e000}\u{0301}b"), "${a71}…")
+    std.test.assert_eq_str("a71+D800+0301+b", cr_title_from_prompt("${a71}${d800}\u{0301}b"), "${a71}…")
+    std.test.assert_eq_str("E000+0301*72", cr_title_from_prompt("${e000}${marks72}"), "")
+    std.test.assert_eq_str("D800+0301*72", cr_title_from_prompt("${d800}${marks72}"), "")
+
+    // Prepend (U+0600) must never split a following escape pair.
+    std.test.assert_eq_str("a70+0600+D800+b", cr_title_from_prompt("${a70}\u{0600}${d800}b"), "${a70}\u{0600}${d800}…")
+    std.test.assert_eq_str("a70+0600+E000+b", cr_title_from_prompt("${a70}\u{0600}${e000}b"), "${a70}\u{0600}${e000}…")
+    std.test.assert_eq_str("a70+0600+D800+0301+b", cr_title_from_prompt("${a70}\u{0600}${d800}\u{0301}b"), "${a70}…")
+    std.test.assert_eq_str("a70+0600+E000+0301+b", cr_title_from_prompt("${a70}\u{0600}${e000}\u{0301}b"), "${a70}…")
+
+    // Additional mixes verified against TS titleFromPrompt (Intl.Segmenter).
+    std.test.assert_eq_str("a70+D800+0301+b", cr_title_from_prompt("${a70}${d800}\u{0301}b"), "${a70}${d800}\u{0301}…")
+    std.test.assert_eq_str("a70+E000+0301+b", cr_title_from_prompt("${a70}${e000}\u{0301}b"), "${a70}${e000}\u{0301}…")
+    std.test.assert_eq_str("a70+0600+E000+D800+b", cr_title_from_prompt("${a70}\u{0600}${e000}${d800}b"), "${a70}\u{0600}${e000}…")
+    std.test.assert_eq_str("a70+0600+D800+0600+0301+b", cr_title_from_prompt("${a70}\u{0600}${d800}\u{0600}\u{0301}b"), "${a70}\u{0600}${d800}…")
+    std.test.assert_eq_str("a70+0600+E000+0600+0301+b", cr_title_from_prompt("${a70}\u{0600}${e000}\u{0600}\u{0301}b"), "${a70}\u{0600}${e000}…")
+    std.test.assert_eq_str("a69+0600+D800+0301+b", cr_title_from_prompt("${a69}\u{0600}${d800}\u{0301}b"), "${a69}\u{0600}${d800}\u{0301}…")
+    std.test.assert_eq_str("a69+0600+0600+D800+0301+b", cr_title_from_prompt("${a69}\u{0600}\u{0600}${d800}\u{0301}b"), "${a69}…")
+    std.test.assert_eq_str("a70+D800+0903+b", cr_title_from_prompt("${a70}${d800}\u{0903}b"), "${a70}${d800}\u{0903}…")
+    std.test.assert_eq_str("a70+E000+0903+b", cr_title_from_prompt("${a70}${e000}\u{0903}b"), "${a70}${e000}\u{0903}…")
+    std.test.assert_eq_str("a70+0600+D800+0903+b", cr_title_from_prompt("${a70}\u{0600}${d800}\u{0903}b"), "${a70}…")
+    std.test.assert_eq_str("a70+0600+E000+0903+b", cr_title_from_prompt("${a70}\u{0600}${e000}\u{0903}b"), "${a70}…")
+    std.test.assert_eq_str("a70+D800+0301+0302+b", cr_title_from_prompt("${a70}${d800}\u{0301}\u{0302}b"), "${a70}…")
+    std.test.assert_eq_str("a70+0600+D800+200D+2764+b", cr_title_from_prompt("${a70}\u{0600}${d800}\u{200D}\u{2764}b"), "${a70}…")
+    std.test.assert_eq_str("a70+0600+E000+200D+2764+b", cr_title_from_prompt("${a70}\u{0600}${e000}\u{200D}\u{2764}b"), "${a70}…")
+    std.test.assert_eq_str("a70+D800+200D+D800+b", cr_title_from_prompt("${a70}${d800}\u{200D}${d800}b"), "${a70}${d800}\u{200D}…")
+    std.test.assert_eq_str("a70+1F468+200D+D800+b", cr_title_from_prompt("${a70}\u{1F468}\u{200D}${d800}b"), "${a70}…")
+    std.test.assert_eq_str("a70+1F468+200D+E000+b", cr_title_from_prompt("${a70}\u{1F468}\u{200D}${e000}b"), "${a70}…")
+    std.test.assert_eq_str("a71+D800+0600+b", cr_title_from_prompt("${a71}${d800}\u{0600}b"), "${a71}${d800}…")
+    std.test.assert_eq_str("a71+E000+0600+b", cr_title_from_prompt("${a71}${e000}\u{0600}b"), "${a71}${e000}…")
+    std.test.assert_eq_str("a71+D800+FE0F+b", cr_title_from_prompt("${a71}${d800}\u{FE0F}b"), "${a71}…")
+    std.test.assert_eq_str("a71+E000+FE0F+b", cr_title_from_prompt("${a71}${e000}\u{FE0F}b"), "${a71}…")
+    std.test.assert_eq_str("a71+D800+200D+1F469+b", cr_title_from_prompt("${a71}${d800}\u{200D}\u{1F469}b"), "${a71}…")
+    std.test.assert_eq_str("a71+E000+200D+1F469+b", cr_title_from_prompt("${a71}${e000}\u{200D}\u{1F469}b"), "${a71}…")
+    std.test.assert_eq_str("a71+D800+1F1FA+b", cr_title_from_prompt("${a71}${d800}\u{1F1FA}b"), "${a71}${d800}…")
+    std.test.assert_eq_str("a71+1F1FA+D800+b", cr_title_from_prompt("${a71}\u{1F1FA}${d800}b"), "${a71}…")
+
+    // Verify POST /api/chats falls back to "Untitled session" when cluster exceeds 72 units.
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        cr_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/schema-data")?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let r1 = http.call_exchange(cr_post_req("/api/chats", "{\"title\":\"\u{E000}${marks72}\"}"))
+                assert r1.status == 200u16
+                let b1 = core.parse_json(r1.body_text()?) ?? std.json.Value.Null
+                std.test.assert_eq_str("post E000+marks72", core.obj_get_str(b1, "title") ?? "", "Untitled session")
+
+                let r2 = http.call_exchange(cr_post_req("/api/chats", "{\"title\":\"\\ud800${marks72}\"}"))
+                assert r2.status == 200u16
+                let b2 = core.parse_json(r2.body_text()?) ?? std.json.Value.Null
+                std.test.assert_eq_str("post D800+marks72", core.obj_get_str(b2, "title") ?? "", "Untitled session")
+            }
+        }
+    }
+}
+
+test "GET /api/chats/:id counts view occurrences with invalid percent-decoding" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        cr_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/schema-data")?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let created = http.call_exchange(cr_post_req("/api/chats", "{\"title\":\"V\"}"))
+                let cb = core.parse_json(created.body_text()?) ?? std.json.Value.Null
+                let id = core.obj_get_str(cb, "id") ?? ""
+                let bad_queries = [
+                    "view=stats&view=%FF",
+                    "view=stats&view=%E0",
+                    "view=stats&view=%C0%AF",
+                    "view=%FF&view=stats",
+                    "view=%FF&view=%FF",
+                    "view=stats&view=",
+                    "view=stats&view",
+                ]
+                for q in bad_queries {
+                    let res = http.call_exchange(http.TestReq.get("/api/chats/${id}?${q}"))
+                    assert res.status == 400u16
+                    std.test.assert_eq_str("empty body for ${q}", res.body_text()?, "")
+                }
+                let single_bad = http.call_exchange(http.TestReq.get("/api/chats/${id}?view=%FF"))
+                assert single_bad.status == 200u16
+                let sb = core.parse_json(single_bad.body_text()?) ?? std.json.Value.Null
+                assert core.obj_get_str(sb, "title") == .Some("V")
+                assert cr_query_values("/api/chats/${id}?view=stats&view=%ZZ", "view").len() == 2u64
+                assert cr_query_values("/api/chats/${id}?view=stats&view=%2", "view").len() == 2u64
+            }
+        }
+    }
+}

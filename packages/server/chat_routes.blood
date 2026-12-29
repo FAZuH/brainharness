@@ -37,22 +37,53 @@ priv fn cr_internal_u16_len(s: str) -> u64 {
     acc
 }
 
-priv fn cr_next_cluster_end(s: str, at: u64) -> u64 {
-    let dec = std.text.decode_char(s, at)
-    if dec.c == 0xE000u32 {
-        let (next, _) = cr_internal_atom_end(s, at)
-        if next > at + dec.len { return next }
-    }
-    let end = std.text.next_grapheme(s, at)
-    // Never cut inside an internal U+E000 escape pair that follows a base char.
-    if end < s.len() {
-        let dec_end = std.text.decode_char(s, end)
-        if dec_end.c == 0xE000u32 && end + dec_end.len < s.len() {
-            let dec_prev = std.text.decode_char(s, at)
-            if dec_prev.c != 0xE000u32 { return end }
+priv fn cr_probe_orig_end(probe: str, orig_pos: Vec<u64>, probe_pos: Vec<u64>) -> Option<u64> {
+    let probe_end = std.text.next_grapheme(probe, 0u64)
+    if probe_end >= probe.len() { return .None }
+    for i in 0..probe_pos.len() {
+        if probe_pos[i] == probe_end {
+            return .Some(orig_pos[i])
         }
     }
-    end
+    .None
+}
+
+priv fn cr_next_cluster_end(s: str, at: u64) -> u64 {
+    let end = std.text.next_grapheme(s, at)
+    // Escape pairs start with U+E000; both literal U+E000 and lone surrogates
+    // cluster as a single GCB=Other scalar (U+E000) in JS Intl.Segmenter.
+    if !s[at..end].contains("\u{E000}") { return end }
+    let probe: str = ""
+    let orig_pos: Vec<u64> = Vec.new()
+    let probe_pos: Vec<u64> = Vec.new()
+    let pos: u64 = at
+    let count: u64 = 0u64
+    let next_check: u64 = 4u64
+    while pos < s.len() {
+        let (next, _) = cr_internal_atom_end(s, pos)
+        if next == pos { break }
+        let dec = std.text.decode_char(s, pos)
+        probe_pos.push(probe.len())
+        orig_pos.push(pos)
+        if next > pos + dec.len {
+            std.text.push_scalar(mut probe, 0xE000u32)
+        } else {
+            probe.push(s[pos..next])
+        }
+        pos = next
+        count += 1u64
+        if count >= next_check {
+            match cr_probe_orig_end(probe, orig_pos, probe_pos) {
+                .Some { value } => return value,
+                .None => next_check *= 2u64,
+            }
+        }
+    }
+    if probe.is_empty() { return at }
+    match cr_probe_orig_end(probe, orig_pos, probe_pos) {
+        .Some { value } => value,
+        .None => pos,
+    }
 }
 
 priv fn cr_title_from_prompt(prompt: str) -> str {
@@ -140,37 +171,6 @@ priv fn cr_request_target(head: http.RequestHead, rx: [u8]) -> str {
     base.clone()
 }
 
-priv fn cr_query_decode(raw: str) -> Option<str> {
-    let bytes: Vec<u8> = Vec.new()
-    let i = 0u64
-    let n = raw.len()
-    while i < n {
-        let b = raw.byte(i)
-        if b == 43u8 {
-            bytes.push(32u8)
-            i += 1u64
-        } else if b == 37u8 {
-            if i + 2u64 >= n { return .None }
-            let hi = match hex_val(raw.byte(i + 1u64)) {
-                .Some { value } => value,
-                .None => return .None,
-            }
-            let lo = match hex_val(raw.byte(i + 2u64)) {
-                .Some { value } => value,
-                .None => return .None,
-            }
-            bytes.push(hi * 16u8 + lo)
-            i += 3u64
-        } else {
-            bytes.push(b)
-            i += 1u64
-        }
-    }
-    try { .Some(std.text.from_utf8_slice(bytes)?) } catch {
-        std.Malformed { .. } => .None,
-    }
-}
-
 priv fn cr_query_values(raw_path: str, name: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     let qpos: u64 = try { raw_path.find("?")? } catch { NotFound { .. } => return out }
@@ -190,15 +190,9 @@ priv fn cr_query_values(raw_path: str, name: str) -> Vec<str> {
             .Some { value: idx } => (part[0u64..idx].clone(), part[idx + 1u64..part.len()].clone()),
             .None => (part.clone(), ""),
         }
-        let k = match cr_query_decode(raw_k) {
-            .Some { value } => value,
-            .None => continue,
-        }
+        let k = jobs_decode_query(raw_k)
         if k == name {
-            match cr_query_decode(raw_v) {
-                .Some { value } => out.push(value),
-                .None => {},
-            }
+            out.push(jobs_decode_query(raw_v))
         }
     }
     out
