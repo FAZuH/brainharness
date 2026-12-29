@@ -1,0 +1,209 @@
+namespace server
+
+const SUB_HEADERS_CACHE: str = "no-store"
+const SUB_HEADERS_REFERRER: str = "no-referrer"
+const SUB_HEADERS_NOSNIFF: str = "nosniff"
+const SUB_MAX_BODY_BYTES: u64 = 16_384u64
+const SUB_ERR_DESKTOP: str = "Web subscription controls are unavailable in desktop-owned mode."
+const SUB_ERR_FORBIDDEN: str = "Subscription controls require a same-origin LearnHarness request."
+const SUB_ERR_METHOD: str = "Unsupported method."
+const SUB_ERR_NOT_JSON: str = "Expected JSON."
+const SUB_ERR_TOO_LARGE: str = "Request too large."
+const SUB_ERR_INVALID_CMD: str = "Invalid command."
+const SUB_ERR_UNSUPPORTED_CONN: str = "Unsupported connection."
+const SUB_ERR_UNSUPPORTED_CTRL: str = "Unsupported control."
+const SUB_ERR_GENERIC: str = "The subscription connection could not be changed. Retry or reconnect in Providers."
+const SUB_ERR_BROWSER_UNAVAIL: str = "Unavailable."
+const SUB_ERR_BROWSER_FORBIDDEN: str = "Open sign-in from LearnHarness."
+const SUB_ERR_BROWSER_GONE: str = "This sign-in action is no longer available."
+
+priv fn sub_with_headers(move res: http.Response) -> http.Response {
+    res.with_header("Cache-Control", SUB_HEADERS_CACHE)
+        .with_header("Referrer-Policy", SUB_HEADERS_REFERRER)
+        .with_header("X-Content-Type-Options", SUB_HEADERS_NOSNIFF)
+}
+
+priv fn sub_json_response(status: u16, value: std.json.Value) -> http.Response {
+    sub_with_headers(json_response(status, value))
+}
+
+priv fn sub_error_response(status: u16, message: str) -> http.Response {
+    sub_json_response(status, error_body(message))
+}
+
+priv fn sub_enabled() -> bool needs { std.sys.Env } {
+    let cfg = config_from_env()
+    browser_only_mode(cfg.desktop_server, cfg.desktop_api_secret)
+}
+
+priv fn sub_authorized(method: http.Method, headers: [Header], url_host: str, scheme: str) -> bool {
+    let origin = match subscription_request_origin(scheme, access_header_value(headers, "host"), url_host) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if access_header_value(headers, "x-learnharness-subscriptions") != .Some("1") {
+        return false
+    }
+    if access_header_value(headers, "sec-fetch-site") == .Some("cross-site") {
+        return false
+    }
+    let supplied = access_header_value(headers, "origin")
+    if method is http.Method.Get || method is http.Method.Head {
+        match supplied {
+            .None => true,
+            .Some { value } => value == origin,
+        }
+    } else {
+        supplied == .Some(origin)
+    }
+}
+
+// Matches `request.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json"`
+// (case-sensitive in old-ts web-subscription-http.ts).
+priv fn sub_is_json_content_type(headers: [Header]) -> bool {
+    let ct = match access_header_value(headers, "content-type") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let semi = try { ct.find(";")? } catch { NotFound { .. } => ct.len() }
+    core.settings_js_trim(ct[0u64..semi]) == "application/json"
+}
+
+// Matches `Number(request.headers.get("content-length")) > 16384`.
+priv fn sub_content_length_exceeds(headers: [Header], limit: u64) -> bool {
+    let raw = match access_header_value(headers, "content-length") {
+        .Some { value } => core.settings_js_trim(value),
+        .None => return false,
+    }
+    if raw.len() == 0u64 { return false }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(raw)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some { value } => value > limit.to_f64(),
+        .None => false,
+    }
+}
+
+priv fn sub_op_allowed(provider_id: str, op: str) -> bool {
+    if provider_id == core.CHATGPT_PROVIDER_ID {
+        return op == "login" || op == "cancel" || op == "select" || op == "disconnect" || op == "logout" || op == "consent"
+    }
+    op == "login" || op == "cancel" || op == "respond" || op == "open" || op == "retry" || op == "disconnect" || op == "consent"
+}
+
+priv fn sub_handle_get(paths: core.Paths, sub_store: core.SubscriptionStore) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    sub_json_response(200u16, core.subscription_store_status(sub_store, paths))
+}
+
+priv fn sub_handle_post(paths: core.Paths, bus: core.EventBus, sub_store: core.SubscriptionStore, headers: [Header], body_bytes: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    if !sub_is_json_content_type(headers) {
+        return sub_error_response(415u16, SUB_ERR_NOT_JSON)
+    }
+    if sub_content_length_exceeds(headers, SUB_MAX_BODY_BYTES) || body_bytes.len > SUB_MAX_BODY_BYTES {
+        return sub_error_response(413u16, SUB_ERR_TOO_LARGE)
+    }
+    if body_bytes.len == 0u64 {
+        return sub_error_response(400u16, SUB_ERR_GENERIC)
+    }
+    let body_text = std.text.from_utf8_lossy(body_bytes)
+    let command = match core.parse_json(body_text) {
+        .Some { value } => value,
+        .None => return sub_error_response(400u16, SUB_ERR_GENERIC),
+    }
+    if !command.is_object() {
+        return sub_error_response(400u16, SUB_ERR_INVALID_CMD)
+    }
+    let provider_id = match core.obj_get_str(command, "providerId") {
+        .Some { value } => value,
+        .None => return sub_error_response(400u16, SUB_ERR_UNSUPPORTED_CONN),
+    }
+    if provider_id != core.CHATGPT_PROVIDER_ID && !core.is_native_subscription_id(provider_id) {
+        return sub_error_response(400u16, SUB_ERR_UNSUPPORTED_CONN)
+    }
+    let op = match core.obj_get_str(command, "op") {
+        .Some { value } => value,
+        .None => return sub_error_response(400u16, SUB_ERR_UNSUPPORTED_CTRL),
+    }
+    if !sub_op_allowed(provider_id, op) {
+        return sub_error_response(400u16, SUB_ERR_UNSUPPORTED_CTRL)
+    }
+    match core.subscription_store_control(sub_store, paths, provider_id, command) {
+        .Ok { value: res } => {
+            if res.changed {
+                let _ = core.emit(bus, core.EVENT_SUBSCRIPTIONS_CHANGED, "{}")
+            }
+            let o = std.json.object()
+            match res.body {
+                .Some { value } => o.push("value", value),
+                .None => {},
+            }
+            match res.browser_action {
+                .Some { value } => o.push("browserAction", core.json_str(value)),
+                .None => {},
+            }
+            sub_json_response(200u16, o.finish())
+        },
+        .Err { .. } => sub_error_response(400u16, SUB_ERR_GENERIC),
+    }
+}
+
+priv fn sub_handle_browser(sub_store: core.SubscriptionStore, method: http.Method, raw_path: str, headers: [Header], url_host: str, scheme: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    if !sub_enabled() {
+        return sub_error_response(404u16, SUB_ERR_BROWSER_UNAVAIL)
+    }
+    let origin = match subscription_request_origin(scheme, access_header_value(headers, "host"), url_host) {
+        .Some { value } => value,
+        .None => return sub_error_response(403u16, SUB_ERR_BROWSER_FORBIDDEN),
+    }
+    let ok = if method is http.Method.Post {
+        sub_authorized(method, headers, url_host, scheme)
+    } else {
+        access_header_value(headers, "sec-fetch-site") == .Some("same-origin")
+    }
+    if !ok {
+        return sub_error_response(403u16, SUB_ERR_BROWSER_FORBIDDEN)
+    }
+    let id = match custom_provider_query_param(raw_path, "id") {
+        .Some { value } => value,
+        .None => return sub_error_response(410u16, SUB_ERR_BROWSER_GONE),
+    }
+    if !core.is_valid_browser_action_id(id) {
+        return sub_error_response(410u16, SUB_ERR_BROWSER_GONE)
+    }
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let target = match core.subscription_store_take_browser_action(sub_store, id, origin, now_ms) {
+        .Some { value } => value,
+        .None => return sub_error_response(410u16, SUB_ERR_BROWSER_GONE),
+    }
+    sub_with_headers(http.Response.empty(303u16)).with_header("Location", target)
+}
+
+pub fn subscriptions_route_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, sub_store: core.SubscriptionStore, method: http.Method, raw_path: str, path: str, headers: [Header], url_host: str, scheme: str, body_bytes: [u8]) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let collapsed = collapse_slashes(path)
+    if collapsed == "/api/subscriptions/browser" {
+        if method is http.Method.Get || method is http.Method.Head || method is http.Method.Post {
+            return .Some(sub_handle_browser(sub_store, method, raw_path, headers, url_host, scheme))
+        }
+        return .Some(http.Response.empty(404u16))
+    }
+    if collapsed != "/api/subscriptions" { return .None }
+    if !(method is http.Method.Get || method is http.Method.Head || method is http.Method.Post) {
+        return .Some(http.Response.empty(404u16))
+    }
+    if !sub_enabled() {
+        return .Some(sub_error_response(404u16, SUB_ERR_DESKTOP))
+    }
+    if !sub_authorized(method, headers, url_host, scheme) {
+        return .Some(sub_error_response(403u16, SUB_ERR_FORBIDDEN))
+    }
+    if method is http.Method.Get || method is http.Method.Head {
+        return .Some(sub_handle_get(paths, sub_store))
+    }
+    if method is http.Method.Post {
+        return .Some(std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+            sub_handle_post(paths, bus, sub_store, headers, body_bytes)
+        }))
+    }
+    .Some(sub_error_response(405u16, SUB_ERR_METHOD))
+}

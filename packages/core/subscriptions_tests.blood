@@ -1,0 +1,281 @@
+namespace core
+
+fn sub_test_paths(root: str) -> Paths {
+    Paths {
+        root: root.clone(),
+        data: std.path.join(root, "data"),
+        settings_file: std.path.join(root, "data/settings.json"),
+        prompts_override_dir: std.path.join(root, "data/prompts"),
+        themes_dir: std.path.join(root, "data/themes"),
+        auth_file: std.path.join(root, "auth.json"),
+        prompts_dir: std.path.join(root, "prompts"),
+        shared_data_dir: std.path.join(root, "schema-data"),
+    }
+}
+
+fn sub_test_chatgpt_full_json(active_id: str, email: str, allow_bg: Option<bool>) -> str {
+    let bg = match allow_bg {
+        .Some { value } => if value { ",\"allowBackgroundUse\":true" } else { ",\"allowBackgroundUse\":false" },
+        .None => "",
+    }
+    let scopes = "[\"openid\",\"profile\",\"email\",\"offline_access\",\"resource.invoke\",\"chatgpt.tokens.use.direct\"]"
+    "{\"version\":1,\"hostId\":\"urn:uuid:11111111-1111-4111-8111-111111111111\"${bg},\"activeId\":\"${active_id}\",\"registrations\":[{\"id\":\"reg-1\",\"clientId\":\"oaiapp_1\",\"issuer\":\"https://auth.openai.com\",\"subject\":\"sub-a\",\"email\":\"${email}\",\"tokens\":{\"accessToken\":\"SECRET-CG-ACCESS\",\"refreshToken\":\"SECRET-CG-REFRESH\",\"idToken\":\"SECRET-ID-TOKEN\",\"scopes\":${scopes},\"expiresAt\":9999999999999}}]}"
+}
+
+test "validate_chatgpt_state enforces strict JS schema rules" {
+    let valid_empty = parse_json("{\"version\":1,\"hostId\":\"urn:uuid:abc\",\"activeId\":null,\"registrations\":[]}") ?? json_null()
+    assert validate_chatgpt_state(valid_empty)
+    let valid_float_one = parse_json("{\"version\":1.0,\"hostId\":\"urn:uuid:abc\",\"activeId\":null,\"registrations\":[]}") ?? json_null()
+    assert validate_chatgpt_state(valid_float_one)
+    // Wrong version types
+    assert !validate_chatgpt_state(parse_json("{\"version\":\"1\",\"hostId\":\"urn:uuid:abc\",\"activeId\":null,\"registrations\":[]}") ?? json_null())
+    assert !validate_chatgpt_state(parse_json("{\"version\":2,\"hostId\":\"urn:uuid:abc\",\"activeId\":null,\"registrations\":[]}") ?? json_null())
+    // Wrong allowBackgroundUse type
+    assert !validate_chatgpt_state(parse_json("{\"version\":1,\"hostId\":\"urn:uuid:abc\",\"activeId\":null,\"allowBackgroundUse\":null,\"registrations\":[]}") ?? json_null())
+    assert !validate_chatgpt_state(parse_json("{\"version\":1,\"hostId\":\"urn:uuid:abc\",\"activeId\":null,\"allowBackgroundUse\":\"true\",\"registrations\":[]}") ?? json_null())
+    // activeId must exist in registrations
+    assert !validate_chatgpt_state(parse_json("{\"version\":1,\"hostId\":\"urn:uuid:abc\",\"activeId\":\"missing\",\"registrations\":[]}") ?? json_null())
+    // Full valid state
+    let full = parse_json(sub_test_chatgpt_full_json("reg-1", "user@example.invalid", .Some(true))) ?? json_null()
+    assert validate_chatgpt_state(full)
+    // Reject sk- access token
+    let sk = sub_test_chatgpt_full_json("reg-1", "u@x", .None).replace("SECRET-CG-ACCESS", "sk-nope")
+    assert !validate_chatgpt_state(parse_json(sk) ?? json_null())
+    // Reject dynamic_agent_client
+    let dyn_c = sub_test_chatgpt_full_json("reg-1", "u@x", .None).replace("oaiapp_1", "dynamic_agent_client")
+    assert !validate_chatgpt_state(parse_json(dyn_c) ?? json_null())
+    // Reject wrong issuer
+    let bad_iss = sub_test_chatgpt_full_json("reg-1", "u@x", .None).replace("https://auth.openai.com", "https://evil.invalid")
+    assert !validate_chatgpt_state(parse_json(bad_iss) ?? json_null())
+    // Reject reconnectRequired: false
+    let bad_rec = "{\"version\":1,\"hostId\":\"h\",\"activeId\":null,\"registrations\":[{\"id\":\"r1\",\"clientId\":\"c1\",\"issuer\":\"https://auth.openai.com\",\"subject\":\"s1\",\"reconnectRequired\":false}]}"
+    assert !validate_chatgpt_state(parse_json(bad_rec) ?? json_null())
+    // Reject email: null
+    let bad_email = "{\"version\":1,\"hostId\":\"h\",\"activeId\":null,\"registrations\":[{\"id\":\"r1\",\"clientId\":\"c1\",\"issuer\":\"https://auth.openai.com\",\"subject\":\"s1\",\"email\":null}]}"
+    assert !validate_chatgpt_state(parse_json(bad_email) ?? json_null())
+    // Reject duplicate clientId
+    let dup_client = "{\"version\":1,\"hostId\":\"h\",\"activeId\":null,\"registrations\":[{\"id\":\"r1\",\"clientId\":\"c1\",\"issuer\":\"https://auth.openai.com\",\"subject\":\"s1\"},{\"id\":\"r2\",\"clientId\":\"c1\",\"issuer\":\"https://auth.openai.com\",\"subject\":\"s2\"}]}"
+    assert !validate_chatgpt_state(parse_json(dup_client) ?? json_null())
+    // Reject whitespace/control char in hostId
+    assert !validate_chatgpt_state(parse_json("{\"version\":1,\"hostId\":\"a b\",\"activeId\":null,\"registrations\":[]}") ?? json_null())
+}
+
+test "validate_native_state enforces strict JS schema rules" {
+    let min_ok = parse_json("{\"version\":1,\"allowBackgroundUse\":true}") ?? json_null()
+    assert validate_native_state("github-copilot", min_ok.clone())
+    assert validate_native_state("xai", min_ok.clone())
+    assert !validate_native_state("chatgpt", min_ok)
+    // connectionId and credential must appear together
+    assert !validate_native_state("xai", parse_json("{\"version\":1,\"allowBackgroundUse\":true,\"connectionId\":\"00000000-0000-4000-8000-000000000001\"}") ?? json_null())
+    assert !validate_native_state("xai", parse_json("{\"version\":1,\"allowBackgroundUse\":true,\"credential\":{\"type\":\"oauth\",\"access\":\"a\",\"refresh\":\"r\",\"expires\":1}}") ?? json_null())
+    // Valid full credential
+    let full = "{\"version\":1,\"allowBackgroundUse\":true,\"connectionId\":\"00000000-0000-4000-8000-000000000001\",\"credential\":{\"type\":\"oauth\",\"access\":\"tok\",\"refresh\":\"ref\",\"expires\":100}}"
+    assert validate_native_state("xai", parse_json(full) ?? json_null())
+    assert validate_native_state("github-copilot", parse_json(full) ?? json_null())
+    // Reject non-v4 UUID
+    let bad_uuid = full.replace("-4000-", "-1000-")
+    assert !validate_native_state("xai", parse_json(bad_uuid) ?? json_null())
+    // Reject enterpriseUrl with uppercase or scheme or path on github-copilot
+    let ok_ent = "{\"version\":1,\"allowBackgroundUse\":true,\"connectionId\":\"00000000-0000-4000-8000-000000000001\",\"credential\":{\"type\":\"oauth\",\"access\":\"tok\",\"refresh\":\"ref\",\"expires\":100,\"enterpriseUrl\":\"ghe.example.com\",\"availableModelIds\":[\"gpt-4o\"]}}"
+    assert validate_native_state("github-copilot", parse_json(ok_ent) ?? json_null())
+    assert !validate_native_state("github-copilot", parse_json(ok_ent.replace("ghe.example.com", "GHE.example.com")) ?? json_null())
+    assert !validate_native_state("github-copilot", parse_json(ok_ent.replace("ghe.example.com", "ghe.example.com/path")) ?? json_null())
+    assert !validate_native_state("github-copilot", parse_json(ok_ent.replace("[\"gpt-4o\"]", "[\"a b\"]")) ?? json_null())
+    // Reject negative expires
+    assert !validate_native_state("xai", parse_json(full.replace("100", "-1")) ?? json_null())
+    // Reject non-oauth type
+    assert !validate_native_state("xai", parse_json(full.replace("\"oauth\"", "\"api_key\"")) ?? json_null())
+}
+
+test "subscription_store_status creates initial chatgpt file and leaves native missing" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/authdir")?
+        let paths = sub_test_paths("/authdir")
+        let store = subscription_store_new()
+        defer subscription_store_close(move store)
+        let status = subscription_store_status(store, paths)
+        let cg = obj_get_obj(status, "chatgpt") ?? json_null()
+        assert obj_get_bool(cg, "available") == .Some(true)
+        assert obj_get_bool(cg, "pending") == .Some(false)
+        assert obj_get_bool(cg, "allowBackgroundUse") == .Some(true)
+        assert (obj_get(cg, "activeId") ?? json_bool(false)).is_null()
+        assert list_len(obj_get_list(cg, "accounts") ?? json_null()) == 0u64
+        assert (obj_get(cg, "error") ?? json_bool(false)).is_null()
+        assert (obj_get(cg, "catalogError") ?? json_bool(false)).is_null()
+        // Initial chatgpt-credentials.json written with compact JSON + newline
+        let cg_text = std.sys.Fs.read_text("/authdir/chatgpt-credentials.json")?
+        assert cg_text.ends_with("\n")
+        let cg_saved = parse_json(cg_text) ?? json_null()
+        assert validate_chatgpt_state(cg_saved)
+        // Native credential files are NOT created on read
+        assert !std.sys.Fs.exists("/authdir/github-copilot-credentials.json")?
+        assert !std.sys.Fs.exists("/authdir/xai-credentials.json")?
+        let native = obj_get_list(status, "native") ?? json_null()
+        assert list_len(native) == 2u64
+        let n0 = list_at(native, 0u64) ?? json_null()
+        std.test.assert_eq_str("first native", obj_get_str(n0, "providerId") ?? "", "github-copilot")
+        assert obj_get_u64(n0, "revision") == .Some(1u64)
+        assert obj_get_u64(n0, "epoch") == .Some(0u64)
+    }
+}
+
+test "subscription_store_status projects stored credentials without leaking secrets" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/authdir")?
+        let paths = sub_test_paths("/authdir")
+        let cg_json = sub_test_chatgpt_full_json("reg-1", "fixture@example.invalid", .Some(true))
+        std.sys.Fs.write("/authdir/chatgpt-credentials.json", std.bytes.of_str(cg_json))?
+        let xai_json = "{\"version\":1,\"allowBackgroundUse\":true,\"connectionId\":\"00000000-0000-4000-8000-000000000001\",\"credential\":{\"type\":\"oauth\",\"access\":\"SECRET-XAI-ACCESS\",\"refresh\":\"SECRET-XAI-REFRESH\",\"expires\":9999999999999}}"
+        std.sys.Fs.write("/authdir/xai-credentials.json", std.bytes.of_str(xai_json))?
+        let store = subscription_store_new()
+        defer subscription_store_close(move store)
+        let text = write_json_compact(subscription_store_status(store, paths))
+        assert text.contains("fixture@example.invalid")
+        assert text.contains("\"connected\":true")
+        assert !text.contains("SECRET-CG-ACCESS")
+        assert !text.contains("SECRET-CG-REFRESH")
+        assert !text.contains("SECRET-ID-TOKEN")
+        assert !text.contains("SECRET-XAI-ACCESS")
+        assert !text.contains("SECRET-XAI-REFRESH")
+        assert !text.contains("sub-a")
+        assert !text.contains("11111111-1111-4111-8111-111111111111")
+    }
+}
+
+test "chatgpt grouping, disconnect, logout, select and consent match old-ts" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/authdir")?
+        let paths = sub_test_paths("/authdir")
+        let scopes = "[\"openid\",\"profile\",\"email\",\"offline_access\",\"resource.invoke\",\"chatgpt.tokens.use.direct\"]"
+        let cg_json = "{\"version\":1,\"hostId\":\"urn:uuid:11111111-1111-4111-8111-111111111111\",\"activeId\":\"r2\",\"registrations\":[{\"id\":\"r1\",\"clientId\":\"c1\",\"issuer\":\"https://auth.openai.com\",\"subject\":\"sub-a\",\"email\":\"\"},{\"id\":\"r2\",\"clientId\":\"c2\",\"issuer\":\"https://auth.openai.com\",\"subject\":\"sub-a\",\"email\":\"a\\ud800b\",\"tokens\":{\"accessToken\":\"tok2\",\"refreshToken\":\"ref2\",\"idToken\":\"id2\",\"scopes\":${scopes},\"expiresAt\":999}},{\"id\":\"r3\",\"clientId\":\"c3\",\"issuer\":\"https://auth.openai.com\",\"subject\":\"sub-b\",\"email\":\"other@example.invalid\",\"tokens\":{\"accessToken\":\"tok3\",\"refreshToken\":\"ref3\",\"idToken\":\"id3\",\"scopes\":${scopes},\"expiresAt\":999}}]}"
+        std.sys.Fs.write("/authdir/chatgpt-credentials.json", std.bytes.of_str(cg_json))?
+        let store = subscription_store_new()
+        defer subscription_store_close(move store)
+        // Grouped into 2 visible accounts (r2 picked for sub-a, r3 for sub-b)
+        let st0 = subscription_store_status(store, paths)
+        let cg0 = obj_get_obj(st0, "chatgpt") ?? json_null()
+        let accts0 = obj_get_list(cg0, "accounts") ?? json_null()
+        assert list_len(accts0) == 2u64
+        let a0 = list_at(accts0, 0u64) ?? json_null()
+        std.test.assert_eq_str("grouped active id", obj_get_str(a0, "id") ?? "", "r2")
+        assert write_json_compact(a0).contains("a\\ud800b")
+        // Consent OFF persists allowBackgroundUse: false
+        let c_off = subscription_store_control(store, paths, "chatgpt", parse_json("{\"op\":\"consent\",\"enabled\":false}") ?? json_null())
+        match c_off {
+            .Ok { value } => {
+                assert value.changed
+                assert obj_get_bool(value.body ?? json_null(), "allowBackgroundUse") == .Some(false)
+            },
+            .Err { .. } => assert false,
+        }
+        // Select r3
+        let sel = subscription_store_control(store, paths, "chatgpt", parse_json("{\"op\":\"select\",\"id\":\"r3\"}") ?? json_null())
+        match sel {
+            .Ok { value } => {
+                assert value.changed
+                std.test.assert_eq_str("active r3", obj_get_str(value.body ?? json_null(), "activeId") ?? "", "r3")
+            },
+            .Err { .. } => assert false,
+        }
+        // Logout r3 strips tokens, keeps registration, clears activeId, sets revocation warning
+        let lo = subscription_store_control(store, paths, "chatgpt", parse_json("{\"op\":\"logout\",\"id\":\"r3\"}") ?? json_null())
+        match lo {
+            .Ok { value } => {
+                let body = value.body ?? json_null()
+                assert (obj_get(body, "activeId") ?? json_bool(false)).is_null()
+                std.test.assert_eq_str("warn", obj_get_str(body, "error") ?? "", CHATGPT_REVOCATION_WARNING)
+            },
+            .Err { .. } => assert false,
+        }
+        // Selecting r3 after logout fails (no tokens)
+        let sel_after = subscription_store_control(store, paths, "chatgpt", parse_json("{\"op\":\"select\",\"id\":\"r3\"}") ?? json_null())
+        match sel_after {
+            .Ok { value } => std.test.assert_eq_str("disc", obj_get_str(value.body ?? json_null(), "error") ?? "", CHATGPT_ERR_DISCONNECTED),
+            .Err { .. } => assert false,
+        }
+        // Disconnect r1 removes ALL registrations for sub-a (both r1 and r2!)
+        let disc = subscription_store_control(store, paths, "chatgpt", parse_json("{\"op\":\"disconnect\",\"id\":\"r1\"}") ?? json_null())
+        match disc {
+            .Ok { value } => {
+                let accts = obj_get_list(value.body ?? json_null(), "accounts") ?? json_null()
+                assert list_len(accts) == 1u64
+                std.test.assert_eq_str("only r3 left", obj_get_str(list_at(accts, 0u64) ?? json_null(), "id") ?? "", "r3")
+            },
+            .Err { .. } => assert false,
+        }
+        let saved = parse_json(std.sys.Fs.read_text("/authdir/chatgpt-credentials.json")?) ?? json_null()
+        assert obj_get_bool(saved, "allowBackgroundUse") == .Some(false)
+        assert list_len(obj_get_list(saved, "registrations") ?? json_null()) == 1u64
+    }
+}
+
+test "native consent and disconnect persist compact 0600 file and fail closed on corruption" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/authdir")?
+        let paths = sub_test_paths("/authdir")
+        let xai_json = "{\"version\":1,\"allowBackgroundUse\":true,\"connectionId\":\"00000000-0000-4000-8000-000000000001\",\"credential\":{\"type\":\"oauth\",\"access\":\"SECRET-TOK\",\"refresh\":\"SECRET-REF\",\"expires\":999}}"
+        std.sys.Fs.write("/authdir/xai-credentials.json", std.bytes.of_str(xai_json))?
+        std.sys.Fs.write("/authdir/github-copilot-credentials.json", std.bytes.of_str("{not-json"))?
+        let store = subscription_store_new()
+        defer subscription_store_close(move store)
+        let st = subscription_store_status(store, paths)
+        let native = obj_get_list(st, "native") ?? json_null()
+        let copilot = list_at(native, 0u64) ?? json_null()
+        assert obj_get_bool(copilot, "available") == .Some(false)
+        std.test.assert_eq_str("copilot err", obj_get_str(copilot, "error") ?? "", SUB_ERR_STORAGE)
+        // Corrupt file is never overwritten on disconnect
+        let bad_disc = subscription_store_control(store, paths, "github-copilot", parse_json("{\"op\":\"disconnect\"}") ?? json_null())
+        assert bad_disc.is_err()
+        std.test.assert_eq_str("still corrupt", std.sys.Fs.read_text("/authdir/github-copilot-credentials.json")?, "{not-json")
+        // Consent true -> true is a no-op
+        match subscription_store_control(store, paths, "xai", parse_json("{\"op\":\"consent\",\"enabled\":true}") ?? json_null()) {
+            .Ok { value } => assert !value.changed,
+            .Err { .. } => assert false,
+        }
+        // Consent false persists
+        match subscription_store_control(store, paths, "xai", parse_json("{\"op\":\"consent\",\"enabled\":false}") ?? json_null()) {
+            .Ok { value } => assert value.changed,
+            .Err { .. } => assert false,
+        }
+        // Disconnect clears credential and keeps allowBackgroundUse: false
+        match subscription_store_control(store, paths, "xai", parse_json("{\"op\":\"disconnect\"}") ?? json_null()) {
+            .Ok { value } => assert value.changed,
+            .Err { .. } => assert false,
+        }
+        std.test.assert_eq_str("saved", std.sys.Fs.read_text("/authdir/xai-credentials.json")?, "{\"version\":1,\"allowBackgroundUse\":false}\n")
+    }
+}
+
+test "subscription_store_take_browser_action enforces origin, one-use and expiry" {
+    let store = subscription_store_new()
+    defer subscription_store_close(move store)
+    std.sync.Mutex.with<SubscriptionStoreInner, ()>(store.inner, |mut st: SubscriptionStoreInner| -> () {
+        st.actions.insert("00000000-0000-4000-8000-000000000001", BrowserAction {
+            target: "https://example.invalid/auth",
+            origin: "http://127.0.0.1:3000",
+            scope: "chatgpt",
+            expires_ms: 5000u64,
+        })
+        st.actions.insert("00000000-0000-4000-8000-000000000002", BrowserAction {
+            target: "https://example.invalid/expired",
+            origin: "http://127.0.0.1:3000",
+            scope: "chatgpt",
+            expires_ms: 1000u64,
+        })
+    })
+    // Wrong origin does not consume
+    assert subscription_store_take_browser_action(store, "00000000-0000-4000-8000-000000000001", "http://other.invalid", 2000u64).is_none()
+    // Right origin consumes once
+    std.test.assert_eq_str("target", subscription_store_take_browser_action(store, "00000000-0000-4000-8000-000000000001", "http://127.0.0.1:3000", 2000u64) ?? "", "https://example.invalid/auth")
+    assert subscription_store_take_browser_action(store, "00000000-0000-4000-8000-000000000001", "http://127.0.0.1:3000", 2000u64).is_none()
+    // Expired returns None and is removed
+    assert subscription_store_take_browser_action(store, "00000000-0000-4000-8000-000000000002", "http://127.0.0.1:3000", 2000u64).is_none()
+}
+
+test "is_valid_browser_action_id requires 36 lowercase hex or hyphen chars" {
+    assert is_valid_browser_action_id("00000000-0000-0000-0000-000000000000")
+    assert is_valid_browser_action_id("abcdef01-2345-6789-abcd-ef0123456789")
+    assert !is_valid_browser_action_id("ABCDEF01-2345-6789-ABCD-EF0123456789")
+    assert !is_valid_browser_action_id("bad")
+    assert !is_valid_browser_action_id("00000000-0000-0000-0000-00000000000")
+}

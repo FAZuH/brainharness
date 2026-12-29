@@ -495,16 +495,18 @@ priv fn respond_raw(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: 
     let key_store = core.key_store_new()
     core.key_store_init_env(key_store, paths)
     defer core.key_store_close(move key_store)
+    let sub_store = core.subscription_store_new()
+    defer core.subscription_store_close(move sub_store)
     let model_catalog_cache = model_catalog_cache_new()
     defer model_catalog_cache_close(move model_catalog_cache)
     let rt = job_runtime_new()
     defer job_runtime_close(move rt)
     provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-        respond_raw_with_runtime(paths, data_lock, key_store, bus, price_catalog, model_catalog_cache, rt, static_config, url_host, scheme, raw_path, method, headers, body_bytes, if_none_match)
+        respond_raw_with_runtime(paths, data_lock, key_store, sub_store, bus, price_catalog, model_catalog_cache, rt, static_config, url_host, scheme, raw_path, method, headers, body_bytes, if_none_match)
     }
 }
 
-priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, bus: core.EventBus, price_catalog: core.PriceCatalog, model_catalog_cache: ModelCatalogCache, job_runtime: JobRuntime, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, sub_store: core.SubscriptionStore, bus: core.EventBus, price_catalog: core.PriceCatalog, model_catalog_cache: ModelCatalogCache, job_runtime: JobRuntime, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
     let path = normalize_api_path(raw_path)
     let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
     if !is_api {
@@ -537,6 +539,10 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
         return post_graph_sources_bytes_response(paths, data_lock, bus, body_bytes)
     }
     match custom_provider_route_response(paths, data_lock, key_store, method, raw_path, path, headers, url_host, scheme, body_bytes) {
+        .Some { value } => return value,
+        .None => {},
+    }
+    match subscriptions_route_response(paths, data_lock, bus, sub_store, method, raw_path, path, headers, url_host, scheme, body_bytes) {
         .Some { value } => return value,
         .None => {},
     }
@@ -934,6 +940,8 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
     let key_store: core.KeyStore = core.key_store_new()
     let key_store_ready: () = core.key_store_init_env(key_store, paths)
     defer core.key_store_close(move key_store)
+    let sub_store: core.SubscriptionStore = core.subscription_store_new()
+    defer core.subscription_store_close(move sub_store)
     let price_catalog: core.PriceCatalog = core.load_price_catalog()
     let model_catalog_cache: ModelCatalogCache = model_catalog_cache_new()
     defer model_catalog_cache_close(move model_catalog_cache)
@@ -998,7 +1006,7 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
             }
         }
         let body_bytes = http.Request.body_bytes(req)
-        let response = respond_raw_with_runtime(paths, data_lock, key_store, streams.events.bus, price_catalog, model_catalog_cache, job_runtime, static_config, url_host, scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
+        let response = respond_raw_with_runtime(paths, data_lock, key_store, sub_store, streams.events.bus, price_catalog, model_catalog_cache, job_runtime, static_config, url_host, scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
         let mode = if wire.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
         http.write_response(mut tx, response, date, close, mode)
         http.StreamAction.Respond
@@ -1021,6 +1029,8 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
     defer core.key_store_close(move key_store)
     let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
     defer core.close(move bus)
+    let sub_store: core.SubscriptionStore = core.subscription_store_new()
+    defer core.subscription_store_close(move sub_store)
     let price_catalog: core.PriceCatalog = core.load_price_catalog()
     let model_catalog_cache: ModelCatalogCache = model_catalog_cache_new()
     defer model_catalog_cache_close(move model_catalog_cache)
@@ -1054,7 +1064,7 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         let headers = request_headers(wire, rx)
         let scheme = request_scheme(wire.head, rx)
         let response = provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-            respond_raw_with_runtime(paths, data_lock, key_store, bus, price_catalog, model_catalog_cache, job_runtime, static_config, "", scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
+            respond_raw_with_runtime(paths, data_lock, key_store, sub_store, bus, price_catalog, model_catalog_cache, job_runtime, static_config, "", scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
         }
         http.Outcome.Reply(response)
     }

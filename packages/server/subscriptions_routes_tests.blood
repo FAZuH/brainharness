@@ -1,0 +1,235 @@
+namespace server
+
+fn sub_route_test_paths() -> core.Paths {
+    core.Paths {
+        root: "/",
+        data: "/data",
+        settings_file: "/data/settings.json",
+        prompts_override_dir: "/data/prompts",
+        themes_dir: "/data/themes",
+        auth_file: "/authdir/auth.json",
+        prompts_dir: "/prompts",
+        shared_data_dir: "/schema-data",
+    }
+}
+
+fn sub_res_body(res: http.Response) -> str {
+    match res.body {
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.text.from_utf8_lossy(b.view_of()),
+        .Empty | .SizedEmpty(_) => "",
+    }
+}
+
+fn sub_res_header(res: http.Response, name: str) -> str {
+    let lines = std.text.split(res.headers, "\r\n")
+    for line in lines {
+        let colon = try { line.find(":")? } catch { NotFound { .. } => continue }
+        let k = line[0u64..colon]
+        if k.eq_ignore_ascii_case(name) {
+            return core.settings_js_trim(line[colon + 1u64..line.len()])
+        }
+    }
+    ""
+}
+
+fn sub_assert_sec_headers(res: http.Response) needs { std.test.Asserts } {
+    std.test.assert_eq_str("cache-control", sub_res_header(res, "cache-control"), "no-store")
+    std.test.assert_eq_str("referrer-policy", sub_res_header(res, "referrer-policy"), "no-referrer")
+    std.test.assert_eq_str("x-content-type-options", sub_res_header(res, "x-content-type-options"), "nosniff")
+}
+
+fn sub_post_headers(origin: str, ct: str) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new()
+    out.push(Header { name: "host", value: "127.0.0.1:3001" })
+    out.push(Header { name: "x-learnharness-subscriptions", value: "1" })
+    out.push(Header { name: "origin", value: origin.clone() })
+    out.push(Header { name: "content-type", value: ct.clone() })
+    out
+}
+
+fn sub_call(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, sub_store: core.SubscriptionStore, method: http.Method, raw_path: str, headers: [Header], body: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let path = normalize_api_path(raw_path)
+    match subscriptions_route_response(paths, data_lock, bus, sub_store, method, raw_path, path, headers, "127.0.0.1:3001", "http", std.bytes.of_str(body)) {
+        .Some { value } => value,
+        .None => http.Response.empty(418u16),
+    }
+}
+
+test "GET /api/subscriptions enforces header, cross-site and desktop mode" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/authdir")?
+        let paths = sub_route_test_paths()
+        let lock = std.sync.Mutex.new<()>(())
+        defer { let _ = std.sync.Mutex.into_inner(move lock) }
+        let bus = core.new(8u64)
+        defer core.close(move bus)
+        let sub_store = core.subscription_store_new()
+        defer core.subscription_store_close(move sub_store)
+
+        // Missing x-learnharness-subscriptions
+        let h_empty: Vec<Header> = Vec.new()
+        h_empty.push(Header { name: "host", value: "127.0.0.1:3001" })
+        let r1 = sub_call(paths, lock, bus, sub_store, http.Method.Get, "/api/subscriptions", h_empty, "")
+        assert r1.status == 403u16
+        sub_assert_sec_headers(r1)
+        std.test.assert_eq_str("403 body", sub_res_body(r1), "{\"error\":\"Subscription controls require a same-origin LearnHarness request.\"}")
+
+        // Cross-site GET
+        let h_cs: Vec<Header> = Vec.new()
+        h_cs.push(Header { name: "host", value: "127.0.0.1:3001" })
+        h_cs.push(Header { name: "x-learnharness-subscriptions", value: "1" })
+        h_cs.push(Header { name: "sec-fetch-site", value: "cross-site" })
+        let r2 = sub_call(paths, lock, bus, sub_store, http.Method.Get, "/api/subscriptions", h_cs, "")
+        assert r2.status == 403u16
+        sub_assert_sec_headers(r2)
+
+        // Valid GET
+        let h_ok: Vec<Header> = Vec.new()
+        h_ok.push(Header { name: "host", value: "127.0.0.1:3001" })
+        h_ok.push(Header { name: "x-learnharness-subscriptions", value: "1" })
+        let r3 = sub_call(paths, lock, bus, sub_store, http.Method.Get, "/api/subscriptions", h_ok, "")
+        assert r3.status == 200u16
+        sub_assert_sec_headers(r3)
+        let parsed = core.parse_json(sub_res_body(r3)) ?? core.json_null()
+        assert core.obj_get_bool(core.obj_get_obj(parsed, "chatgpt") ?? core.json_null(), "available") == .Some(true)
+        assert core.list_len(core.obj_get_list(parsed, "native") ?? core.json_null()) == 2u64
+
+        // Wrong method -> 404 empty
+        let r_put = sub_call(paths, lock, bus, sub_store, http.Method.Put, "/api/subscriptions", h_ok, "{}")
+        assert r_put.status == 404u16
+        assert sub_res_body(r_put).len() == 0u64
+
+        // Desktop mode -> 404
+        std.sys.Env.Test.set("LH_DESKTOP_SERVER", "1")
+        let r4 = sub_call(paths, lock, bus, sub_store, http.Method.Get, "/api/subscriptions", h_ok, "")
+        assert r4.status == 404u16
+        sub_assert_sec_headers(r4)
+        std.test.assert_eq_str("desktop body", sub_res_body(r4), "{\"error\":\"Web subscription controls are unavailable in desktop-owned mode.\"}")
+    }
+}
+
+test "POST /api/subscriptions validates origin, content-type, size, JSON and controls" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/authdir")?
+        let paths = sub_route_test_paths()
+        let lock = std.sync.Mutex.new<()>(())
+        defer { let _ = std.sync.Mutex.into_inner(move lock) }
+        let bus = core.new(8u64)
+        let sub_id = core.subscribe(bus)
+        defer core.close(move bus)
+        let sub_store = core.subscription_store_new()
+        defer core.subscription_store_close(move sub_store)
+        let ok_hdrs = sub_post_headers("http://127.0.0.1:3001", "application/json; charset=utf-8")
+
+        // No origin
+        let no_orig: Vec<Header> = Vec.new()
+        no_orig.push(Header { name: "host", value: "127.0.0.1:3001" })
+        no_orig.push(Header { name: "x-learnharness-subscriptions", value: "1" })
+        no_orig.push(Header { name: "content-type", value: "application/json" })
+        let r_no_orig = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", no_orig, "{\"providerId\":\"chatgpt\",\"op\":\"cancel\"}")
+        assert r_no_orig.status == 403u16
+        sub_assert_sec_headers(r_no_orig)
+
+        // Case-sensitive content-type mismatch -> 415
+        let ct_upper = sub_post_headers("http://127.0.0.1:3001", "APPLICATION/JSON")
+        let r_ct = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", ct_upper, "{}")
+        assert r_ct.status == 415u16
+        std.test.assert_eq_str("415", sub_res_body(r_ct), "{\"error\":\"Expected JSON.\"}")
+
+        // Advertised content-length > 16384 -> 413
+        let big_cl = sub_post_headers("http://127.0.0.1:3001", "application/json")
+        big_cl.push(Header { name: "content-length", value: "16385" })
+        let r_cl = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", big_cl, "{}")
+        assert r_cl.status == 413u16
+        std.test.assert_eq_str("413", sub_res_body(r_cl), "{\"error\":\"Request too large.\"}")
+
+        // Empty body and malformed JSON -> 400 generic message
+        let r_empty = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", ok_hdrs, "")
+        assert r_empty.status == 400u16
+        std.test.assert_eq_str("empty", sub_res_body(r_empty), "{\"error\":\"The subscription connection could not be changed. Retry or reconnect in Providers.\"}")
+        let r_bad = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", ok_hdrs, "{bad")
+        assert r_bad.status == 400u16
+        std.test.assert_eq_str("malformed", sub_res_body(r_bad), "{\"error\":\"The subscription connection could not be changed. Retry or reconnect in Providers.\"}")
+
+        // Non-object JSON -> 400 Invalid command.
+        let r_arr = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", ok_hdrs, "[]")
+        assert r_arr.status == 400u16
+        std.test.assert_eq_str("arr", sub_res_body(r_arr), "{\"error\":\"Invalid command.\"}")
+
+        // Unknown providerId -> 400 Unsupported connection.
+        let r_prov = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", ok_hdrs, "{\"providerId\":\"nope\",\"op\":\"login\"}")
+        assert r_prov.status == 400u16
+        std.test.assert_eq_str("prov", sub_res_body(r_prov), "{\"error\":\"Unsupported connection.\"}")
+
+        // Unknown op -> 400 Unsupported control.
+        let r_op = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", ok_hdrs, "{\"providerId\":\"chatgpt\",\"op\":\"lease\"}")
+        assert r_op.status == 400u16
+        std.test.assert_eq_str("op", sub_res_body(r_op), "{\"error\":\"Unsupported control.\"}")
+
+        // Strict ChatGPT control arg checks -> 200 { value: { error: "Unsupported ChatGPT control." } }
+        let r_sel = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", ok_hdrs, "{\"providerId\":\"chatgpt\",\"op\":\"select\",\"accountId\":\"x\"}")
+        assert r_sel.status == 200u16
+        std.test.assert_eq_str("sel", sub_res_body(r_sel), "{\"value\":{\"error\":\"Unsupported ChatGPT control.\"}}")
+        let r_login_null = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", ok_hdrs, "{\"providerId\":\"chatgpt\",\"op\":\"login\",\"id\":null}")
+        assert r_login_null.status == 200u16
+        std.test.assert_eq_str("login null", sub_res_body(r_login_null), "{\"value\":{\"error\":\"Unsupported ChatGPT control.\"}}")
+
+        // Native cancel returns 200 {} and emits no event
+        let r_cancel = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", ok_hdrs, "{\"providerId\":\"xai\",\"op\":\"cancel\"}")
+        assert r_cancel.status == 200u16
+        std.test.assert_eq_str("cancel", sub_res_body(r_cancel), "{}")
+        assert core.pending(bus, sub_id) == 0u64
+
+        // Native disconnect returns 200 {} and emits subscriptions-changed
+        let r_disc = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", ok_hdrs, "{\"providerId\":\"github-copilot\",\"op\":\"disconnect\"}")
+        assert r_disc.status == 200u16
+        std.test.assert_eq_str("disc", sub_res_body(r_disc), "{}")
+        assert core.pending(bus, sub_id) == 1u64
+        let evs = core.poll(bus, sub_id)
+        std.test.assert_eq_str("event kind", (evs.get_view(0u64) ?? core.Event { kind: "", data: "" }).kind, "subscriptions-changed")
+
+        // Native login seam returns 400 generic error
+        let r_nlogin = sub_call(paths, lock, bus, sub_store, http.Method.Post, "/api/subscriptions", ok_hdrs, "{\"providerId\":\"xai\",\"op\":\"login\"}")
+        assert r_nlogin.status == 400u16
+        std.test.assert_eq_str("nlogin", sub_res_body(r_nlogin), "{\"error\":\"The subscription connection could not be changed. Retry or reconnect in Providers.\"}")
+    }
+}
+
+test "/api/subscriptions/browser enforces access gates and id validation" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let paths = sub_route_test_paths()
+        let lock = std.sync.Mutex.new<()>(())
+        defer { let _ = std.sync.Mutex.into_inner(move lock) }
+        let bus = core.new(8u64)
+        defer core.close(move bus)
+        let sub_store = core.subscription_store_new()
+        defer core.subscription_store_close(move sub_store)
+
+        let h_none: Vec<Header> = Vec.new()
+        h_none.push(Header { name: "host", value: "127.0.0.1:3001" })
+        let r1 = sub_call(paths, lock, bus, sub_store, http.Method.Get, "/api/subscriptions/browser?id=00000000-0000-4000-8000-000000000000", h_none, "")
+        assert r1.status == 403u16
+        sub_assert_sec_headers(r1)
+        std.test.assert_eq_str("403", sub_res_body(r1), "{\"error\":\"Open sign-in from LearnHarness.\"}")
+
+        let h_same: Vec<Header> = Vec.new()
+        h_same.push(Header { name: "host", value: "127.0.0.1:3001" })
+        h_same.push(Header { name: "sec-fetch-site", value: "same-origin" })
+        let r2 = sub_call(paths, lock, bus, sub_store, http.Method.Get, "/api/subscriptions/browser?id=00000000-0000-4000-8000-000000000000", h_same, "")
+        assert r2.status == 410u16
+        sub_assert_sec_headers(r2)
+        std.test.assert_eq_str("410", sub_res_body(r2), "{\"error\":\"This sign-in action is no longer available.\"}")
+
+        let r3 = sub_call(paths, lock, bus, sub_store, http.Method.Get, "/api/subscriptions/browser?id=bad", h_same, "")
+        assert r3.status == 410u16
+        let r4 = sub_call(paths, lock, bus, sub_store, http.Method.Get, "/api/subscriptions/browser", h_same, "")
+        assert r4.status == 410u16
+
+        // Desktop mode -> 404 Unavailable.
+        std.sys.Env.Test.set("LH_DESKTOP_SERVER", "1")
+        let r5 = sub_call(paths, lock, bus, sub_store, http.Method.Get, "/api/subscriptions/browser?id=00000000-0000-4000-8000-000000000000", h_same, "")
+        assert r5.status == 404u16
+        std.test.assert_eq_str("desktop", sub_res_body(r5), "{\"error\":\"Unavailable.\"}")
+    }
+}

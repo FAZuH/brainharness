@@ -1,0 +1,1294 @@
+namespace core
+
+// Subscription credential storage, strict validation, public status projection,
+// and local state mutations (disconnect, logout, select, consent, cancel) for
+// ChatGPT, GitHub Copilot, and xAI (Grok).
+//
+// Matches old TS packages/desktop/chatgpt.cjs, chatgpt-ipc.cjs,
+// packages/desktop/subscriptions.cjs, subscription-store.cjs,
+// subscription-ipc.cjs, and packages/server/src/runtime/web-subscriptions.ts.
+//
+// Signing in (OAuth, PKCE, loopback listener, device codes, JWKS verify),
+// token refresh, remote revocation, and catalog refresh are NOT approved in
+// this step and are left as clearly named seams below.
+
+pub const CHATGPT_PROVIDER_ID: str = "chatgpt"
+pub const GITHUB_COPILOT_PROVIDER_ID: str = "github-copilot"
+pub const XAI_PROVIDER_ID: str = "xai"
+pub const CHATGPT_ISSUER: str = "https://auth.openai.com"
+pub const CHATGPT_CREDENTIALS_FILE: str = "chatgpt-credentials.json"
+pub const SUB_BROWSER_ACTION_TTL_MS: u64 = 180_000u64
+
+pub const CHATGPT_REVOCATION_WARNING: str = "Account disconnected locally. Remote revocation could not be confirmed."
+pub const CHATGPT_ERR_CANCELLED: str = "ChatGPT sign-in cancelled."
+pub const CHATGPT_ERR_TIMEOUT: str = "ChatGPT sign-in timed out. Try again."
+pub const CHATGPT_ERR_STORAGE: str = "ChatGPT credentials could not be read or saved. Check local file access, then reconnect before making requests."
+pub const CHATGPT_ERR_IDENTITY: str = "ChatGPT sign-in could not be verified. Select the intended saved account and try again."
+pub const CHATGPT_ERR_SCOPE: str = "ChatGPT plan permission is missing. Reconnect and authorize ChatGPT plan use."
+pub const CHATGPT_ERR_DISCONNECTED: str = "This ChatGPT connection is disconnected. Reconnect in Providers."
+pub const CHATGPT_ERR_BACKGROUND: str = "ChatGPT background use is off in this app. Enable Allow background use for all ChatGPT accounts in Providers, or explicitly select an API-key model for that workload."
+pub const CHATGPT_ERR_CATALOG: str = "The ChatGPT account model catalog is unavailable. Retry the connection; no API-key fallback was used."
+pub const CHATGPT_ERR_EXPIRED: str = "The ChatGPT session expired. Reconnect in Providers."
+pub const CHATGPT_ERR_NETWORK: str = "ChatGPT could not be reached. Check your connection and try again."
+pub const CHATGPT_ERR_PENDING: str = "A ChatGPT sign-in is already pending."
+pub const CHATGPT_ERR_UNAVAILABLE: str = "ChatGPT sign-in is unavailable in browser-only mode."
+pub const CHATGPT_ERR_GENERIC: str = "ChatGPT sign-in failed. Try again; no API-key fallback was used."
+pub const CHATGPT_ERR_UNSUPPORTED: str = "Unsupported ChatGPT control."
+
+pub const SUB_ERR_STORAGE: str = "The saved connection could not be read or written safely. Reopen the app or reconnect after resolving the credential-file problem."
+pub const SUB_ERR_LOGIN: str = "Sign-in did not complete. Try connecting again."
+pub const SUB_ERR_REFRESH: str = "The connection could not be refreshed. Retry or reconnect in Providers."
+pub const SUB_ERR_CANCEL: str = "Sign-in cancelled."
+pub const SUB_ERR_UNAVAILABLE: str = "This subscription connection is unavailable. Reconnect or explicitly choose another connection."
+pub const SUB_ERR_BACKGROUND: str = "Background use is off for this connection. Automatic follow-up remains deferred in its queue."
+pub const SUB_ERR_STALE: str = "The connection or model catalog changed. Select an available model and retry."
+pub const SUB_ERR_INTERACTION: str = "This sign-in action is no longer available."
+
+fn chatgpt_required_scopes() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("openid")
+    out.push("profile")
+    out.push("email")
+    out.push("offline_access")
+    out.push("resource.invoke")
+    out.push("chatgpt.tokens.use.direct")
+    out
+}
+
+pub fn native_subscription_ids() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(GITHUB_COPILOT_PROVIDER_ID.clone())
+    out.push(XAI_PROVIDER_ID.clone())
+    out
+}
+
+pub fn is_native_subscription_id(id: str) -> bool {
+    id == GITHUB_COPILOT_PROVIDER_ID || id == XAI_PROVIDER_ID
+}
+
+pub fn chatgpt_credentials_path(paths: Paths) -> str {
+    std.path.join(parent_or_dot(paths.auth_file), CHATGPT_CREDENTIALS_FILE)
+}
+
+pub fn native_credentials_path(paths: Paths, provider_id: str) -> str {
+    let file = provider_id.clone()
+    file.push("-credentials.json")
+    std.path.join(parent_or_dot(paths.auth_file), file)
+}
+
+// ─── Named seams for unapproved provider/network operations ──────────────────
+
+// Seam for ChatGPT public-client OAuth login (PKCE, loopback callback server,
+// authorize URL generation, external browser launch, JWKS verification).
+// Provider OAuth login is not approved in this step.
+pub fn chatgpt_login_seam(_account_id: Option<str>) -> Result<(), str> {
+    .Err(CHATGPT_ERR_UNAVAILABLE)
+}
+
+// Seam for ChatGPT remote OAuth token revocation.
+// Network calls to providers are not approved in this step; returning false
+// preserves the exact local-disconnect warning behavior.
+pub fn chatgpt_revoke_seam(_account: std.json.Value) -> bool {
+    false
+}
+
+// Seam for ChatGPT token refresh and model catalog refresh.
+// Network calls to providers are not approved in this step.
+pub fn chatgpt_catalog_refresh_seam() -> Result<Vec<std.json.Value>, str> {
+    .Err(CHATGPT_ERR_CATALOG)
+}
+
+// Seam for native subscription OAuth / device-code login (GitHub Copilot, xAI).
+// Provider OAuth / device-code flows are not approved in this step.
+pub fn native_login_seam(_provider_id: str, _enabled: Option<bool>) -> Result<(), str> {
+    .Err(SUB_ERR_UNAVAILABLE)
+}
+
+// Seam for native subscription token refresh / auth resolution.
+// Network calls to providers are not approved in this step.
+pub fn native_retry_seam(_provider_id: str) -> Result<(), str> {
+    .Err(SUB_ERR_UNAVAILABLE)
+}
+
+// ─── Validation helpers (strict JS types, matching old-ts exactly) ──────────
+
+fn sub_has_ctl_or_space_internal(s: str) -> bool {
+    let pending_e000 = false
+    for c in std.text.chars(s) {
+        if pending_e000 {
+            pending_e000 = false
+            continue
+        }
+        if c == 0xe000u32 {
+            pending_e000 = true
+            continue
+        }
+        if c <= 0x20u32 || c == 0x7fu32 {
+            return true
+        }
+    }
+    false
+}
+
+fn sub_nonempty_token(v: std.json.Value) -> bool {
+    match value_as_str(v) {
+        .Some { value } => value.len() > 0u64 && !sub_has_ctl_or_space_internal(value),
+        .None => false,
+    }
+}
+
+fn sub_nonempty_str(s: str) -> bool {
+    s.len() > 0u64 && !sub_has_ctl_or_space_internal(s)
+}
+
+fn sub_is_exact_int_one(v: std.json.Value) -> bool {
+    match v.as_f64() {
+        .Some { value } => std.f64.is_finite(value) && value == 1.0f64,
+        .None => false,
+    }
+}
+
+fn sub_is_finite_nonneg(v: std.json.Value) -> bool {
+    match v.as_f64() {
+        .Some { value } => std.f64.is_finite(value) && value >= 0.0f64,
+        .None => false,
+    }
+}
+
+fn sub_is_hex_lower(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn sub_is_hex_any(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+pub fn is_valid_browser_action_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.len != 36u64 { return false }
+    for i in 0..36u64 {
+        let c = b[i]
+        if !sub_is_hex_lower(c) && c != 45u8 { return false }
+    }
+    true
+}
+
+fn sub_is_uuid_v4(s: str) -> bool {
+    let b: [u8] = s
+    if b.len != 36u64 { return false }
+    for i in 0..36u64 {
+        let c = b[i]
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if c != 45u8 { return false }
+        } else if i == 14u64 {
+            if c != 52u8 { return false }
+        } else if i == 19u64 {
+            let ok = c == 56u8 || c == 57u8 || c == 97u8 || c == 98u8 || c == 65u8 || c == 66u8
+            if !ok { return false }
+        } else {
+            if !sub_is_hex_any(c) { return false }
+        }
+    }
+    true
+}
+
+fn sub_is_safe_domain(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let b: [u8] = s
+    let has_dot = false
+    let prev_dot = false
+    for i in 0..b.len {
+        let c = b[i]
+        // Reject whitespace, URL delimiters, uppercase (URL.hostname lowercases),
+        // non-ASCII, and forbidden domain code points.
+        if c <= 32u8 || c >= 127u8 { return false }
+        if c >= 65u8 && c <= 90u8 { return false }
+        if c == 47u8 || c == 58u8 || c == 64u8 || c == 63u8 || c == 35u8 || c == 92u8 { return false }
+        if c == 37u8 || c == 60u8 || c == 62u8 || c == 91u8 || c == 93u8 || c == 94u8 || c == 124u8 { return false }
+        if c == 46u8 {
+            if i == 0u64 || prev_dot { return false }
+            has_dot = true
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    let _ = has_dot
+    true
+}
+
+fn sub_uuid_v4() -> str needs { std.sys.Random } {
+    try {
+        std.Uuid.v4()?.text()
+    } catch {
+        std.os.Errno { .. } => "00000000-0000-4000-8000-000000000000",
+    }
+}
+
+fn sub_plan_scopes(tokens: Option<std.json.Value>) -> bool {
+    let t = match tokens {
+        .Some { value } => if value.is_object() { value } else { return false },
+        .None => return false,
+    }
+    let access = match obj_get_str(t, "accessToken") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if access.len() == 0u64 { return false }
+    let scopes = match obj_get_list(t, "scopes") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let n = list_len(scopes)
+    for req in chatgpt_required_scopes() {
+        let found = false
+        for i in 0..n {
+            match list_at(scopes, i) {
+                .Some { value } => {
+                    if value_as_str(value) == .Some(req.clone()) {
+                        found = true
+                        break
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+pub fn validate_chatgpt_state(state: std.json.Value) -> bool {
+    if !state.is_object() { return false }
+    match obj_get(state, "version") {
+        .Some { value } => if !sub_is_exact_int_one(value) { return false },
+        .None => return false,
+    }
+    match obj_get(state, "hostId") {
+        .Some { value } => if !sub_nonempty_token(value) { return false },
+        .None => return false,
+    }
+    let regs = match obj_get_list(state, "registrations") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let active_id: Option<str> = match obj_get(state, "activeId") {
+        .Some { value } => {
+            if value.is_null() {
+                .None
+            } else if sub_nonempty_token(value.clone()) {
+                value_as_str(value)
+            } else {
+                return false
+            }
+        },
+        .None => return false,
+    }
+    match obj_get(state, "allowBackgroundUse") {
+        .Some { value } => if value.as_bool().is_none() { return false },
+        .None => {},
+    }
+    let ids: std.Set<str> = std.Set.new<str>()
+    let clients: std.Set<str> = std.Set.new<str>()
+    let n = list_len(regs)
+    for i in 0..n {
+        let r = match list_at(regs, i) {
+            .Some { value } => value,
+            .None => return false,
+        }
+        if !r.is_object() { return false }
+        let rid = match obj_get_str(r, "id") {
+            .Some { value } => value,
+            .None => return false,
+        }
+        if !sub_nonempty_str(rid) || ids.contains(rid) { return false }
+        let client_id = match obj_get_str(r, "clientId") {
+            .Some { value } => value,
+            .None => return false,
+        }
+        if !sub_nonempty_str(client_id) || client_id == "dynamic_agent_client" || clients.contains(client_id) {
+            return false
+        }
+        match obj_get_str(r, "issuer") {
+            .Some { value } => if value != CHATGPT_ISSUER { return false },
+            .None => return false,
+        }
+        match obj_get(r, "subject") {
+            .Some { value } => if !sub_nonempty_token(value) { return false },
+            .None => return false,
+        }
+        match obj_get(r, "background") {
+            .Some { value } => if value.as_bool().is_none() { return false },
+            .None => {},
+        }
+        match obj_get(r, "email") {
+            .Some { value } => if value_as_str(value).is_none() { return false },
+            .None => {},
+        }
+        match obj_get(r, "reconnectRequired") {
+            .Some { value } => if value.as_bool() != .Some(true) { return false },
+            .None => {},
+        }
+        let _ = ids.insert(rid)
+        let _ = clients.insert(client_id)
+        match obj_get(r, "tokens") {
+            .Some { value: t } => {
+                if !t.is_object() { return false }
+                match obj_get(t, "idToken") {
+                    .Some { value } => if !sub_nonempty_token(value) { return false },
+                    .None => return false,
+                }
+                let scopes = match obj_get_list(t, "scopes") {
+                    .Some { value } => value,
+                    .None => return false,
+                }
+                let sn = list_len(scopes)
+                for j in 0..sn {
+                    match list_at(scopes, j) {
+                        .Some { value } => if !sub_nonempty_token(value) { return false },
+                        .None => return false,
+                    }
+                }
+                match obj_get(t, "expiresAt") {
+                    .Some { value } => if !sub_is_finite_nonneg(value) { return false },
+                    .None => return false,
+                }
+                match obj_get(t, "accessToken") {
+                    .Some { value } => {
+                        match value_as_str(value) {
+                            .Some { value: s } => if !sub_nonempty_str(s) || s.starts_with("sk-") { return false },
+                            .None => return false,
+                        }
+                    },
+                    .None => {},
+                }
+                match obj_get(t, "refreshToken") {
+                    .Some { value } => if !sub_nonempty_token(value) { return false },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    match active_id {
+        .Some { value } => if !ids.contains(value) { return false },
+        .None => {},
+    }
+    true
+}
+
+pub fn validate_native_credential(provider_id: str, cred: std.json.Value) -> bool {
+    if !cred.is_object() { return false }
+    if obj_get_str(cred, "type") != .Some("oauth") { return false }
+    match obj_get(cred, "access") {
+        .Some { value } => if !sub_nonempty_token(value) { return false },
+        .None => return false,
+    }
+    match obj_get(cred, "refresh") {
+        .Some { value } => if !sub_nonempty_token(value) { return false },
+        .None => return false,
+    }
+    match obj_get(cred, "expires") {
+        .Some { value } => if !sub_is_finite_nonneg(value) { return false },
+        .None => return false,
+    }
+    if provider_id == GITHUB_COPILOT_PROVIDER_ID {
+        match obj_get(cred, "enterpriseUrl") {
+            .Some { value } => {
+                match value_as_str(value) {
+                    .Some { value: s } => if !sub_is_safe_domain(s) { return false },
+                    .None => return false,
+                }
+            },
+            .None => {},
+        }
+        match obj_get(cred, "availableModelIds") {
+            .Some { value } => {
+                if !(value is std.json.Value.List { .. }) { return false }
+                let n = list_len(value)
+                for i in 0..n {
+                    match list_at(value, i) {
+                        .Some { value: item } => if !sub_nonempty_token(item) { return false },
+                        .None => return false,
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    true
+}
+
+pub fn validate_native_state(provider_id: str, state: std.json.Value) -> bool {
+    if !is_native_subscription_id(provider_id) { return false }
+    if !state.is_object() { return false }
+    match obj_get(state, "version") {
+        .Some { value } => if !sub_is_exact_int_one(value) { return false },
+        .None => return false,
+    }
+    if obj_get_bool(state, "allowBackgroundUse").is_none() { return false }
+    let has_id = obj_get(state, "connectionId").is_some()
+    let has_cred = obj_get(state, "credential").is_some()
+    if has_id != has_cred { return false }
+    if has_id {
+        match obj_get_str(state, "connectionId") {
+            .Some { value } => if !sub_is_uuid_v4(value) { return false },
+            .None => return false,
+        }
+        match obj_get(state, "credential") {
+            .Some { value } => if !validate_native_credential(provider_id, value) { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+// ─── File I/O (owner-only 0600, atomic, no recovery writes on corruption) ───
+
+enum CredFileRead {
+    Missing,
+    Invalid,
+    Ok { value: std.json.Value },
+}
+
+fn check_private_regular_file(path: str) -> Result<bool, ()> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return .Ok(false) }
+            return .Err(())
+        },
+    }
+    if !(st.kind is std.sys.FileKind.File) { return .Err(()) }
+    // On host POSIX filesystems st.mode is non-zero; enforce owner-only (0600 mask).
+    // On MemFs st.mode is 0u16 and POSIX permission bits are not tracked.
+    if st.mode != 0u16 && (st.mode & 63u16) != 0u16 {
+        return .Err(())
+    }
+    .Ok(true)
+}
+
+fn read_chatgpt_file(path: str) -> CredFileRead needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return CredFileRead.Missing }
+            return CredFileRead.Invalid
+        },
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let parsed = match parse_json(text) {
+        .Some { value } => value,
+        .None => return CredFileRead.Invalid,
+    }
+    if !validate_chatgpt_state(parsed.clone()) {
+        return CredFileRead.Invalid
+    }
+    CredFileRead.Ok { value: parsed }
+}
+
+fn read_native_file(path: str, provider_id: str) -> CredFileRead needs { std.sys.Fs } {
+    match check_private_regular_file(path) {
+        .Ok { value: exists } => if !exists { return CredFileRead.Missing },
+        .Err { .. } => return CredFileRead.Invalid,
+    }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return CredFileRead.Missing }
+            return CredFileRead.Invalid
+        },
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let parsed = match parse_json(text) {
+        .Some { value } => value,
+        .None => return CredFileRead.Invalid,
+    }
+    if !validate_native_state(provider_id, parsed.clone()) {
+        return CredFileRead.Invalid
+    }
+    CredFileRead.Ok { value: parsed }
+}
+
+fn write_private_json_line(path: str, value: std.json.Value) needs { std.sys.Fs } fails { AuthStorageError } {
+    let text = write_json_compact(value)
+    text.push("\n")
+    try {
+        ensure_parent_dir(path)?
+        write_file_atomic_strict(path, text)?
+    } catch {
+        std.sys.IoError { .. } => fail AuthStorageError.Unavailable,
+    }
+}
+
+// ─── In-memory SubscriptionStore ────────────────────────────────────────────
+
+struct BrowserAction {
+    target: str,
+    origin: str,
+    scope: str,
+    expires_ms: u64,
+}
+
+struct ChatGPTState {
+    initialized: bool,
+    storage_denied: bool,
+    state: Option<std.json.Value>,
+    epoch: u64,
+    authority_revision: u64,
+    revision: u64,
+    last_error: Option<str>,
+    catalog_error: Option<str>,
+    pending: bool,
+    suspended: bool,
+    paused: bool,
+    closed: bool,
+    background_intent_off: bool,
+}
+
+struct NativeSubState {
+    provider_id: str,
+    initialized: bool,
+    ready: bool,
+    fatal: bool,
+    blocked: bool,
+    auth_failed: bool,
+    state: std.json.Value,
+    epoch: u64,
+    authority_revision: u64,
+    revision: u64,
+    error: Option<str>,
+    pending: bool,
+    committing: bool,
+}
+
+struct SubscriptionStoreInner {
+    chatgpt: ChatGPTState,
+    copilot: NativeSubState,
+    xai: NativeSubState,
+    actions: std.Map<str, BrowserAction>,
+}
+
+pub struct SubscriptionStore {
+    inner: std.sync.Mutex<SubscriptionStoreInner>,
+}
+
+fn default_native_json() -> std.json.Value {
+    let o = std.json.object()
+    o.push("version", json_u64(1u64))
+    o.push("allowBackgroundUse", json_bool(true))
+    o.finish()
+}
+
+fn default_native_state(move provider_id: str) -> NativeSubState {
+    NativeSubState {
+        provider_id,
+        initialized: false,
+        ready: false,
+        fatal: false,
+        blocked: false,
+        auth_failed: false,
+        state: default_native_json(),
+        epoch: 0u64,
+        authority_revision: 0u64,
+        revision: 0u64,
+        error: .None,
+        pending: false,
+        committing: false,
+    }
+}
+
+pub fn subscription_store_new() -> SubscriptionStore {
+    SubscriptionStore {
+        inner: std.sync.Mutex.new(SubscriptionStoreInner {
+            chatgpt: ChatGPTState {
+                initialized: false,
+                storage_denied: false,
+                state: .None,
+                epoch: 0u64,
+                authority_revision: 0u64,
+                revision: 0u64,
+                last_error: .None,
+                catalog_error: .None,
+                pending: false,
+                suspended: false,
+                paused: false,
+                closed: false,
+                background_intent_off: false,
+            },
+            copilot: default_native_state(GITHUB_COPILOT_PROVIDER_ID.clone()),
+            xai: default_native_state(XAI_PROVIDER_ID.clone()),
+            actions: std.Map.new<str, BrowserAction>(),
+        }),
+    }
+}
+
+pub fn subscription_store_close(move store: SubscriptionStore) {
+    let SubscriptionStore { inner } = move store
+    let _ = std.sync.Mutex.into_inner(move inner)
+}
+
+fn chatgpt_same_account(a: std.json.Value, b: std.json.Value) -> bool {
+    obj_get_str(a, "issuer") == obj_get_str(b, "issuer") &&
+    obj_get_str(a, "subject") == obj_get_str(b, "subject")
+}
+
+fn chatgpt_background_allowed(cg: view ChatGPTState) -> bool {
+    let state_allows = match cg.state.clone() {
+        .Some { value } => obj_get_bool(value, "allowBackgroundUse") != .Some(false),
+        .None => true,
+    }
+    state_allows && !cg.background_intent_off
+}
+
+fn chatgpt_snapshot_json(cg: view ChatGPTState, force_unavailable: bool) -> std.json.Value {
+    let active_id: Option<str> = match cg.state.clone() {
+        .Some { value } => obj_get_str(value, "activeId"),
+        .None => .None,
+    }
+    let regs: std.json.Value = match cg.state.clone() {
+        .Some { value } => obj_get_list(value, "registrations") ?? json_list(Vec.new<std.json.Value>()),
+        .None => json_list(Vec.new<std.json.Value>()),
+    }
+    // Group registrations by verified (issuer, subject), preserving first-seen order.
+    let groups: Vec<Vec<std.json.Value>> = Vec.new()
+    let rn = list_len(regs)
+    for i in 0..rn {
+        let rec = match list_at(regs, i) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let placed = false
+        for g in mut groups {
+            match g.get_view(0u64) {
+                .Some { value: first } => {
+                    if chatgpt_same_account(first.clone(), rec.clone()) {
+                        g.push(rec.clone())
+                        placed = true
+                        break
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !placed {
+            let g: Vec<std.json.Value> = Vec.new()
+            g.push(rec)
+            groups.push(g)
+        }
+    }
+    let accounts: Vec<std.json.Value> = Vec.new()
+    for g in groups {
+        let chosen: Option<std.json.Value> = .None
+        match active_id.clone() {
+            .Some { value: aid } => {
+                for m in g {
+                    if obj_get_str(m, "id") == .Some(aid.clone()) {
+                        chosen = .Some(m.clone())
+                        break
+                    }
+                }
+            },
+            .None => {},
+        }
+        if chosen.is_none() {
+            for m in g {
+                let reconnect = obj_get_bool(m, "reconnectRequired") == .Some(true)
+                if !reconnect && sub_plan_scopes(obj_get(m, "tokens")) {
+                    chosen = .Some(m.clone())
+                    break
+                }
+            }
+        }
+        let r = match chosen {
+            .Some { value } => value,
+            .None => match g.get_cloned(0u64) {
+                .Some { value } => value,
+                .None => continue,
+            },
+        }
+        let reconnect = obj_get_bool(r, "reconnectRequired") == .Some(true)
+        let scoped = sub_plan_scopes(obj_get(r, "tokens"))
+        let connected = !cg.storage_denied && !cg.closed && !cg.paused && !cg.suspended && !reconnect && scoped
+        let plan_enabled = !cg.storage_denied && !reconnect && scoped
+        let can_sign_in_again = !cg.storage_denied && !cg.closed && !cg.paused && (reconnect || !scoped)
+        let email = match obj_get_str(r, "email") {
+            .Some { value } => if value.len() > 0u64 { value } else { encode_plain_str("ChatGPT account") },
+            .None => encode_plain_str("ChatGPT account"),
+        }
+        let rid = obj_get_str(r, "id") ?? ""
+        let client_id = obj_get_str(r, "clientId") ?? ""
+        let ao = std.json.object()
+        ao.push("id", std.json.Value.Str { value: rid })
+        ao.push("email", std.json.Value.Str { value: email })
+        ao.push("registration", std.json.Value.Str { value: client_id })
+        ao.push("connected", json_bool(connected))
+        ao.push("planEnabled", json_bool(plan_enabled))
+        ao.push("canSignInAgain", json_bool(can_sign_in_again))
+        accounts.push(ao.finish())
+    }
+    let available = !force_unavailable && cg.state.is_some() && !cg.closed && !cg.paused
+    let o = std.json.object()
+    o.push("available", json_bool(available))
+    o.push("pending", json_bool(cg.pending))
+    o.push("allowBackgroundUse", json_bool(chatgpt_background_allowed(cg)))
+    match active_id {
+        .Some { value } => o.push("activeId", std.json.Value.Str { value }),
+        .None => o.push("activeId", json_null()),
+    }
+    o.push("accounts", json_list(accounts))
+    match cg.last_error.clone() {
+        .Some { value } => o.push("error", json_str(encode_plain_str(value))),
+        .None => o.push("error", json_null()),
+    }
+    match cg.catalog_error.clone() {
+        .Some { value } => o.push("catalogError", json_str(encode_plain_str(value))),
+        .None => o.push("catalogError", json_null()),
+    }
+    o.finish()
+}
+
+fn chatgpt_error_json(message: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("error", json_str(encode_plain_str(message)))
+    o.finish()
+}
+
+fn chatgpt_stop(mut cg: ChatGPTState) {
+    cg.suspended = true
+    cg.epoch += 1u64
+    cg.authority_revision += 1u64
+    cg.revision += 1u64
+}
+
+fn chatgpt_deny_storage(mut cg: ChatGPTState) {
+    if !cg.storage_denied {
+        cg.storage_denied = true
+        cg.last_error = .Some(CHATGPT_ERR_STORAGE)
+        chatgpt_stop(mut cg)
+    }
+}
+
+fn chatgpt_ensure_ready(mut cg: ChatGPTState, paths: Paths) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    if cg.closed { return .Err(CHATGPT_ERR_DISCONNECTED) }
+    if cg.initialized {
+        if cg.storage_denied { return .Err(CHATGPT_ERR_STORAGE) }
+        return .Ok(())
+    }
+    cg.initialized = true
+    let file = chatgpt_credentials_path(paths)
+    match read_chatgpt_file(file) {
+        .Ok { value } => {
+            cg.state = .Some(value)
+            .Ok(())
+        },
+        .Missing => {
+            let host_id = "urn:uuid:"
+            host_id.push(sub_uuid_v4())
+            let o = std.json.object()
+            o.push("version", json_u64(1u64))
+            o.push("hostId", std.json.Value.Str { value: host_id })
+            o.push("activeId", json_null())
+            o.push("registrations", json_list(Vec.new<std.json.Value>()))
+            let first = o.finish()
+            let saved = try {
+                write_private_json_line(file, first.clone())?
+                true
+            } catch {
+                AuthStorageError.Unavailable => false,
+            }
+            if !saved {
+                chatgpt_deny_storage(mut cg)
+                return .Err(CHATGPT_ERR_STORAGE)
+            }
+            cg.state = .Some(first)
+            .Ok(())
+        },
+        .Invalid => {
+            chatgpt_deny_storage(mut cg)
+            .Err(CHATGPT_ERR_STORAGE)
+        },
+    }
+}
+
+fn chatgpt_save_state(mut cg: ChatGPTState, paths: Paths, next: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    if !validate_chatgpt_state(next.clone()) {
+        chatgpt_deny_storage(mut cg)
+        cg.last_error = .Some(CHATGPT_ERR_STORAGE)
+        cg.revision += 1u64
+        return .Err(CHATGPT_ERR_STORAGE)
+    }
+    let saved = try {
+        write_private_json_line(chatgpt_credentials_path(paths), next.clone())?
+        true
+    } catch {
+        AuthStorageError.Unavailable => false,
+    }
+    if !saved {
+        chatgpt_deny_storage(mut cg)
+        cg.last_error = .Some(CHATGPT_ERR_STORAGE)
+        cg.revision += 1u64
+        return .Err(CHATGPT_ERR_STORAGE)
+    }
+    cg.state = .Some(next.clone())
+    .Ok(())
+}
+
+fn native_status_json(n: view NativeSubState) -> std.json.Value {
+    let available = n.ready && !n.fatal
+    let has_cred = obj_get(n.state, "credential").is_some()
+    let connected = available && has_cred && !n.blocked && !n.auth_failed
+    let allow_bg = obj_get_bool(n.state, "allowBackgroundUse") == .Some(true)
+    let o = std.json.object()
+    o.push("providerId", json_str(n.provider_id))
+    o.push("available", json_bool(available))
+    o.push("connected", json_bool(connected))
+    o.push("pending", json_bool(n.pending))
+    o.push("committing", json_bool(n.committing))
+    o.push("allowBackgroundUse", json_bool(allow_bg))
+    match obj_get_str(n.state, "connectionId") {
+        .Some { value } => o.push("connectionId", std.json.Value.Str { value }),
+        .None => o.push("connectionId", json_null()),
+    }
+    o.push("epoch", json_u64(n.epoch))
+    o.push("authorityRevision", json_u64(n.authority_revision))
+    o.push("revision", json_u64(n.revision))
+    match n.error.clone() {
+        .Some { value } => o.push("error", json_str(encode_plain_str(value))),
+        .None => {},
+    }
+    o.finish()
+}
+
+fn native_ensure_ready(mut n: NativeSubState, paths: Paths) needs { std.sys.Fs } {
+    if n.initialized { return }
+    n.initialized = true
+    let file = native_credentials_path(paths, n.provider_id)
+    match read_native_file(file, n.provider_id) {
+        .Missing => {
+            n.state = default_native_json()
+            n.ready = true
+            n.revision += 1u64
+        },
+        .Ok { value } => {
+            n.state = value
+            n.ready = true
+            n.revision += 1u64
+        },
+        .Invalid => {
+            n.fatal = true
+            n.error = .Some(SUB_ERR_STORAGE)
+            n.revision += 1u64
+        },
+    }
+}
+
+fn native_save_state(mut n: NativeSubState, paths: Paths, next: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    if !validate_native_state(n.provider_id, next.clone()) {
+        n.fatal = true
+        n.blocked = true
+        n.epoch += 1u64
+        n.error = .Some(SUB_ERR_STORAGE)
+        n.revision += 1u64
+        return .Err(SUB_ERR_STORAGE)
+    }
+    let saved = try {
+        write_private_json_line(native_credentials_path(paths, n.provider_id), next.clone())?
+        true
+    } catch {
+        AuthStorageError.Unavailable => false,
+    }
+    if !saved {
+        n.fatal = true
+        n.blocked = true
+        n.epoch += 1u64
+        n.error = .Some(SUB_ERR_STORAGE)
+        n.revision += 1u64
+        return .Err(SUB_ERR_STORAGE)
+    }
+    n.state = next.clone()
+    n.revision += 1u64
+    .Ok(())
+}
+
+// ─── Public operations used by /api/subscriptions routes ─────────────────────
+
+pub struct SubControlResult {
+    pub body: Option<std.json.Value>,
+    pub browser_action: Option<str>,
+    pub changed: bool,
+}
+
+pub fn subscription_store_status(store: SubscriptionStore, paths: Paths) -> std.json.Value needs { std.sys.Fs, std.sys.Random } {
+    std.sync.Mutex.with<SubscriptionStoreInner, std.json.Value>(store.inner, |mut st: SubscriptionStoreInner| -> std.json.Value {
+        let cg_err = chatgpt_ensure_ready(mut st.chatgpt, paths)
+        let force_unavail = cg_err.is_err()
+        native_ensure_ready(mut st.copilot, paths)
+        native_ensure_ready(mut st.xai, paths)
+        let native_items: Vec<std.json.Value> = Vec.new()
+        native_items.push(native_status_json(st.copilot))
+        native_items.push(native_status_json(st.xai))
+        let o = std.json.object()
+        o.push("chatgpt", chatgpt_snapshot_json(st.chatgpt, force_unavail))
+        o.push("native", json_list(native_items))
+        o.finish()
+    })
+}
+
+fn chatgpt_find_reg(state: std.json.Value, id: str) -> Option<std.json.Value> {
+    let regs = match obj_get_list(state, "registrations") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let n = list_len(regs)
+    for i in 0..n {
+        match list_at(regs, i) {
+            .Some { value } => if obj_get_str(value, "id") == .Some(id.clone()) { return .Some(value) },
+            .None => {},
+        }
+    }
+    .None
+}
+
+fn chatgpt_control_locked(mut cg: ChatGPTState, paths: Paths, command: std.json.Value) -> SubControlResult needs { std.sys.Fs, std.sys.Random } {
+    let op = match obj_get_str(command, "op") {
+        .Some { value } => value,
+        .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_UNSUPPORTED)), browser_action: .None, changed: false },
+    }
+    if op == "status" {
+        let err = chatgpt_ensure_ready(mut cg, paths)
+        return SubControlResult { body: .Some(chatgpt_snapshot_json(cg, err.is_err())), browser_action: .None, changed: false }
+    }
+    if op == "login" {
+        let account_id: Option<str> = match obj_get(command, "id") {
+            .None => .None,
+            .Some { value } => match value_as_str(value) {
+                .Some { value: s } => .Some(s),
+                .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_UNSUPPORTED)), browser_action: .None, changed: false },
+            },
+        }
+        match chatgpt_ensure_ready(mut cg, paths) {
+            .Ok { .. } => {},
+            .Err { error } => return SubControlResult { body: .Some(chatgpt_error_json(error)), browser_action: .None, changed: false },
+        }
+        if cg.pending {
+            return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_PENDING)), browser_action: .None, changed: false }
+        }
+        if cg.paused {
+            return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_DISCONNECTED)), browser_action: .None, changed: false }
+        }
+        match account_id.clone() {
+            .Some { value: aid } => {
+                if aid.len() > 0u64 {
+                    let st = match cg.state.clone() {
+                        .Some { value } => value,
+                        .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_IDENTITY)), browser_action: .None, changed: false },
+                    }
+                    if chatgpt_find_reg(st, aid).is_none() {
+                        return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_IDENTITY)), browser_action: .None, changed: false }
+                    }
+                }
+            },
+            .None => {},
+        }
+        match chatgpt_login_seam(account_id) {
+            .Ok { .. } => return SubControlResult { body: .Some(chatgpt_snapshot_json(cg, false)), browser_action: .None, changed: true },
+            .Err { error } => return SubControlResult { body: .Some(chatgpt_error_json(error)), browser_action: .None, changed: false },
+        }
+    }
+    if op == "cancel" {
+        let changed = false
+        if cg.pending {
+            cg.pending = false
+            cg.last_error = .Some(CHATGPT_ERR_CANCELLED)
+            cg.revision += 1u64
+            changed = true
+        }
+        return SubControlResult { body: .Some(chatgpt_snapshot_json(cg, false)), browser_action: .None, changed }
+    }
+    if op == "select" {
+        let id = match obj_get_str(command, "id") {
+            .Some { value } => value,
+            .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_UNSUPPORTED)), browser_action: .None, changed: false },
+        }
+        cg.pending = false
+        chatgpt_stop(mut cg)
+        match chatgpt_ensure_ready(mut cg, paths) {
+            .Ok { .. } => {},
+            .Err { error } => return SubControlResult { body: .Some(chatgpt_error_json(error)), browser_action: .None, changed: true },
+        }
+        let st = match cg.state.clone() {
+            .Some { value } => value,
+            .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_DISCONNECTED)), browser_action: .None, changed: true },
+        }
+        let account = match chatgpt_find_reg(st.clone(), id.clone()) {
+            .Some { value } => value,
+            .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_DISCONNECTED)), browser_action: .None, changed: true },
+        }
+        if obj_get(account, "tokens").is_none() {
+            return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_DISCONNECTED)), browser_action: .None, changed: true }
+        }
+        let next = object_set(st, "activeId", std.json.Value.Str { value: id })
+        match chatgpt_save_state(mut cg, paths, next) {
+            .Ok { .. } => {},
+            .Err { error } => return SubControlResult { body: .Some(chatgpt_error_json(error)), browser_action: .None, changed: true },
+        }
+        cg.suspended = false
+        cg.last_error = .None
+        cg.revision += 1u64
+        return SubControlResult { body: .Some(chatgpt_snapshot_json(cg, false)), browser_action: .None, changed: true }
+    }
+    if op == "consent" {
+        let enabled = match obj_get_bool(command, "enabled") {
+            .Some { value } => value,
+            .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_UNSUPPORTED)), browser_action: .None, changed: false },
+        }
+        cg.background_intent_off = !enabled
+        if !enabled {
+            cg.revision += 1u64
+        }
+        match chatgpt_ensure_ready(mut cg, paths) {
+            .Ok { .. } => {},
+            .Err { error } => return SubControlResult { body: .Some(chatgpt_error_json(error)), browser_action: .None, changed: !enabled },
+        }
+        let st = match cg.state.clone() {
+            .Some { value } => value,
+            .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_STORAGE)), browser_action: .None, changed: !enabled },
+        }
+        let next = object_set(st, "allowBackgroundUse", json_bool(enabled))
+        match chatgpt_save_state(mut cg, paths, next) {
+            .Ok { .. } => {},
+            .Err { error } => return SubControlResult { body: .Some(chatgpt_error_json(error)), browser_action: .None, changed: true },
+        }
+        if enabled {
+            cg.background_intent_off = false
+        }
+        cg.revision += 1u64
+        return SubControlResult { body: .Some(chatgpt_snapshot_json(cg, false)), browser_action: .None, changed: true }
+    }
+    if op == "disconnect" {
+        let id = match obj_get_str(command, "id") {
+            .Some { value } => value,
+            .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_UNSUPPORTED)), browser_action: .None, changed: false },
+        }
+        cg.pending = false
+        match chatgpt_ensure_ready(mut cg, paths) {
+            .Ok { .. } => {},
+            .Err { error } => return SubControlResult { body: .Some(chatgpt_error_json(error)), browser_action: .None, changed: false },
+        }
+        let st = match cg.state.clone() {
+            .Some { value } => value,
+            .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_IDENTITY)), browser_action: .None, changed: false },
+        }
+        let target = match chatgpt_find_reg(st.clone(), id) {
+            .Some { value } => value,
+            .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_IDENTITY)), browser_action: .None, changed: false },
+        }
+        let active_id = obj_get_str(st, "activeId")
+        let regs = obj_get_list(st, "registrations") ?? json_list(Vec.new<std.json.Value>())
+        let kept: Vec<std.json.Value> = Vec.new()
+        let active_group = false
+        let revoked = true
+        let rn = list_len(regs)
+        for i in 0..rn {
+            match list_at(regs, i) {
+                .Some { value: r } => {
+                    if chatgpt_same_account(r.clone(), target.clone()) {
+                        if active_id.is_some() && obj_get_str(r, "id") == active_id {
+                            active_group = true
+                        }
+                        let confirmed = chatgpt_revoke_seam(r)
+                        revoked = confirmed && revoked
+                    } else {
+                        kept.push(r)
+                    }
+                },
+                .None => {},
+            }
+        }
+        if active_group {
+            chatgpt_stop(mut cg)
+        }
+        let next = object_set(st, "registrations", json_list(kept))
+        if active_group {
+            next = object_set(next, "activeId", json_null())
+        }
+        match chatgpt_save_state(mut cg, paths, next) {
+            .Ok { .. } => {},
+            .Err { error } => return SubControlResult { body: .Some(chatgpt_error_json(error)), browser_action: .None, changed: true },
+        }
+        if active_group && !cg.closed {
+            cg.suspended = false
+        }
+        cg.last_error = if revoked { .None } else { .Some(CHATGPT_REVOCATION_WARNING) }
+        cg.revision += 1u64
+        return SubControlResult { body: .Some(chatgpt_snapshot_json(cg, false)), browser_action: .None, changed: true }
+    }
+    if op == "logout" {
+        let id = match obj_get_str(command, "id") {
+            .Some { value } => value,
+            .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_UNSUPPORTED)), browser_action: .None, changed: false },
+        }
+        cg.pending = false
+        chatgpt_stop(mut cg)
+        match chatgpt_ensure_ready(mut cg, paths) {
+            .Ok { .. } => {},
+            .Err { error } => return SubControlResult { body: .Some(chatgpt_error_json(error)), browser_action: .None, changed: true },
+        }
+        let st = match cg.state.clone() {
+            .Some { value } => value,
+            .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_IDENTITY)), browser_action: .None, changed: true },
+        }
+        let account = match chatgpt_find_reg(st.clone(), id.clone()) {
+            .Some { value } => value,
+            .None => return SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_IDENTITY)), browser_action: .None, changed: true },
+        }
+        let revoked = chatgpt_revoke_seam(account)
+        let regs = obj_get_list(st, "registrations") ?? json_list(Vec.new<std.json.Value>())
+        let updated: Vec<std.json.Value> = Vec.new()
+        let rn = list_len(regs)
+        for i in 0..rn {
+            match list_at(regs, i) {
+                .Some { value: r } => {
+                    if obj_get_str(r, "id") == .Some(id.clone()) {
+                        updated.push(object_without(r, "tokens"))
+                    } else {
+                        updated.push(r)
+                    }
+                },
+                .None => {},
+            }
+        }
+        let next = object_set(st, "registrations", json_list(updated))
+        if obj_get_str(next, "activeId") == .Some(id) {
+            next = object_set(next, "activeId", json_null())
+        }
+        match chatgpt_save_state(mut cg, paths, next) {
+            .Ok { .. } => {},
+            .Err { error } => return SubControlResult { body: .Some(chatgpt_error_json(error)), browser_action: .None, changed: true },
+        }
+        if !cg.closed {
+            cg.suspended = false
+        }
+        cg.last_error = if revoked { .None } else { .Some(CHATGPT_REVOCATION_WARNING) }
+        cg.revision += 1u64
+        return SubControlResult { body: .Some(chatgpt_snapshot_json(cg, false)), browser_action: .None, changed: true }
+    }
+    SubControlResult { body: .Some(chatgpt_error_json(CHATGPT_ERR_UNSUPPORTED)), browser_action: .None, changed: false }
+}
+
+fn native_control_locked(mut n: NativeSubState, paths: Paths, command: std.json.Value) -> Result<bool, str> needs { std.sys.Fs } {
+    native_ensure_ready(mut n, paths)
+    let op = match obj_get_str(command, "op") {
+        .Some { value } => value,
+        .None => return .Err(SUB_ERR_UNAVAILABLE),
+    }
+    if op == "login" {
+        let enabled: Option<bool> = match obj_get(command, "enabled") {
+            .None => .None,
+            .Some { value } => match value.as_bool() {
+                .Some { value: b } => .Some(b),
+                .None => return .Err(SUB_ERR_UNAVAILABLE),
+            },
+        }
+        if n.fatal || !n.ready { return .Err(SUB_ERR_UNAVAILABLE) }
+        if n.pending { return .Err(SUB_ERR_INTERACTION) }
+        native_login_seam(n.provider_id, enabled)?
+        return .Ok(true)
+    }
+    if op == "cancel" {
+        if n.pending && !n.committing {
+            n.pending = false
+            if n.auth_failed && n.error.is_none() {
+                n.error = .Some(SUB_ERR_REFRESH)
+            }
+            n.revision += 1u64
+            return .Ok(true)
+        }
+        return .Ok(false)
+    }
+    if op == "respond" {
+        let _ = obj_get_str(command, "value") ?? ""
+        if obj_get_str(command, "value").is_none() || js_utf16_len(obj_get_str(command, "value") ?? "") > 4096u64 {
+            return .Err(SUB_ERR_INTERACTION)
+        }
+        // No active login attempt exists without an approved OAuth seam.
+        return .Err(SUB_ERR_INTERACTION)
+    }
+    if op == "open" {
+        // No active login attempt exists without an approved OAuth seam.
+        return .Err(SUB_ERR_INTERACTION)
+    }
+    if op == "retry" {
+        if n.fatal || n.blocked { return .Err(SUB_ERR_UNAVAILABLE) }
+        native_retry_seam(n.provider_id)?
+        return .Ok(true)
+    }
+    if op == "consent" {
+        let enabled = match obj_get_bool(command, "enabled") {
+            .Some { value } => value,
+            .None => return .Err(SUB_ERR_UNAVAILABLE),
+        }
+        if n.fatal { return .Err(SUB_ERR_UNAVAILABLE) }
+        let cur = obj_get_bool(n.state, "allowBackgroundUse") == .Some(true)
+        if cur != enabled {
+            let next = object_set(n.state.clone(), "allowBackgroundUse", json_bool(enabled))
+            native_save_state(mut n, paths, next)?
+            return .Ok(true)
+        }
+        return .Ok(false)
+    }
+    if op == "disconnect" {
+        if n.fatal { return .Err(SUB_ERR_STORAGE) }
+        n.pending = false
+        n.blocked = true
+        n.epoch += 1u64
+        n.revision += 1u64
+        let allow_bg = obj_get_bool(n.state, "allowBackgroundUse") == .Some(true)
+        let o = std.json.object()
+        o.push("version", json_u64(1u64))
+        o.push("allowBackgroundUse", json_bool(allow_bg))
+        let cleared = o.finish()
+        native_save_state(mut n, paths, cleared)?
+        n.blocked = false
+        n.auth_failed = false
+        n.error = .None
+        n.revision += 1u64
+        return .Ok(true)
+    }
+    .Err(SUB_ERR_UNAVAILABLE)
+}
+
+pub fn subscription_store_control(store: SubscriptionStore, paths: Paths, provider_id: str, command: std.json.Value) -> Result<SubControlResult, str> needs { std.sys.Fs, std.sys.Random } {
+    std.sync.Mutex.with<SubscriptionStoreInner, Result<SubControlResult, str>>(store.inner, |mut st: SubscriptionStoreInner| -> Result<SubControlResult, str> {
+        if provider_id == CHATGPT_PROVIDER_ID {
+            return .Ok(chatgpt_control_locked(mut st.chatgpt, paths, command))
+        }
+        if provider_id == GITHUB_COPILOT_PROVIDER_ID {
+            let changed = native_control_locked(mut st.copilot, paths, command)?
+            return .Ok(SubControlResult { body: .None, browser_action: .None, changed })
+        }
+        if provider_id == XAI_PROVIDER_ID {
+            let changed = native_control_locked(mut st.xai, paths, command)?
+            return .Ok(SubControlResult { body: .None, browser_action: .None, changed })
+        }
+        .Err(SUB_ERR_UNAVAILABLE)
+    })
+}
+
+// Consumes a one-use, origin-bound browser action redirect target.
+pub fn subscription_store_take_browser_action(store: SubscriptionStore, id: str, origin: str, now_ms: u64) -> Option<str> {
+    std.sync.Mutex.with<SubscriptionStoreInner, Option<str>>(store.inner, |mut st: SubscriptionStoreInner| -> Option<str> {
+        let action = match st.actions.remove(id) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        if action.origin != origin {
+            // Re-insert when origin mismatches, matching old-ts:
+            // `if (!action || action.origin !== origin) return;` (does NOT delete).
+            st.actions.insert(id.clone(), action)
+            return .None
+        }
+        if action.expires_ms <= now_ms {
+            return .None
+        }
+        .Some(action.target)
+    })
+}
