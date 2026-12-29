@@ -1,0 +1,23 @@
+namespace server
+
+// Max mtimeMs across the graph data files (old-ts runtime/graph.ts graphRevision).
+pub fn graph_revision(data_dir: str) -> f64 needs { std.sys.Fs } {
+    let dir = std.path.join(data_dir, "graph")
+    let files: [str] = ["nodes.jsonl", "chains.jsonl", "sessions.jsonl", "coverage.jsonl", "positions.json"]
+    let rev: f64 = 0.0f64
+    for i in 0..files.len {
+        let p = std.path.join(dir, files[i])
+        let mtime_ns: i64 = try {
+            std.sys.Fs.stat(p)?.modified.ns
+        } catch {
+            std.sys.IoError { .. } => 0i64,
+        }
+        if mtime_ns > 0i64 {
+            let ms = mtime_ns.to_f64() / 1_000_000.0f64
+            if ms > rev {
+                rev = ms
+            }
+        }
+    }
+    rev
+}

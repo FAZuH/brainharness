@@ -940,31 +940,6 @@ priv fn post_graph_sources_text_response(paths: core.Paths, data_lock: view std.
 
 // ─── DELETE /api/graph/nodes/:id ─────────────────────────────────────────────
 
-priv fn graph_revision(data_dir: str) -> f64 needs { std.sys.Fs } {
-    let graph_dir = std.path.join(data_dir, "graph")
-    let files: Vec<str> = Vec.new()
-    files.push("nodes.jsonl")
-    files.push("chains.jsonl")
-    files.push("sessions.jsonl")
-    files.push("coverage.jsonl")
-    files.push("positions.json")
-    let best = 0.0f64
-    for name in files {
-        let p = std.path.join(graph_dir, name)
-        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(p)?) } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        match st {
-            .Some { value } => {
-                let ms = value.modified.ns.to_f64() / 1_000_000.0f64
-                if ms > best { best = ms }
-            },
-            .None => {},
-        }
-    }
-    best
-}
-
 pub fn delete_graph_node_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
         let nodes = try { core.graph_store_read_nodes(paths.data)? } catch {
