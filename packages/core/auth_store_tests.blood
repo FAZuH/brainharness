@@ -1,0 +1,200 @@
+namespace core
+
+test "auth catalog metadata and writability match old table" {
+    let curated = auth_keys()
+    assert curated.len() == 7u64
+    std.test.assert_eq_str("first curated", curated.get(0u64)?.id, "DEEPGRAM_API_KEY")
+    std.test.assert_eq_str("last curated", curated.get(6u64)?.id, "DEEPSEEK_SEARCH_API_KEY")
+    assert is_known_auth_key("TAVILY_API_KEY")
+    assert !is_known_auth_key("OPENROUTER_API_KEY")
+
+    let providers = auth_provider_keys()
+    assert providers.len() == 36u64
+    std.test.assert_eq_str("first provider", providers.get(0u64)?.id, "ant-ling")
+    std.test.assert_eq_str("last provider", providers.get(35u64)?.id, "zai-coding-cn")
+    assert is_provider_env_var("OPENROUTER_API_KEY")
+    assert is_provider_env_var("QWEN_TOKEN_PLAN_API_KEY")
+    assert is_provider_env_var("QWEN_TOKEN_PLAN_CN_API_KEY")
+    assert !is_provider_env_var("NOPE_API_KEY")
+
+    assert is_writable_auth_key("DEEPGRAM_API_KEY")
+    assert is_writable_auth_key("OPENROUTER_API_KEY")
+    assert is_writable_auth_key("QWEN_TOKEN_PLAN_API_KEY")
+    assert !is_writable_auth_key(CUSTOM_PROVIDER_ENV_VAR)
+    assert !is_writable_auth_key(CUSTOM_AUTH_BINDING)
+    assert !is_writable_auth_key(CUSTOM_STT_AUTH)
+    assert !is_writable_auth_key("UNKNOWN_VAR")
+}
+
+test "validate_key_shape and generic_provider_key_guard match JS rules" {
+    assert validate_key_shape("TAVILY_API_KEY", "tvly-123456789012345").is_ok()
+    assert validate_key_shape("TAVILY_API_KEY", "  tvly-123456789012345  ").is_ok()
+    match validate_key_shape("TAVILY_API_KEY", "wrong-123456789012345") {
+        .Err { error } => std.test.assert_eq_str("tavily prefix", error, "TAVILY_API_KEY must start with \"tvly-\" (Tavily's key format)"),
+        .Ok { .. } => assert false,
+    }
+    match validate_key_shape("TAVILY_API_KEY", "tvly-short") {
+        .Err { error } => std.test.assert_eq_str("tavily len", error, "TAVILY_API_KEY must be at least 20 characters with no whitespace"),
+        .Ok { .. } => assert false,
+    }
+    match validate_key_shape("FIRECRAWL_API_KEY", "bad-123456789012345678") {
+        .Err { error } => std.test.assert_eq_str("firecrawl prefix", error, "FIRECRAWL_API_KEY must start with \"fc-\" (Firecrawl's key format)"),
+        .Ok { .. } => assert false,
+    }
+    assert validate_key_shape("FIRECRAWL_API_KEY", "fc-12345678901234567").is_ok()
+    assert validate_key_shape("BRAVE_API_KEY", "12345678901234567890").is_ok()
+    assert validate_key_shape("DEEPGRAM_API_KEY", "1234567890123456789").is_err()
+    assert validate_key_shape("DEEPGRAM_API_KEY", "1234567890\u{00A0}1234567890").is_err()
+    assert validate_key_shape("EXA_API_KEY", "123456789012").is_ok()
+    assert validate_key_shape("OLLAMA_API_KEY", "12345678901").is_err()
+    assert validate_key_shape("DEEPSEEK_SEARCH_API_KEY", "123456789012").is_ok()
+    assert generic_provider_key_guard("OPENROUTER_API_KEY", "123456789012").is_ok()
+    assert generic_provider_key_guard("OPENROUTER_API_KEY", "12345678901").is_err()
+    // Surrogate pair counts as 2 UTF-16 code units, matching JS .length.
+    let six_emoji = "😀😀😀😀😀😀"
+    assert js_utf16_len(six_emoji) == 12u64
+    assert generic_provider_key_guard("OPENROUTER_API_KEY", six_emoji).is_ok()
+}
+
+test "mask_key matches JS UTF-16 slice(-4) and custom redaction" {
+    std.test.assert_eq_str("short", decode_internal_str(mask_key("abc")), "…abc")
+    std.test.assert_eq_str("four", decode_internal_str(mask_key("abcd")), "…abcd")
+    std.test.assert_eq_str("long", decode_internal_str(mask_key("  sk-or-v1-6789  ")), "…6789")
+    std.test.assert_eq_str("custom", decode_internal_str(format_masked_key(CUSTOM_PROVIDER_ENV_VAR, "x")), "••••")
+    std.test.assert_eq_str("ordinary", decode_internal_str(format_masked_key("OPENROUTER_API_KEY", "sk-1234567890ab")), "…90ab (15 chars)")
+}
+
+test "set_auth_var and delete_auth_var preserve unknowns and stay strict" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let paths = test_paths("/data/settings.json")
+
+        // Delete on absent file is a no-op and does not create auth.json.
+        delete_auth_var(paths, "OPENROUTER_API_KEY")?
+        assert !path_exists("/auth.json")
+
+        set_auth_var(paths, "OPENROUTER_API_KEY", "sk-1234567890ab")?
+        let saved = read_text_file("/auth.json") ?? ""
+        std.test.assert_eq_str("tab pretty + trailing nl", saved, "{\n\t\"OPENROUTER_API_KEY\": \"sk-1234567890ab\"\n}\n")
+
+        // Hand-edit adds unknown + non-string values; save/delete preserve them.
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"NUM\":42,\"OTHER\":\"keep\",\"OPENROUTER_API_KEY\":\"sk-old\"}\n"))?
+        set_auth_var(paths, "OPENAI_API_KEY", "sk-openai-12345")?
+        let parsed = match read_json_file("/auth.json") {
+            .Ok { value } => value,
+            _ => {
+                assert false
+                json_null()
+            },
+        }
+        assert obj_get_u64(parsed, "NUM") == .Some(42u64)
+        assert obj_get_str(parsed, "OTHER") == .Some("keep")
+        assert obj_get_str(parsed, "OPENAI_API_KEY") == .Some("sk-openai-12345")
+
+        // Reserved names rejected.
+        assert (try { set_auth_var(paths, CUSTOM_AUTH_BINDING, "x")?; false } catch { AuthStorageError.Unavailable => true })
+        assert (try { set_auth_var(paths, CUSTOM_PROVIDER_ENV_VAR, "x")?; false } catch { AuthStorageError.Unavailable => true })
+        assert (try { set_auth_var(paths, CUSTOM_STT_AUTH, "x")?; false } catch { AuthStorageError.Unavailable => true })
+
+        // Corrupt / non-object auth.json fails without overwriting.
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{bad"))?
+        assert (try { set_auth_var(paths, "OPENAI_API_KEY", "sk-new-1234567")?; false } catch { AuthStorageError.Unavailable => true })
+        assert (try { delete_auth_var(paths, "OPENAI_API_KEY")?; false } catch { AuthStorageError.Unavailable => true })
+        std.test.assert_eq_str("unchanged", read_text_file("/auth.json") ?? "", "{bad")
+
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("[]"))?
+        assert (try { set_auth_var(paths, "OPENAI_API_KEY", "sk-new-1234567")?; false } catch { AuthStorageError.Unavailable => true })
+    }
+}
+
+test "write_custom_auth and custom_stt_auth preserve unrelated entries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let paths = test_paths("/data/settings.json")
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENROUTER_API_KEY\":\"sk-keep-123456\"}\n"))?
+
+        let b = CustomAuthBinding {
+            id: "0123456789abcdef0123456789abcdef",
+            auth_mode: "apiKey",
+            base_url: .Some("http://localhost:8000/v1"),
+            file_key_base_url: .Some("http://localhost:8000/v1"),
+        }
+        write_custom_auth(paths, .Some(b.clone()), .Some("k"))?
+        let snap = read_custom_auth(paths)?
+        assert snap.file_key == .Some("k")
+        assert custom_binding_eq(snap.binding, .Some(b))
+        assert read_auth_vars(paths).lookup("OPENROUTER_API_KEY") == .Some("sk-keep-123456")
+
+        write_custom_stt_auth(paths, .Some(CustomSttAuth { base_url: "http://127.0.0.1:9/v1", key: "secret-key" }))?
+        let stt = read_custom_stt_auth(paths)
+        assert stt.is_some()
+        match stt {
+            .Some { value } => {
+                std.test.assert_eq_str("stt url", value.base_url, "http://127.0.0.1:9/v1")
+                std.test.assert_eq_str("stt key", value.key, "secret-key")
+            },
+            .None => assert false,
+        }
+        // Excluded from ordinary auth vars projection.
+        assert read_auth_vars(paths).lookup(CUSTOM_STT_AUTH).is_none()
+
+        // Invalid STT key rejected on read.
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"LH_CUSTOM_STT_AUTH\":{\"baseUrl\":\"http://x\",\"key\":\"has space\"}}"))?
+        assert read_custom_stt_auth(paths).is_none()
+    }
+}
+
+test "KeyStore tracks realEnv shadowing and fill-gap across save/delete" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        let paths = test_paths("/data/settings.json")
+        std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
+        std.sys.Env.Test.set("OPENROUTER_API_KEY", "env-key-12345678")
+        std.sys.Env.Test.unset("OPENAI_API_KEY")
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENAI_API_KEY\":\"file-openai-1234\"}\n"))?
+
+        let store = key_store_new()
+        defer key_store_close(move store)
+        key_store_init_env(store, paths)
+
+        // Saving over a realEnv key persists to file and sets shadowedByEnv.
+        let saved = match key_store_save_key(store, paths, "OPENROUTER_API_KEY", "file-key-9999999")? {
+            .Ok { value } => value,
+            .Err { .. } => {
+                assert false
+                AuthKeyStatus { id: "", info: .None, present: false, masked: .None, source: "none", shadowed_by_env: false }
+            },
+        }
+        assert saved.source == "env"
+        assert saved.shadowed_by_env
+        std.test.assert_eq_str("env masked", decode_internal_str(saved.masked ?? ""), "…5678 (16 chars)")
+        assert key_store_key_value(store, paths, "OPENROUTER_API_KEY") == .Some("env-key-12345678")
+
+        // Deleting a fill-gap key removes it from both file and status rows.
+        assert key_store_delete_key(store, paths, "OPENAI_API_KEY")?.is_none()
+        assert key_store_key_value(store, paths, "OPENAI_API_KEY").is_none()
+
+        // Deleting a realEnv key leaves env live with shadowedByEnv=false.
+        let after_del = key_store_delete_key(store, paths, "OPENROUTER_API_KEY")?
+        assert after_del.is_some()
+        match after_del {
+            .Some { value } => {
+                assert value.source == "env"
+                assert !value.shadowed_by_env
+                assert value.present
+            },
+            .None => assert false,
+        }
+
+        // Clean up test env.
+        std.sys.Env.Test.unset("OPENROUTER_API_KEY")
+    }
+}
+
+test "base64url_encode matches RFC 4648 URL-safe unpadded vectors" {
+    std.test.assert_eq_str("empty", base64url_encode(b""), "")
+    std.test.assert_eq_str("f", base64url_encode(b"f"), "Zg")
+    std.test.assert_eq_str("fo", base64url_encode(b"fo"), "Zm8")
+    std.test.assert_eq_str("foo", base64url_encode(b"foo"), "Zm9v")
+    std.test.assert_eq_str("urlsafe", base64url_encode([0xfbu8, 0xffu8, 0xfeu8]), "-__-")
+}

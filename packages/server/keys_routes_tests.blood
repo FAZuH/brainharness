@@ -1,0 +1,229 @@
+namespace server
+
+test "keys routes cover GET, PUT, DELETE, masking, and corrupt auth.json" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            let static_config = resolve_config("/")
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
+                // GET /api/keys initial.
+                let init = http.call_exchange(http.TestReq.get("/api/keys"))
+                assert init.status == 200u16
+                let init_val = core.parse_json(init.body_text()?) ?? core.json_null()
+                assert core.list_len(core.obj_get_list(init_val, "keys") ?? core.json_null()) == 7u64
+                assert core.list_len(core.obj_get_list(init_val, "providers") ?? core.json_null()) == 36u64
+
+                // PUT valid provider key.
+                let saved = http.call_exchange(http.TestReq.put("/api/keys/OPENROUTER_API_KEY")
+                    .header("content-type", "application/json")
+                    .body_text("{\"value\":\"sk-or-v1-abcdefghijklmnopqrstuvwxyz0123456789\"}"))
+                assert saved.status == 200u16
+                let saved_val = core.parse_json(saved.body_text()?) ?? core.json_null()
+                let st = core.obj_get_obj(saved_val, "status") ?? core.json_null()
+                assert core.obj_get_str(st, "id") == .Some("OPENROUTER_API_KEY")
+                assert core.obj_get(st, "info") == .Some(core.json_null())
+                assert core.obj_get_bool(st, "present") == .Some(true)
+                assert core.obj_get_str(st, "source") == .Some("file")
+                assert core.obj_get_bool(st, "shadowedByEnv") == .Some(false)
+                let masked = core.decode_internal_str(core.obj_get_str(st, "masked") ?? "")
+                std.test.assert_eq_str("masked", masked, "…6789 (45 chars)")
+
+                // PUT custom key var refused as 404.
+                let custom_put = http.call_exchange(http.TestReq.put("/api/keys/CUSTOM_OPENAI_API_KEY")
+                    .body_text("{\"value\":\"sk-123456789012\"}"))
+                assert custom_put.status == 404u16
+                std.test.assert_eq_str("custom put", custom_put.body_text()?, "{\"error\":\"unknown key \\\"CUSTOM_OPENAI_API_KEY\\\"\"}")
+
+                // PUT malformed / non-string / short / unknown.
+                let bad_json = http.call_exchange(http.TestReq.put("/api/keys/OPENROUTER_API_KEY").body_text("{bad"))
+                assert bad_json.status == 400u16
+                std.test.assert_eq_str("bad json", bad_json.body_text()?, "{\"error\":\"body must be JSON\"}")
+
+                let non_str = http.call_exchange(http.TestReq.put("/api/keys/OPENROUTER_API_KEY").body_text("{\"value\":5}"))
+                assert non_str.status == 400u16
+                std.test.assert_eq_str("non str", non_str.body_text()?, "{\"error\":\"body must be {value: string}\"}")
+
+                let null_val = http.call_exchange(http.TestReq.put("/api/keys/OPENROUTER_API_KEY").body_text("{\"value\":null}"))
+                assert null_val.status == 400u16
+                std.test.assert_eq_str("null val", null_val.body_text()?, "{\"error\":\"body must be {value: string}\"}")
+
+                let short = http.call_exchange(http.TestReq.put("/api/keys/OPENROUTER_API_KEY").body_text("{\"value\":\"bad\"}"))
+                assert short.status == 400u16
+                std.test.assert_eq_str("short", short.body_text()?, "{\"error\":\"OPENROUTER_API_KEY must be at least 12 characters with no whitespace\"}")
+
+                // DELETE provider key returns {} because absent provider keys drop from keyStatuses().
+                let del = http.call_exchange(http.TestReq.delete("/api/keys/OPENROUTER_API_KEY"))
+                assert del.status == 200u16
+                std.test.assert_eq_str("del provider", del.body_text()?, "{}")
+
+                // DELETE curated key returns { status: { ... present: false ... } }.
+                let del_curated = http.call_exchange(http.TestReq.delete("/api/keys/DEEPGRAM_API_KEY"))
+                assert del_curated.status == 200u16
+                let dc_val = core.parse_json(del_curated.body_text()?) ?? core.json_null()
+                let dc_st = core.obj_get_obj(dc_val, "status") ?? core.json_null()
+                assert core.obj_get_str(dc_st, "id") == .Some("DEEPGRAM_API_KEY")
+                assert core.obj_get_bool(dc_st, "present") == .Some(false)
+
+                // Corrupt auth.json -> 500 and file untouched.
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{broken"))?
+                let corrupt_put = http.call_exchange(http.TestReq.put("/api/keys/OPENROUTER_API_KEY")
+                    .body_text("{\"value\":\"sk-123456789012\"}"))
+                assert corrupt_put.status == 500u16
+                std.test.assert_eq_str("corrupt put", corrupt_put.body_text()?, "{\"error\":\"Authorization storage is unavailable. No changes were saved.\"}")
+                let corrupt_del = http.call_exchange(http.TestReq.delete("/api/keys/OPENROUTER_API_KEY"))
+                assert corrupt_del.status == 500u16
+                std.test.assert_eq_str("unchanged", core.read_text_file("/auth.json") ?? "", "{broken")
+            }
+        }
+    }
+}
+
+test "keys GET redacts CUSTOM_OPENAI_API_KEY and preserves lone surrogates in unknown file vars" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"CUSTOM_OPENAI_API_KEY\":\"a\",\"X\\ud800\":\"v\\ud800\"}"))?
+            let static_config = resolve_config("/")
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
+                let res = http.call_exchange(http.TestReq.get("/api/keys"))
+                assert res.status == 200u16
+                let body = res.body_text()?
+                assert body.contains("\"masked\":\"••••\"")
+                assert body.contains("\\ud800")
+            }
+        }
+    }
+}
+
+test "custom-provider covers GET, POST validation, manualModels fallback, PATCH, DELETE" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            let static_config = resolve_config("/")
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
+                let init = http.call_exchange(http.TestReq.get("http://localhost:3001/api/custom-provider").header("Host", "localhost:3001"))
+                assert init.status == 200u16
+                std.test.assert_eq_str("cc", init.header("cache-control") ?? "", "no-store")
+                let etag = match init.header("etag") { .Some { value } => value.to_owned(), .None => "" }
+                assert etag.starts_with("\"") && etag.ends_with("\"")
+
+                // 403 without Origin.
+                let untrusted = http.call_exchange(http.TestReq.post("http://localhost:3001/api/custom-provider")
+                    .header("Host", "localhost:3001")
+                    .header("content-type", "application/json")
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"authMode\":\"keyless\"}"))
+                assert untrusted.status == 403u16
+
+                // 409 missing/wrong ETag.
+                let stale = http.call_exchange(http.TestReq.post("http://localhost:3001/api/custom-provider")
+                    .header("Host", "localhost:3001")
+                    .header("Origin", "http://localhost:3001")
+                    .header("content-type", "application/json")
+                    .header("if-match", "\"wrong\"")
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"authMode\":\"keyless\"}"))
+                assert stale.status == 409u16
+
+                // 415 non-JSON.
+                let non_json = http.call_exchange(http.TestReq.post("http://localhost:3001/api/custom-provider")
+                    .header("Host", "localhost:3001")
+                    .header("Origin", "http://localhost:3001")
+                    .header("content-type", "text/plain")
+                    .header("if-match", etag)
+                    .body_text("{}"))
+                assert non_json.status == 415u16
+
+                // 400 malformed JSON (period) vs non-object JSON (no period).
+                let malformed = http.call_exchange(http.TestReq.post("http://localhost:3001/api/custom-provider")
+                    .header("Host", "localhost:3001")
+                    .header("Origin", "http://localhost:3001")
+                    .header("content-type", "application/json")
+                    .header("if-match", etag)
+                    .body_text("{bad"))
+                assert malformed.status == 400u16
+                std.test.assert_eq_str("malformed", malformed.body_text()?, "{\"error\":\"Invalid JSON body.\"}")
+
+                let non_obj = http.call_exchange(http.TestReq.post("http://localhost:3001/api/custom-provider")
+                    .header("Host", "localhost:3001")
+                    .header("Origin", "http://localhost:3001")
+                    .header("content-type", "application/json")
+                    .header("if-match", etag)
+                    .body_text("[]"))
+                assert non_obj.status == 400u16
+                std.test.assert_eq_str("non obj", non_obj.body_text()?, "{\"error\":\"Invalid JSON body\"}")
+
+                // 400 key: null is not undefined.
+                let null_key = http.call_exchange(http.TestReq.post("http://localhost:3001/api/custom-provider")
+                    .header("Host", "localhost:3001")
+                    .header("Origin", "http://localhost:3001")
+                    .header("content-type", "application/json")
+                    .header("if-match", etag)
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"authMode\":\"apiKey\",\"key\":null}"))
+                assert null_key.status == 400u16
+                std.test.assert_eq_str("null key", null_key.body_text()?, "{\"error\":\"API key must be a string.\"}")
+
+                // 502 discovery seam with no manualModels.
+                let disc = http.call_exchange(http.TestReq.post("http://localhost:3001/api/custom-provider")
+                    .header("Host", "localhost:3001")
+                    .header("Origin", "http://localhost:3001")
+                    .header("content-type", "application/json")
+                    .header("if-match", etag)
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"authMode\":\"keyless\"}"))
+                assert disc.status == 502u16
+                std.test.assert_eq_str("disc", disc.body_text()?, "{\"error\":\"Discovery request failed. If this endpoint has no /models list, add model IDs manually.\"}")
+
+                // POST with manualModels + apiKey commits binding + settings atomically.
+                let connected = http.call_exchange(http.TestReq.post("http://localhost:3001/api/custom-provider")
+                    .header("Host", "localhost:3001")
+                    .header("Origin", "http://localhost:3001")
+                    .header("content-type", "application/json")
+                    .header("if-match", etag)
+                    .body_text("{\"baseUrl\":\"http://127.0.0.1:9/v1/\",\"authMode\":\"apiKey\",\"key\":\"sk-local\",\"manualModels\":\"b-model, a-model\"}"))
+                assert connected.status == 200u16
+                let etag2 = match connected.header("etag") { .Some { value } => value.to_owned(), .None => "" }
+                assert etag2 != etag
+                std.test.assert_eq_str("connected", connected.body_text()?, "{\"ok\":true,\"models\":[{\"id\":\"a-model\"},{\"id\":\"b-model\"}]}")
+
+                // GET reports keyPresent=true, keySource=file, keyReuseRequired=false.
+                let after = http.call_exchange(http.TestReq.get("http://localhost:3001/api/custom-provider").header("Host", "localhost:3001"))
+                assert after.status == 200u16
+                let after_val = core.parse_json(after.body_text()?) ?? core.json_null()
+                assert core.obj_get_bool(after_val, "keyPresent") == .Some(true)
+                assert core.obj_get_str(after_val, "keySource") == .Some("file")
+                assert core.obj_get_bool(after_val, "keyReuseRequired") == .Some(false)
+
+                // PATCH updates overrides and prunes unknown model ids.
+                let patched = http.call_exchange(http.TestReq.patch("http://localhost:3001/api/custom-provider")
+                    .header("Host", "localhost:3001")
+                    .header("Origin", "http://localhost:3001")
+                    .header("content-type", "application/json")
+                    .header("if-match", etag2)
+                    .body_text("{\"overrides\":{\"a-model\":{\"context\":8192,\"reasoning\":true},\"gone\":{\"context\":4096}}}"))
+                assert patched.status == 200u16
+                let etag3 = match patched.header("etag") { .Some { value } => value.to_owned(), .None => "" }
+                std.test.assert_eq_str("patched", patched.body_text()?, "{\"ok\":true,\"overrides\":{\"a-model\":{\"context\":8192,\"reasoning\":true}}}")
+
+                // DELETE with empty body clears customProvider and removes CUSTOM_OPENAI_API_KEY.
+                let deleted = http.call_exchange(http.TestReq.delete("http://localhost:3001/api/custom-provider")
+                    .header("Host", "localhost:3001")
+                    .header("Origin", "http://localhost:3001")
+                    .header("content-type", "application/json")
+                    .header("if-match", etag3))
+                assert deleted.status == 200u16
+                std.test.assert_eq_str("deleted", deleted.body_text()?, "{\"ok\":true}")
+                assert core.read_auth_vars(core.resolve_paths()).lookup("CUSTOM_OPENAI_API_KEY").is_none()
+            }
+        }
+    }
+}

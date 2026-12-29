@@ -473,7 +473,7 @@ fn settings_js_ws_len_before(bytes: [u8], hi: u64) -> u64 {
     0u64
 }
 
-fn settings_js_trim(s: str) -> str {
+pub fn settings_js_trim(s: str) -> str {
     let bytes: [u8] = s
     let lo: u64 = 0u64
     let hi: u64 = bytes.len
@@ -637,7 +637,7 @@ fn settings_utf16_units(s: str) -> Vec<str> {
     out
 }
 
-fn settings_json_integer(f: f64) -> std.json.Value {
+pub fn settings_json_integer(f: f64) -> std.json.Value {
     if f >= 0.0f64 && f <= 9007199254740991.0f64 {
         json_u64(f.to_u64())
     } else {
@@ -645,7 +645,7 @@ fn settings_json_integer(f: f64) -> std.json.Value {
     }
 }
 
-fn settings_positive_int(v: std.json.Value) -> Option<f64> {
+pub fn settings_positive_int(v: std.json.Value) -> Option<f64> {
     let f = match v.as_f64() {
         .Some { value } => value,
         .None => return .None,
@@ -676,7 +676,7 @@ fn settings_version_value(v: std.json.Value) -> std.json.Value {
     }
 }
 
-fn settings_normalize_base_url(raw: str) -> str {
+pub fn settings_normalize_base_url(raw: str) -> str {
     let decoded = decode_internal_str(raw)
     let value = settings_js_trim(decoded)
     if value.len == 0u64 { return "" }
@@ -699,7 +699,7 @@ fn settings_normalize_base_url(raw: str) -> str {
     encode_plain_str(out)
 }
 
-fn settings_is_hex32(s: str) -> bool {
+pub fn settings_is_hex32(s: str) -> bool {
     let b: [u8] = s
     if b.len != 32u64 { return false }
     for i in 0..32u64 {
@@ -791,7 +791,7 @@ fn settings_split_model_ids(raw: str) -> Vec<str> {
     out
 }
 
-fn settings_parse_model_ids(raw: std.json.Value) -> Vec<str> {
+pub fn settings_parse_model_ids(raw: std.json.Value) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     let seen: std.Map<str, bool> = std.Map.new<str, bool>()
     if raw.is_str() {
@@ -999,12 +999,28 @@ fn settings_sanitize_custom_model_override(raw: std.json.Value) -> Option<std.js
 }
 
 fn settings_sanitize_custom_model_overrides(raw: std.json.Value) -> std.json.Value {
+    sanitize_custom_model_overrides_for(raw, .None)
+}
+
+pub fn sanitize_custom_model_overrides_for(raw: std.json.Value, live_ids: Option<Vec<str>>) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = Vec.new()
     if !raw.is_object() { return json_object(entries) }
+    let has_live = false
+    let live: std.Set<str> = std.Set.new<str>()
+    match live_ids {
+        .Some { value: ids } => {
+            has_live = true
+            for id in ids {
+                let _ = live.insert(id.clone())
+            }
+        },
+        .None => {},
+    }
     let raw_entries = object_entries(raw)
     for entry in raw_entries {
         let id = settings_js_trim(entry.0)
         if id.len == 0u64 { continue }
+        if has_live && !live.contains(id) { continue }
         match settings_sanitize_custom_model_override(entry.1) {
             .Some { value } => entries.push((id, value)),
             .None => {},

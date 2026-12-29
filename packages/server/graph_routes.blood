@@ -995,52 +995,6 @@ pub fn delete_graph_node_response(paths: core.Paths, data_lock: view std.sync.Mu
 
 // ─── Model/provider readiness checks (coverage/extract & import errors) ──────
 
-priv struct ProviderKeySpec {
-    env_var: str,
-    legacy_env_var: Option<str>,
-    label: str,
-}
-
-priv fn provider_key_spec(provider: str) -> Option<ProviderKeySpec> {
-    if provider == "ant-ling" { return .Some(ProviderKeySpec { env_var: "ANT_LING_API_KEY", legacy_env_var: .None, label: "Ant Ling" }) }
-    if provider == "anthropic" { return .Some(ProviderKeySpec { env_var: "ANTHROPIC_API_KEY", legacy_env_var: .None, label: "Anthropic" }) }
-    if provider == "baseten" { return .Some(ProviderKeySpec { env_var: "BASETEN_API_KEY", legacy_env_var: .None, label: "Baseten" }) }
-    if provider == "cerebras" { return .Some(ProviderKeySpec { env_var: "CEREBRAS_API_KEY", legacy_env_var: .None, label: "Cerebras" }) }
-    if provider == "deepseek" { return .Some(ProviderKeySpec { env_var: "DEEPSEEK_API_KEY", legacy_env_var: .None, label: "DeepSeek" }) }
-    if provider == "fireworks" { return .Some(ProviderKeySpec { env_var: "FIREWORKS_API_KEY", legacy_env_var: .None, label: "Fireworks" }) }
-    if provider == "google" { return .Some(ProviderKeySpec { env_var: "GEMINI_API_KEY", legacy_env_var: .None, label: "Google" }) }
-    if provider == "groq" { return .Some(ProviderKeySpec { env_var: "GROQ_API_KEY", legacy_env_var: .None, label: "Groq" }) }
-    if provider == "huggingface" { return .Some(ProviderKeySpec { env_var: "HF_TOKEN", legacy_env_var: .None, label: "Hugging Face" }) }
-    if provider == "kimi-coding" { return .Some(ProviderKeySpec { env_var: "KIMI_API_KEY", legacy_env_var: .None, label: "Kimi For Coding" }) }
-    if provider == "meta" { return .Some(ProviderKeySpec { env_var: "META_API_KEY", legacy_env_var: .None, label: "Meta" }) }
-    if provider == "minimax" { return .Some(ProviderKeySpec { env_var: "MINIMAX_API_KEY", legacy_env_var: .None, label: "MiniMax" }) }
-    if provider == "minimax-cn" { return .Some(ProviderKeySpec { env_var: "MINIMAX_CN_API_KEY", legacy_env_var: .None, label: "MiniMax CN" }) }
-    if provider == "mistral" { return .Some(ProviderKeySpec { env_var: "MISTRAL_API_KEY", legacy_env_var: .None, label: "Mistral" }) }
-    if provider == "moonshotai" { return .Some(ProviderKeySpec { env_var: "MOONSHOT_API_KEY", legacy_env_var: .None, label: "Moonshot AI" }) }
-    if provider == "moonshotai-cn" { return .Some(ProviderKeySpec { env_var: "MOONSHOT_API_KEY", legacy_env_var: .None, label: "Moonshot AI CN" }) }
-    if provider == "nvidia" { return .Some(ProviderKeySpec { env_var: "NVIDIA_API_KEY", legacy_env_var: .None, label: "NVIDIA" }) }
-    if provider == "openai" { return .Some(ProviderKeySpec { env_var: "OPENAI_API_KEY", legacy_env_var: .None, label: "OpenAI" }) }
-    if provider == "opencode" { return .Some(ProviderKeySpec { env_var: "OPENCODE_API_KEY", legacy_env_var: .None, label: "OpenCode Zen" }) }
-    if provider == "opencode-go" { return .Some(ProviderKeySpec { env_var: "OPENCODE_API_KEY", legacy_env_var: .None, label: "OpenCode Go" }) }
-    if provider == "openrouter" { return .Some(ProviderKeySpec { env_var: "OPENROUTER_API_KEY", legacy_env_var: .None, label: "OpenRouter" }) }
-    if provider == "qwen-token-plan" { return .Some(ProviderKeySpec { env_var: "QWEN_TOKEN_PLAN_TEAM_API_KEY", legacy_env_var: .Some("QWEN_TOKEN_PLAN_API_KEY"), label: "Qwen Token Plan Team" }) }
-    if provider == "qwen-token-plan-cn" { return .Some(ProviderKeySpec { env_var: "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", legacy_env_var: .Some("QWEN_TOKEN_PLAN_CN_API_KEY"), label: "Qwen Token Plan Team CN" }) }
-    if provider == "qwen-token-plan-individual" { return .Some(ProviderKeySpec { env_var: "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", legacy_env_var: .Some("QWEN_TOKEN_PLAN_API_KEY"), label: "Qwen Token Plan Individual" }) }
-    if provider == "qwen-token-plan-individual-cn" { return .Some(ProviderKeySpec { env_var: "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", legacy_env_var: .Some("QWEN_TOKEN_PLAN_CN_API_KEY"), label: "Qwen Token Plan Individual CN" }) }
-    if provider == "radius" { return .Some(ProviderKeySpec { env_var: "RADIUS_API_KEY", legacy_env_var: .None, label: "Radius" }) }
-    if provider == "together" { return .Some(ProviderKeySpec { env_var: "TOGETHER_API_KEY", legacy_env_var: .None, label: "Together" }) }
-    if provider == "typesafe" { return .Some(ProviderKeySpec { env_var: "TYPESAFE_API_KEY", legacy_env_var: .None, label: "TypeSafe" }) }
-    if provider == "vercel-ai-gateway" { return .Some(ProviderKeySpec { env_var: "AI_GATEWAY_API_KEY", legacy_env_var: .None, label: "Vercel AI Gateway" }) }
-    if provider == "xai" { return .Some(ProviderKeySpec { env_var: "XAI_API_KEY", legacy_env_var: .None, label: "xAI" }) }
-    if provider == "xiaomi" { return .Some(ProviderKeySpec { env_var: "XIAOMI_API_KEY", legacy_env_var: .None, label: "Xiaomi" }) }
-    if provider == "xiaomi-token-plan-ams" { return .Some(ProviderKeySpec { env_var: "XIAOMI_TOKEN_PLAN_AMS_API_KEY", legacy_env_var: .None, label: "Xiaomi Token Plan AMS" }) }
-    if provider == "xiaomi-token-plan-cn" { return .Some(ProviderKeySpec { env_var: "XIAOMI_TOKEN_PLAN_CN_API_KEY", legacy_env_var: .None, label: "Xiaomi Token Plan CN" }) }
-    if provider == "xiaomi-token-plan-sgp" { return .Some(ProviderKeySpec { env_var: "XIAOMI_TOKEN_PLAN_SGP_API_KEY", legacy_env_var: .None, label: "Xiaomi Token Plan SGP" }) }
-    if provider == "zai" { return .Some(ProviderKeySpec { env_var: "ZAI_API_KEY", legacy_env_var: .None, label: "Z.AI" }) }
-    if provider == "zai-coding-cn" { return .Some(ProviderKeySpec { env_var: "ZAI_CODING_CN_API_KEY", legacy_env_var: .None, label: "Z.AI Coding CN" }) }
-    .None
-}
-
 priv enum ExtractionReadinessError {
     ModelsNotConfigured { missing: Vec<str> },
     ProviderKeyMissing { error: str, provider: str, slots: Vec<str> },
@@ -1097,7 +1051,7 @@ priv fn provider_key_missing_error(paths: core.Paths, record: Option<std.json.Va
     if provider == "antigravity" {
         return .Some("Antigravity (ACP) is unavailable. Enable and set it up in Settings → Providers.")
     }
-    let spec = match provider_key_spec(provider) {
+    let spec = match core.find_provider_key(provider) {
         .Some { value } => value,
         .None => return .None,
     }

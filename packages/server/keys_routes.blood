@@ -1,0 +1,779 @@
+namespace server
+
+const AUTH_STORAGE_ERROR_MSG: str = "Authorization storage is unavailable. No changes were saved."
+const CUSTOM_AUTH_STORAGE_ERROR_MSG: str = "Custom authorization storage is unavailable. No changes were saved."
+const CUSTOM_STALE_ERROR_MSG: str = "Custom configuration or credentials changed. Reload configuration and retry."
+const CUSTOM_SAVE_ERROR_MSG: str = "Unable to save custom configuration. Reload configuration and retry."
+const CUSTOM_MAX_BODY_BYTES: u64 = 65_536u64
+const CUSTOM_MAX_MODELS: u64 = 10_000u64
+
+priv fn auth_key_info_json(info: core.AuthKeyInfo) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", core.json_str(info.id))
+    o.push("label", core.json_str(info.label))
+    o.push("description", core.json_str(info.description))
+    o.push("docsUrl", core.json_str(info.docs_url))
+    o.finish()
+}
+
+priv fn auth_key_status_json(row: core.AuthKeyStatus) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str { value: row.id.clone() })
+    match row.info {
+        .Some { value } => o.push("info", auth_key_info_json(value)),
+        .None => o.push("info", core.json_null()),
+    }
+    o.push("present", core.json_bool(row.present))
+    match row.masked {
+        .Some { value } => o.push("masked", std.json.Value.Str { value: value.clone() }),
+        .None => o.push("masked", core.json_null()),
+    }
+    o.push("source", core.json_str(row.source))
+    o.push("shadowedByEnv", core.json_bool(row.shadowed_by_env))
+    o.finish()
+}
+
+priv fn auth_provider_info_json(info: core.AuthProviderInfo) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", core.json_str(info.id))
+    o.push("envVar", core.json_str(info.env_var))
+    match info.legacy_env_var {
+        .Some { value } => o.push("legacyEnvVar", core.json_str(value)),
+        .None => {},
+    }
+    o.push("label", core.json_str(info.label))
+    o.finish()
+}
+
+priv fn get_keys_response(paths: core.Paths, key_store: core.KeyStore) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let rows = core.key_store_statuses(key_store, paths)
+    let key_items: Vec<std.json.Value> = Vec.new()
+    for row in rows {
+        key_items.push(auth_key_status_json(row))
+    }
+    let provider_items: Vec<std.json.Value> = Vec.new()
+    for p in core.auth_provider_keys() {
+        provider_items.push(auth_provider_info_json(p))
+    }
+    let o = std.json.object()
+    o.push("keys", core.json_list(key_items))
+    o.push("providers", core.json_list(provider_items))
+    json_response(200u16, o.finish())
+}
+
+priv fn put_key_response(paths: core.Paths, key_store: core.KeyStore, id: str, body: str, env_ignored: bool, live_env_val: Option<str>) -> http.Response needs { std.sys.Fs } {
+    if !core.is_writable_auth_key(id) {
+        return error_response(404u16, "unknown key \"${id}\"")
+    }
+    let parsed = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => return error_response(400u16, "body must be JSON"),
+    }
+    if !parsed.is_object() {
+        return error_response(400u16, "body must be {value: string}")
+    }
+    let raw_value = match core.obj_get_str(parsed, "value") {
+        .Some { value } => value,
+        .None => return error_response(400u16, "body must be {value: string}"),
+    }
+    let result: Result<core.AuthKeyStatus, str> = try {
+        core.key_store_save_key_with_env(key_store, paths, id, raw_value, env_ignored, live_env_val)?
+    } catch {
+        core.AuthStorageError.Unavailable => return error_response(500u16, AUTH_STORAGE_ERROR_MSG),
+    }
+    match result {
+        .Ok { value: status } => {
+            let o = std.json.object()
+            o.push("status", auth_key_status_json(status))
+            json_response(200u16, o.finish())
+        },
+        .Err { error } => error_response(400u16, error),
+    }
+}
+
+priv fn delete_key_response(paths: core.Paths, key_store: core.KeyStore, id: str, env_ignored: bool, live_env_val: Option<str>) -> http.Response needs { std.sys.Fs } {
+    if !core.is_writable_auth_key(id) {
+        return error_response(404u16, "unknown key \"${id}\"")
+    }
+    let status_opt: Option<core.AuthKeyStatus> = try {
+        core.key_store_delete_key_with_env(key_store, paths, id, env_ignored, live_env_val)?
+    } catch {
+        core.AuthStorageError.Unavailable => return error_response(500u16, AUTH_STORAGE_ERROR_MSG),
+    }
+    let o = std.json.object()
+    match status_opt {
+        .Some { value } => o.push("status", auth_key_status_json(value)),
+        .None => {},
+    }
+    json_response(200u16, o.finish())
+}
+
+priv fn put_key_locked(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, id: str, body: str, env_ignored: bool, live_env_val: Option<str>) -> http.Response needs { std.sys.Fs } {
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        put_key_response(paths, key_store, id, body, env_ignored, live_env_val)
+    })
+}
+
+priv fn delete_key_locked(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, id: str, env_ignored: bool, live_env_val: Option<str>) -> http.Response needs { std.sys.Fs } {
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        delete_key_response(paths, key_store, id, env_ignored, live_env_val)
+    })
+}
+
+pub fn keys_route_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, method: http.Method, path: str, body: str) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env } {
+    let collapsed = collapse_slashes(path)
+    if collapsed == "/api/keys" {
+        if method is http.Method.Get || method is http.Method.Head {
+            return .Some(get_keys_response(paths, key_store))
+        }
+        return .Some(http.Response.empty(404u16))
+    }
+    if collapsed.starts_with("/api/keys/") {
+        let raw_id = collapsed["/api/keys/".len()..collapsed.len()]
+        if raw_id.len() == 0u64 || raw_id.contains("/") {
+            return .Some(http.Response.empty(404u16))
+        }
+        let id = match decode_strict(raw_id) {
+            .Some { value } => value,
+            .None => return .Some(http.Response.empty(404u16)),
+        }
+        if method is http.Method.Put {
+            core.key_store_init_env(key_store, paths)
+            let env_ignored = core.env_keys_ignored()
+            let live_env_val: Option<str> = match std.sys.Env.var(id) {
+                .Some { value } => .Some(core.encode_plain_str(value)),
+                .None => .None,
+            }
+            return .Some(put_key_locked(paths, data_lock, key_store, id, body, env_ignored, live_env_val))
+        }
+        if method is http.Method.Delete {
+            core.key_store_init_env(key_store, paths)
+            let env_ignored = core.env_keys_ignored()
+            let live_env_val: Option<str> = match std.sys.Env.var(id) {
+                .Some { value } => .Some(core.encode_plain_str(value)),
+                .None => .None,
+            }
+            return .Some(delete_key_locked(paths, data_lock, key_store, id, env_ignored, live_env_val))
+        }
+        return .Some(http.Response.empty(404u16))
+    }
+    .None
+}
+
+// ─── /api/custom-provider ────────────────────────────────────────────────────
+
+priv struct CustomProviderSnapshot {
+    cp: Option<std.json.Value>,
+    auth: core.CustomAuthState,
+    etag: str,
+}
+
+priv struct CustomDiscoverError {
+    error: str,
+    status: Option<u16>,
+    fatal: bool,
+}
+
+// Seam for remote GET {baseUrl}/models discovery. Network calls to model
+// providers are not approved in this step; callers preserve the exact 502
+// failure envelope and manualModels fallback.
+priv fn discover_models_seam(_base_url: str, _api_key: Option<str>) -> Result<Vec<std.json.Value>, CustomDiscoverError> {
+    .Err(CustomDiscoverError {
+        error: "Discovery request failed",
+        status: .None,
+        fatal: false,
+    })
+}
+
+priv fn custom_provider_snapshot_with_env(paths: core.Paths, key_store: core.KeyStore, inspect_key: bool, env_ignored: bool, custom_env_val: Option<str>) -> CustomProviderSnapshot needs { std.sys.Fs } {
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let record = core.read_settings(paths, dictation)
+    let cp: Option<std.json.Value> = match record {
+        .Some { value } => core.obj_get_obj(value, "customProvider"),
+        .None => .None,
+    }
+    let auth = core.key_store_custom_auth_state_with_env(key_store, paths, inspect_key, .None, env_ignored, custom_env_val)
+    let etag = core.key_store_etag(key_store, cp.clone(), auth.binding.clone(), auth.readable)
+    CustomProviderSnapshot { cp, auth, etag }
+}
+
+priv fn custom_provider_snapshot(paths: core.Paths, key_store: core.KeyStore, inspect_key: bool) -> CustomProviderSnapshot needs { std.sys.Fs, std.sys.Env } {
+    core.key_store_init_env(key_store, paths)
+    let custom_env_val: Option<str> = match std.sys.Env.var(core.CUSTOM_PROVIDER_ENV_VAR) {
+        .Some { value } => .Some(core.encode_plain_str(value)),
+        .None => .None,
+    }
+    custom_provider_snapshot_with_env(paths, key_store, inspect_key, core.env_keys_ignored(), custom_env_val)
+}
+
+priv fn custom_provider_json_response_with_env(paths: core.Paths, key_store: core.KeyStore, body: std.json.Value, env_ignored: bool, custom_env_val: Option<str>) -> http.Response needs { std.sys.Fs } {
+    let etag = custom_provider_snapshot_with_env(paths, key_store, false, env_ignored, custom_env_val).etag
+    json_response(200u16, body)
+        .with_header("ETag", etag)
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn custom_provider_json_response(paths: core.Paths, key_store: core.KeyStore, body: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    core.key_store_init_env(key_store, paths)
+    let custom_env_val: Option<str> = match std.sys.Env.var(core.CUSTOM_PROVIDER_ENV_VAR) {
+        .Some { value } => .Some(core.encode_plain_str(value)),
+        .None => .None,
+    }
+    custom_provider_json_response_with_env(paths, key_store, body, core.env_keys_ignored(), custom_env_val)
+}
+
+priv fn custom_provider_query_param(raw_path: str, name: str) -> Option<str> {
+    let q_idx = try { raw_path.find("?")? } catch { NotFound { .. } => return .None }
+    let after_q = raw_path[q_idx + 1u64..raw_path.len()]
+    let h_idx = try { after_q.find("#")? } catch { NotFound { .. } => after_q.len() }
+    let query = after_q[0u64..h_idx].clone()
+    for pair in std.text.split(query, "&") {
+        if pair.len() == 0u64 { continue }
+        let p = pair.clone()
+        let (rk, rv): (str, str) = try {
+            let eq = p.find("=")?
+            (p[0u64..eq].clone(), p[eq + 1u64..p.len()].clone())
+        } catch {
+            NotFound { .. } => (p, ""),
+        }
+        let dk = decode_strict(rk.replace("+", " ")) ?? rk
+        if dk == name {
+            return .Some(decode_strict(rv.replace("+", " ")) ?? rv)
+        }
+    }
+    .None
+}
+
+priv fn cp_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn cp_to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for i in 0..b.len {
+        out.push_byte(cp_ascii_lower(b[i]))
+    }
+    out.into_str_lossy()
+}
+
+priv fn custom_provider_is_json_content_type(headers: [Header]) -> bool {
+    let ct = match access_header_value(headers, "content-type") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let semi = try { ct.find(";")? } catch { NotFound { .. } => ct.len() }
+    let mime = core.settings_js_trim(ct[0u64..semi])
+    cp_to_ascii_lower(mime) == "application/json"
+}
+
+priv fn custom_provider_authorized(headers: [Header], url_host: str, scheme: str) -> bool needs { std.sys.Env } {
+    let cfg = config_from_env()
+    if !browser_only_mode(cfg.desktop_server, cfg.desktop_api_secret) {
+        return desktop_authorized(headers, cfg.desktop_server, cfg.desktop_api_secret)
+    }
+    let origin = match access_header_value(headers, "origin") {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if origin.len() == 0u64 || origin == "null" { return false }
+    let expected = match subscription_request_origin(scheme, access_header_value(headers, "host"), url_host) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if origin != expected { return false }
+    match access_header_value(headers, "sec-fetch-site") {
+        .Some { value } => value == "same-origin",
+        .None => true,
+    }
+}
+
+priv fn custom_provider_content_length_exceeds(headers: [Header], limit: u64) -> bool {
+    let raw = match access_header_value(headers, "content-length") {
+        .Some { value } => core.settings_js_trim(value),
+        .None => return false,
+    }
+    if raw.len() == 0u64 { return false }
+    match try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } => return false, std.Overflow { .. } => return true } {
+        n => n > limit,
+    }
+}
+
+priv fn custom_provider_commit(paths: core.Paths, key_store: core.KeyStore, cp: Option<std.json.Value>, binding: Option<core.CustomAuthBinding>, file_key: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let latest = match core.read_settings(paths, dictation) {
+        .Some { value } => value,
+        .None => {
+            let o = std.json.object()
+            o.push("version", core.json_u64(1u64))
+            o.finish()
+        },
+    }
+    let old_auth: Option<core.CustomAuthSnapshot> = match binding.clone() {
+        .Some { .. } => {
+            try { .Some(core.read_custom_auth(paths)?) } catch {
+                core.AuthStorageError.Unavailable => return .Err(CUSTOM_SAVE_ERROR_MSG),
+            }
+        },
+        .None => .None,
+    }
+    let published = false
+    match binding {
+        .Some { value: b } => {
+            try { core.key_store_persist_custom_auth_now(key_store, paths, .Some(b.clone()), file_key)? } catch {
+                core.AuthStorageError.Unavailable => return .Err(CUSTOM_SAVE_ERROR_MSG),
+            }
+            published = true
+        },
+        .None => {},
+    }
+    let rest = core.object_without(latest, "customProvider")
+    let next_settings = match cp {
+        .Some { value } => core.object_set(rest, "customProvider", value),
+        .None => rest,
+    }
+    let write_ok = match (try { core.write_settings(paths, next_settings, dictation)? } catch {
+        std.sys.IoError { .. } => .Err("io"),
+    }) {
+        .Ok { .. } => true,
+        .Err { .. } => false,
+    }
+    if !write_ok {
+        if published {
+            match old_auth {
+                .Some { value: old } => {
+                    let _ = try { core.key_store_persist_custom_auth_now(key_store, paths, old.binding, old.file_key)? } catch {
+                        core.AuthStorageError.Unavailable => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        return .Err(CUSTOM_SAVE_ERROR_MSG)
+    }
+    .Ok(())
+}
+
+priv fn parse_custom_model_overrides_body(raw: std.json.Value) -> Result<std.json.Value, str> {
+    if !raw.is_object() { return .Err("Invalid JSON body") }
+    let map = match core.obj_get_obj(raw, "overrides") {
+        .Some { value } => value,
+        .None => return .Err("overrides must be a { modelId: { context?, maxTokens?, reasoning? } } map"),
+    }
+    let out_entries: Vec<(str, std.json.Value)> = Vec.new()
+    for entry in core.object_entries(map) {
+        let id = core.settings_js_trim(entry.0)
+        if id.len() == 0u64 { return .Err("override keys must be non-empty model ids") }
+        let id_plain = core.decode_internal_str(id)
+        if !entry.1.is_object() {
+            return .Err("override for ${id_plain} must be an object")
+        }
+        let pin_entries: Vec<(str, std.json.Value)> = Vec.new()
+        let fields: Vec<str> = Vec.new()
+        fields.push("context")
+        fields.push("maxTokens")
+        for field in fields {
+            match core.obj_get(entry.1, field) {
+                .Some { value } => {
+                    match value.as_f64() {
+                        .Some { value: f } => {
+                            if !std.f64.is_finite(f) || std.f64.floor(f) != f || f < 1.0f64 {
+                                return .Err("${field} for ${id_plain} must be a whole number of tokens at least 1")
+                            }
+                            pin_entries.push((field.clone(), core.settings_json_integer(f)))
+                        },
+                        .None => {
+                            return .Err("${field} for ${id_plain} must be a whole number of tokens at least 1")
+                        },
+                    }
+                },
+                .None => {},
+            }
+        }
+        match core.obj_get(entry.1, "reasoning") {
+            .Some { value } => {
+                match value.as_bool() {
+                    .Some { value: b } => pin_entries.push(("reasoning", core.json_bool(b))),
+                    .None => return .Err("reasoning for ${id_plain} must be true or false"),
+                }
+            },
+            .None => {},
+        }
+        out_entries.push((id, core.json_object(pin_entries)))
+    }
+    let o = std.json.object()
+    for entry in out_entries {
+        o.push(entry.0, entry.1)
+    }
+    .Ok(o.finish())
+}
+
+priv fn custom_model_ids(models: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = core.list_len(models)
+    for i in 0..n {
+        match core.list_at(models, i) {
+            .Some { value } => match core.obj_get_str(value, "id") {
+                .Some { value: id } => out.push(id),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn cp_js_compare_str(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = std.num.min<u64>(ab.len, bb.len)
+    for i in 0..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len < bb.len { .Less } else if ab.len > bb.len { .Greater } else { .Equal }
+}
+
+priv fn merge_manual_models(discovered: std.json.Value, manual_ids: Vec<str>) -> std.json.Value {
+    let by_id: std.Map<str, std.json.Value> = std.Map.new<str, std.json.Value>()
+    let ids: Vec<str> = Vec.new()
+    let n = core.list_len(discovered)
+    for i in 0..n {
+        match core.list_at(discovered, i) {
+            .Some { value } => match core.obj_get_str(value, "id") {
+                .Some { value: id } => {
+                    if !by_id.contains(id) {
+                        ids.push(id.clone())
+                    }
+                    by_id.insert(id, value)
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    for id in manual_ids {
+        if !by_id.contains(id) {
+            ids.push(id.clone())
+            let o = std.json.object()
+            o.push("id", std.json.Value.Str { value: id.clone() })
+            by_id.insert(id.clone(), o.finish())
+        }
+    }
+    ids.sort_by { a, b => cp_js_compare_str(a, b) }
+    let out: Vec<std.json.Value> = Vec.new()
+    for id in ids {
+        match by_id.lookup(id) {
+            .Some { value } => out.push(value),
+            .None => {},
+        }
+    }
+    core.json_list(out)
+}
+
+priv fn get_custom_provider_response(paths: core.Paths, key_store: core.KeyStore, raw_path: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let inspect_query = custom_provider_query_param(raw_path, "authMode") == .Some("apiKey")
+    let current = custom_provider_snapshot(paths, key_store, false)
+    let current_is_apikey = match current.cp.clone() {
+        .Some { value } => core.obj_get_str(value, "authMode") == .Some("apiKey"),
+        .None => false,
+    }
+    let s = custom_provider_snapshot(paths, key_store, inspect_query || current_is_apikey)
+    let base_url: str = match s.cp.clone() {
+        .Some { value } => core.obj_get_str(value, "baseUrl") ?? "",
+        .None => "",
+    }
+    let auth_mode: str = match s.cp.clone() {
+        .Some { value } => core.obj_get_str(value, "authMode") ?? "keyless",
+        .None => "keyless",
+    }
+    let models: std.json.Value = match s.cp.clone() {
+        .Some { value } => core.obj_get_list(value, "models") ?? core.json_list(Vec.new<std.json.Value>()),
+        .None => core.json_list(Vec.new<std.json.Value>()),
+    }
+    let overrides: std.json.Value = match s.cp.clone() {
+        .Some { value } => core.obj_get_obj(value, "overrides") ?? std.json.object().finish(),
+        .None => std.json.object().finish(),
+    }
+    let manual_models: std.json.Value = match s.cp.clone() {
+        .Some { value } => core.obj_get_list(value, "manualModels") ?? core.json_list(Vec.new<std.json.Value>()),
+        .None => core.json_list(Vec.new<std.json.Value>()),
+    }
+    let key_present = s.auth.key.is_some()
+    let key_reuse_required = key_present && !core.custom_key_authorized(s.cp, s.auth)
+    let o = std.json.object()
+    o.push("baseUrl", std.json.Value.Str { value: base_url })
+    o.push("authMode", core.json_str(auth_mode))
+    o.push("models", models)
+    o.push("overrides", overrides)
+    o.push("manualModels", manual_models)
+    o.push("keyPresent", core.json_bool(key_present))
+    o.push("keySource", core.json_str(s.auth.source))
+    o.push("keyReuseRequired", core.json_bool(key_reuse_required))
+    custom_provider_json_response(paths, key_store, o.finish())
+}
+
+priv fn custom_provider_mutation_response(paths: core.Paths, key_store: core.KeyStore, method: http.Method, headers: [Header], body_bytes: [u8], env_ignored: bool, custom_env_val: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    if !custom_provider_is_json_content_type(headers) {
+        return error_response(415u16, "JSON content-type is required.")
+    }
+    if custom_provider_content_length_exceeds(headers, CUSTOM_MAX_BODY_BYTES) || body_bytes.len > CUSTOM_MAX_BODY_BYTES {
+        return error_response(413u16, "Configuration body exceeds 64 KiB.")
+    }
+    let raw: std.json.Value = if body_bytes.len == 0u64 {
+        if method is http.Method.Delete {
+            std.json.object().finish()
+        } else {
+            return error_response(400u16, "Invalid JSON body.")
+        }
+    } else {
+        let body_text = std.text.from_utf8_lossy(body_bytes)
+        match core.parse_json(body_text) {
+            .Some { value } => value,
+            .None => return error_response(400u16, "Invalid JSON body."),
+        }
+    }
+    if !raw.is_object() {
+        return error_response(400u16, "Invalid JSON body")
+    }
+    let wants_apikey = core.obj_get_str(raw, "authMode") == .Some("apiKey")
+    let before = custom_provider_snapshot_with_env(paths, key_store, wants_apikey, env_ignored, custom_env_val.clone())
+    if !before.auth.readable {
+        return error_response(500u16, CUSTOM_AUTH_STORAGE_ERROR_MSG)
+    }
+    match access_header_value(headers, "if-match") {
+        .Some { value } => if value != before.etag { return error_response(409u16, CUSTOM_STALE_ERROR_MSG) },
+        .None => return error_response(409u16, CUSTOM_STALE_ERROR_MSG),
+    }
+    if method is http.Method.Delete {
+        let disabled = core.CustomAuthBinding {
+            id: core.random_hex32(),
+            auth_mode: "disabled",
+            base_url: .None,
+            file_key_base_url: .None,
+        }
+        match custom_provider_commit(paths, key_store, .None, .Some(disabled), .None) {
+            .Ok { .. } => {
+                let o = std.json.object()
+                o.push("ok", core.json_bool(true))
+                return custom_provider_json_response_with_env(paths, key_store, o.finish(), env_ignored, custom_env_val)
+            },
+            .Err { error } => return error_response(500u16, error),
+        }
+    }
+    if method is http.Method.Patch {
+        let parsed_overrides = match parse_custom_model_overrides_body(raw) {
+            .Ok { value } => value,
+            .Err { error } => return error_response(400u16, error),
+        }
+        let cp = match before.cp.clone() {
+            .Some { value } => value,
+            .None => return error_response(409u16, "No custom endpoint configured"),
+        }
+        let cp_base = core.obj_get_str(cp, "baseUrl") ?? ""
+        if cp_base.len() == 0u64 {
+            return error_response(409u16, "No custom endpoint configured")
+        }
+        let cp_models = core.obj_get_list(cp, "models") ?? core.json_list(Vec.new<std.json.Value>())
+        let live_ids = custom_model_ids(cp_models)
+        let overrides = core.sanitize_custom_model_overrides_for(parsed_overrides, .Some(live_ids))
+        let next_cp = core.object_set(cp, "overrides", overrides.clone())
+        match custom_provider_commit(paths, key_store, .Some(next_cp), .None, .None) {
+            .Ok { .. } => {
+                let o = std.json.object()
+                o.push("ok", core.json_bool(true))
+                o.push("overrides", overrides)
+                return custom_provider_json_response_with_env(paths, key_store, o.finish(), env_ignored, custom_env_val)
+            },
+            .Err { error } => return error_response(500u16, error),
+        }
+    }
+    if !(method is http.Method.Post) {
+        return error_response(405u16, "Unsupported method")
+    }
+    let raw_base = core.obj_get_str(raw, "baseUrl") ?? ""
+    let base = core.settings_normalize_base_url(raw_base)
+    if base.len() == 0u64 {
+        return error_response(400u16, "Base URL must be http(s), with no credentials, query or fragment.")
+    }
+    let auth_mode = match core.obj_get_str(raw, "authMode") {
+        .Some { value } => value,
+        .None => return error_response(400u16, "Choose Keyless or API key authentication."),
+    }
+    if auth_mode != "keyless" && auth_mode != "apiKey" {
+        return error_response(400u16, "Choose Keyless or API key authentication.")
+    }
+    let supplied: Option<str> = match core.obj_get(raw, "key") {
+        .Some { value } => match value.as_str() {
+            .Some { value: s } => .Some(core.settings_js_trim(s)),
+            .None => return error_response(400u16, "API key must be a string."),
+        },
+        .None => .None,
+    }
+    if auth_mode == "apiKey" && supplied == .Some("") {
+        return error_response(400u16, "Choose Keyless to clear authentication.")
+    }
+    let env_owned = before.auth.source == "env"
+    let supplied_nonempty = match supplied.clone() {
+        .Some { value } => value.len() > 0u64,
+        .None => false,
+    }
+    if env_owned && supplied_nonempty {
+        return error_response(400u16, "Environment owns the effective key. Change the environment or explicitly reuse that key.")
+    }
+    let has_new_effective_key = supplied_nonempty && !env_owned
+    let before_base: Option<str> = match before.cp.clone() {
+        .Some { value } => core.obj_get_str(value, "baseUrl"),
+        .None => .None,
+    }
+    let changed_target = before_base != .Some(base.clone())
+    let reuse_key = core.obj_get_bool(raw, "reuseKey") == .Some(true)
+    if auth_mode == "apiKey" && (changed_target || !core.custom_key_authorized(before.cp.clone(), before.auth.clone())) && !has_new_effective_key && !reuse_key {
+        return error_response(400u16, "Enter a new key or explicitly allow reuse of the effective existing key for this URL.")
+    }
+    let effective_key: Option<str> = if auth_mode == "apiKey" {
+        if env_owned {
+            before.auth.key.clone()
+        } else if supplied_nonempty {
+            supplied.clone()
+        } else {
+            before.auth.key.clone()
+        }
+    } else {
+        .None
+    }
+    let effective_nonempty = match effective_key.clone() {
+        .Some { value } => value.len() > 0u64,
+        .None => false,
+    }
+    if auth_mode == "apiKey" && !effective_nonempty {
+        return error_response(400u16, "API key mode requires an effective key.")
+    }
+    let manual_models: Vec<str> = match core.obj_get(raw, "manualModels") {
+        .Some { value } => core.settings_parse_model_ids(value),
+        .None => Vec.new<str>(),
+    }
+    if manual_models.len() > CUSTOM_MAX_MODELS {
+        return error_response(400u16, "Model list exceeds 10000 entries")
+    }
+    let found = discover_models_seam(base, effective_key)
+    match found {
+        .Ok { .. } => {},
+        .Err { error: disc_err } => {
+            if disc_err.fatal || disc_err.status == .Some(401u16) || disc_err.status == .Some(403u16) {
+                return error_response(502u16, disc_err.error)
+            }
+            if manual_models.len() == 0u64 {
+                return error_response(502u16, "${disc_err.error}. If this endpoint has no /models list, add model IDs manually.")
+            }
+        },
+    }
+    let now = custom_provider_snapshot_with_env(paths, key_store, auth_mode == "apiKey", env_ignored, custom_env_val.clone())
+    if !now.auth.readable || before.etag != now.etag || !core.custom_auth_state_eq(before.auth, now.auth) {
+        return error_response(409u16, CUSTOM_STALE_ERROR_MSG)
+    }
+    let discovered: std.json.Value = match found {
+        .Ok { value } => core.json_list(value),
+        .Err { .. } => {
+            if !changed_target {
+                match before.cp.clone() {
+                    .Some { value } => core.obj_get_list(value, "models") ?? core.json_list(Vec.new<std.json.Value>()),
+                    .None => core.json_list(Vec.new<std.json.Value>()),
+                }
+            } else {
+                core.json_list(Vec.new<std.json.Value>())
+            }
+        },
+    }
+    let models = merge_manual_models(discovered, manual_models.clone())
+    if core.list_len(models) == 0u64 {
+        return error_response(502u16, "No models found at this endpoint. If it has no /models list, add model IDs manually.")
+    }
+    if core.list_len(models) > CUSTOM_MAX_MODELS {
+        return error_response(400u16, "Model list exceeds 10000 entries")
+    }
+    let prev_overrides: std.json.Value = if !changed_target {
+        match before.cp.clone() {
+            .Some { value } => core.obj_get_obj(value, "overrides") ?? core.json_null(),
+            .None => core.json_null(),
+        }
+    } else {
+        core.json_null()
+    }
+    let overrides = core.sanitize_custom_model_overrides_for(prev_overrides, .Some(custom_model_ids(models)))
+    let id = core.random_hex32()
+    let file_key: Option<str> = if auth_mode == "keyless" {
+        .None
+    } else if supplied_nonempty && !env_owned {
+        supplied
+    } else {
+        now.auth.file_key.clone()
+    }
+    let file_key_base_url: Option<str> = if auth_mode == "apiKey" {
+        if env_owned {
+            match now.auth.binding {
+                .Some { value: b } => b.file_key_base_url,
+                .None => .None,
+            }
+        } else {
+            .Some(base.clone())
+        }
+    } else {
+        .None
+    }
+    let binding = core.CustomAuthBinding {
+        id: id.clone(),
+        auth_mode: auth_mode.clone(),
+        base_url: .Some(base.clone()),
+        file_key_base_url: if file_key.is_some() { file_key_base_url } else { .None },
+    }
+    let cp_entries: Vec<(str, std.json.Value)> = Vec.new()
+    cp_entries.push(("baseUrl", std.json.Value.Str { value: base }))
+    cp_entries.push(("authMode", core.json_str(auth_mode)))
+    cp_entries.push(("credentialBindingId", core.json_str(id)))
+    cp_entries.push(("models", models.clone()))
+    cp_entries.push(("overrides", overrides))
+    if manual_models.len() > 0u64 {
+        let m_items: Vec<std.json.Value> = Vec.new()
+        for mid in manual_models {
+            m_items.push(std.json.Value.Str { value: mid.clone() })
+        }
+        cp_entries.push(("manualModels", core.json_list(m_items)))
+    }
+    match custom_provider_commit(paths, key_store, .Some(core.json_object(cp_entries)), .Some(binding), file_key) {
+        .Ok { .. } => {
+            let o = std.json.object()
+            o.push("ok", core.json_bool(true))
+            o.push("models", models)
+            custom_provider_json_response_with_env(paths, key_store, o.finish(), env_ignored, custom_env_val)
+        },
+        .Err { error } => error_response(500u16, error),
+    }
+}
+
+priv fn custom_provider_mutation_locked(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, method: http.Method, headers: [Header], body_bytes: [u8], env_ignored: bool, custom_env_val: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        custom_provider_mutation_response(paths, key_store, method, headers, body_bytes, env_ignored, custom_env_val)
+    })
+}
+
+pub fn custom_provider_route_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, method: http.Method, raw_path: str, path: str, headers: [Header], url_host: str, scheme: str, body_bytes: [u8]) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let collapsed = collapse_slashes(path)
+    if collapsed != "/api/custom-provider" { return .None }
+    if method is http.Method.Get || method is http.Method.Head {
+        return .Some(get_custom_provider_response(paths, key_store, raw_path))
+    }
+    if method is http.Method.Post || method is http.Method.Patch || method is http.Method.Delete {
+        if !custom_provider_authorized(headers, url_host, scheme) {
+            return .Some(error_response(403u16, "Custom configuration requires a trusted same-origin request."))
+        }
+        core.key_store_init_env(key_store, paths)
+        let env_ignored = core.env_keys_ignored()
+        let custom_env_val: Option<str> = match std.sys.Env.var(core.CUSTOM_PROVIDER_ENV_VAR) {
+            .Some { value } => .Some(core.encode_plain_str(value)),
+            .None => .None,
+        }
+        return .Some(custom_provider_mutation_locked(paths, data_lock, key_store, method, headers, body_bytes, env_ignored, custom_env_val))
+    }
+    .Some(http.Response.empty(404u16))
+}

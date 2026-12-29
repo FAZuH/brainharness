@@ -4,14 +4,14 @@ pub const CUSTOM_STT_AUTH: str = "LH_CUSTOM_STT_AUTH";
 pub const CUSTOM_AUTH_BINDING: str = "__learnharness_custom_provider_binding";
 pub const CUSTOM_PROVIDER_ENV_VAR: str = "CUSTOM_OPENAI_API_KEY";
 
-struct CustomAuthBinding {
-    id: str,
-    auth_mode: str,
-    base_url: Option<str>,
-    file_key_base_url: Option<str>,
+pub struct CustomAuthBinding {
+    pub id: str,
+    pub auth_mode: str,
+    pub base_url: Option<str>,
+    pub file_key_base_url: Option<str>,
 }
 
-fn parse_custom_auth_binding(raw_val: std.json.Value) -> Option<CustomAuthBinding> {
+pub fn parse_custom_auth_binding(raw_val: std.json.Value) -> Option<CustomAuthBinding> {
     let raw = match value_as_str(raw_val) {
         .Some { value: s } => s,
         .None => return .None,
