@@ -1,0 +1,123 @@
+namespace server
+
+fn jobs_hex(b: u8) -> Option<u8> {
+    if b >= 0x30u8 && b <= 0x39u8 { return .Some { value: b - 0x30u8 } }
+    if b >= 0x41u8 && b <= 0x46u8 { return .Some { value: b - 0x41u8 + 10u8 } }
+    if b >= 0x61u8 && b <= 0x66u8 { return .Some { value: b - 0x61u8 + 10u8 } }
+    .None
+}
+
+fn jobs_decode_query(raw: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 0x2bu8 {
+            out.push(0x20u8)
+            i += 1u64
+        } else if b == 0x25u8 && i + 2u64 < n {
+            let hi = jobs_hex(raw.byte(i + 1u64))
+            let lo = jobs_hex(raw.byte(i + 2u64))
+            match hi {
+                .Some { value: h } => match lo {
+                    .Some { value: l } => {
+                        out.push(h * 16u8 + l)
+                        i += 3u64
+                    },
+                    .None => {
+                        out.push(b)
+                        i += 1u64
+                    },
+                },
+                .None => {
+                    out.push(b)
+                    i += 1u64
+                },
+            }
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn jobs_find(s: str, needle: str) -> Option<u64> {
+    try { .Some { value: std.text.find(s, needle)? } } catch { std.NotFound { .. } => .None }
+}
+
+fn jobs_query_param(raw_path: str, name: str) -> Option<str> {
+    let q = match jobs_find(raw_path, "?") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let after_q = raw_path[q + 1u64..raw_path.len()]
+    let q_end = match jobs_find(after_q, "#") {
+        .Some { value } => value,
+        .None => after_q.len(),
+    }
+    let query = after_q[0u64..q_end]
+    let start = 0u64
+    let i = 0u64
+    while i <= query.len() {
+        let at_end = i == query.len()
+        let sep = !at_end && query.byte(i) == 0x26u8
+        if at_end || sep {
+            let part = query[start..i]
+            let eq = match jobs_find(part, "=") {
+                .Some { value } => value,
+                .None => part.len(),
+            }
+            let key = jobs_decode_query(part[0u64..eq])
+            if key == name {
+                let value = if eq < part.len() { jobs_decode_query(part[eq + 1u64..part.len()]) } else { "" }
+                return .Some { value: value }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn jobs_valid_chat_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    let bytes: [u8] = id
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        let ok = (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8) || (b >= 0x30u8 && b <= 0x39u8) || b == 0x5fu8 || b == 0x2du8
+        if !ok { return false }
+    }
+    true
+}
+
+fn jobs_error(status: u16, message: str) -> http.Response {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("error", core.json_str(core.encode_plain_str(message))))
+    let body = core.write_json_compact(core.json_object(entries))
+    http.Response.text(status, body).with_content_type("application/json")
+}
+
+pub fn jobs_response(paths: core.Paths, raw_path: str) -> http.Response needs { std.sys.Fs } {
+    let chat = match jobs_query_param(raw_path, "chatId") {
+        .None => return http.Response.empty(400u16),
+        .Some { value } => value,
+    }
+    if chat.is_empty() {
+        return jobs_error(400u16, "chatId query parameter is required")
+    }
+    if !jobs_valid_chat_id(chat) {
+        return jobs_error(400u16, "Invalid chatId")
+    }
+    let jobs = core.job_store_list(paths.data, chat)
+    let items: Vec<std.json.Value> = Vec.new()
+    for job in jobs {
+        items.push(job.raw.clone())
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("jobs", core.json_list(items)))
+    entries.push(("turnInFlight", core.json_bool(false)))
+    let body = core.write_json_compact(core.json_object(entries))
+    http.Response.text(200u16, body).with_content_type("application/json")
+}

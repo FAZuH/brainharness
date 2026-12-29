@@ -1,0 +1,186 @@
+namespace server
+
+fn events_meta(id: u64) -> http.RequestMeta {
+    http.RequestMeta { request_id: id }
+}
+
+fn events_expect_pull(move outcome: http.Outcome) -> (http.ResponseHead, http.FlightId) {
+    match move outcome {
+        .Pull { head, flight } => (move head, flight),
+        _ => {
+            assert false
+            (http.ResponseHead.new(500u16), http.FlightId.new(0u64))
+        },
+    }
+}
+
+fn events_head_value(head: http.ResponseHead, name: str) -> str {
+    let entries = head.headers.entries()
+    for i in 0..entries.len() {
+        if entries[i].name.eq_ignore_ascii_case(name) {
+            return std.text.from_utf8_lossy(entries[i].value.view_of())
+        }
+    }
+    ""
+}
+
+test "events_handle returns SSE pull head matching old server headers" {
+    let state = events_state_new(core.new(4u64))
+    let (head, flight) = events_expect_pull(events_handle(state, events_meta(42u64), 1000u64))
+    std.test.assert_eq("status", head.status, 200u16)
+    std.test.assert_eq("flight", flight.raw(), 42u64)
+    std.test.assert_eq_str("content-type", events_head_value(head, "Content-Type"), "text/event-stream")
+    std.test.assert_eq_str("cache-control", events_head_value(head, "Cache-Control"), "no-cache, no-transform")
+    std.test.assert_eq_str("x-accel-buffering", events_head_value(head, "X-Accel-Buffering"), "no")
+    std.test.assert_eq("subscribers", core.subscriber_count(state.bus), 1u64)
+    events_on_close(state, events_meta(42u64))
+    std.test.assert_eq("subscribers after close", core.subscriber_count(state.bus), 0u64)
+    events_state_close(move state)
+}
+
+test "events_pull frames emitted events unfiltered and keeps stream open" {
+    let state = events_state_new(core.new(32u64))
+    let (_, flight) = events_expect_pull(events_handle(state, events_meta(1u64), 100u64))
+    let _ = core.emit(state.bus, core.EVENT_TURN_STARTED, "{\"chatId\":\"c1\"}")
+    let _ = core.emit(state.bus, core.EVENT_TURN_SETTLED, "{\"chatId\":\"c1\"}")
+    let _ = core.emit(state.bus, core.EVENT_JOBS_CHANGED, "{\"chatId\":\"c1\"}")
+    let _ = core.emit(state.bus, core.EVENT_ACTIVITY_CHANGED, "{}")
+    let _ = core.emit(state.bus, core.EVENT_CHATS_CHANGED, "{}")
+    let _ = core.emit(state.bus, core.EVENT_SOURCES_CHANGED, "{}")
+    let _ = core.emit(state.bus, core.EVENT_SUBSCRIPTIONS_CHANGED, "{}")
+    let _ = core.emit(state.bus, core.EVENT_RECORD_CHANGED, "{\"chatId\":\"c1\"}")
+    let _ = core.emit(state.bus, core.EVENT_COMPACTION_CHANGED, "{\"chatId\":\"c1\",\"running\":true}")
+    let _ = core.emit(state.bus, core.EVENT_SIDE_CHATS_CHANGED, "{\"chatId\":\"c1\"}")
+    let _ = core.emit(state.bus, core.EVENT_PLUGINS_CHANGED, "{}")
+    let _ = core.emit(state.bus, core.EVENT_PLUGIN_MESSAGE, "{\"pluginId\":\"p\",\"topic\":\"t\"}")
+
+    let out = std.bytes.Bytes.new()
+    let step = events_pull(state, events_meta(1u64), flight, 1000u64, mut out)
+    assert step is http.PullStep.Wait
+    let expected: str = ""
+    expected.push("event: turn-started\ndata: {\"chatId\":\"c1\"}\n\n")
+    expected.push("event: turn-settled\ndata: {\"chatId\":\"c1\"}\n\n")
+    expected.push("event: jobs-changed\ndata: {\"chatId\":\"c1\"}\n\n")
+    expected.push("event: activity-changed\ndata: {}\n\n")
+    expected.push("event: chats-changed\ndata: {}\n\n")
+    expected.push("event: sources-changed\ndata: {}\n\n")
+    expected.push("event: subscriptions-changed\ndata: {}\n\n")
+    expected.push("event: record-changed\ndata: {\"chatId\":\"c1\"}\n\n")
+    expected.push("event: compaction-changed\ndata: {\"chatId\":\"c1\",\"running\":true}\n\n")
+    expected.push("event: side-chats-changed\ndata: {\"chatId\":\"c1\"}\n\n")
+    expected.push("event: plugins-changed\ndata: {}\n\n")
+    expected.push("event: plugin-message\ndata: {\"pluginId\":\"p\",\"topic\":\"t\"}\n\n")
+    std.test.assert_eq_str("all frames", std.text.from_utf8_lossy(out.view_of()), expected)
+
+    out.clear()
+    let step2 = events_pull(state, events_meta(1u64), flight, 2000u64, mut out)
+    assert step2 is http.PullStep.Wait
+    std.test.assert_eq("idle pull empty", out.len(), 0u64)
+    events_state_close(move state)
+}
+
+test "events_pull sends ping heartbeat every 25s independent of events" {
+    let state = events_state_new(core.new(8u64))
+    let (_, flight) = events_expect_pull(events_handle(state, events_meta(7u64), 10_000u64))
+    let out = std.bytes.Bytes.new()
+
+    let step = events_pull(state, events_meta(7u64), flight, 34_999u64, mut out)
+    assert step is http.PullStep.Wait
+    std.test.assert_eq("before 25s", out.len(), 0u64)
+
+    let _ = core.emit(state.bus, core.EVENT_CHATS_CHANGED, "{}")
+    out.clear()
+    let step = events_pull(state, events_meta(7u64), flight, 35_000u64, mut out)
+    assert step is http.PullStep.Wait
+    std.test.assert_eq_str("event plus ping at 25s", std.text.from_utf8_lossy(out.view_of()), "event: chats-changed\ndata: {}\n\n: ping\n\n")
+
+    out.clear()
+    let step = events_pull(state, events_meta(7u64), flight, 59_999u64, mut out)
+    assert step is http.PullStep.Wait
+    std.test.assert_eq("before next 25s", out.len(), 0u64)
+
+    out.clear()
+    let step = events_pull(state, events_meta(7u64), flight, 60_000u64, mut out)
+    assert step is http.PullStep.Wait
+    std.test.assert_eq_str("second ping", std.text.from_utf8_lossy(out.view_of()), ": ping\n\n")
+
+    // Backwards clock does not panic or emit a spurious ping.
+    out.clear()
+    let step = events_pull(state, events_meta(7u64), flight, 1_000u64, mut out)
+    assert step is http.PullStep.Wait
+    std.test.assert_eq("backwards clock", out.len(), 0u64)
+    events_state_close(move state)
+}
+
+test "events_on_close drops only that subscriber" {
+    let state = events_state_new(core.new(8u64))
+    let (_, f1) = events_expect_pull(events_handle(state, events_meta(1u64), 0u64))
+    let (_, f2) = events_expect_pull(events_handle(state, events_meta(2u64), 0u64))
+    std.test.assert_eq("two subs", core.subscriber_count(state.bus), 2u64)
+
+    events_on_close(state, events_meta(1u64))
+    std.test.assert_eq("one sub left", core.subscriber_count(state.bus), 1u64)
+
+    let _ = core.emit(state.bus, core.EVENT_SOURCES_CHANGED, "{}")
+    let out1 = std.bytes.Bytes.new()
+    assert events_pull(state, events_meta(1u64), f1, 100u64, mut out1) is http.PullStep.Done
+    std.test.assert_eq("closed gets nothing", out1.len(), 0u64)
+
+    let out2 = std.bytes.Bytes.new()
+    assert events_pull(state, events_meta(2u64), f2, 100u64, mut out2) is http.PullStep.Wait
+    std.test.assert_eq_str("other gets frame", std.text.from_utf8_lossy(out2.view_of()), "event: sources-changed\ndata: {}\n\n")
+
+    // Idempotent close.
+    events_on_close(state, events_meta(1u64))
+    std.test.assert_eq("still one sub", core.subscriber_count(state.bus), 1u64)
+    events_state_close(move state)
+}
+
+test "events_pull closes and unsubscribes lost subscriber" {
+    let state = events_state_new(core.new(2u64))
+    let (_, f_lost) = events_expect_pull(events_handle(state, events_meta(10u64), 0u64))
+    let (_, f_ok) = events_expect_pull(events_handle(state, events_meta(20u64), 0u64))
+
+    let _ = core.emit(state.bus, core.EVENT_ACTIVITY_CHANGED, "{\"n\":1}")
+    let _ = core.emit(state.bus, core.EVENT_ACTIVITY_CHANGED, "{\"n\":2}")
+    // Drain the healthy subscriber so only f_lost overflows.
+    let ok_out = std.bytes.Bytes.new()
+    assert events_pull(state, events_meta(20u64), f_ok, 10u64, mut ok_out) is http.PullStep.Wait
+    assert ok_out.len() > 0u64
+
+    let _ = core.emit(state.bus, core.EVENT_ACTIVITY_CHANGED, "{\"n\":3}")
+    let lost_out = std.bytes.Bytes.new()
+    let step = events_pull(state, events_meta(10u64), f_lost, 1000u64, mut lost_out)
+    assert step is http.PullStep.Done
+    std.test.assert_eq("lost emits no stale frames", lost_out.len(), 0u64)
+    std.test.assert_eq("lost subscriber removed", core.subscriber_count(state.bus), 1u64)
+
+    // Subsequent pull and close are harmless no-ops.
+    assert events_pull(state, events_meta(10u64), f_lost, 30_000u64, mut lost_out) is http.PullStep.Done
+    events_on_close(state, events_meta(10u64))
+    std.test.assert_eq("ok subscriber remains", core.subscriber_count(state.bus), 1u64)
+
+    let _ = core.emit(state.bus, core.EVENT_CHATS_CHANGED, "{}")
+    ok_out.clear()
+    assert events_pull(state, events_meta(20u64), f_ok, 1000u64, mut ok_out) is http.PullStep.Wait
+    std.test.assert_eq_str("ok still receives", std.text.from_utf8_lossy(ok_out.view_of()), "event: activity-changed\ndata: {\"n\":3}\n\nevent: chats-changed\ndata: {}\n\n")
+    events_state_close(move state)
+}
+
+test "events_pull returns Done for unknown flight" {
+    let state = events_state_new(core.new(4u64))
+    let out = std.bytes.Bytes.new()
+    assert events_pull(state, events_meta(99u64), http.FlightId.new(99u64), 0u64, mut out) is http.PullStep.Done
+    std.test.assert_eq("no bytes", out.len(), 0u64)
+    events_state_close(move state)
+}
+
+test "events_pull escapes newlines in event kind and data" {
+    let state = events_state_new(core.new(4u64))
+    let (_, flight) = events_expect_pull(events_handle(state, events_meta(5u64), 0u64))
+    let _ = core.emit(state.bus, "a\r\nb", "line1\nline2\r\nline3")
+    let out = std.bytes.Bytes.new()
+    assert events_pull(state, events_meta(5u64), flight, 10u64, mut out) is http.PullStep.Wait
+    std.test.assert_eq_str("escaped", std.text.from_utf8_lossy(out.view_of()), "event: ab\ndata: line1\ndata: line2\ndata: line3\n\n")
+    events_state_close(move state)
+}

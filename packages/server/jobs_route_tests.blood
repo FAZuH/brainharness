@@ -1,0 +1,98 @@
+namespace server
+
+fn jobs_test_paths() -> core.Paths {
+    core.Paths {
+        root: "/",
+        data: "/data",
+        settings_file: "/data/settings.json",
+        prompts_override_dir: "/data/prompts",
+        themes_dir: "/data/themes",
+        auth_file: "/auth.json",
+        prompts_dir: "/prompts",
+        shared_data_dir: "/schema-data",
+    }
+}
+
+fn jobs_body_text(res: http.Response) -> str {
+    match res.body {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_lossy(v),
+        .SizedEmpty(_) => "",
+    }
+}
+
+fn jobs_header_absent(res: http.Response, name: str) -> bool {
+    match http.Response.header(res, name) {
+        .None => true,
+        .Some { .. } => false,
+    }
+}
+
+fn jobs_assert_json(res: http.Response, status: u16, body: str) needs { std.test.Asserts } {
+    std.test.assert_eq("status", res.status, status)
+    std.test.assert_eq_str("content-type", http.Response.header(res, "Content-Type") ?? "", "application/json")
+    assert jobs_header_absent(res, "Cache-Control")
+    std.test.assert_eq_str("body", jobs_body_text(res), body)
+}
+
+test "jobs_response returns empty 400 without chatId" {
+    provide { std.sys.MemFs } {
+        let paths = jobs_test_paths()
+        for raw in ["/api/jobs", "/api/jobs?other=1", "/api/jobs#chatId=abc"] {
+            let res = jobs_response(paths, raw)
+            std.test.assert_eq("status", res.status, 400u16)
+            std.test.assert_eq_str("body", jobs_body_text(res), "")
+            assert jobs_header_absent(res, "Content-Type")
+        }
+    }
+}
+
+test "jobs_response validates empty and invalid chatId" {
+    provide { std.sys.MemFs } {
+        let paths = jobs_test_paths()
+        for raw in ["/api/jobs?chatId=", "/api/jobs?chatId", "/api/jobs?a=1&chatId=#x"] {
+            let res = jobs_response(paths, raw)
+            jobs_assert_json(res, 400u16, "{\"error\":\"chatId query parameter is required\"}")
+        }
+        for raw in [
+            "/api/jobs?chatId=bad!",
+            "/api/jobs?chatId=a+b",
+            "/api/jobs?chatId=a%20b",
+            "/api/jobs?chatId=../etc",
+            "/api/jobs?chatId=%ZZ",
+        ] {
+            let res = jobs_response(paths, raw)
+            jobs_assert_json(res, 400u16, "{\"error\":\"Invalid chatId\"}")
+        }
+    }
+}
+
+test "jobs_response returns empty list for chat with no jobs" {
+    provide { std.sys.MemFs } {
+        let paths = jobs_test_paths()
+        let res = jobs_response(paths, "/api/jobs?chatId=chat_empty")
+        jobs_assert_json(res, 200u16, "{\"jobs\":[],\"turnInFlight\":false}")
+    }
+}
+
+test "jobs_response filters by chat, sorts newest first, and decodes query params" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/jobs")?
+        let j_old = "{\"id\":\"job_1\",\"kind\":\"research\",\"chatId\":\"chat_a-1\",\"toolCallId\":\"tc1\",\"status\":\"error\",\"activity\":\"aborted\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:01:00.000Z\",\"error\":\"Aborted by learner\"}"
+        let j_new = "{\"id\":\"job_2\",\"kind\":\"pdf\",\"chatId\":\"chat_a-1\",\"toolCallId\":\"tc2\",\"status\":\"error\",\"activity\":\"failed\",\"createdAt\":\"2026-12-01T00:02:00.000Z\",\"updatedAt\":\"2026-12-01T00:03:00.000Z\",\"error\":\"bad \\uD800\"}"
+        let j_new_out = "{\"id\":\"job_2\",\"kind\":\"pdf\",\"chatId\":\"chat_a-1\",\"toolCallId\":\"tc2\",\"status\":\"error\",\"activity\":\"failed\",\"createdAt\":\"2026-12-01T00:02:00.000Z\",\"updatedAt\":\"2026-12-01T00:03:00.000Z\",\"error\":\"bad \\ud800\"}"
+        let j_other = "{\"id\":\"job_3\",\"kind\":\"visual\",\"chatId\":\"chat_b\",\"toolCallId\":\"tc3\",\"status\":\"done\",\"activity\":\"delivered\",\"createdAt\":\"2026-12-01T00:04:00.000Z\",\"updatedAt\":\"2026-12-01T00:05:00.000Z\"}"
+        std.sys.Fs.write("/data/jobs/job_1.json", std.bytes.of_str(j_old))?
+        std.sys.Fs.write("/data/jobs/job_2.json", std.bytes.of_str(j_new))?
+        std.sys.Fs.write("/data/jobs/job_3.json", std.bytes.of_str(j_other))?
+        let paths = jobs_test_paths()
+
+        let res = jobs_response(paths, "/api/jobs?foo=bar&chatId=chat%5Fa-1&chatId=chat_b#ignored")
+        let expected = "{\"jobs\":[${j_new_out},${j_old}],\"turnInFlight\":false}"
+        jobs_assert_json(res, 200u16, expected)
+
+        let res_b = jobs_response(paths, "/api/jobs?chatId=chat_b")
+        jobs_assert_json(res_b, 200u16, "{\"jobs\":[${j_other}],\"turnInFlight\":false}")
+    }
+}

@@ -1,0 +1,96 @@
+namespace server
+
+const EVENTS_HEARTBEAT_MS: u64 = 25_000u64
+
+priv struct EventsMaps {
+    subs: std.Map<u64, u64>,
+    pings: std.Map<u64, u64>,
+}
+
+pub struct EventsState {
+    pub bus: core.EventBus,
+    maps: std.sync.Mutex<EventsMaps>,
+}
+
+pub fn events_state_new(move bus: core.EventBus) -> EventsState {
+    EventsState {
+        bus: move bus,
+        maps: std.sync.Mutex.new(EventsMaps {
+            subs: std.Map.new<u64, u64>(),
+            pings: std.Map.new<u64, u64>(),
+        }),
+    }
+}
+
+pub fn events_state_close(move state: EventsState) {
+    let EventsState { bus, maps } = move state
+    let _ = std.sync.Mutex.into_inner(move maps)
+    core.close(move bus)
+}
+
+fn events_head() -> http.ResponseHead {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    try {
+        headers.set("Content-Type", "text/event-stream")?
+        headers.set("Cache-Control", "no-cache, no-transform")?
+        headers.set("X-Accel-Buffering", "no")?
+    } catch {
+        err => {
+            let _ = err
+        },
+    }
+    http.ResponseHead { status: 200u16, headers }
+}
+
+pub fn events_handle(state: EventsState, meta: http.RequestMeta, now_ms: u64) -> http.Outcome {
+    let sub_id = core.subscribe(state.bus)
+    let key = meta.request_id
+    state.maps.with { mut m =>
+        let _ = m.subs.put(key, sub_id)
+        let _ = m.pings.put(key, now_ms)
+    }
+    http.Outcome.Pull { head: events_head(), flight: http.FlightId.new(key) }
+}
+
+fn events_remove(state: EventsState, key: u64) {
+    let sub = state.maps.with { mut m =>
+        let _ = m.pings.remove(key)
+        m.subs.remove(key)
+    }
+    match sub {
+        .Some { value } => {
+            let _ = core.unsubscribe(state.bus, value)
+        },
+        .None => {},
+    }
+}
+
+pub fn events_pull(state: EventsState, meta: http.RequestMeta, flight: http.FlightId, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    let _ = meta
+    let key = flight.raw()
+    let sub_opt = state.maps.with { mut m => m.subs.get_cloned(key) }
+    let sub_id = match sub_opt {
+        .Some { value } => value,
+        .None => return http.PullStep.Done,
+    }
+    if core.is_lost(state.bus, sub_id) {
+        events_remove(state, key)
+        return http.PullStep.Done
+    }
+    let events = core.poll(state.bus, sub_id)
+    for ev in events {
+        out.push_str(core.event_sse_frame(ev))
+    }
+    let last = state.maps.with { mut m => m.pings.get_cloned(key) } ?? now_ms
+    if now_ms >= last && now_ms - last >= EVENTS_HEARTBEAT_MS {
+        out.push_str(core.ping_frame())
+        state.maps.with { mut m =>
+            let _ = m.pings.put(key, now_ms)
+        }
+    }
+    http.PullStep.Wait
+}
+
+pub fn events_on_close(state: EventsState, meta: http.RequestMeta) {
+    events_remove(state, meta.request_id)
+}
