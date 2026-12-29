@@ -320,12 +320,28 @@ priv fn steer_chat_response(paths: core.Paths, id: str, body: str) -> http.Respo
     error_response(409u16, "no live turn to steer")
 }
 
+priv fn side_chats_response(paths: core.Paths, id: str) -> http.Response needs { std.sys.Fs } {
+    let chat = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    let threads = match core.obj_get(chat.raw, "sideChats") {
+        .Some { value } => value,
+        .None => core.json_list([]),
+    }
+    let o = std.json.object()
+    o.push("threads", threads)
+    o.push("answering", std.json.object().finish())
+    json_response(200u16, o.finish())
+}
+
 priv enum ChatExtraTarget {
     Dismiss { id: str },
     ArtifactUi { id: str },
     Image { id: str, snapshot_id: str },
     Markdown { id: str },
     Steer { id: str },
+    SideChats { id: str },
 }
 
 priv fn parse_chat_extra_target(collapsed: str) -> Option<ChatExtraTarget> {
@@ -351,6 +367,9 @@ priv fn parse_chat_extra_target(collapsed: str) -> Option<ChatExtraTarget> {
     }
     if rest == "steer" {
         return .Some(ChatExtraTarget.Steer { id })
+    }
+    if rest == "side-chats" {
+        return .Some(ChatExtraTarget.SideChats { id })
     }
     let img_prefix = "images/"
     if rest.starts_with(img_prefix) {
@@ -411,6 +430,13 @@ priv fn chat_extra_route_response(
         ChatExtraTarget.Steer { id } => {
             if method is http.Method.Post {
                 .Some(steer_chat_response(paths, id, body))
+            } else {
+                .None
+            }
+        },
+        ChatExtraTarget.SideChats { id } => {
+            if is_get {
+                .Some(side_chats_response(paths, id))
             } else {
                 .None
             }
@@ -750,6 +776,77 @@ test "POST dismiss, artifact-ui and steer accept bodies over 1 MiB without chang
 
                 let other = http.call_exchange(ce_post_req("/api/chats/chat_big/other", steer_body))
                 assert other.status == 413u16
+            }
+        }
+    }
+}
+
+test "GET /api/chats/:id/side-chats returns threads and handles missing, invalid, and odd records" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ce_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let with_threads = "{\"version\":3,\"id\":\"chat_sc1\",\"title\":\"SC1\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[],\"sideChats\":[{\"id\":\"t1\",\"anchor\":{\"messageId\":\"m1\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"x\\ud800y\\ue000z\"}],\"antigravityResume\":{\"sessionId\":\"s1\",\"messageCount\":1,\"fingerprint\":\"${ce_hex64("a")}\"}},{\"messages\":[],\"extra\":1}]}"
+            std.sys.Fs.write("/data/chats/chat_sc1.json", std.bytes.of_str(with_threads))?
+            let without_threads = "{\"version\":3,\"id\":\"chat_sc2\",\"title\":\"SC2\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_sc2.json", std.bytes.of_str(without_threads))?
+            let null_threads = "{\"id\":\"chat_sc_null\",\"messages\":[],\"sideChats\":null}"
+            std.sys.Fs.write("/data/chats/chat_sc_null.json", std.bytes.of_str(null_threads))?
+            let bad_thread = "{\"id\":\"chat_sc_bad\",\"messages\":[],\"sideChats\":[{\"id\":\"t1\"}]}"
+            std.sys.Fs.write("/data/chats/chat_sc_bad.json", std.bytes.of_str(bad_thread))?
+            let bad_msg = "{\"id\":\"chat_sc_badmsg\",\"messages\":[],\"sideChats\":[{\"messages\":[1]}]}"
+            std.sys.Fs.write("/data/chats/chat_sc_badmsg.json", std.bytes.of_str(bad_msg))?
+            let future_ver = "{\"version\":4,\"id\":\"chat_sc_v4\",\"messages\":[],\"sideChats\":[]}"
+            std.sys.Fs.write("/data/chats/chat_sc_v4.json", std.bytes.of_str(future_ver))?
+            let static_config = resolve_config("/")
+            provide { ServerExchange(static_config) } {
+                let ok = http.call_exchange(http.TestReq.get("/api/chats/chat_sc1/side-chats"))
+                assert ok.status == 200u16
+                std.test.assert_eq_str("ct", ok.header("content-type") ?? "", "application/json")
+                std.test.assert_eq_str(
+                    "with threads",
+                    ok.body_text()?,
+                    "{\"threads\":[{\"id\":\"t1\",\"anchor\":{\"messageId\":\"m1\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"x\\ud800y\u{E000}z\"}]},{\"messages\":[],\"extra\":1}],\"answering\":{}}",
+                )
+
+                let empty = http.call_exchange(http.TestReq.get("/api/chats/chat_sc2/side-chats"))
+                assert empty.status == 200u16
+                std.test.assert_eq_str("without threads", empty.body_text()?, "{\"threads\":[],\"answering\":{}}")
+
+                let missing = http.call_exchange(http.TestReq.get("/api/chats/nope/side-chats"))
+                assert missing.status == 404u16
+                std.test.assert_eq_str("missing", missing.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let bad_id = http.call_exchange(http.TestReq.get("/api/chats/a.b/side-chats"))
+                assert bad_id.status == 404u16
+                std.test.assert_eq_str("bad id", bad_id.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let bad_pct_id = http.call_exchange(http.TestReq.get("/api/chats/a%20b/side-chats"))
+                assert bad_pct_id.status == 404u16
+                std.test.assert_eq_str("bad pct id", bad_pct_id.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let bad_hex = http.call_exchange(http.TestReq.get("/api/chats/a%ZZ/side-chats"))
+                assert bad_hex.status == 400u16
+
+                let null_res = http.call_exchange(http.TestReq.get("/api/chats/chat_sc_null/side-chats"))
+                assert null_res.status == 404u16
+                std.test.assert_eq_str("null sideChats", null_res.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let bad_thread_res = http.call_exchange(http.TestReq.get("/api/chats/chat_sc_bad/side-chats"))
+                assert bad_thread_res.status == 404u16
+                std.test.assert_eq_str("missing messages", bad_thread_res.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let bad_msg_res = http.call_exchange(http.TestReq.get("/api/chats/chat_sc_badmsg/side-chats"))
+                assert bad_msg_res.status == 404u16
+                std.test.assert_eq_str("non-object message", bad_msg_res.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let v4_res = http.call_exchange(http.TestReq.get("/api/chats/chat_sc_v4/side-chats"))
+                assert v4_res.status == 404u16
+                std.test.assert_eq_str("future version", v4_res.body_text()?, "{\"error\":\"Unknown chat\"}")
+
+                let post_res = http.call_exchange(ce_post_req("/api/chats/chat_sc1/side-chats", "{}"))
+                assert post_res.status == 404u16
+                std.test.assert_eq_str("get only", post_res.body_text()?, "")
             }
         }
     }
