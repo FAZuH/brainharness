@@ -1,0 +1,634 @@
+namespace core
+
+// Ports question tool input parsing and answer presentation helpers from
+// packages/schema/src/value-debris.ts, question-core.ts,
+// packages/util/src/argument-heal.ts, tool-parts.ts, answer-presentation.ts.
+
+fn qp_is_debris_byte(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0au8 || b == 0x0bu8 || b == 0x0cu8 || b == 0x0du8 ||
+    b == 0x3au8 || b == 0x2eu8 || b == 0x22u8 || b == 0x27u8 || b == 0x60u8
+}
+
+pub fn strip_model_value_debris(value: str) -> str {
+    let bytes: [u8] = value
+    let start: u64 = 0u64
+    let end: u64 = bytes.len
+    while start < end && qp_is_debris_byte(bytes[start]) {
+        start += 1u64
+    }
+    while end > start && qp_is_debris_byte(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    value[start..end].clone()
+}
+
+pub fn option_letter_at(display_index: u64) -> Option<str> {
+    if display_index == 0u64 || display_index > 26u64 { return .None }
+    let code = (0x41u8 + (display_index - 1u64).to_u8())
+    let b: Vec<u8> = Vec.new()
+    b.push(code)
+    try { .Some(std.text.from_utf8(b)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn displayed_option_letter(order: std.json.Value, display_index: u64) -> Option<str> {
+    let letter = match option_letter_at(display_index) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !order.is_object() { return .None }
+    if json_has(order, letter) { .Some { value: letter } } else { .None }
+}
+
+fn qp_coerce_str_value(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value: s } => .Some { value: decode_internal_str(s) },
+        .Bool { value: b } => .Some { value: if b { "true" } else { "false" } },
+        .Number { value: n } => .Some { value: js_number_text(n.text) },
+        _ => .None,
+    }
+}
+
+fn qp_coerce_bool_value(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value: b } => .Some { value: b },
+        .Str { value: s } => {
+            let p = decode_internal_str(s)
+            if p == "true" { .Some(true) } else if p == "false" { .Some(false) } else { .None }
+        },
+        .Number { value: n } => match json_number_f64(.Number { value: n.clone() }) {
+            .Some { value: x } => if x == 1.0 { .Some(true) } else if x == 0.0 { .Some(false) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn qp_try_parse_json(raw: str) -> Option<std.json.Value> {
+    parse_json(raw)
+}
+
+fn qp_heal_encoded_field(obj: std.json.Value, key: str, kind: str) -> std.json.Value {
+    let raw = match json_get_istr(obj, key) {
+        .Some { value: s } => decode_internal_str(s),
+        .None => return obj.clone(),
+    }
+    let parsed = match qp_try_parse_json(raw) {
+        .Some { value: p } => p,
+        .None => return obj.clone(),
+    }
+    if kind == "boolean" && json_is_bool(parsed) {
+        return object_set(obj, key, parsed)
+    }
+    if kind == "array" && json_is_array(parsed) {
+        return object_set(obj, key, parsed)
+    }
+    if kind == "number" && json_is_number(parsed) {
+        return object_set(obj, key, parsed)
+    }
+    obj.clone()
+}
+
+fn qp_convert_option(raw: std.json.Value, keep_desc: bool) -> Option<std.json.Value> {
+    if !raw.is_object() { return .None }
+    let label = match obj_get(raw, "label") {
+        .Some { value: lv } => match qp_coerce_str_value(lv) {
+            .Some { value: s } => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("label", json_pstr(label)))
+    match obj_get(raw, "value") {
+        .Some { value: vv } => match qp_coerce_str_value(vv) {
+            .Some { value: s } => entries.push(("value", json_pstr(s))),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    if keep_desc {
+        match obj_get(raw, "description") {
+            .Some { value: dv } => match qp_coerce_str_value(dv) {
+                .Some { value: s } => entries.push(("description", json_pstr(s))),
+                .None => return .None,
+            },
+            .None => {},
+        }
+    }
+    .Some { value: json_object(entries) }
+}
+
+fn qp_option_problems(options: [std.json.Value]) -> (Vec<str>, Vec<str>) {
+    let problems: Vec<str> = Vec.new()
+    let keys: Vec<str> = Vec.new()
+    for i in 0..options.len {
+        let opt = options[i]
+        let label = js_trim(json_get_plain(opt, "label") ?? "")
+        if label.is_empty() {
+            problems.push("options[${i}].label is empty — every option needs a label.")
+            continue
+        }
+        let raw_val = match json_get_plain(opt, "value") {
+            .Some { value: v } => js_trim(v).clone(),
+            .None => "",
+        }
+        let key = if raw_val.is_empty() { label.clone() } else { raw_val }
+        let dup = for j in 0..keys.len() {
+            if keys[j] == key { break true }
+        } else { false }
+        if dup {
+            problems.push("Two options resolve to the same value \"${key}\" — options must be distinct.")
+        }
+        keys.push(key)
+    }
+    (problems, keys)
+}
+
+fn qp_vec_contains(xs: [str], target: str) -> bool {
+    for i in 0..xs.len {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+fn qp_clean_answer_token(raw: str, keys: [str]) -> str {
+    let trimmed = js_trim(raw).clone()
+    if qp_vec_contains(keys, trimmed) { trimmed } else { strip_model_value_debris(raw) }
+}
+
+pub fn coerce_correct_answer(correct_answer: std.json.Value, option_values: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match correct_answer {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(qp_clean_answer_token(json_js_string(items.get(i)), option_values))
+            }
+            out
+        },
+        .Str { value: s } => {
+            let plain = decode_internal_str(s)
+            let trimmed = js_trim(plain).clone()
+            if qp_vec_contains(option_values, trimmed) {
+                out.push(trimmed)
+                return out
+            }
+            if trimmed.starts_with("[") && trimmed.ends_with("]") {
+                match qp_try_parse_json(trimmed) {
+                    .Some { value: parsed } => match parsed {
+                        .List { items } => {
+                            for i in 0..items.len() {
+                                out.push(qp_clean_answer_token(json_js_string(items.get(i)), option_values))
+                            }
+                            return out
+                        },
+                        _ => {},
+                    },
+                    .None => {},
+                }
+            }
+            out.push(qp_clean_answer_token(plain, option_values))
+            out
+        },
+        _ => {
+            out.push(qp_clean_answer_token(json_js_string(correct_answer), option_values))
+            out
+        },
+    }
+}
+
+pub fn parse_quiz_input(input: std.json.Value) -> Option<std.json.Value> {
+    if !input.is_object() { return .None }
+    let healed = input.clone()
+    healed = qp_heal_encoded_field(healed, "options", "array")
+    healed = qp_heal_encoded_field(healed, "multiSelect", "boolean")
+    let question = match obj_get(healed, "question") {
+        .Some { value: qv } => match qp_coerce_str_value(qv) {
+            .Some { value: s } => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let explanation = match obj_get(healed, "explanation") {
+        .Some { value: ev } => match qp_coerce_str_value(ev) {
+            .Some { value: s } => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let raw_opts = match obj_get(healed, "options") {
+        .Some { value: ov } => match ov {
+            .List { items } => {
+                if items.len() < 2u64 { return .None }
+                let out: Vec<std.json.Value> = Vec.new()
+                for i in 0..items.len() {
+                    match qp_convert_option(items.get(i), false) {
+                        .Some { value: o } => out.push(o),
+                        .None => return .None,
+                    }
+                }
+                out
+            },
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    let multi_select: Option<bool> = match obj_get(healed, "multiSelect") {
+        .Some { value: mv } => match qp_coerce_bool_value(mv) {
+            .Some { value: b } => Option.Some { value: b },
+            .None => return .None,
+        },
+        .None => Option.None,
+    }
+    let correct_val = match obj_get(healed, "correctAnswer") {
+        .Some { value: cv } => match cv {
+            .Str { .. } => cv,
+            .Bool { value: b } => json_pstr(if b { "true" } else { "false" }),
+            .Number { value: n } => json_pstr(js_number_text(n.text)),
+            .List { items } => {
+                let arr: Vec<std.json.Value> = Vec.new()
+                for i in 0..items.len() {
+                    match qp_coerce_str_value(items.get(i)) {
+                        .Some { value: s } => arr.push(json_pstr(s)),
+                        .None => return .None,
+                    }
+                }
+                json_list(arr)
+            },
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    let (problems, keys) = qp_option_problems(raw_opts.view_of())
+    if problems.len() > 0u64 { return .None }
+    let entries_ca = coerce_correct_answer(correct_val, keys.view_of())
+    let unique: Vec<str> = Vec.new()
+    for e in entries_ca {
+        if e.is_empty() { return .None }
+        if !qp_vec_contains(unique.view_of(), e) { unique.push(e.clone()) }
+    }
+    if unique.len() == 0u64 { return .None }
+    for u in unique.view_of() {
+        if !qp_vec_contains(keys.view_of(), u) { return .None }
+    }
+    let is_multi = match multi_select { .Some { value: b } => b, .None => false }
+    if unique.len() > 1u64 && !is_multi { return .None }
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("question", json_pstr(question)))
+    out.push(("options", json_list(raw_opts)))
+    match multi_select { .Some { value: b } => out.push(("multiSelect", json_bool(b))), .None => {} }
+    out.push(("explanation", json_pstr(explanation)))
+    out.push(("correctAnswer", correct_val))
+    match obj_get(healed, "details") {
+        .Some { value: dv } => match qp_coerce_str_value(dv) {
+            .Some { value: s } => out.push(("details", json_pstr(s))),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(healed, "type") {
+        .Some { value: tv } => match qp_coerce_str_value(tv) {
+            .Some { value: s } => out.push(("type", json_pstr(s))),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    .Some { value: json_object(out) }
+}
+
+pub fn parse_ask_input(input: std.json.Value) -> Option<std.json.Value> {
+    if !input.is_object() { return .None }
+    let healed = input.clone()
+    healed = qp_heal_encoded_field(healed, "options", "array")
+    healed = qp_heal_encoded_field(healed, "multiSelect", "boolean")
+    let question = match obj_get(healed, "question") {
+        .Some { value: qv } => match qp_coerce_str_value(qv) {
+            .Some { value: s } => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("question", json_pstr(question)))
+    match obj_get(healed, "details") {
+        .Some { value: dv } => match qp_coerce_str_value(dv) {
+            .Some { value: s } => out.push(("details", json_pstr(s))),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(healed, "options") {
+        .Some { value: ov } => match ov {
+            .List { items } => {
+                if items.len() < 2u64 { return .None }
+                let opts: Vec<std.json.Value> = Vec.new()
+                for i in 0..items.len() {
+                    match qp_convert_option(items.get(i), true) {
+                        .Some { value: o } => opts.push(o),
+                        .None => return .None,
+                    }
+                }
+                let (problems, _) = qp_option_problems(opts.view_of())
+                if problems.len() > 0u64 { return .None }
+                out.push(("options", json_list(opts)))
+            },
+            _ => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(healed, "multiSelect") {
+        .Some { value: mv } => match qp_coerce_bool_value(mv) {
+            .Some { value: b } => out.push(("multiSelect", json_bool(b))),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    .Some { value: json_object(out) }
+}
+
+pub fn parse_explain_input(input: std.json.Value) -> Option<std.json.Value> {
+    if !input.is_object() { return .None }
+    let question = match obj_get(input, "question") {
+        .Some { value: qv } => match qp_coerce_str_value(qv) {
+            .Some { value: s } => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let correct_answer = match obj_get(input, "correctAnswer") {
+        .Some { value: cv } => match qp_coerce_str_value(cv) {
+            .Some { value: s } => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if js_trim(correct_answer).is_empty() { return .None }
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("question", json_pstr(question)))
+    out.push(("correctAnswer", json_pstr(correct_answer)))
+    match obj_get(input, "details") {
+        .Some { value: dv } => match qp_coerce_str_value(dv) {
+            .Some { value: s } => out.push(("details", json_pstr(s))),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(input, "type") {
+        .Some { value: tv } => match qp_coerce_str_value(tv) {
+            .Some { value: s } => out.push(("type", json_pstr(s))),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    .Some { value: json_object(out) }
+}
+
+pub fn parse_question_input(tool: str, input: std.json.Value) -> Option<std.json.Value> {
+    if tool == "quiz" || tool == "probe" { return parse_quiz_input(input) }
+    if tool == "explain" || tool == "recall" { return parse_explain_input(input) }
+    if tool == "ask_user_question" { return parse_ask_input(input) }
+    .None
+}
+
+// Normalized display options: Vec<(label_plain, value_plain)>
+pub fn normalize_options_pairs(raw_options: std.json.Value) -> Vec<(str, str)> {
+    let list_val = match raw_options {
+        .Str { value: s } => match qp_try_parse_json(decode_internal_str(s)) {
+            .Some { value: p } => p,
+            .None => return [],
+        },
+        _ => raw_options,
+    }
+    let items = json_items(list_val)
+    let out: Vec<(str, str)> = Vec.new()
+    let seen: std.Set<str> = std.Set.new()
+    for item in items {
+        let label = js_trim(json_get_plain(item, "label") ?? "").clone()
+        if label.is_empty() { continue }
+        let raw_v = match json_get_plain(item, "value") {
+            .Some { value: v } => js_trim(v).clone(),
+            .None => "",
+        }
+        let val = if raw_v.is_empty() { label.clone() } else { raw_v }
+        if seen.contains(val) { continue }
+        seen.insert(val.clone())
+        out.push((label, val))
+    }
+    out
+}
+
+pub fn answered_option_letters(answer: std.json.Value, kind: str, input: Option<std.json.Value>) -> std.Map<u64, str> {
+    let letters: std.Map<u64, str> = std.Map.new()
+    let dismissed = match obj_get(answer, "dismissed") {
+        .Some { value: v } => match v { .Bool { value: b } => b, _ => false },
+        .None => false,
+    }
+    if dismissed { return letters }
+    let options = match obj_get(answer, "options") {
+        .Some { value: ov } => json_items(ov),
+        .None => return letters,
+    }
+    if options.len() == 0u64 { return letters }
+    match obj_get(answer, "optionOrder") {
+        .Some { value: order } => {
+            if order.is_object() {
+                for opt in options {
+                    match obj_get(opt, "index") {
+                        .Some { value: iv } => match json_safe_int(iv) {
+                            .Some { value: idx } => if idx > 0i64 {
+                                let ui = idx.to_u64()
+                                match displayed_option_letter(order, ui) {
+                                    .Some { value: l } => letters.insert(ui, l),
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+                return letters
+            }
+        },
+        .None => {},
+    }
+    if option_letter_at(options.len()).is_none() { return letters }
+    for i in 0..options.len() {
+        let idx: Option<i64> = match obj_get(options[i], "index") {
+            .Some { value: iv } => json_safe_int(iv),
+            .None => .None,
+        }
+        if idx != .Some((i + 1u64).to_i64()) { return letters }
+    }
+    let src: Option<std.json.Value> = match input {
+        .Some { value: inp } => {
+            if kind == "quiz" { parse_quiz_input(inp) }
+            else if kind == "ask" { parse_ask_input(inp) }
+            else { .None }
+        },
+        .None => .None,
+    }
+    let source = match src { .Some { value: s } => s, .None => return letters }
+    let multi = match obj_get(source, "multiSelect") {
+        .Some { value: mv } => match mv { .Bool { value: b } => b, _ => false },
+        .None => false,
+    }
+    if multi { return letters }
+    let src_opts = match obj_get(source, "options") {
+        .Some { value: ov } => json_items(ov),
+        .None => return letters,
+    }
+    if src_opts.len() != options.len() { return letters }
+    for i in 0..options.len() {
+        let ui = i + 1u64
+        match option_letter_at(ui) {
+            .Some { value: l } => letters.insert(ui, l),
+            .None => {},
+        }
+    }
+    letters
+}
+
+pub fn answer_for_presentation(answer: std.json.Value, kind: str, input: Option<std.json.Value>) -> std.json.Value {
+    let dismissed = match obj_get(answer, "dismissed") {
+        .Some { value: v } => match v { .Bool { value: b } => b, _ => false },
+        .None => false,
+    }
+    if dismissed { return answer.clone() }
+    let inp = match input { .Some { value: x } => x, .None => return answer.clone() }
+    let quiz: Option<std.json.Value> = if kind == "quiz" { parse_quiz_input(inp) } else { .None }
+    let explain: Option<std.json.Value> = if kind == "explain" { parse_explain_input(inp) } else { .None }
+    let ask: Option<std.json.Value> = if quiz.is_none() && explain.is_none() && kind == "ask" { parse_ask_input(inp) } else { .None }
+    let source = match quiz.clone() {
+        .Some { value: s } => s,
+        .None => match explain.clone() {
+            .Some { value: s } => s,
+            .None => match ask.clone() {
+                .Some { value: s } => s,
+                .None => return answer.clone(),
+            },
+        },
+    }
+    let projected = answer.clone()
+    match obj_get(source, "question") {
+        .Some { value: q } => projected = object_set(projected, "questionText", q),
+        .None => {},
+    }
+    match quiz {
+        .Some { value: q } => match obj_get(q, "explanation") {
+            .Some { value: e } => projected = object_set(projected, "explanation", e),
+            .None => {},
+        },
+        .None => {},
+    }
+    match explain {
+        .Some { value: e } => match obj_get(e, "correctAnswer") {
+            .Some { value: c } => projected = object_set(projected, "committed", c),
+            .None => {},
+        },
+        .None => {},
+    }
+    let saved_opts = match obj_get(answer, "options") {
+        .Some { value: ov } => json_items(ov),
+        .None => return projected,
+    }
+    let raw_src_opts = match obj_get(source, "options") {
+        .Some { value: ov } => ov,
+        .None => return projected,
+    }
+    let original = normalize_options_pairs(raw_src_opts)
+    if saved_opts.len() == 0u64 || original.len() == 0u64 { return projected }
+
+    let answers_list = match obj_get(answer, "answers") {
+        .Some { value: av } => json_items(av),
+        .None => [],
+    }
+    let bindings: std.Map<u64, u64> = std.Map.new()
+    let used: std.Set<u64> = std.Set.new()
+
+    // Pass 1: bind by recorded answer value matching option index.
+    let val_cands: Vec<Vec<u64>> = Vec.new()
+    for si in 0..saved_opts.len() {
+        let s_idx = obj_get(saved_opts[si], "index")
+        let vals: Vec<std.json.Value> = Vec.new()
+        for a in answers_list.view_of() {
+            if a.is_object() {
+                match (obj_get(a, "index"), s_idx) {
+                    (.Some { value: ai }, .Some { value: bi }) => if json_values_equal(ai, bi) {
+                        match obj_get(a, "value") {
+                            .Some { value: av } => vals.push(av),
+                            .None => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        let cands: Vec<u64> = Vec.new()
+        for oi in 0..original.len() {
+            let ov_json = json_pstr(original[oi].1)
+            let hit = for v in vals.view_of() {
+                if json_values_equal(v, ov_json) { break true }
+            } else { false }
+            if hit { cands.push(oi) }
+        }
+        val_cands.push(cands)
+    }
+    qp_bind_unique(saved_opts.len(), val_cands.view_of(), mut bindings, mut used)
+
+    // Pass 2: bind by exact label match.
+    let lbl_cands: Vec<Vec<u64>> = Vec.new()
+    for si in 0..saved_opts.len() {
+        let s_lbl = json_get_plain(saved_opts[si], "label") ?? ""
+        let cands: Vec<u64> = Vec.new()
+        for oi in 0..original.len() {
+            if original[oi].0 == s_lbl { cands.push(oi) }
+        }
+        lbl_cands.push(cands)
+    }
+    qp_bind_unique(saved_opts.len(), lbl_cands.view_of(), mut bindings, mut used)
+
+    // Pass 3: bijection completion when exactly one pair remains.
+    if saved_opts.len() == original.len() && bindings.len() + 1u64 == saved_opts.len() {
+        let rem_s: Option<u64> = for si in 0..saved_opts.len() {
+            if !bindings.contains(si) { break .Some { value: si } }
+        } else { .None }
+        let rem_o: Option<u64> = for oi in 0..original.len() {
+            if !used.contains(oi) { break .Some { value: oi } }
+        } else { .None }
+        match (rem_s, rem_o) {
+            (.Some { value: si }, .Some { value: oi }) => { bindings.insert(si, oi) },
+            _ => {},
+        }
+    }
+
+    let out_opts: Vec<std.json.Value> = Vec.new()
+    for si in 0..saved_opts.len() {
+        match bindings.lookup(si) {
+            .Some { value: oi } => out_opts.push(object_set(saved_opts[si], "label", json_pstr(original[oi].0))),
+            .None => out_opts.push(saved_opts[si].clone()),
+        }
+    }
+    object_set(projected, "options", json_list(out_opts))
+}
+
+fn qp_bind_unique(n: u64, cands: [Vec<u64>], mut bindings: std.Map<u64, u64>, mut used: std.Set<u64>) {
+    for si in 0..n {
+        if bindings.contains(si) { continue }
+        let possible: Vec<u64> = Vec.new()
+        for oi in cands[si].view_of() {
+            if !used.contains(oi) { possible.push(oi) }
+        }
+        if possible.len() != 1u64 { continue }
+        let oi = possible[0]
+        let claimed_by_other = for sj in 0..n {
+            if sj == si || bindings.contains(sj) { continue }
+            let has = for o2 in cands[sj].view_of() {
+                if o2 == oi { break true }
+            } else { false }
+            if has { break true }
+        } else { false }
+        if claimed_by_other { continue }
+        bindings.insert(si, oi)
+        used.insert(oi)
+    }
+}

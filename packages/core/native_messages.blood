@@ -1,0 +1,1149 @@
+namespace core
+
+// Ports native transcript scans and message builders from
+// packages/util/src/native-messages.ts and packages/schema/src/contracts/jobs.ts.
+
+pub fn antigravity_provider() -> str { "antigravity" }
+pub fn antigravity_pose_unsynchronized() -> str {
+    "This Antigravity question or problem is saved, but its native continuation is not synchronized. It cannot be answered in this session."
+}
+pub fn antigravity_pose_metadata_unavailable() -> str {
+    "Antigravity model metadata is not available yet. Refresh the model catalog and reload this session to check whether the saved question or problem can be resumed."
+}
+pub fn antigravity_pose_error_id(message_id: str) -> str {
+    "agy-unsynchronized-${message_id}"
+}
+pub fn practice_problem_tool() -> str { "problem" }
+pub fn practice_conclude_tool() -> str { "conclude" }
+pub fn send_to_user_tool() -> str { "send_to_user" }
+pub fn conclude_ack_text() -> str {
+    "Problem concluded. Say your closing words about the learner's work if useful, then END YOUR TURN — no further tool calls. The next problem is NEVER posed here: it waits for the learner's explicit go-ahead (a *Next problem* message, or their own words asking for the next one). Between problems, answer their questions about the concluded one."
+}
+
+pub fn is_question_tool(name: str) -> bool {
+    name == "quiz" || name == "probe" || name == "ask_user_question" || name == "explain" || name == "recall"
+}
+
+pub fn tool_question_kind(tool: str) -> str {
+    if tool == "quiz" || tool == "probe" { "quiz" }
+    else if tool == "explain" || tool == "recall" { "explain" }
+    else { "ask" }
+}
+
+pub struct QuestionCall {
+    pub tool_call_id: str,
+    pub tool: str,
+    pub input: std.json.Value,
+    pub message_id: str,
+    pub content_index: u64,
+    pub status: str, // "streaming" | "answerable" | "malformed" | "failed"
+}
+
+pub struct DanglingQuestion {
+    pub tool_call_id: str,
+    pub tool: str,
+    pub input: std.json.Value,
+}
+
+pub struct ActiveProblem {
+    pub tool_call_id: str,
+    pub input: std.json.Value,
+    pub plugin_problem: Option<std.json.Value>,
+    pub occurrence: PluginQuestionOccurrence,
+    pub message_index: u64,
+}
+
+pub struct SelectedPracticePublicResult {
+    pub kind: str, // "Problem" | "Concluded"
+    pub statement: str,
+}
+
+pub struct SelectedPracticeHistory {
+    pub active: Option<ActiveProblem>,
+    pub admitted_attempts: std.Map<u64, std.json.Value>,
+    pub confirmed_additive_indices: std.Set<u64>,
+    pub selected_problem_ids: std.Set<str>,
+    pub dismissals: std.Set<u64>,
+    pub public_results: std.Map<u64, SelectedPracticePublicResult>,
+    // key: "${message_id}\0${content_index}" -> closed ActiveProblem
+    pub native_closes: std.Map<str, ActiveProblem>,
+}
+
+fn nm_role(m: std.json.Value) -> str {
+    json_get_plain(m, "role") ?? ""
+}
+
+fn nm_is_error_true(m: std.json.Value) -> bool {
+    match obj_get(m, "isError") {
+        .Some { value: v } => match v { .Bool { value: b } => b, _ => false },
+        .None => false,
+    }
+}
+
+fn nm_is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value: b } => b,
+        .Number { value: n } => match json_number_f64(.Number { value: n.clone() }) {
+            .Some { value: x } => x != 0.0 && !std.f64.is_nan(x),
+            .None => false,
+        },
+        .Str { value: s } => !s.is_empty(),
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+fn nm_native_pose_error_snapshot(entry: std.json.Value) -> bool {
+    if nm_role(entry) != "assistant" { return false }
+    if json_get_plain(entry, "provider") != .Some(antigravity_provider()) { return false }
+    if json_get_plain(entry, "stopReason") != .Some("error") { return false }
+    match json_get_plain(entry, "errorMessage") {
+        .Some { value: em } => em == antigravity_pose_unsynchronized() || em == antigravity_pose_metadata_unavailable(),
+        .None => false,
+    }
+}
+
+pub fn native_pose_blocked(message: std.json.Value, tail: [std.json.Value]) -> bool {
+    if nm_role(message) != "assistant" { return false }
+    if json_get_plain(message, "provider") != .Some(antigravity_provider()) { return false }
+    let mid = match json_get_plain(message, "id") {
+        .Some { value: s } => s,
+        .None => return false,
+    }
+    let expected = antigravity_pose_error_id(mid)
+    for i in 0..tail.len {
+        let entry = tail[i]
+        if nm_native_pose_error_snapshot(entry) && json_get_plain(entry, "id") == .Some(expected.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+fn nm_result_ids_from(messages: [std.json.Value], start: u64) -> std.Set<str> {
+    let ids: std.Set<str> = std.Set.new()
+    for i in start..messages.len {
+        let m = messages[i]
+        if nm_role(m) == "toolResult" {
+            match json_get_istr(m, "toolCallId") {
+                .Some { value: id } => { ids.insert(id) },
+                .None => {},
+            }
+        }
+    }
+    ids
+}
+
+fn nm_clean_tool_call_ids(messages: [std.json.Value]) -> std.Set<str> {
+    let ids: std.Set<str> = std.Set.new()
+    for i in 0..messages.len {
+        let m = messages[i]
+        if nm_role(m) != "toolResult" { continue }
+        if !nm_is_error_true(m) {
+            match json_get_istr(m, "toolCallId") {
+                .Some { value: id } => { ids.insert(id) },
+                .None => {},
+            }
+        }
+    }
+    ids
+}
+
+pub fn answered_call_ids(messages: [std.json.Value]) -> std.Set<str> {
+    nm_result_ids_from(messages, 0u64)
+}
+
+pub fn probe_done_result_ids(messages: [std.json.Value]) -> std.Set<str> {
+    let calls: std.Set<str> = std.Set.new()
+    let results: std.Set<str> = std.Set.new()
+    for i in 0..messages.len {
+        let m = messages[i]
+        let role = nm_role(m)
+        if role == "assistant" {
+            let stop = json_get_plain(m, "stopReason") ?? ""
+            if stop == "error" || stop == "aborted" { continue }
+            match obj_get(m, "content") {
+                .Some { value: c } => {
+                    let blocks = json_items(c)
+                    for b in blocks {
+                        if json_get_plain(b, "type") == .Some("toolCall") && json_get_plain(b, "name") == .Some("probe_done") {
+                            match json_get_istr(b, "id") {
+                                .Some { value: id } => { calls.insert(id) },
+                                .None => {},
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        } else if role == "toolResult" {
+            if json_get_plain(m, "toolName") != .Some("probe_done") { continue }
+            let tid = match json_get_istr(m, "toolCallId") {
+                .Some { value: id } => id,
+                .None => continue,
+            }
+            if !calls.contains(tid) || nm_is_error_true(m) { continue }
+            let ok_false = match obj_get(m, "details") {
+                .Some { value: d } => match obj_get(d, "ok") {
+                    .Some { value: ov } => match ov { .Bool { value: b } => !b, _ => false },
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !ok_false {
+                match json_get_istr(m, "id") {
+                    .Some { value: mid } => { results.insert(mid) },
+                    .None => {},
+                }
+            }
+        }
+    }
+    results
+}
+
+pub fn has_probe_done(messages: [std.json.Value]) -> bool {
+    probe_done_result_ids(messages).len() > 0u64
+}
+
+pub fn plugin_question_calls_of(messages: [std.json.Value]) -> Vec<PluginQuestionCall> {
+    let calls: Vec<PluginQuestionCall> = Vec.new()
+    let mi = messages.len
+    while mi > 0u64 {
+        mi -= 1u64
+        let message = messages[mi]
+        if nm_role(message) != "assistant" { continue }
+        let mid = json_get_istr(message, "id") ?? ""
+        let blocks = match obj_get(message, "content") {
+            .Some { value: c } => json_items(c),
+            .None => [],
+        }
+        let tail = messages[(mi + 1u64)..messages.len]
+        for ci in 0..blocks.len() {
+            let block = blocks[ci]
+            if json_get_plain(block, "type") != .Some("toolCall") { continue }
+            let annotation = read_plugin_question_message_annotation(message, ci)
+            if annotation is PluginQuestionAnnotation.Absent { continue }
+            let bid = json_get_istr(block, "id") ?? ""
+            let bname = json_get_istr(block, "name") ?? ""
+            let occ = PluginQuestionOccurrence {
+                message_id: mid.clone(),
+                content_index: ci,
+                tool_call_id: bid,
+                tool_name: bname,
+            }
+            let matched = for ti in 0..tail.len {
+                if plugin_question_result_matches(tail[ti], occ, annotation) { break true }
+            } else { false }
+            if matched { continue }
+            let stop = json_get_plain(message, "stopReason") ?? ""
+            let status = if native_pose_blocked(message, tail) {
+                "failed"
+            } else if annotation is PluginQuestionAnnotation.Posed { .. } {
+                "answerable"
+            } else if annotation is PluginQuestionAnnotation.Unreadable { .. } {
+                "unreadable"
+            } else if stop == "error" || stop == "aborted" {
+                "failed"
+            } else if stop == "pending" {
+                "streaming"
+            } else {
+                "attempt"
+            }
+            let snap: Option<std.json.Value> = match annotation {
+                PluginQuestionAnnotation.Posed { snapshot } => Option.Some { value: snapshot.clone() },
+                _ => Option.None,
+            }
+            calls.push(PluginQuestionCall {
+                occurrence: occ,
+                annotation,
+                status,
+                snapshot: snap,
+            })
+        }
+    }
+    calls
+}
+
+pub fn pending_plugin_question_of(messages: [std.json.Value]) -> Option<std.json.Value> {
+    let calls = plugin_question_calls_of(messages)
+    for c in calls {
+        if c.status == "answerable" {
+            return c.snapshot.clone()
+        }
+    }
+    .None
+}
+
+pub fn question_calls_of(messages: [std.json.Value]) -> Vec<QuestionCall> {
+    let mi = messages.len
+    while mi > 0u64 {
+        mi -= 1u64
+        let assistant = messages[mi]
+        if nm_role(assistant) != "assistant" { continue }
+        if nm_native_pose_error_snapshot(assistant) {
+            let one = messages[mi..(mi + 1u64)]
+            let blocks_prev = for pi in 0..mi {
+                if native_pose_blocked(messages[pi], one) { break true }
+            } else { false }
+            if blocks_prev { continue }
+        }
+        let tail = messages[(mi + 1u64)..messages.len]
+        let answered = nm_result_ids_from(messages, mi + 1u64)
+        let blocks = match obj_get(assistant, "content") {
+            .Some { value: c } => json_items(c),
+            .None => [],
+        }
+        let mid = json_get_istr(assistant, "id") ?? ""
+        let stop = json_get_plain(assistant, "stopReason") ?? ""
+        let is_blocked = native_pose_blocked(assistant, tail)
+        let calls: Vec<QuestionCall> = Vec.new()
+        for ci in 0..blocks.len() {
+            let block = blocks[ci]
+            if json_get_plain(block, "type") != .Some("toolCall") { continue }
+            let bname = json_get_plain(block, "name") ?? ""
+            if !is_question_tool(bname) { continue }
+            let bid = json_get_istr(block, "id") ?? ""
+            if answered.contains(bid) { continue }
+            let ann = read_plugin_question_message_annotation(assistant, ci)
+            if !(ann is PluginQuestionAnnotation.Absent) { continue }
+            let args = match obj_get(block, "arguments") {
+                .Some { value: a } => a,
+                .None => std.json.Value.Null,
+            }
+            let args_err = match obj_get(block, "argumentsError") {
+                .Some { value: e } => nm_is_truthy(e),
+                .None => false,
+            }
+            let status = if is_blocked || stop == "error" || stop == "aborted" {
+                "failed"
+            } else if stop == "pending" {
+                "streaming"
+            } else if stop == "length" || args_err || parse_question_input(bname, args).is_none() {
+                "malformed"
+            } else {
+                "answerable"
+            }
+            calls.push(QuestionCall {
+                tool_call_id: bid,
+                tool: bname,
+                input: args,
+                message_id: mid.clone(),
+                content_index: ci,
+                status,
+            })
+        }
+        return calls
+    }
+    []
+}
+
+pub fn dangling_question_of(messages: [std.json.Value]) -> Option<DanglingQuestion> {
+    let calls = question_calls_of(messages)
+    for c in calls {
+        if c.status == "answerable" {
+            return .Some {
+                value: DanglingQuestion {
+                    tool_call_id: c.tool_call_id.clone(),
+                    tool: c.tool.clone(),
+                    input: c.input.clone(),
+                },
+            }
+        }
+    }
+    .None
+}
+
+enum PracticeTargetRead {
+    Absent,
+    Invalid,
+    Valid { value: std.json.Value },
+}
+
+fn nm_read_practice_target(
+    messages: [std.json.Value],
+    owner_index: u64,
+    occ: PluginQuestionOccurrence,
+    plugin_problem: Option<std.json.Value>,
+) -> PracticeTargetRead {
+    let results: Vec<std.json.Value> = Vec.new()
+    for i in (owner_index + 1u64)..messages.len {
+        let entry = messages[i]
+        let r = nm_role(entry)
+        if r == "assistant" || r == "user" { break }
+        if r == "toolResult" &&
+            json_get_istr(entry, "toolCallId") == .Some(occ.tool_call_id.clone()) &&
+            json_get_istr(entry, "toolName") == .Some(occ.tool_name.clone()) {
+            results.push(entry.clone())
+        }
+    }
+    let has_target = for r in results.view_of() {
+        if json_has(r, "lhPracticeTarget") { break true }
+    } else { false }
+    if !has_target { return PracticeTargetRead.Absent }
+    if results.len() != 1u64 { return PracticeTargetRead.Invalid }
+    let ack = results[0]
+    let is_err_false = match obj_get(ack, "isError") {
+        .Some { value: v } => match v { .Bool { value: b } => !b, _ => false },
+        .None => false,
+    }
+    if !is_err_false { return PracticeTargetRead.Invalid }
+    let owner = messages[owner_index]
+    if nm_role(owner) != "assistant" { return PracticeTargetRead.Invalid }
+    let blocks = match obj_get(owner, "content") { .Some { value: c } => json_items(c), .None => [] }
+    let matching_calls = 0u64
+    for b in blocks {
+        if json_get_plain(b, "type") == .Some("toolCall") && json_get_istr(b, "id") == .Some(occ.tool_call_id.clone()) {
+            matching_calls += 1u64
+        }
+    }
+    if matching_calls != 1u64 { return PracticeTargetRead.Invalid }
+    let dup_owner_id = for i in 0..messages.len {
+        if i != owner_index && json_get_istr(messages[i], "id") == .Some(occ.message_id.clone()) {
+            break true
+        }
+    } else { false }
+    if dup_owner_id { return PracticeTargetRead.Invalid }
+    let stamp = match obj_get(ack, "lhPracticeTarget") {
+        .Some { value: s } => s,
+        .None => return PracticeTargetRead.Invalid,
+    }
+    if !stamp.is_object() { return PracticeTargetRead.Invalid }
+    let stamp_occ = match obj_get(stamp, "occurrence") {
+        .Some { value: ov } => match plugin_question_occurrence_from_json(ov) {
+            .Some { value: o } => o,
+            .None => return PracticeTargetRead.Invalid,
+        },
+        .None => return PracticeTargetRead.Invalid,
+    }
+    if !same_plugin_question_occurrence(stamp_occ, occ) { return PracticeTargetRead.Invalid }
+    let rk = match json_get_plain(stamp, "recordKindId") {
+        .Some { value: s } => s,
+        .None => return PracticeTargetRead.Invalid,
+    }
+    if !is_record_kind_ref(rk) { return PracticeTargetRead.Invalid }
+    let has_stamp_target = json_has(stamp, "target")
+    if has_stamp_target {
+        match obj_get(stamp, "target") {
+            .Some { value: tv } => {
+                if !tv.is_array() { return PracticeTargetRead.Invalid }
+                let items = json_items(tv)
+                if items.len() == 0u64 { return PracticeTargetRead.Invalid }
+                let seen: std.Set<str> = std.Set.new()
+                for item in items {
+                    match item {
+                        .Str { value: s } => {
+                            if js_trim(decode_internal_str(s)).is_empty() || seen.contains(s) {
+                                return PracticeTargetRead.Invalid
+                            }
+                            seen.insert(s.clone())
+                        },
+                        _ => return PracticeTargetRead.Invalid,
+                    }
+                }
+            },
+            .None => return PracticeTargetRead.Invalid,
+        }
+    }
+    match plugin_problem {
+        .Some { value: pp } => {
+            let pp_has_target = match obj_get(pp, "input") {
+                .Some { value: inp } => match obj_get(inp, "target") {
+                    .Some { value: tv } => json_items(tv).len() > 0u64,
+                    .None => false,
+                },
+                .None => false,
+            }
+            if has_stamp_target != pp_has_target { return PracticeTargetRead.Invalid }
+        },
+        .None => {},
+    }
+    PracticeTargetRead.Valid { value: stamp }
+}
+
+pub fn practice_problem_for_call(
+    messages: [std.json.Value],
+    occ: PluginQuestionOccurrence,
+) -> Option<(std.json.Value, Option<std.json.Value>)> {
+    let owner_opt: Option<u64> = for i in 0..messages.len {
+        let m = messages[i]
+        if nm_role(m) == "assistant" && json_get_istr(m, "id") == .Some(occ.message_id.clone()) {
+            break .Some { value: i }
+        }
+    } else { .None }
+    let owner_index = match owner_opt { .Some { value: x } => x, .None => return .None }
+    let owner = messages[owner_index]
+    let call = match obj_get(owner, "content") {
+        .Some { value: c } => match list_at(c, occ.content_index) {
+            .Some { value: b } => b,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if json_get_plain(call, "type") != .Some("toolCall") ||
+        json_get_istr(call, "id") != .Some(occ.tool_call_id.clone()) ||
+        json_get_istr(call, "name") != .Some(occ.tool_name.clone()) {
+        return .None
+    }
+    let cname_plain = decode_internal_str(occ.tool_name)
+    if cname_plain == practice_problem_tool() {
+        let raw_args = match obj_get(call, "arguments") {
+            .Some { value: a } => a,
+            .None => std.json.Value.Null,
+        }
+        let target_read = nm_read_practice_target(messages, owner_index, occ, .None)
+        match target_read {
+            PracticeTargetRead.Absent => return .Some { value: (raw_args, .None) },
+            PracticeTargetRead.Invalid => return .Some { value: (object_without(raw_args, "target"), .None) },
+            PracticeTargetRead.Valid { value: stamp } => {
+                let cleaned = object_without(raw_args, "target")
+                match obj_get(stamp, "target") {
+                    .Some { value: t } => cleaned = object_set(cleaned, "target", t),
+                    .None => {},
+                }
+                return .Some { value: (cleaned, .None) }
+            },
+        }
+    }
+    let pp = match plugin_problem_for_call(messages, occ) {
+        .Some { value: s } => s,
+        .None => return .None,
+    }
+    let input = match obj_get(pp, "input") { .Some { value: iv } => iv, .None => std.json.Value.Null }
+    .Some { value: (input, .Some { value: pp }) }
+}
+
+fn nm_close_key(msg_id: str, content_index: u64) -> str {
+    "${msg_id}\u{0}${content_index}"
+}
+
+pub fn selected_practice_history_of(messages: [std.json.Value]) -> Option<SelectedPracticeHistory> {
+    let any_pose = for i in 0..messages.len {
+        if json_has(messages[i], "lhPracticePose") { break true }
+    } else { false }
+    if !any_pose { return .None }
+    let seen: std.Set<str> = std.Set.new()
+    let ambiguous: std.Set<str> = std.Set.new()
+    let selected_problem_ids: std.Set<str> = std.Set.new()
+    for i in 0..messages.len {
+        let m = messages[i]
+        match obj_get(m, "lhPracticePose") {
+            .Some { value: pose } => match obj_get(pose, "snapshot") {
+                .Some { value: snap } => {
+                    if json_safe_int(obj_get(snap, "protocolVersion") ?? std.json.Value.Null) == .Some(2i64) {
+                        match json_get_istr(snap, "problemId") {
+                            .Some { value: pid } => { selected_problem_ids.insert(pid) },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        match json_get_istr(m, "id") {
+            .Some { value: id } => {
+                if !id.is_empty() {
+                    if seen.contains(id) { ambiguous.insert(id.clone()) }
+                    seen.insert(id)
+                }
+            },
+            .None => {},
+        }
+    }
+    let active: Option<ActiveProblem> = .None
+    let attempt_ids: Vec<str> = Vec.new()
+    let admitted_attempts: std.Map<u64, std.json.Value> = std.Map.new()
+    let confirmed_additive_indices: std.Set<u64> = std.Set.new()
+    let dismissals: std.Set<u64> = std.Set.new()
+    let public_results: std.Map<u64, SelectedPracticePublicResult> = std.Map.new()
+    let native_closes: std.Map<str, ActiveProblem> = std.Map.new()
+
+    for mi in 0..messages.len {
+        let m = messages[mi]
+        let role = nm_role(m)
+        if role == "custom" {
+            let act = match active { .Some { value: a } => a, .None => continue }
+            let ct = json_get_plain(m, "customType") ?? ""
+            let is_v2 = match act.plugin_problem {
+                .Some { value: pp } => json_safe_int(obj_get(pp, "protocolVersion") ?? std.json.Value.Null) == .Some(2i64),
+                .None => false,
+            }
+            if !is_v2 {
+                if ct == "problem-dismissed" {
+                    active = .None
+                } else if ct == "plugin-problem-submission" {
+                    match act.plugin_problem {
+                        .Some { value: pp } => {
+                            let details = obj_get(m, "details") ?? std.json.Value.Null
+                            match read_plugin_problem_submission(details) {
+                                .Some { value: sub } => {
+                                    if json_get_istr(sub, "problemId") == json_get_istr(pp, "problemId") &&
+                                        json_get_istr(sub, "pluginId") == json_get_istr(pp, "pluginId") &&
+                                        json_get_istr(sub, "typeId") == json_get_istr(pp, "typeId") &&
+                                        json_values_equal(obj_get(sub, "contractVersion") ?? std.json.Value.Null, obj_get(pp, "contractVersion") ?? std.json.Value.Null) {
+                                        confirmed_additive_indices.insert(mi)
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                continue
+            }
+            let pp = match act.plugin_problem { .Some { value: p } => p, .None => continue }
+            let mid = json_get_istr(m, "id") ?? ""
+            let is_unique_id = !mid.is_empty() && !ambiguous.contains(mid)
+            let details = obj_get(m, "details") ?? std.json.Value.Null
+            if ct == "selected-practice-dismissed" && is_unique_id &&
+                json_get_istr(details, "problemId") == json_get_istr(pp, "problemId") {
+                match obj_get(details, "occurrence") {
+                    .Some { value: ov } => match plugin_question_occurrence_from_json(ov) {
+                        .Some { value: do_ } => if same_plugin_question_occurrence(do_, act.occurrence) {
+                            dismissals.insert(mi)
+                            active = .None
+                            attempt_ids.clear()
+                            continue
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+            if is_unique_id {
+                match selected_practice_attempt_of(m, act.occurrence, pp) {
+                    .Some { value: sub } => {
+                        attempt_ids.push(mid)
+                        admitted_attempts.insert(mi, sub)
+                    },
+                    .None => {},
+                }
+            }
+            continue
+        }
+        if role != "assistant" { continue }
+        let mid = json_get_istr(m, "id") ?? ""
+        if mid.is_empty() || ambiguous.contains(mid) { continue }
+        let blocks = match obj_get(m, "content") { .Some { value: c } => json_items(c), .None => [] }
+        for ci in 0..blocks.len() {
+            let call = blocks[ci]
+            if json_get_plain(call, "type") != .Some("toolCall") { continue }
+            let cid = json_get_istr(call, "id") ?? ""
+            let cname = json_get_istr(call, "name") ?? ""
+            let cname_plain = decode_internal_str(cname)
+            let occ = PluginQuestionOccurrence {
+                message_id: mid.clone(),
+                content_index: ci,
+                tool_call_id: cid,
+                tool_name: cname,
+            }
+            let cur_is_v2 = match active {
+                .Some { value: a } => match a.plugin_problem {
+                    .Some { value: pp } => json_safe_int(obj_get(pp, "protocolVersion") ?? std.json.Value.Null) == .Some(2i64),
+                    .None => false,
+                },
+                .None => false,
+            }
+            if cur_is_v2 {
+                let act = match active { .Some { value: a } => a, .None => continue }
+                let pp = match act.plugin_problem { .Some { value: p } => p, .None => continue }
+                if mi > act.message_index {
+                    match selected_practice_close_for_call(messages, mi, occ, act.occurrence, pp, attempt_ids.view_of()) {
+                        .Some { value: (res_idx, close_ack) } => {
+                            let res_id = json_get_istr(messages[res_idx], "id") ?? ""
+                            if !res_id.is_empty() && !ambiguous.contains(res_id) {
+                                let stmt = match obj_get(close_ack, "input") {
+                                    .Some { value: inp } => json_get_plain(inp, "statement") ?? "",
+                                    .None => "",
+                                }
+                                public_results.insert(res_idx, SelectedPracticePublicResult { kind: "Concluded", statement: stmt })
+                                active = .None
+                                attempt_ids.clear()
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                continue
+            }
+            let resolved = match practice_result_occurrence(messages, mi, occ) {
+                .Some { value: x } => x,
+                .None => continue,
+            }
+            if active.is_some() && cname_plain == practice_conclude_tool() {
+                match active {
+                    .Some { value: act } => {
+                        native_closes.insert(nm_close_key(mid, ci), act)
+                    },
+                    .None => {},
+                }
+                active = .None
+            } else if cname_plain != practice_conclude_tool() {
+                match practice_problem_for_call(messages, occ) {
+                    .Some { value: (inp, pp) } => {
+                        let can_take = match active {
+                            .None => true,
+                            .Some { value: act } => native_pose_blocked(messages[act.message_index], messages[(act.message_index + 1u64)..mi]),
+                        }
+                        if can_take {
+                            let pp_is_v2 = match pp {
+                                .Some { value: p } => json_safe_int(obj_get(p, "protocolVersion") ?? std.json.Value.Null) == .Some(2i64),
+                                .None => false,
+                            }
+                            let res_id = json_get_istr(resolved.1, "id") ?? ""
+                            if pp_is_v2 && (res_id.is_empty() || ambiguous.contains(res_id)) { continue }
+                            if pp_is_v2 {
+                                match pp {
+                                    .Some { value: p } => {
+                                        let stmt = match obj_get(p, "input") {
+                                            .Some { value: pi } => json_get_plain(pi, "statement") ?? "",
+                                            .None => "",
+                                        }
+                                        public_results.insert(resolved.0, SelectedPracticePublicResult { kind: "Problem", statement: stmt })
+                                    },
+                                    .None => {},
+                                }
+                            }
+                            active = .Some {
+                                value: ActiveProblem {
+                                    tool_call_id: occ.tool_call_id.clone(),
+                                    input: inp,
+                                    plugin_problem: pp,
+                                    occurrence: occ,
+                                    message_index: mi,
+                                },
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    .Some {
+        value: SelectedPracticeHistory {
+            active,
+            admitted_attempts,
+            confirmed_additive_indices,
+            selected_problem_ids,
+            dismissals,
+            public_results,
+            native_closes,
+        },
+    }
+}
+
+pub fn is_selected_practice_submission(
+    message: std.json.Value,
+    message_index: u64,
+    history: Option<SelectedPracticeHistory>,
+) -> bool {
+    if nm_role(message) != "custom" || json_get_plain(message, "customType") != .Some("plugin-problem-submission") {
+        return false
+    }
+    if json_has(message, "lhPracticeAttempt") { return true }
+    match history {
+        .Some { value: h } => {
+            if h.confirmed_additive_indices.contains(message_index) { return false }
+            match obj_get(message, "details") {
+                .Some { value: d } => match json_get_istr(d, "problemId") {
+                    .Some { value: pid } => h.selected_problem_ids.contains(pid),
+                    .None => false,
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+fn nm_active_problem_call_of(messages: [std.json.Value], include_blocked: bool) -> Option<ActiveProblem> {
+    match selected_practice_history_of(messages) {
+        .Some { value: hist } => {
+            let act = match hist.active { .Some { value: a } => a, .None => return .None }
+            let is_v2 = match act.plugin_problem {
+                .Some { value: pp } => json_safe_int(obj_get(pp, "protocolVersion") ?? std.json.Value.Null) == .Some(2i64),
+                .None => false,
+            }
+            if include_blocked || is_v2 || !native_pose_blocked(messages[act.message_index], messages[(act.message_index + 1u64)..messages.len]) {
+                return .Some { value: act }
+            }
+            return .None
+        },
+        .None => {},
+    }
+    let clean = nm_clean_tool_call_ids(messages)
+    let mi = messages.len
+    while mi > 0u64 {
+        mi -= 1u64
+        let m = messages[mi]
+        let role = nm_role(m)
+        if role == "custom" {
+            if json_get_plain(m, "customType") == .Some("problem-dismissed") { return .None }
+            continue
+        }
+        if role == "assistant" {
+            let mid = json_get_istr(m, "id") ?? ""
+            let blocks = match obj_get(m, "content") { .Some { value: c } => json_items(c), .None => [] }
+            let bi = blocks.len()
+            while bi > 0u64 {
+                bi -= 1u64
+                let b = blocks[bi]
+                if json_get_plain(b, "type") != .Some("toolCall") { continue }
+                let bid = json_get_istr(b, "id") ?? ""
+                let bname = json_get_istr(b, "name") ?? ""
+                if decode_internal_str(bname) == practice_conclude_tool() {
+                    if clean.contains(bid) { return .None }
+                    continue
+                }
+                let occ = PluginQuestionOccurrence {
+                    message_id: mid.clone(),
+                    content_index: bi,
+                    tool_call_id: bid.clone(),
+                    tool_name: bname,
+                }
+                match practice_problem_for_call(messages, occ) {
+                    .Some { value: (inp, pp) } => {
+                        if clean.contains(bid) {
+                            if !include_blocked && native_pose_blocked(m, messages[(mi + 1u64)..messages.len]) {
+                                return .None
+                            }
+                            return .Some {
+                                value: ActiveProblem {
+                                    tool_call_id: bid,
+                                    input: inp,
+                                    plugin_problem: pp,
+                                    occurrence: occ,
+                                    message_index: mi,
+                                },
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn active_problem_of(messages: [std.json.Value], include_blocked: bool) -> Option<ActiveProblem> {
+    nm_active_problem_call_of(messages, include_blocked)
+}
+
+pub fn active_problem_occurrence_of(messages: [std.json.Value]) -> Option<PluginQuestionOccurrence> {
+    match nm_active_problem_call_of(messages, false) {
+        .Some { value: a } => .Some { value: a.occurrence },
+        .None => .None,
+    }
+}
+
+pub fn problem_input_for_conclude(messages: [std.json.Value], conclude_call_id: str) -> Option<std.json.Value> {
+    let found: Option<(u64, u64)> = for i in 0..messages.len {
+        let m = messages[i]
+        if nm_role(m) != "assistant" { continue }
+        let blocks = match obj_get(m, "content") { .Some { value: c } => json_items(c), .None => [] }
+        let hit: Option<u64> = for bi in 0..blocks.len() {
+            let b = blocks[bi]
+            if json_get_plain(b, "type") == .Some("toolCall") && json_get_istr(b, "id") == .Some(conclude_call_id.clone()) {
+                break .Some { value: bi }
+            }
+        } else { .None }
+        match hit {
+            .Some { value: bi } => break .Some { value: (i, bi) },
+            .None => {},
+        }
+    } else { .None }
+    let (conclude_mi, conclude_bi) = match found { .Some { value: p } => p, .None => return .None }
+    match selected_practice_history_of(messages) {
+        .Some { value: hist } => {
+            let owner_id = json_get_istr(messages[conclude_mi], "id") ?? ""
+            match hist.native_closes.lookup(nm_close_key(owner_id, conclude_bi)) {
+                .Some { value: closed } => return .Some { value: object_without(closed.input, "practiceTarget") },
+                .None => return .None,
+            }
+        },
+        .None => {},
+    }
+    let clean = nm_clean_tool_call_ids(messages)
+    let mi = conclude_mi + 1u64
+    while mi > 0u64 {
+        mi -= 1u64
+        let m = messages[mi]
+        if nm_role(m) != "assistant" { continue }
+        let mid = json_get_istr(m, "id") ?? ""
+        let blocks = match obj_get(m, "content") { .Some { value: c } => json_items(c), .None => [] }
+        let last_bi = if mi == conclude_mi { conclude_bi } else { blocks.len() }
+        let bi = last_bi
+        while bi > 0u64 {
+            bi -= 1u64
+            let b = blocks[bi]
+            if json_get_plain(b, "type") != .Some("toolCall") { continue }
+            let bid = json_get_istr(b, "id") ?? ""
+            if !clean.contains(bid) { continue }
+            let bname = json_get_istr(b, "name") ?? ""
+            let occ = PluginQuestionOccurrence {
+                message_id: mid.clone(),
+                content_index: bi,
+                tool_call_id: bid,
+                tool_name: bname.clone(),
+            }
+            match practice_problem_for_call(messages, occ) {
+                .Some { value: (inp, pp) } => {
+                    let chosen = if decode_internal_str(bname) == practice_problem_tool() {
+                        obj_get(b, "arguments") ?? std.json.Value.Null
+                    } else {
+                        match pp { .Some { value: p } => obj_get(p, "input") ?? inp, .None => inp }
+                    }
+                    return .Some { value: object_without(chosen, "practiceTarget") }
+                },
+                .None => {},
+            }
+        }
+    }
+    .None
+}
+
+pub fn pending_problem_dismissal_of(messages: [std.json.Value]) -> Option<str> {
+    let clean = nm_clean_tool_call_ids(messages)
+    let mi = messages.len
+    while mi > 0u64 {
+        mi -= 1u64
+        let m = messages[mi]
+        let role = nm_role(m)
+        if role == "custom" {
+            if json_get_plain(m, "customType") == .Some("problem-dismissed") {
+                match obj_get(m, "details") {
+                    .Some { value: d } => return json_get_istr(d, "problemCallId"),
+                    .None => return .None,
+                }
+            }
+            continue
+        }
+        if role == "assistant" {
+            let mid = json_get_istr(m, "id") ?? ""
+            let blocks = match obj_get(m, "content") { .Some { value: c } => json_items(c), .None => [] }
+            let bi = blocks.len()
+            while bi > 0u64 {
+                bi -= 1u64
+                let b = blocks[bi]
+                if json_get_plain(b, "type") != .Some("toolCall") { continue }
+                let bid = json_get_istr(b, "id") ?? ""
+                let bname = json_get_istr(b, "name") ?? ""
+                if decode_internal_str(bname) == practice_conclude_tool() {
+                    if clean.contains(bid) { return .None }
+                    continue
+                }
+                if clean.contains(bid) {
+                    let occ = PluginQuestionOccurrence {
+                        message_id: mid.clone(),
+                        content_index: bi,
+                        tool_call_id: bid,
+                        tool_name: bname,
+                    }
+                    if practice_problem_for_call(messages, occ).is_some() {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn compact_answer_for_model(ad: std.json.Value) -> std.json.Value {
+    let dismissed = match obj_get(ad, "dismissed") {
+        .Some { value: v } => nm_is_truthy(v),
+        .None => false,
+    }
+    let kind_val = obj_get(ad, "kind") ?? std.json.Value.Null
+    if dismissed {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        entries.push(("kind", kind_val))
+        entries.push(("dismissed", json_bool(true)))
+        return json_object(entries)
+    }
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("kind", kind_val))
+    let dont_know = match obj_get(ad, "dontKnow") {
+        .Some { value: v } => nm_is_truthy(v),
+        .None => false,
+    }
+    if dont_know { out.push(("dontKnow", json_bool(true))) }
+    let opt_order = obj_get(ad, "optionOrder")
+    match opt_order {
+        .Some { value: oo } => if nm_is_truthy(oo) { out.push(("optionOrder", oo.clone())) },
+        .None => {},
+    }
+    match obj_get(ad, "answers") {
+        .Some { value: av } => {
+            if av.is_array() {
+                let items = json_items(av)
+                if items.len() > 0u64 {
+                    let mapped: Vec<std.json.Value> = Vec.new()
+                    for a in items {
+                        let e: Vec<(str, std.json.Value)> = Vec.new()
+                        let idx_v = obj_get(a, "index") ?? std.json.Value.Null
+                        e.push(("index", idx_v.clone()))
+                        e.push(("label", obj_get(a, "label") ?? std.json.Value.Null))
+                        match opt_order {
+                            .Some { value: oo } => match json_safe_int(idx_v) {
+                                .Some { value: idx } => if idx > 0i64 {
+                                    match displayed_option_letter(oo, idx.to_u64()) {
+                                        .Some { value: l } => e.push(("letter", json_pstr(l))),
+                                        .None => {},
+                                    }
+                                },
+                                .None => {},
+                            },
+                            .None => {},
+                        }
+                        mapped.push(json_object(e))
+                    }
+                    out.push(("answers", json_list(mapped)))
+                }
+            }
+        },
+        .None => {},
+    }
+    match json_get_plain(ad, "text") {
+        .Some { value: s } => if !s.is_empty() { out.push(("text", json_pstr(expand_citations_for_model(s)))) },
+        .None => {},
+    }
+    match json_get_plain(ad, "other") {
+        .Some { value: s } => if !s.is_empty() { out.push(("other", json_pstr(expand_citations_for_model(s)))) },
+        .None => {},
+    }
+    if !dont_know {
+        match obj_get(ad, "correct") {
+            .Some { value: cv } => out.push(("correct", cv)),
+            .None => {},
+        }
+    }
+    match obj_get(ad, "confidence") {
+        .Some { value: cv } => out.push(("confidence", cv)),
+        .None => {},
+    }
+    let thinking: Option<str> = match json_get_plain(ad, "thinking") {
+        .Some { value: s } => Option.Some { value: s },
+        .None => json_get_plain(ad, "note"),
+    }
+    match thinking {
+        .Some { value: s } => if !s.is_empty() { out.push(("thinking", json_pstr(expand_citations_for_model(s)))) },
+        .None => {},
+    }
+    match json_get_plain(ad, "readingThinking") {
+        .Some { value: s } => if !s.is_empty() { out.push(("thinkingWhileReading", json_pstr(expand_citations_for_model(s)))) },
+        .None => {},
+    }
+    json_object(out)
+}
+
+pub fn new_answer_result_at(
+    msg_id: str,
+    timestamp_ms: u64,
+    tool_call_id: str,
+    tool_name: str,
+    answer: std.json.Value,
+) -> std.json.Value {
+    let text_block: Vec<(str, std.json.Value)> = Vec.new()
+    text_block.push(("type", json_pstr("text")))
+    text_block.push(("text", json_pstr(write_json_compact(compact_answer_for_model(answer)))))
+    let content: Vec<std.json.Value> = Vec.new()
+    content.push(json_object(text_block))
+    match obj_get(answer, "images") {
+        .Some { value: imgs } => {
+            for ch in ["answer", "thinking", "readingThinking"] {
+                match obj_get(imgs, ch) {
+                    .Some { value: arr } => {
+                        for img in json_items(arr) { content.push(img.clone()) }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("id", json_istr(msg_id)))
+    out.push(("role", json_pstr("toolResult")))
+    out.push(("toolCallId", json_istr(tool_call_id)))
+    out.push(("toolName", json_pstr(tool_name)))
+    out.push(("content", json_list(content)))
+    out.push(("details", answer.clone()))
+    out.push(("isError", json_bool(false)))
+    out.push(("timestamp", json_u64(timestamp_ms)))
+    json_object(out)
+}
+
+pub fn new_problem_dismissed_marker_at(msg_id: str, timestamp_ms: u64, problem_call_id: str) -> std.json.Value {
+    let details: Vec<(str, std.json.Value)> = Vec.new()
+    details.push(("problemCallId", json_istr(problem_call_id)))
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("id", json_istr(msg_id)))
+    out.push(("role", json_pstr("custom")))
+    out.push(("customType", json_pstr("problem-dismissed")))
+    out.push(("content", json_pstr("")))
+    out.push(("display", json_bool(true)))
+    out.push(("details", json_object(details)))
+    out.push(("timestamp", json_u64(timestamp_ms)))
+    json_object(out)
+}
+
+pub fn new_selected_practice_dismissed_marker_at(
+    msg_id: str,
+    timestamp_ms: u64,
+    problem_id: str,
+    occ: PluginQuestionOccurrence,
+) -> std.json.Value {
+    let details: Vec<(str, std.json.Value)> = Vec.new()
+    details.push(("problemId", json_istr(problem_id)))
+    details.push(("occurrence", plugin_question_occurrence_to_json(occ)))
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("id", json_istr(msg_id)))
+    out.push(("role", json_pstr("custom")))
+    out.push(("customType", json_pstr("selected-practice-dismissed")))
+    out.push(("content", json_pstr("The learner dismissed the active practice problem without a conclusion.")))
+    out.push(("display", json_bool(true)))
+    out.push(("details", json_object(details)))
+    out.push(("timestamp", json_u64(timestamp_ms)))
+    json_object(out)
+}
+
+pub fn set_steer_ui_inverted(messages: [std.json.Value], message_id: str, inverted: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let target_istr = encode_internal_str(message_id)
+    for i in 0..messages.len {
+        let m = messages[i]
+        if json_get_istr(m, "id") != .Some(target_istr.clone()) {
+            out.push(m.clone())
+            continue
+        }
+        let d = match obj_get(m, "details") {
+            .Some { value: dv } => dv,
+            .None => { out.push(m.clone()); continue },
+        }
+        let kind = json_get_plain(d, "kind") ?? ""
+        if kind != "demo" && kind != "visual" {
+            out.push(m.clone())
+            continue
+        }
+        let ui = match obj_get(d, "ui") {
+            .Some { value: u } => if u.is_object() { object_set(u, "inverted", json_bool(inverted)) } else {
+                let e: Vec<(str, std.json.Value)> = Vec.new()
+                e.push(("inverted", json_bool(inverted)))
+                json_object(e)
+            },
+            .None => {
+                let e: Vec<(str, std.json.Value)> = Vec.new()
+                e.push(("inverted", json_bool(inverted)))
+                json_object(e)
+            },
+        }
+        let updated_d = object_set(d, "ui", ui)
+        out.push(object_set(m, "details", updated_d))
+    }
+    out
+}

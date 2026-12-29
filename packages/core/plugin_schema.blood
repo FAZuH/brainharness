@@ -1,0 +1,390 @@
+namespace core
+
+// Minimal JSON-schema check for saved plugin contracts. Covers the shapes
+// TypeBox emits for plugin question/problem schemas.
+
+fn schema_type_matches(t: str, v: std.json.Value) -> bool {
+    if t == "object" { return v.is_object() }
+    if t == "array" { return v.is_array() }
+    if t == "string" { return json_is_string(v) }
+    if t == "boolean" { return json_is_bool(v) }
+    if t == "null" { return match v { .Null => true, _ => false } }
+    if t == "number" { return json_is_number(v) }
+    if t == "integer" {
+        match json_safe_int(v) {
+            .Some { .. } => return true,
+            .None => return false,
+        }
+    }
+    false
+}
+
+fn schema_type_ok(schema: std.json.Value, v: std.json.Value) -> bool {
+    match obj_get(schema, "type") {
+        .Some { value: tv } => match tv {
+            .Str { value: t } => schema_type_matches(decode_internal_str(t), v),
+            .List { items } => {
+                for i in 0..items.len() {
+                    match items.get(i) {
+                        .Str { value: t } => if schema_type_matches(decode_internal_str(t), v) { return true },
+                        _ => {},
+                    }
+                }
+                false
+            },
+            _ => true,
+        },
+        .None => true,
+    }
+}
+
+fn schema_enum_ok(schema: std.json.Value, v: std.json.Value) -> bool {
+    match obj_get(schema, "enum") {
+        .Some { value: ev } => match ev {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if json_values_equal(items.get(i), v) { return true }
+                }
+                false
+            },
+            _ => true,
+        },
+        .None => true,
+    }
+}
+
+fn schema_const_ok(schema: std.json.Value, v: std.json.Value) -> bool {
+    match obj_get(schema, "const") {
+        .Some { value: cv } => json_values_equal(cv, v),
+        .None => true,
+    }
+}
+
+pub fn json_values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Number { value: x }, .Number { value: y }) => {
+            let fx = try { std.num.parse_f64(x.text)? } catch { std.Malformed { .. } => 0.0 / 0.0 }
+            let fy = try { std.num.parse_f64(y.text)? } catch { std.Malformed { .. } => 0.0 / 0.0 }
+            fx == fy
+        },
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !json_values_equal(xs.get(i), ys.get(i)) { return false }
+            }
+            true
+        },
+        (.Object { keys: xk, values: xv }, .Object { keys: yk, values: yv }) => {
+            if xk.len() != yk.len() { return false }
+            for i in 0..xk.len() {
+                let k = xk.get(i)
+                let found = for j in 0..yk.len() {
+                    if yk.get(j) == k {
+                        if !json_values_equal(xv.get(i), yv.get(j)) { return false }
+                        break true
+                    }
+                } else { false }
+                if !found { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn schema_string_ok(schema: std.json.Value, v: std.json.Value) -> bool {
+    match v {
+        .Str { value: s } => {
+            let plain = decode_internal_str(s)
+            // JSON Schema counts Unicode code points, not UTF-16 code units.
+            let n: u64 = 0u64
+            for _ in plain.chars() { n += 1u64 }
+            match obj_get(schema, "minLength") {
+                .Some { value: mv } => match json_safe_int(mv) {
+                    .Some { value: m } => if m > 0i64 && n < m.to_u64() { return false },
+                    .None => {},
+                },
+                .None => {},
+            }
+            match obj_get(schema, "maxLength") {
+                .Some { value: mv } => match json_safe_int(mv) {
+                    .Some { value: m } => if m < 0i64 || n > m.to_u64() { return false },
+                    .None => {},
+                },
+                .None => {},
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+fn schema_number_ok(schema: std.json.Value, v: std.json.Value) -> bool {
+    match json_number_f64(v) {
+        .Some { value: x } => {
+            match obj_get(schema, "minimum") {
+                .Some { value: mv } => match json_number_f64(mv) {
+                    .Some { value: m } => if x < m { return false },
+                    .None => {},
+                },
+                .None => {},
+            }
+            match obj_get(schema, "maximum") {
+                .Some { value: mv } => match json_number_f64(mv) {
+                    .Some { value: m } => if x > m { return false },
+                    .None => {},
+                },
+                .None => {},
+            }
+            match obj_get(schema, "exclusiveMinimum") {
+                .Some { value: mv } => match json_number_f64(mv) {
+                    .Some { value: m } => if x <= m { return false },
+                    .None => {},
+                },
+                .None => {},
+            }
+            match obj_get(schema, "exclusiveMaximum") {
+                .Some { value: mv } => match json_number_f64(mv) {
+                    .Some { value: m } => if x >= m { return false },
+                    .None => {},
+                },
+                .None => {},
+            }
+            true
+        },
+        .None => true,
+    }
+}
+
+fn schema_array_ok(root: std.json.Value, schema: std.json.Value, v: std.json.Value) -> bool {
+    match v {
+        .List { items } => {
+            match obj_get(schema, "minItems") {
+                .Some { value: mv } => match json_safe_int(mv) {
+                    .Some { value: m } => if m > 0i64 && items.len() < m.to_u64() { return false },
+                    .None => {},
+                },
+                .None => {},
+            }
+            match obj_get(schema, "maxItems") {
+                .Some { value: mv } => match json_safe_int(mv) {
+                    .Some { value: m } => if m < 0i64 || items.len() > m.to_u64() { return false },
+                    .None => {},
+                },
+                .None => {},
+            }
+            match obj_get(schema, "items") {
+                .Some { value: iv } => match iv {
+                    .List { items: schemas } => {
+                        for i in 0..items.len() {
+                            if i < schemas.len() {
+                                if !check_plugin_schema_at(root, schemas.get(i), items.get(i)) { return false }
+                            }
+                        }
+                    },
+                    _ => {
+                        for i in 0..items.len() {
+                            if !check_plugin_schema_at(root, iv, items.get(i)) { return false }
+                        }
+                    },
+                },
+                .None => {},
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+fn schema_object_ok(root: std.json.Value, schema: std.json.Value, v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            match obj_get(schema, "required") {
+                .Some { value: rv } => match rv {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            match items.get(i) {
+                                .Str { value: rk } => {
+                                    let found = for j in 0..keys.len() {
+                                        if keys.get(j) == rk { break true }
+                                    } else { false }
+                                    if !found { return false }
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                },
+                .None => {},
+            }
+            let props = obj_get(schema, "properties")
+            let addl = obj_get(schema, "additionalProperties")
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let val = values.get(i)
+                let matched = false
+                match props {
+                    .Some { value: pv } => match obj_get(pv, decode_internal_str(k)) {
+                        .Some { value: ps } => {
+                            matched = true
+                            if !check_plugin_schema_at(root, ps, val) { return false }
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+                if !matched {
+                    match addl {
+                        .Some { value: av } => match av {
+                            .Bool { value: false } => return false,
+                            .Bool { value: true } => {},
+                            _ => if !check_plugin_schema_at(root, av, val) { return false },
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+fn hex_nibble_schema(b: u8) -> i32 {
+    if b >= 0x30u8 && b <= 0x39u8 { return (b - 0x30u8).to_i32() }
+    if b >= 0x41u8 && b <= 0x46u8 { return (b - 0x41u8 + 10u8).to_i32() }
+    if b >= 0x61u8 && b <= 0x66u8 { return (b - 0x61u8 + 10u8).to_i32() }
+    -1i32
+}
+
+fn percent_decode_utf8(s: str) -> Option<str> {
+    let bytes: [u8] = s
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == 0x25u8 {
+            if i + 2u64 >= bytes.len { return .None }
+            let hi = hex_nibble_schema(bytes[i + 1u64])
+            let lo = hex_nibble_schema(bytes[i + 2u64])
+            if hi < 0i32 || lo < 0i32 { return .None }
+            out.push(((hi << 4) | lo).to_u8())
+            i += 3u64
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    try { .Some(std.text.from_utf8(out)?) } catch { std.Malformed { .. } => .None }
+}
+
+fn valid_json_pointer_part(part: str) -> bool {
+    let bytes: [u8] = part
+    for i in 0..bytes.len {
+        if bytes[i] == 0x7eu8 {
+            if i + 1u64 >= bytes.len { return false }
+            let next = bytes[i + 1u64]
+            if next != 0x30u8 && next != 0x31u8 { return false }
+        }
+    }
+    true
+}
+
+fn schema_ref_target(root: std.json.Value, ref: str) -> Option<std.json.Value> {
+    if !ref.starts_with("#") { return .None }
+    let rest = match percent_decode_utf8(ref[1u64..].clone()) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if rest.is_empty() { return .Some { value: root.clone() } }
+    if !rest.starts_with("/") { return .None }
+    let parts = std.text.split(rest[1u64..].clone(), "/")
+    let cur = root.clone()
+    for part in parts {
+        if !valid_json_pointer_part(part) { return .None }
+        let key = part.replace("~1", "/").replace("~0", "~")
+        match obj_get(cur, key) {
+            .Some { value: next } => cur = next,
+            .None => return .None,
+        }
+    }
+    match cur {
+        .Bool { .. } => .Some { value: cur },
+        .Object { .. } => .Some { value: cur },
+        _ => .None,
+    }
+}
+
+fn check_plugin_schema_at(root: std.json.Value, schema: std.json.Value, v: std.json.Value) -> bool {
+    match schema {
+        .Bool { value: b } => return b,
+        .Object { .. } => {},
+        _ => return false,
+    }
+    match obj_get(schema, "$$ref") {
+        .Some { value: rv } => match rv {
+            .Str { value: r } => match schema_ref_target(root, decode_internal_str(r)) {
+                .Some { value: target } => if !check_plugin_schema_at(root, target, v) { return false },
+                .None => return false,
+            },
+            _ => return false,
+        },
+        .None => {},
+    }
+    if !schema_type_ok(schema, v) { return false }
+    if !schema_enum_ok(schema, v) { return false }
+    if !schema_const_ok(schema, v) { return false }
+    if !schema_string_ok(schema, v) { return false }
+    if !schema_number_ok(schema, v) { return false }
+    if !schema_array_ok(root, schema, v) { return false }
+    if !schema_object_ok(root, schema, v) { return false }
+    match obj_get(schema, "allOf") {
+        .Some { value: av } => match av {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if !check_plugin_schema_at(root, items.get(i), v) { return false }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    match obj_get(schema, "anyOf") {
+        .Some { value: av } => match av {
+            .List { items } => {
+                let ok = for i in 0..items.len() {
+                    if check_plugin_schema_at(root, items.get(i), v) { break true }
+                } else { false }
+                if !ok { return false }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    match obj_get(schema, "oneOf") {
+        .Some { value: av } => match av {
+            .List { items } => {
+                let count = 0u64
+                for i in 0..items.len() {
+                    if check_plugin_schema_at(root, items.get(i), v) { count += 1u64 }
+                }
+                if count != 1u64 { return false }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    match obj_get(schema, "not") {
+        .Some { value: nv } => if check_plugin_schema_at(root, nv, v) { return false },
+        .None => {},
+    }
+    true
+}
+
+pub fn check_plugin_schema(schema: std.json.Value, v: std.json.Value) -> bool {
+    check_plugin_schema_at(schema, schema, v)
+}

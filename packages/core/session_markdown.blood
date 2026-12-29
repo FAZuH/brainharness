@@ -1,0 +1,1208 @@
+namespace core
+
+// Ports packages/util/src/session-markdown.ts and slugify from
+// packages/server/src/handlers/routes/chats/[id]/markdown/route.ts.
+// All returned strings are plain UTF-8 text (internal encodings decoded).
+
+pub struct SessionMarkdownOptions {
+    pub title: Option<str>,
+    pub anchors: bool,
+    pub learner_record: bool,
+    pub created_at: Option<str>,
+    // Fixed UTC offset in seconds (east positive) when formatting timestamps
+    // in learner_record mode without reading Clock. None -> UTC (+00:00).
+    pub tz_offset_secs: Option<i64>,
+}
+
+pub fn default_session_markdown_options() -> SessionMarkdownOptions {
+    SessionMarkdownOptions {
+        title: .None,
+        anchors: true,
+        learner_record: false,
+        created_at: .None,
+        tz_offset_secs: .None,
+    }
+}
+
+enum BodyLine {
+    Raw { text: str },
+    Quoted { text: str, preserve_tab_stops: bool },
+}
+
+fn sm_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bytes: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == 0x0du8 {
+            out.push(text[start..i].clone())
+            if i + 1u64 < bytes.len && bytes[i + 1u64] == 0x0au8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            start = i
+        } else if b == 0x0au8 {
+            out.push(text[start..i].clone())
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    out.push(text[start..bytes.len].clone())
+    out
+}
+
+fn sm_quoted_markdown(text: str, preserve_tab_stops: bool) -> str {
+    let prefix = if preserve_tab_stops { "  > " } else { "> " }
+    let expanded = citations_to_readable_text(text)
+    let lines = sm_split_lines(expanded)
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(prefix)
+        out.push(lines[i])
+    }
+    out
+}
+
+fn sm_is_blank_line(line: str) -> bool {
+    let bytes: [u8] = line
+    for i in 0..bytes.len {
+        if bytes[i] != 0x20u8 && bytes[i] != 0x09u8 { return false }
+    }
+    true
+}
+
+fn sm_leading_spaces_upto(s: str, max_spaces: u64) -> Option<u64> {
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len && bytes[i] == 0x20u8 {
+        i += 1u64
+        if i > max_spaces { return .None }
+    }
+    .Some { value: i }
+}
+
+fn sm_starts_with_fence(line: str) -> bool {
+    let start = match sm_leading_spaces_upto(line, 3u64) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let bytes: [u8] = line
+    if start >= bytes.len { return false }
+    let ch = bytes[start]
+    if ch != 0x60u8 && ch != 0x7eu8 { return false }
+    let i = start
+    while i < bytes.len && bytes[i] == ch { i += 1u64 }
+    if i - start < 3u64 { return false }
+    if ch == 0x60u8 {
+        for j in i..bytes.len {
+            if bytes[j] == 0x60u8 { return false }
+        }
+    }
+    true
+}
+
+fn sm_is_first_line_fence(text: str) -> bool {
+    let lines = sm_split_lines(text)
+    let first: str = ""
+    for i in 0..lines.len() {
+        if !sm_is_blank_line(lines[i]) {
+            first = lines[i].clone()
+            break
+        }
+    }
+    sm_starts_with_fence(first)
+}
+
+fn sm_question_body(question: Option<str>, learner_record: bool) -> Vec<BodyLine> {
+    let text = match question {
+        .Some { value: q } => if !q.is_empty() { q.clone() } else { "(no question text)" },
+        .None => "(no question text)",
+    }
+    let out: Vec<BodyLine> = Vec.new()
+    if learner_record && sm_is_first_line_fence(text) {
+        out.push(BodyLine.Raw { text: "**Q:**" })
+        out.push(BodyLine.Quoted { text, preserve_tab_stops: true })
+        return out
+    }
+    out.push(BodyLine.Raw { text: "**Q:** ${text}" })
+    out
+}
+
+fn sm_pad_u64(v: u64, width: u64) -> str {
+    let s = "${v}"
+    if s.len() >= width { return s }
+    let out: str = ""
+    for _ in 0..(width - s.len()) { out.push("0") }
+    out.push(s)
+    out
+}
+
+fn sm_format_datetime_with_offset(dt: std.time.DateTime, offset_secs: i64) -> str {
+    let sign = if offset_secs < 0i64 { "-" } else { "+" }
+    let abs_secs = if offset_secs < 0i64 { -offset_secs } else { offset_secs }
+    let total_mins = (abs_secs / 60i64).to_u64()
+    let oh = total_mins / 60u64
+    let om = total_mins % 60u64
+    let y = dt.date.year
+    let y_str = if y < 0i32 { "-${sm_pad_u64((-y).to_u64(), 4u64)}" } else { sm_pad_u64(y.to_u64(), 4u64) }
+    "${y_str}-${sm_pad_u64(dt.date.month.to_u64(), 2u64)}-${sm_pad_u64(dt.date.day.to_u64(), 2u64)}T${sm_pad_u64(dt.time.hour.to_u64(), 2u64)}:${sm_pad_u64(dt.time.minute.to_u64(), 2u64)}:${sm_pad_u64(dt.time.second.to_u64(), 2u64)}${sign}${sm_pad_u64(oh, 2u64)}:${sm_pad_u64(om, 2u64)}"
+}
+
+fn sm_parse_timestamp_ms(val: Option<std.json.Value>) -> Option<i64> {
+    match val {
+        .Some { value: v } => match v {
+            .Number { value: n } => match json_number_f64(.Number { value: n.clone() }) {
+                .Some { value: x } => {
+                    if std.f64.is_nan(x) || x == 1.0 / 0.0 || x == -1.0 / 0.0 { return .None }
+                    .Some { value: x.trunc().to_i64() }
+                },
+                .None => .None,
+            },
+            .Str { value: s } => {
+                let p = decode_internal_str(s)
+                if js_trim(p).is_empty() { return .None }
+                let ms1: Option<i64> = try { Option.Some(parse_iso_ms(p)?) } catch { std.Malformed { .. } => Option.None }
+                match ms1 {
+                    .Some { value: m } => .Some { value: m },
+                    .None => try {
+                        let ts = std.time.parse_rfc3339(p)?
+                        Option.Some(ts.ns / 1000000i64)
+                    } catch { std.Malformed { .. } => Option.None },
+                }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn sm_format_time_offset(val: Option<std.json.Value>, offset_secs: i64) -> str {
+    let ms = match sm_parse_timestamp_ms(val) {
+        .Some { value: m } => m,
+        .None => return "time unavailable",
+    }
+    let ts = std.time.Timestamp { ns: ms * 1000000i64 }
+    let dt = std.time.at_offset(ts, offset_secs)
+    sm_format_datetime_with_offset(dt, offset_secs)
+}
+
+fn sm_format_time_local(val: Option<std.json.Value>) -> str needs { std.sys.Clock } {
+    let ms = match sm_parse_timestamp_ms(val) {
+        .Some { value: m } => m,
+        .None => return "time unavailable",
+    }
+    let ts = std.time.Timestamp { ns: ms * 1000000i64 }
+    let dt_utc = std.time.utc(ts)
+    let dt_local = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => return sm_format_datetime_with_offset(dt_utc, 0i64) }
+    let day_diff = std.time.days_from_civil(dt_local.date) - std.time.days_from_civil(dt_utc.date)
+    let local_sec = dt_local.time.hour.to_i64() * 3600i64 + dt_local.time.minute.to_i64() * 60i64 + dt_local.time.second.to_i64()
+    let utc_sec = dt_utc.time.hour.to_i64() * 3600i64 + dt_utc.time.minute.to_i64() * 60i64 + dt_utc.time.second.to_i64()
+    let offset_secs = day_diff * 86400i64 + (local_sec - utc_sec)
+    sm_format_datetime_with_offset(dt_local, offset_secs)
+}
+
+fn sm_outcome_label(outcome: str) -> str {
+    let bytes: [u8] = outcome
+    if bytes.len == 0u64 { return "" }
+    let out: Vec<u8> = Vec.new()
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        let prev_lower = i > 0u64 && bytes[i - 1u64] >= 0x61u8 && bytes[i - 1u64] <= 0x7au8
+        let cur_upper = b >= 0x41u8 && b <= 0x5au8
+        if prev_lower && cur_upper {
+            out.push(0x20u8)
+            out.push(b + 32u8)
+        } else if i == 0u64 && b >= 0x61u8 && b <= 0x7au8 {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => outcome.clone() }
+}
+
+fn sm_answer_label(choice: std.json.Value) -> str {
+    match choice {
+        .Str { value: s } => decode_internal_str(s),
+        .Object { .. } => json_get_plain(choice, "label") ?? "",
+        _ => "",
+    }
+}
+
+fn sm_append_thinking(mut body: Vec<BodyLine>, out: std.json.Value, learner_record: bool) {
+    if learner_record {
+        match json_get_plain(out, "readingThinking") {
+            .Some { value: rt } => if !js_trim(rt).is_empty() {
+                body.push(BodyLine.Raw { text: "**Reading thinking:**" })
+                body.push(BodyLine.Quoted { text: rt, preserve_tab_stops: false })
+            },
+            .None => {},
+        }
+        let thinking: Option<str> = match json_get_plain(out, "thinking") {
+            .Some { value: t } => Option.Some { value: t },
+            .None => json_get_plain(out, "note"),
+        }
+        match thinking {
+            .Some { value: t } => if !js_trim(t).is_empty() {
+                body.push(BodyLine.Raw { text: "**Thinking:**" })
+                body.push(BodyLine.Quoted { text: t, preserve_tab_stops: false })
+            },
+            .None => {},
+        }
+    } else {
+        match json_get_plain(out, "note") {
+            .Some { value: n } => if !n.is_empty() {
+                body.push(BodyLine.Raw { text: "*(his thinking: ${n})*" })
+            },
+            .None => {},
+        }
+    }
+}
+
+fn sm_saved_options(out: std.json.Value) -> Vec<std.json.Value> {
+    let res: Vec<std.json.Value> = Vec.new()
+    match obj_get(out, "options") {
+        .Some { value: ov } => {
+            for opt in json_items(ov) {
+                if !opt.is_object() { continue }
+                let idx_ok = match obj_get(opt, "index") {
+                    .Some { value: iv } => json_is_number(iv),
+                    .None => false,
+                }
+                let lbl_ok = match obj_get(opt, "label") {
+                    .Some { value: lv } => json_is_string(lv),
+                    .None => false,
+                }
+                if idx_ok && lbl_ok { res.push(opt.clone()) }
+            }
+        },
+        .None => {},
+    }
+    res
+}
+
+fn sm_is_single_pipe_line(s: str) -> bool {
+    let t = js_trim(s)
+    t == "|"
+}
+
+fn sm_starts_with_table(source: str) -> bool {
+    let lines = sm_split_lines(source)
+    if lines.len() < 2u64 { return false }
+    let header = lines[0]
+    let delimiter = lines[1]
+    if header.is_empty() || sm_is_single_pipe_line(header) || delimiter.is_empty() { return false }
+    if !delimiter.contains("|") && !delimiter.contains(":") { return false }
+    if delimiter.starts_with("    ") || delimiter.starts_with("\t") ||
+        delimiter.starts_with(" \t") || delimiter.starts_with("  \t") || delimiter.starts_with("   \t") {
+        return false
+    }
+    let delim_cells = sm_table_cells(delimiter)
+    for cell in delim_cells.view_of() {
+        let t = js_trim(cell)
+        let bytes: [u8] = t
+        if bytes.len == 0u64 { return false }
+        let start = if bytes[0] == 0x3au8 { 1u64 } else { 0u64 }
+        let end = if bytes[bytes.len - 1u64] == 0x3au8 { bytes.len - 1u64 } else { bytes.len }
+        if start >= end { return false }
+        for i in start..end {
+            if bytes[i] != 0x2du8 { return false }
+        }
+    }
+    let header_escaped = header.replace("\\\\", "x").replace("\\|", "x")
+    sm_table_cells(header_escaped).len() == delim_cells.len()
+}
+
+fn sm_table_cells(row: str) -> Vec<str> {
+    let t = js_trim(row)
+    let start = if t.starts_with("|") { 1u64 } else { 0u64 }
+    let end = if t.len() > start && t.ends_with("|") { t.len() - 1u64 } else { t.len() }
+    std.text.split(t[start..end].clone(), "|")
+}
+
+fn sm_starts_with_footnote(source: str) -> bool {
+    let bytes: [u8] = source
+    if bytes.len < 5u64 || bytes[0] != 0x5bu8 || bytes[1] != 0x5eu8 { return false }
+    let i: u64 = 2u64
+    let name_len: u64 = 0u64
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == 0x5du8 {
+            return name_len > 0u64 && name_len <= 999u64 && i + 1u64 < bytes.len && bytes[i + 1u64] == 0x3au8
+        }
+        if b == 0x5cu8 && i + 1u64 < bytes.len {
+            i += 2u64
+            name_len += 2u64
+            continue
+        }
+        if b == 0x5bu8 || b == 0x20u8 || b == 0x09u8 || b == 0x0du8 || b == 0x0au8 {
+            return false
+        }
+        i += 1u64
+        name_len += 1u64
+    }
+    false
+}
+
+fn sm_starts_with_block_syntax(label: str) -> bool {
+    if label.is_empty() { return true }
+    let bytes: [u8] = label
+    let sp = match sm_leading_spaces_upto(label, 3u64) {
+        .Some { value } => value,
+        .None => return true, // indented code block (4+ spaces)
+    }
+    if sp >= bytes.len { return true }
+    let b = bytes[sp]
+    if b == 0x09u8 { return true } // tab-indented code block
+    if b == 0x3eu8 || b == 0x7cu8 { return true } // blockquote or pipe
+    if b == 0x23u8 { // ATX heading (# ... )
+        let j = sp
+        while j < bytes.len && bytes[j] == 0x23u8 { j += 1u64 }
+        if j - sp <= 6u64 && (j == bytes.len || bytes[j] == 0x20u8 || bytes[j] == 0x09u8 || bytes[j] == 0x0au8 || bytes[j] == 0x0du8) {
+            return true
+        }
+    }
+    if sm_starts_with_fence(label) { return true }
+    if b == 0x2du8 || b == 0x2bu8 || b == 0x2au8 {
+        if sp + 1u64 < bytes.len && (bytes[sp + 1u64] == 0x20u8 || bytes[sp + 1u64] == 0x09u8) {
+            return true // unordered list
+        }
+    }
+    if b >= 0x30u8 && b <= 0x39u8 {
+        let j = sp
+        while j < bytes.len && bytes[j] >= 0x30u8 && bytes[j] <= 0x39u8 { j += 1u64 }
+        if j < bytes.len && (bytes[j] == 0x2eu8 || bytes[j] == 0x29u8) &&
+            (j + 1u64 == bytes.len || bytes[j + 1u64] == 0x20u8 || bytes[j + 1u64] == 0x09u8) {
+            return true // ordered list
+        }
+    }
+    // Check setext heading (second line is === or ---)
+    let lines = sm_split_lines(label)
+    if lines.len() >= 2u64 {
+        let l2 = js_trim(lines[1])
+        let b2: [u8] = l2
+        if b2.len > 0u64 && (b2[0] == 0x3du8 || b2[0] == 0x2du8) {
+            let all_same = for k in 0..b2.len {
+                if b2[k] != b2[0] { break false }
+            } else { true }
+            if all_same { return true }
+        }
+    }
+    if b == 0x2du8 || b == 0x2au8 || b == 0x5fu8 { // thematic break
+        let count = 0u64
+        let ok = true
+        for k in sp..bytes.len {
+            let c = bytes[k]
+            if c == b { count += 1u64 }
+            else if c == 0x20u8 || c == 0x09u8 {}
+            else if c == 0x0au8 || c == 0x0du8 { break }
+            else { ok = false; break }
+        }
+        if ok && count >= 3u64 { return true }
+    }
+    // Display math block $$
+    if b == 0x24u8 && sp + 1u64 < bytes.len && bytes[sp + 1u64] == 0x24u8 {
+        return true
+    }
+    let trimmed_start = label[sp..bytes.len].clone()
+    if sm_starts_with_footnote(trimmed_start) || sm_starts_with_table(trimmed_start) {
+        return true
+    }
+    false
+}
+
+fn sm_has_tab_after_newline(label: str) -> bool {
+    let lines = sm_split_lines(label)
+    for i in 1..lines.len() {
+        if lines[i].contains("\t") { return true }
+    }
+    false
+}
+
+fn sm_marked_option(label: str, annotation: str) -> str {
+    let lines = sm_split_lines(label)
+    let first_blank = lines.len() > 0u64 && sm_is_blank_line(lines[0])
+    let separated = first_blank || sm_starts_with_block_syntax(label) || sm_starts_with_table("${annotation} ${label}")
+    let indent = if separated || sm_has_tab_after_newline(label) { "    " } else { "  " }
+    let content: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 {
+            content.push("\n")
+            content.push(indent)
+        }
+        content.push(lines[i])
+    }
+    let bullet = if indent.len() == 4u64 { "-   " } else { "- " }
+    if separated {
+        "${bullet}${annotation}\n\n${indent}${content}"
+    } else {
+        "${bullet}${annotation} ${content}"
+    }
+}
+
+fn sm_option_body(out: std.json.Value, kind: str, input: Option<std.json.Value>, projected: Option<std.json.Value>) -> Vec<BodyLine> {
+    let options = sm_saved_options(out)
+    let selected: std.Set<u64> = std.Set.new()
+    let unbound: Vec<str> = Vec.new()
+    match obj_get(out, "answers") {
+        .Some { value: av } => {
+            for choice in json_items(av) {
+                let lbl = sm_answer_label(choice)
+                let idx_opt: Option<i64> = if choice.is_object() {
+                    match obj_get(choice, "index") {
+                        .Some { value: iv } => json_safe_int(iv),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                let matched_idx: Option<u64> = match idx_opt {
+                    .Some { value: ci } => for opt in options.view_of() {
+                        if json_safe_int(obj_get(opt, "index") ?? std.json.Value.Null) == .Some(ci) && ci >= 0i64 {
+                            break .Some { value: ci.to_u64() }
+                        }
+                    } else { .None },
+                    .None => .None,
+                }
+                match matched_idx {
+                    .Some { value: ui } => { selected.insert(ui) },
+                    .None => if !lbl.is_empty() {
+                        let hits: Vec<u64> = Vec.new()
+                        for opt in options.view_of() {
+                            if json_get_plain(opt, "label") == .Some(lbl.clone()) {
+                                match json_safe_int(obj_get(opt, "index") ?? std.json.Value.Null) {
+                                    .Some { value: oi } => if oi >= 0i64 { hits.push(oi.to_u64()) },
+                                    .None => {},
+                                }
+                            }
+                        }
+                        if hits.len() == 1u64 {
+                            selected.insert(hits[0])
+                        } else {
+                            unbound.push(lbl)
+                        }
+                    },
+                }
+            }
+        },
+        .None => {},
+    }
+    let body: Vec<BodyLine> = Vec.new()
+    let dismissed = match obj_get(out, "dismissed") {
+        .Some { value: v } => match v { .Bool { value: b } => b, _ => false },
+        .None => false,
+    }
+    let letters = answered_option_letters(out, kind, input)
+    let correct: std.Set<u64> = std.Set.new()
+    if kind == "quiz" && !dismissed {
+        match projected {
+            .Some { value: p } => match obj_get(p, "correctIndices") {
+                .Some { value: cv } => {
+                    for item in json_items(cv) {
+                        match json_safe_int(item) {
+                            .Some { value: ci } => if ci >= 0i64 { correct.insert(ci.to_u64()) },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    if options.len() > 0u64 {
+        body.push(BodyLine.Raw { text: "**Options:**" })
+        let display_opts = match projected {
+            .Some { value: p } => match obj_get(p, "options") {
+                .Some { value: ov } => json_items(ov),
+                .None => options,
+            },
+            .None => options,
+        }
+        let lines_out: str = ""
+        for oi in 0..display_opts.len() {
+            if oi > 0u64 { lines_out.push("\n") }
+            let opt = display_opts[oi]
+            let lbl = json_get_plain(opt, "label") ?? ""
+            let idx_u: Option<u64> = match json_safe_int(obj_get(opt, "index") ?? std.json.Value.Null) {
+                .Some { value: ci } => if ci >= 0i64 { Option.Some(ci.to_u64()) } else { Option.None },
+                .None => Option.None,
+            }
+            let ann_parts: Vec<str> = Vec.new()
+            match idx_u {
+                .Some { value: ui } => {
+                    match letters.lookup(ui) {
+                        .Some { value: l } => ann_parts.push("${l}."),
+                        .None => {},
+                    }
+                    if selected.contains(ui) { ann_parts.push("*(chosen)*") }
+                    if correct.contains(ui) { ann_parts.push("*(correct)*") }
+                },
+                .None => {},
+            }
+            if ann_parts.len() > 0u64 {
+                let ann: str = ""
+                for ai in 0..ann_parts.len() {
+                    if ai > 0u64 { ann.push(" ") }
+                    ann.push(ann_parts[ai])
+                }
+                lines_out.push(sm_marked_option(lbl, ann))
+            } else {
+                let ls = sm_split_lines(lbl)
+                lines_out.push("- ")
+                for li in 0..ls.len() {
+                    if li > 0u64 { lines_out.push("\n  ") }
+                    lines_out.push(ls[li])
+                }
+            }
+        }
+        body.push(BodyLine.Raw { text: lines_out })
+    }
+    if unbound.len() > 0u64 {
+        body.push(BodyLine.Raw { text: "**Chosen options (recorded text):**" })
+        for u in unbound {
+            body.push(BodyLine.Quoted { text: u.clone(), preserve_tab_stops: false })
+        }
+    }
+    body
+}
+
+struct SmCallEntry {
+    name: str,
+    args: Option<std.json.Value>,
+}
+
+struct SmContext {
+    messages: Vec<std.json.Value>,
+    calls: std.Map<str, SmCallEntry>,
+    failed_output_calls: std.Set<str>,
+    learner_record: bool,
+    answered_inputs: std.Map<u64, std.json.Value>,
+    selected_practice: Option<SelectedPracticeHistory>,
+    tz_offset_secs: Option<i64>,
+    use_local_tz: bool,
+}
+
+priv fn sm_build_context(messages: [std.json.Value], learner_record: bool, tz_offset_secs: Option<i64>, use_local_tz: bool) -> SmContext {
+    let msgs_vec: Vec<std.json.Value> = Vec.new()
+    let chat_msgs: Vec<ChatMessage> = Vec.new()
+    for i in 0..messages.len {
+        msgs_vec.push(messages[i].clone())
+        chat_msgs.push(ChatMessage { raw: messages[i].clone() })
+    }
+    let calls: std.Map<str, SmCallEntry> = std.Map.new()
+    let answered_inputs: std.Map<u64, std.json.Value> = std.Map.new()
+    for mi in 0..messages.len {
+        let m = messages[mi]
+        let role = json_get_plain(m, "role") ?? ""
+        if learner_record && role == "toolResult" {
+            let is_err = match obj_get(m, "isError") { .Some { value: v } => match v { .Bool { value: b } => b, _ => false }, .None => false }
+            if !is_err {
+                let tid = json_get_istr(m, "toolCallId") ?? ""
+                let tname = json_get_istr(m, "toolName") ?? ""
+                match calls.lookup(tid) {
+                    .Some { value: call } => if call.name == tname {
+                        match call.args {
+                            .Some { value: a } => { answered_inputs.insert(mi, a) },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        if role != "assistant" { continue }
+        match obj_get(m, "content") {
+            .Some { value: c } => {
+                for b in json_items(c) {
+                    if json_get_plain(b, "type") == .Some("toolCall") {
+                        match json_get_istr(b, "id") {
+                            .Some { value: bid } => {
+                                let bname = json_get_istr(b, "name") ?? ""
+                                let bargs = obj_get(b, "arguments")
+                                calls.insert(bid, SmCallEntry { name: bname, args: bargs })
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    let failed = failed_output_call_ids(chat_msgs)
+    let selected = selected_practice_history_of(messages)
+    SmContext {
+        messages: msgs_vec,
+        calls,
+        failed_output_calls: failed,
+        learner_record,
+        answered_inputs,
+        selected_practice: selected,
+        tz_offset_secs,
+        use_local_tz,
+    }
+}
+
+fn sm_tool_result_body(result: std.json.Value, msg_index: u64, ctx: SmContext) -> (str, Vec<BodyLine>) {
+    let lr = ctx.learner_record
+    let details = obj_get(result, "details") ?? std.json.Value.Null
+    let plugin_answer = read_plugin_question_answer(details, .None)
+    let cancellation = read_plugin_question_cancellation(details, .None)
+    if plugin_answer.is_some() || cancellation.is_some() {
+        let bound = for m in ctx.messages.view_of() {
+            if json_get_plain(m, "role") != .Some("assistant") { continue }
+            let mid = json_get_istr(m, "id") ?? ""
+            let blocks = match obj_get(m, "content") { .Some { value: c } => json_items(c), .None => [] }
+            let hit = for ci in 0..blocks.len() {
+                let b = blocks[ci]
+                if json_get_plain(b, "type") != .Some("toolCall") { continue }
+                let ann = read_plugin_question_message_annotation(m, ci)
+                if ann is PluginQuestionAnnotation.Absent { continue }
+                let occ = PluginQuestionOccurrence {
+                    message_id: mid.clone(),
+                    content_index: ci,
+                    tool_call_id: json_get_istr(b, "id") ?? "",
+                    tool_name: json_get_istr(b, "name") ?? "",
+                }
+                if plugin_question_result_matches(result, occ, ann) { break true }
+            } else { false }
+            if hit { break true }
+        } else { false }
+        if !bound {
+            let b: Vec<BodyLine> = Vec.new()
+            b.push(BodyLine.Raw { text: "Question unavailable" })
+            return ("Question", b)
+        }
+        if cancellation.is_some() {
+            let b: Vec<BodyLine> = Vec.new()
+            b.push(BodyLine.Raw { text: "The question was cancelled without a learner answer." })
+            return ("Question", b)
+        }
+        let pa = match plugin_answer { .Some { value: x } => x, .None => std.json.Value.Null }
+        let ans_val = obj_get(pa, "answer") ?? std.json.Value.Null
+        let ans_text = match ans_val {
+            .Str { value: s } => decode_internal_str(s),
+            _ => write_json_compact(ans_val),
+        }
+        let body: Vec<BodyLine> = Vec.new()
+        let fields: Vec<(str, Option<str>)> = Vec.new()
+        fields.push(("Answer", .Some { value: ans_text }))
+        fields.push(("Thinking", json_get_plain(pa, "thinking")))
+        fields.push(("Reading thinking", json_get_plain(pa, "readingThinking")))
+        for f in fields {
+            match f.1 {
+                .Some { value: txt } => {
+                    if lr {
+                        body.push(BodyLine.Raw { text: "**${f.0}:**" })
+                        body.push(BodyLine.Quoted { text: txt.clone(), preserve_tab_stops: false })
+                    } else {
+                        body.push(BodyLine.Raw { text: "**${f.0}:** ${txt}" })
+                    }
+                },
+                .None => {},
+            }
+        }
+        return ("Learner answer", body)
+    }
+
+    let tname = json_get_plain(result, "toolName") ?? ""
+    if tname == "quiz" || tname == "probe" || tname == "explain" || tname == "recall" {
+        let heading = if tname == "quiz" { "Quiz" }
+            else if tname == "probe" { "Probe" }
+            else if tname == "recall" { "Recall" }
+            else { "Recall check" }
+        let is_choice = tname == "quiz" || tname == "probe"
+        let kind = if is_choice { "quiz" } else { "explain" }
+        let inp = ctx.answered_inputs.lookup(msg_index)
+        let has_answer = details.is_object() &&
+            json_get_istr(details, "questionText").is_some() &&
+            (json_is_array(obj_get(details, "answers") ?? std.json.Value.Null) ||
+             json_is_bool(obj_get(details, "correct") ?? std.json.Value.Null) ||
+             obj_get(details, "dontKnow") == .Some(json_bool(true)) ||
+             json_is_string(obj_get(details, "text") ?? std.json.Value.Null) ||
+             json_is_string(obj_get(details, "explanation") ?? std.json.Value.Null) ||
+             json_is_string(obj_get(details, "committed") ?? std.json.Value.Null))
+        let dismissed = obj_get(details, "dismissed") == .Some(json_bool(true))
+        let out_kind_ok = match json_get_plain(details, "kind") {
+            .None => true,
+            .Some { value: ok } => ok == kind,
+        }
+        let presented: Option<std.json.Value> = if lr && has_answer && !dismissed && out_kind_ok {
+            let arg = object_set(details, "kind", json_pstr(kind))
+            let opts_vec = sm_saved_options(details)
+            arg = object_set(arg, "options", json_list(opts_vec))
+            .Some { value: answer_for_presentation(arg, kind, inp) }
+        } else {
+            .None
+        }
+        let q_text: Option<str> = match presented {
+            .Some { value: p } => match json_get_plain(p, "questionText") {
+                .Some { value: q } => Option.Some { value: q },
+                .None => json_get_plain(details, "questionText"),
+            },
+            .None => json_get_plain(details, "questionText"),
+        }
+        let body = sm_question_body(q_text, lr)
+        if lr && is_choice {
+            let ob = sm_option_body(details, "quiz", inp, presented)
+            for l in ob { body.push(l.clone()) }
+        }
+        if dismissed {
+            body.push(BodyLine.Raw { text: "The learner skipped this check." })
+        } else if obj_get(details, "dontKnow") == .Some(json_bool(true)) {
+            body.push(BodyLine.Raw { text: "The learner did not know." })
+        } else if obj_get(details, "correct") == .Some(json_bool(true)) {
+            body.push(BodyLine.Raw { text: "The learner answered correctly." })
+        } else if obj_get(details, "correct") == .Some(json_bool(false)) {
+            body.push(BodyLine.Raw { text: "The learner answered incorrectly." })
+        } else {
+            match json_get_plain(details, "text") {
+                .Some { value: t } => {
+                    let tt = js_trim(t).clone()
+                    if !tt.is_empty() {
+                        let line = "The learner answered in his own words: ${tt}"
+                        if lr { body.push(BodyLine.Quoted { text: line, preserve_tab_stops: false }) }
+                        else { body.push(BodyLine.Raw { text: line }) }
+                    }
+                },
+                .None => {},
+            }
+        }
+        if lr && is_choice && !dismissed && obj_get(details, "dontKnow") != .Some(json_bool(true)) {
+            match obj_get(details, "confidence") {
+                .Some { value: cv } => match json_number_f64(cv) {
+                    .Some { value: conf } => if !std.f64.is_nan(conf) && conf != 1.0 / 0.0 && conf != -1.0 / 0.0 {
+                        body.push(BodyLine.Raw { text: "**Confidence:** ${js_number(conf)}%" })
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        sm_append_thinking(mut body, details, lr)
+        if is_choice {
+            match presented {
+                .Some { value: p } => match json_get_plain(p, "explanation") {
+                    .Some { value: e } => if !js_trim(e).is_empty() {
+                        body.push(BodyLine.Raw { text: "**Explanation:**" })
+                        body.push(BodyLine.Quoted { text: e, preserve_tab_stops: false })
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        } else {
+            match presented {
+                .Some { value: p } => match json_get_plain(p, "committed") {
+                    .Some { value: c } => if !js_trim(c).is_empty() {
+                        body.push(BodyLine.Raw { text: "**The answer:**" })
+                        body.push(BodyLine.Quoted { text: c, preserve_tab_stops: false })
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        return (heading, body)
+    }
+
+    match obj_get(details, "pluginProblem") {
+        .Some { value: raw_pp } => match read_plugin_problem_snapshot(raw_pp) {
+            .Some { value: pp } => {
+                let pid = json_get_istr(pp, "problemId") ?? ""
+                if plugin_problem_by_id(ctx.messages.view_of(), pid).is_some() {
+                    let stmt = match obj_get(pp, "input") {
+                        .Some { value: pi } => json_get_plain(pi, "statement") ?? "",
+                        .None => "",
+                    }
+                    let b: Vec<BodyLine> = Vec.new()
+                    b.push(BodyLine.Raw { text: stmt })
+                    return ("Problem", b)
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    let tid = json_get_istr(result, "toolCallId") ?? ""
+    if tname == practice_problem_tool() {
+        let stmt: Option<str> = match ctx.calls.lookup(tid) {
+            .Some { value: call } => match call.args {
+                .Some { value: a } => json_get_plain(a, "statement"),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let text = match stmt {
+            .Some { value: s } => {
+                let t = js_trim(s).clone()
+                if t.is_empty() { "(no statement)" } else { t }
+            },
+            .None => "(no statement)",
+        }
+        let b: Vec<BodyLine> = Vec.new()
+        b.push(BodyLine.Raw { text })
+        return ("Problem", b)
+    }
+
+    if tname == practice_conclude_tool() {
+        let args: Option<std.json.Value> = match ctx.calls.lookup(tid) {
+            .Some { value: call } => call.args,
+            .None => .None,
+        }
+        let outcome = match args {
+            .Some { value: a } => js_trim(json_get_plain(a, "outcome") ?? "").clone(),
+            .None => "",
+        }
+        let verdict: Option<str> = match args {
+            .Some { value: a } => match json_get_plain(a, "verdict") {
+                .Some { value: v } => {
+                    let tv = js_trim(v).clone()
+                    if tv.is_empty() { .None } else { .Some { value: tv } }
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        if outcome == "dismissed" {
+            let b: Vec<BodyLine> = Vec.new()
+            b.push(BodyLine.Raw { text: "The learner skipped this problem." })
+            return ("Concluded", b)
+        }
+        let label = if !outcome.is_empty() { "**${sm_outcome_label(outcome)}.**" } else { "**Concluded.**" }
+        let first_line = match verdict {
+            .Some { value: v } => "${label} ${v}",
+            .None => label,
+        }
+        let body: Vec<BodyLine> = Vec.new()
+        body.push(BodyLine.Raw { text: first_line })
+        match problem_input_for_conclude(ctx.messages.view_of(), tid) {
+            .Some { value: pinp } => match json_get_plain(pinp, "modelSolution") {
+                .Some { value: sol } => {
+                    let tsol = js_trim(sol).clone()
+                    if !tsol.is_empty() {
+                        body.push(BodyLine.Raw { text: "> **Model solution**\n>\n> ${tsol.replace("\n", "\n> ")}" })
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        return ("Concluded", body)
+    }
+
+    if tname == "ask_user_question" {
+        let body = sm_question_body(json_get_plain(details, "questionText"), lr)
+        if lr {
+            let ob = sm_option_body(details, "ask", ctx.answered_inputs.lookup(msg_index), .None)
+            for l in ob { body.push(l.clone()) }
+            match json_get_plain(details, "text") {
+                .Some { value: t } => if !js_trim(t).is_empty() {
+                    body.push(BodyLine.Quoted { text: "The learner answered: ${js_trim(t)}", preserve_tab_stops: false })
+                },
+                .None => {},
+            }
+            match json_get_plain(details, "other") {
+                .Some { value: o } => if !js_trim(o).is_empty() {
+                    body.push(BodyLine.Raw { text: "**Other:**" })
+                    body.push(BodyLine.Quoted { text: o, preserve_tab_stops: false })
+                },
+                .None => {},
+            }
+            if obj_get(details, "dismissed") == .Some(json_bool(true)) {
+                body.push(BodyLine.Raw { text: "The learner skipped this question." })
+            }
+        } else {
+            let chosen: Vec<str> = Vec.new()
+            match obj_get(details, "answers") {
+                .Some { value: av } => {
+                    for a in json_items(av) {
+                        let lbl = sm_answer_label(a)
+                        if !lbl.is_empty() { chosen.push(lbl) }
+                    }
+                },
+                .None => {},
+            }
+            match json_get_plain(details, "other") {
+                .Some { value: o } => {
+                    let to = js_trim(o).clone()
+                    if !to.is_empty() { chosen.push(to) }
+                },
+                .None => {},
+            }
+            let text_ans = match json_get_plain(details, "text") {
+                .Some { value: t } => js_trim(t).clone(),
+                .None => "",
+            }
+            if !text_ans.is_empty() {
+                body.push(BodyLine.Raw { text: "The learner answered: ${text_ans}" })
+            } else if chosen.len() > 0u64 {
+                let joined = std.text.join(chosen, ", ")
+                body.push(BodyLine.Raw { text: "The learner chose: ${joined}" })
+            } else if obj_get(details, "dismissed") == .Some(json_bool(true)) {
+                body.push(BodyLine.Raw { text: "The learner skipped this question." })
+            }
+        }
+        sm_append_thinking(mut body, details, lr)
+        return ("Question", body)
+    }
+
+    let b: Vec<BodyLine> = Vec.new()
+    b.push(BodyLine.Raw { text: "*${tname} result delivered*" })
+    ("Tool", b)
+}
+
+fn sm_render_body(body: [BodyLine], learner_record: bool) -> str {
+    if learner_record {
+        let out: str = ""
+        for i in 0..body.len {
+            if i > 0u64 { out.push("\n\n") }
+            match body[i] {
+                BodyLine.Raw { text } => out.push(citations_to_readable_text(text)),
+                BodyLine.Quoted { text, preserve_tab_stops } => out.push(sm_quoted_markdown(text, preserve_tab_stops)),
+            }
+        }
+        out
+    } else {
+        let joined: str = ""
+        for i in 0..body.len {
+            if i > 0u64 { joined.push("\n\n") }
+            match body[i] {
+                BodyLine.Raw { text } => joined.push(text),
+                BodyLine.Quoted { text, .. } => joined.push(text),
+            }
+        }
+        citations_to_readable_text(joined)
+    }
+}
+
+fn sm_anchor_for(mid: str, message: std.json.Value, anchors: bool, ctx: SmContext) -> str needs { std.sys.Clock } {
+    let a: str = if anchors { " · ${mid}" } else { "" }
+    if ctx.learner_record {
+        let ts_val = obj_get(message, "timestamp")
+        let tstr = if ctx.use_local_tz {
+            sm_format_time_local(ts_val)
+        } else {
+            sm_format_time_offset(ts_val, ctx.tz_offset_secs ?? 0i64)
+        }
+        a.push(" · ")
+        a.push(tstr)
+    }
+    a
+}
+
+fn sm_message_markdown_with_ctx(
+    message: std.json.Value,
+    msg_index: u64,
+    mid: str,
+    anchors: bool,
+    ctx: SmContext,
+) -> Option<str> needs { std.sys.Clock } {
+    let role = json_get_plain(message, "role") ?? ""
+    let lr = ctx.learner_record
+    let anchor = sm_anchor_for(mid, message, anchors, ctx)
+    let parts: Vec<str> = Vec.new()
+
+    if role == "custom" {
+        let ct = json_get_plain(message, "customType") ?? ""
+        if ct == "selected-practice-dismissed" {
+            let show = match ctx.selected_practice {
+                .Some { value: sp } => sp.dismissals.contains(msg_index),
+                .None => false,
+            }
+            if show {
+                parts.push("### Dismissed${anchor}\n\nThe learner dismissed the problem.")
+            }
+        } else if ct == "plugin-problem-submission" {
+            let selected = is_selected_practice_submission(message, msg_index, ctx.selected_practice)
+            let submitted: Option<std.json.Value> = if selected {
+                match ctx.selected_practice {
+                    .Some { value: sp } => sp.admitted_attempts.lookup(msg_index),
+                    .None => .None,
+                }
+            } else {
+                read_plugin_problem_submission(obj_get(message, "details") ?? std.json.Value.Null)
+            }
+            match submitted {
+                .Some { value: sub } => {
+                    let entries: Vec<(str, std.json.Value)> = Vec.new()
+                    entries.push(("submission", obj_get(sub, "submission") ?? std.json.Value.Null))
+                    entries.push(("thinking", obj_get(sub, "thinking") ?? std.json.Value.Null))
+                    if !selected {
+                        match obj_get(sub, "processing") {
+                            .Some { value: proc } => entries.push(("processing", proc)),
+                            .None => {},
+                        }
+                    }
+                    let json_txt = write_json_pretty_two(json_object(entries))
+                    parts.push("### Learner${anchor}\n\n```json\n${json_txt}\n```")
+                },
+                .None => {},
+            }
+        } else if lr && ct == "practice-thinking" {
+            match obj_get(message, "details") {
+                .Some { value: d } => match json_get_plain(d, "text") {
+                    .Some { value: t } => if !js_trim(t).is_empty() {
+                        parts.push("### Learner (notes on the problem)${anchor}\n\n${sm_quoted_markdown(t, false)}")
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+    } else if role == "user" {
+        match obj_get(message, "content") {
+            .Some { value: c } => {
+                let texts = user_facing_text_of(c, std.Set.new())
+                for t in texts {
+                    let plain = decode_internal_str(t)
+                    let rendered = if lr { sm_quoted_markdown(plain, false) } else { js_trim(citations_to_readable_text(plain)).clone() }
+                    parts.push("### Learner${anchor}\n\n${rendered}")
+                }
+            },
+            .None => {},
+        }
+    } else if role == "assistant" {
+        match obj_get(message, "content") {
+            .Some { value: c } => {
+                let texts = user_facing_text_of(c, ctx.failed_output_calls)
+                for t in texts {
+                    let plain = decode_internal_str(t)
+                    parts.push("### Teacher${anchor}\n\n${js_trim(plain)}")
+                }
+                let blocks = json_items(c)
+                for ci in 0..blocks.len() {
+                    let b = blocks[ci]
+                    if json_get_plain(b, "type") != .Some("toolCall") { continue }
+                    match read_plugin_question_message_annotation(message, ci) {
+                        PluginQuestionAnnotation.Posed { snapshot } => {
+                            let q = match obj_get(snapshot, "input") {
+                                .Some { value: inp } => json_get_plain(inp, "question") ?? "",
+                                .None => "",
+                            }
+                            parts.push("### Question${anchor}\n\n${q}")
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    } else if role == "toolResult" {
+        let is_err = match obj_get(message, "isError") { .Some { value: v } => match v { .Bool { value: b } => b, _ => false }, .None => false }
+        let tname = json_get_plain(message, "toolName") ?? ""
+        if is_err || tname == send_to_user_tool() { return .None }
+        if json_has(message, "lhPracticePose") || json_has(message, "lhPracticeClose") {
+            let vis: Option<SelectedPracticePublicResult> = match ctx.selected_practice {
+                .Some { value: sp } => sp.public_results.lookup(msg_index),
+                .None => .None,
+            }
+            return match vis {
+                .Some { value: v } => .Some { value: "### ${v.kind}${anchor}\n\n${citations_to_readable_text(v.statement)}" },
+                .None => .None,
+            }
+        }
+        let (heading, body) = sm_tool_result_body(message, msg_index, ctx)
+        let rendered = sm_render_body(body.view_of(), lr)
+        parts.push("### ${heading}${anchor}\n\n${rendered}")
+    }
+
+    if parts.len() > 0u64 {
+        .Some { value: std.text.join(parts, "\n\n") }
+    } else {
+        .None
+    }
+}
+
+fn sm_session_markdown_impl(messages: [std.json.Value], opts: SessionMarkdownOptions, use_local_tz: bool) -> str needs { std.sys.Clock } {
+    let blocks: Vec<str> = Vec.new()
+    match opts.title {
+        .Some { value: t } => if !t.is_empty() { blocks.push("# ${t}") },
+        .None => {},
+    }
+    if opts.learner_record {
+        match opts.created_at {
+            .Some { value: ca } => {
+                let cv = json_pstr(ca)
+                let tstr = if use_local_tz {
+                    sm_format_time_local(.Some { value: cv })
+                } else {
+                    sm_format_time_offset(.Some { value: cv }, opts.tz_offset_secs ?? 0i64)
+                }
+                blocks.push("**Created:** ${tstr}")
+            },
+            .None => {},
+        }
+    }
+    let ctx = sm_build_context(messages, opts.learner_record, opts.tz_offset_secs, use_local_tz)
+    for i in 0..messages.len {
+        let m = messages[i]
+        let mid = json_get_plain(m, "id") ?? ""
+        match sm_message_markdown_with_ctx(m, i, mid, opts.anchors, ctx) {
+            .Some { value: block } => blocks.push(block),
+            .None => {},
+        }
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+pub fn session_markdown(messages: [std.json.Value], opts: SessionMarkdownOptions) -> str {
+    provide { std.sys.Clock.Fixed } {
+        sm_session_markdown_impl(messages, opts, false)
+    }
+}
+
+pub fn session_markdown_local(messages: [std.json.Value], opts: SessionMarkdownOptions) -> str needs { std.sys.Clock } {
+    sm_session_markdown_impl(messages, opts, true)
+}
+
+pub fn message_markdown(message: std.json.Value, mid: str, anchors: bool) -> Option<str> {
+    let arr: Vec<std.json.Value> = Vec.new()
+    arr.push(message.clone())
+    provide { std.sys.Clock.Fixed } {
+        let ctx = sm_build_context(arr.view_of(), false, .None, false)
+        sm_message_markdown_with_ctx(message, 0u64, mid, anchors, ctx)
+    }
+}
+
+pub fn slugify_markdown_title(title: str) -> str {
+    let bytes: [u8] = title
+    let out: Vec<u8> = Vec.new()
+    let prev_dash = true
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        let is_upper = b >= 0x41u8 && b <= 0x5au8
+        let is_lower = b >= 0x61u8 && b <= 0x7au8
+        let is_digit = b >= 0x30u8 && b <= 0x39u8
+        if is_upper {
+            out.push(b + 32u8)
+            prev_dash = false
+        } else if is_lower || is_digit {
+            out.push(b)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push(0x2du8)
+            prev_dash = true
+        }
+    }
+    while out.len() > 0u64 && out[out.len() - 1u64] == 0x2du8 {
+        let _ = try { out.pop()? } catch { NotFound {} => 0u8 }
+    }
+    if out.len() > 60u64 {
+        let cut: Vec<u8> = out.slice(0u64, 60u64)
+        while cut.len() > 0u64 && cut[cut.len() - 1u64] == 0x2du8 {
+            let _ = try { cut.pop()? } catch { NotFound {} => 0u8 }
+        }
+        out = cut
+    }
+    if out.len() == 0u64 { return "session" }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "session" }
+}

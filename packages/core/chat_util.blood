@@ -1,0 +1,152 @@
+namespace core
+
+// Shared helpers for chat helpers: JSON values hold internal strings; plain
+// constants and plain exits convert explicitly.
+
+pub fn istr(s: str) -> str {
+    encode_internal_str(s)
+}
+
+pub fn pstr(s: str) -> str {
+    decode_internal_str(s)
+}
+
+pub fn json_istr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn json_pstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: encode_internal_str(s) }
+}
+
+pub fn json_get_istr(v: std.json.Value, key: str) -> Option<str> {
+    match obj_get(v, key) {
+        .Some { value } => match value {
+            .Str { value: s } => .Some { value: s },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn json_get_plain(v: std.json.Value, key: str) -> Option<str> {
+    match json_get_istr(v, key) {
+        .Some { value: s } => .Some { value: decode_internal_str(s) },
+        .None => .None,
+    }
+}
+
+pub fn json_has(v: std.json.Value, key: str) -> bool {
+    obj_get(v, key).is_some()
+}
+
+pub fn json_is_object(v: std.json.Value) -> bool {
+    v.is_object()
+}
+
+pub fn json_is_array(v: std.json.Value) -> bool {
+    v.is_array()
+}
+
+pub fn json_is_string(v: std.json.Value) -> bool {
+    match v {
+        .Str { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn json_is_bool(v: std.json.Value) -> bool {
+    match v {
+        .Bool { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn json_is_number(v: std.json.Value) -> bool {
+    match v {
+        .Number { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn json_number_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None },
+        _ => .None,
+    }
+}
+
+pub fn json_safe_int(v: std.json.Value) -> Option<i64> {
+    match json_number_f64(v) {
+        .Some { value: x } => {
+            if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 { return .None }
+            if x < -9007199254740991.0 || x > 9007199254740991.0 { return .None }
+            let t = x.trunc()
+            if t != x { return .None }
+            .Some { value: t.to_i64() }
+        },
+        .None => .None,
+    }
+}
+
+pub fn json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn json_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                out.push(keys.get(i).clone())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn json_trimmed_nonempty(v: std.json.Value) -> bool {
+    match v {
+        .Str { value: s } => !js_trim(decode_internal_str(s)).is_empty(),
+        _ => false,
+    }
+}
+
+pub fn json_js_string(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => {
+            let x: f64 = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 / 0.0 }
+            if std.f64.is_nan(x) { "NaN" } else if x == 1.0 / 0.0 { "Infinity" } else if x == -1.0 / 0.0 { "-Infinity" } else { js_number(x) }
+        },
+        .Str { value } => decode_internal_str(value),
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0u64 { out.push(",") }
+                let item = items.get(i)
+                match item {
+                    .Null => {},
+                    _ => out.push(json_js_string(item)),
+                }
+            }
+            out
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+pub fn json_undefined_string() -> str {
+    "undefined"
+}

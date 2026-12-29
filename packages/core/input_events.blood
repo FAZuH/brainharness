@@ -1,0 +1,506 @@
+namespace core
+
+// Ports parseDismissInput, dismissAppends, assertPluginQuestionInputAllowed,
+// parseChatInput (and artifact-ui input/target checks) from
+// packages/util/src/input-events.ts and
+// packages/server/src/handlers/routes/chats/[id]/artifact-ui/route.ts.
+
+pub struct SelectedProblemTarget {
+    pub problem_id: str,
+    pub occurrence: PluginQuestionOccurrence,
+}
+
+pub enum DismissInput {
+    DismissPluginQuestion { question_id: Option<str>, occurrence: PluginQuestionOccurrence },
+    Dismiss { tool_call_id: str, answer: std.json.Value },
+    DismissProblem { problem_call_id: str, selected: Option<SelectedProblemTarget> },
+}
+
+pub enum ChatInput {
+    PluginQuestionAnswer {
+        question_id: str,
+        occurrence: PluginQuestionOccurrence,
+        answer: std.json.Value,
+        thinking: Option<str>,
+        reading_thinking: Option<str>,
+        images: Option<std.json.Value>,
+    },
+    PluginProblemSubmission {
+        problem_id: str,
+        occurrence: PluginQuestionOccurrence,
+        submission: std.json.Value,
+        thinking: Option<str>,
+        images: Option<std.json.Value>,
+    },
+    Text { text: str, images: Option<Vec<std.json.Value>> },
+    Answer {
+        tool_call_id: str,
+        answer: std.json.Value,
+        occurrence: Option<PluginQuestionOccurrence>,
+    },
+    Continue,
+    Retry,
+    RetryQuestion { message_id: str, content_index: u64, tool_call_id: str },
+    Thinking {
+        problem_call_id: str,
+        text: str,
+        images: Option<Vec<std.json.Value>>,
+        occurrence: Option<PluginQuestionOccurrence>,
+    },
+    Next,
+}
+
+pub struct ArtifactUiInput {
+    pub message_id: str,
+    pub inverted: bool,
+}
+
+fn ie_type_string(obj: std.json.Value) -> str {
+    match obj_get(obj, "type") {
+        .Some { value: tv } => json_js_string(tv),
+        .None => json_undefined_string(),
+    }
+}
+
+fn ie_parse_occurrence(v: std.json.Value) -> Result<PluginQuestionOccurrence, str> {
+    if !v.is_object() { return .Err("Plugin question input requires an exact occurrence") }
+    let mid = match json_get_istr(v, "messageId") {
+        .Some { value: s } => if s.is_empty() { return .Err("Plugin question input requires an exact occurrence") } else { s },
+        .None => return .Err("Plugin question input requires an exact occurrence"),
+    }
+    let tid = match json_get_istr(v, "toolCallId") {
+        .Some { value: s } => if s.is_empty() { return .Err("Plugin question input requires an exact occurrence") } else { s },
+        .None => return .Err("Plugin question input requires an exact occurrence"),
+    }
+    let tname = match json_get_istr(v, "toolName") {
+        .Some { value: s } => if s.is_empty() { return .Err("Plugin question input requires an exact occurrence") } else { s },
+        .None => return .Err("Plugin question input requires an exact occurrence"),
+    }
+    let ci = match obj_get(v, "contentIndex") {
+        .Some { value: cv } => match json_safe_int(cv) {
+            .Some { value: n } => if n < 0i64 { return .Err("Plugin question input requires an exact occurrence") } else { n.to_u64() },
+            .None => return .Err("Plugin question input requires an exact occurrence"),
+        },
+        .None => return .Err("Plugin question input requires an exact occurrence"),
+    }
+    .Ok { value: PluginQuestionOccurrence { message_id: mid, content_index: ci, tool_call_id: tid, tool_name: tname } }
+}
+
+fn ie_parse_images(v: Option<std.json.Value>) -> Result<Option<Vec<std.json.Value>>, str> {
+    match v {
+        .None => .Ok(.None),
+        .Some { value: iv } => match validate_plugin_submission_image_array(iv) {
+            .Ok { value: imgs } => if imgs.len() > 0u64 { .Ok(.Some { value: imgs }) } else { .Ok(.None) },
+            .Err { error } => .Err(error),
+        },
+    }
+}
+
+fn ie_parse_image_channels(v: Option<std.json.Value>) -> Result<Option<std.json.Value>, str> {
+    match v {
+        .None => .Ok(.None),
+        .Some { value: iv } => match validate_plugin_submission_images(iv) {
+            .Ok { value: imgs } => if json_keys(imgs).len() > 0u64 { .Ok(.Some { value: imgs }) } else { .Ok(.None) },
+            .Err { error } => .Err(error),
+        },
+    }
+}
+
+fn ie_parse_optional_occurrence(v: Option<std.json.Value>, has_images: bool) -> Result<Option<PluginQuestionOccurrence>, str> {
+    match v {
+        .Some { value: ov } => match ie_parse_occurrence(ov) {
+            .Ok { value: o } => .Ok(.Some { value: o }),
+            .Err { error } => .Err(error),
+        },
+        .None => if has_images { .Err("Image-bearing submissions require an exact occurrence") } else { .Ok(.None) },
+    }
+}
+
+pub fn assert_plugin_question_input_allowed(messages: [std.json.Value], input_type: str) -> Result<(), str> {
+    if input_type == "plugin-question-answer" || input_type == "dismiss-plugin-question" {
+        return .Ok(())
+    }
+    let calls = plugin_question_calls_of(messages)
+    for c in calls {
+        if c.status == "answerable" || c.status == "unreadable" {
+            return .Err("Answer or dismiss the pending plugin question first")
+        }
+    }
+    .Ok(())
+}
+
+pub fn parse_dismiss_input(input: std.json.Value) -> Result<DismissInput, str> {
+    if !input.is_object() { return .Err("input must be an object") }
+    let t = ie_type_string(input)
+    if t == "dismiss-plugin-question" {
+        let qid: Option<str> = if json_has(input, "questionId") {
+            match json_get_istr(input, "questionId") {
+                .Some { value: s } => if s.is_empty() { return .Err("dismiss-plugin-question requires a valid questionId") } else { .Some { value: s } },
+                .None => return .Err("dismiss-plugin-question requires a valid questionId"),
+            }
+        } else {
+            .None
+        }
+        let occ = match obj_get(input, "occurrence") {
+            .Some { value: ov } => match ie_parse_occurrence(ov) {
+                .Ok { value: o } => o,
+                .Err { error } => return .Err(error),
+            },
+            .None => return .Err("Plugin question input requires an exact occurrence"),
+        }
+        return .Ok { value: DismissInput.DismissPluginQuestion { question_id: qid, occurrence: occ } }
+    }
+    if t == "dismiss-problem" {
+        let pcid = match json_get_istr(input, "problemCallId") {
+            .Some { value: s } => if s.is_empty() { return .Err("dismiss-problem input requires problemCallId") } else { s },
+            .None => return .Err("dismiss-problem input requires problemCallId"),
+        }
+        let selected: Option<SelectedProblemTarget> = if json_has(input, "selected") {
+            let target = match obj_get(input, "selected") {
+                .Some { value: tv } => tv,
+                .None => return .Err("Selected practice dismissal requires an exact saved problem"),
+            }
+            if !target.is_object() {
+                return .Err("Selected practice dismissal requires an exact saved problem")
+            }
+            let pid = match json_get_istr(target, "problemId") {
+                .Some { value: s } => if s.is_empty() { return .Err("Selected practice dismissal requires an exact saved problem") } else { s },
+                .None => return .Err("Selected practice dismissal requires an exact saved problem"),
+            }
+            let occ = match obj_get(target, "occurrence") {
+                .Some { value: ov } => match ie_parse_occurrence(ov) {
+                    .Ok { value: o } => o,
+                    .Err { error } => return .Err(error),
+                },
+                .None => return .Err("Plugin question input requires an exact occurrence"),
+            }
+            .Some { value: SelectedProblemTarget { problem_id: pid, occurrence: occ } }
+        } else {
+            .None
+        }
+        return .Ok { value: DismissInput.DismissProblem { problem_call_id: pcid, selected } }
+    }
+    if t != "dismiss" {
+        return .Err("unknown input type: ${t}")
+    }
+    let tid = match json_get_istr(input, "toolCallId") {
+        .Some { value: s } => if s.is_empty() { return .Err("dismiss input requires toolCallId") } else { s },
+        .None => return .Err("dismiss input requires toolCallId"),
+    }
+    let answer = match obj_get(input, "answer") {
+        .Some { value: a } => if !a.is_object() { return .Err("dismiss input requires the dismissal answer object") } else { a },
+        .None => return .Err("dismiss input requires the dismissal answer object"),
+    }
+    let is_dismissed = match obj_get(answer, "dismissed") {
+        .Some { value: dv } => match dv { .Bool { value: b } => b, _ => false },
+        .None => false,
+    }
+    if !is_dismissed {
+        return .Err("dismiss input's answer must be a dismissal (dismissed: true)")
+    }
+    .Ok { value: DismissInput.Dismiss { tool_call_id: tid, answer } }
+}
+
+pub fn dismiss_appends_at(
+    messages: [std.json.Value],
+    input: DismissInput,
+    msg_id: str,
+    timestamp_ms: u64,
+) -> Result<Vec<std.json.Value>, str> {
+    let itype = match input {
+        DismissInput.DismissPluginQuestion { .. } => "dismiss-plugin-question",
+        DismissInput.DismissProblem { .. } => "dismiss-problem",
+        DismissInput.Dismiss { .. } => "dismiss",
+    }
+    match assert_plugin_question_input_allowed(messages, itype) {
+        .Ok { .. } => {},
+        .Err { error } => return .Err(error),
+    }
+    match input {
+        DismissInput.DismissPluginQuestion { .. } => {
+            .Err("Plugin question dismissal requires canonical server validation")
+        },
+        DismissInput.DismissProblem { problem_call_id, selected } => {
+            let active = match active_problem_of(messages, false) {
+                .Some { value: a } => a,
+                .None => return .Err("dismiss-problem input targets no active problem"),
+            }
+            if active.tool_call_id != problem_call_id {
+                return .Err("dismiss-problem input targets no active problem")
+            }
+            let is_v2 = match active.plugin_problem {
+                .Some { value: pp } => json_safe_int(obj_get(pp, "protocolVersion") ?? std.json.Value.Null) == .Some(2i64),
+                .None => false,
+            }
+            if is_v2 {
+                let occ = match active_problem_occurrence_of(messages) {
+                    .Some { value: o } => o,
+                    .None => return .Err("Selected practice dismissal targets no active problem"),
+                }
+                let sel = match selected.clone() {
+                    .Some { value: s } => s,
+                    .None => return .Err("Selected practice dismissal targets no active problem"),
+                }
+                let pp_pid: Option<str> = match active.plugin_problem {
+                    .Some { value: pp } => json_get_istr(pp, "problemId"),
+                    .None => .None,
+                }
+                if pp_pid != .Some(sel.problem_id.clone()) || !same_plugin_question_occurrence(occ, sel.occurrence) {
+                    return .Err("Selected practice dismissal targets no active problem")
+                }
+                let out: Vec<std.json.Value> = Vec.new()
+                out.push(new_selected_practice_dismissed_marker_at(msg_id, timestamp_ms, sel.problem_id, occ))
+                return .Ok { value: out }
+            }
+            if selected.is_some() {
+                return .Err("Selected practice dismissal targets no active problem")
+            }
+            let out: Vec<std.json.Value> = Vec.new()
+            out.push(new_problem_dismissed_marker_at(msg_id, timestamp_ms, problem_call_id))
+            .Ok { value: out }
+        },
+        DismissInput.Dismiss { tool_call_id, answer } => {
+            let pending = match dangling_question_of(messages) {
+                .Some { value: p } => p,
+                .None => return .Err("dismiss input targets no pending question call"),
+            }
+            if pending.tool_call_id != tool_call_id {
+                return .Err("dismiss input targets no pending question call")
+            }
+            let ans_kind = json_get_plain(answer, "kind") ?? ""
+            if ans_kind != tool_question_kind(pending.tool) {
+                return .Err("dismiss input's answer kind does not match the question")
+            }
+            let out: Vec<std.json.Value> = Vec.new()
+            out.push(new_answer_result_at(msg_id, timestamp_ms, tool_call_id, pending.tool, answer))
+            .Ok { value: out }
+        },
+    }
+}
+
+pub fn parse_chat_input(input: std.json.Value) -> Result<ChatInput, str> {
+    if !input.is_object() { return .Err("input must be an object") }
+    let t = ie_type_string(input)
+    if t == "plugin-problem-submission" {
+        let pid = match json_get_istr(input, "problemId") {
+            .Some { value: s } => if s.is_empty() { return .Err("plugin-problem-submission requires problemId") } else { s },
+            .None => return .Err("plugin-problem-submission requires problemId"),
+        }
+        let sub = match obj_get(input, "submission") {
+            .Some { value: s } => if !is_plugin_question_json(s) { return .Err("plugin-problem-submission requires finite JSON submission") } else { s },
+            .None => return .Err("plugin-problem-submission requires finite JSON submission"),
+        }
+        let thinking: Option<str> = if json_has(input, "thinking") {
+            match json_get_istr(input, "thinking") {
+                .Some { value: s } => .Some { value: s },
+                .None => return .Err("Problem thinking must be text"),
+            }
+        } else {
+            .None
+        }
+        let images: Option<std.json.Value> = if json_has(input, "images") {
+            match obj_get(input, "images") {
+                .Some { value: iv } => match prepare_plugin_problem_submission_images(iv) {
+                    .Ok { value: x } => .Some { value: x },
+                    .Err { .. } => return .Err("Invalid problem submission images"),
+                },
+                .None => return .Err("Invalid problem submission images"),
+            }
+        } else {
+            .None
+        }
+        let occ = match obj_get(input, "occurrence") {
+            .Some { value: ov } => match ie_parse_occurrence(ov) {
+                .Ok { value: o } => o,
+                .Err { error } => return .Err(error),
+            },
+            .None => return .Err("Plugin question input requires an exact occurrence"),
+        }
+        return .Ok {
+            value: ChatInput.PluginProblemSubmission {
+                problem_id: pid,
+                occurrence: occ,
+                submission: sub,
+                thinking,
+                images,
+            },
+        }
+    }
+    if t == "plugin-question-answer" {
+        let qid = match json_get_istr(input, "questionId") {
+            .Some { value: s } => if s.is_empty() { return .Err("plugin-question-answer requires questionId") } else { s },
+            .None => return .Err("plugin-question-answer requires questionId"),
+        }
+        let ans = match obj_get(input, "answer") {
+            .Some { value: a } => if !is_plugin_question_json(a) { return .Err("plugin-question-answer requires finite JSON answer") } else { a },
+            .None => return .Err("plugin-question-answer requires finite JSON answer"),
+        }
+        let thinking: Option<str> = if json_has(input, "thinking") {
+            match json_get_istr(input, "thinking") {
+                .Some { value: s } => .Some { value: s },
+                .None => return .Err("Plugin question thinking must be text"),
+            }
+        } else {
+            .None
+        }
+        let reading_thinking: Option<str> = if json_has(input, "readingThinking") {
+            match json_get_istr(input, "readingThinking") {
+                .Some { value: s } => .Some { value: s },
+                .None => return .Err("Plugin question thinking must be text"),
+            }
+        } else {
+            .None
+        }
+        let images = match ie_parse_image_channels(obj_get(input, "images")) {
+            .Ok { value: x } => x,
+            .Err { error } => return .Err(error),
+        }
+        let occ = match obj_get(input, "occurrence") {
+            .Some { value: ov } => match ie_parse_occurrence(ov) {
+                .Ok { value: o } => o,
+                .Err { error } => return .Err(error),
+            },
+            .None => return .Err("Plugin question input requires an exact occurrence"),
+        }
+        return .Ok {
+            value: ChatInput.PluginQuestionAnswer {
+                question_id: qid,
+                occurrence: occ,
+                answer: ans,
+                thinking,
+                reading_thinking,
+                images,
+            },
+        }
+    }
+    if t == "text" {
+        let images = match ie_parse_images(obj_get(input, "images")) {
+            .Ok { value: x } => x,
+            .Err { error } => return .Err(error),
+        }
+        let has_images = images.is_some()
+        let text = match json_get_istr(input, "text") {
+            .Some { value: s } => {
+                if js_trim(decode_internal_str(s)).is_empty() && !has_images {
+                    return .Err("text input requires non-empty text or images")
+                }
+                s
+            },
+            .None => return .Err("text input requires non-empty text or images"),
+        }
+        return .Ok { value: ChatInput.Text { text, images } }
+    }
+    if t == "answer" {
+        let tid = match json_get_istr(input, "toolCallId") {
+            .Some { value: s } => if s.is_empty() { return .Err("answer input requires toolCallId") } else { s },
+            .None => return .Err("answer input requires toolCallId"),
+        }
+        let raw_ans = match obj_get(input, "answer") {
+            .Some { value: a } => if !a.is_object() { return .Err("answer input requires the graded answer object") } else { a },
+            .None => return .Err("answer input requires the graded answer object"),
+        }
+        let images = match ie_parse_image_channels(obj_get(raw_ans, "images")) {
+            .Ok { value: x } => x,
+            .Err { error } => return .Err(error),
+        }
+        let occ = match ie_parse_optional_occurrence(obj_get(input, "occurrence"), images.is_some()) {
+            .Ok { value: o } => o,
+            .Err { error } => return .Err(error),
+        }
+        let cleaned = object_without(raw_ans, "images")
+        match images {
+            .Some { value: imgs } => { cleaned = object_set(cleaned, "images", imgs) },
+            .None => {},
+        }
+        return .Ok { value: ChatInput.Answer { tool_call_id: tid, answer: cleaned, occurrence: occ } }
+    }
+    if t == "continue" { return .Ok { value: ChatInput.Continue } }
+    if t == "retry" { return .Ok { value: ChatInput.Retry } }
+    if t == "retry-question" {
+        let mid = match json_get_istr(input, "messageId") {
+            .Some { value: s } => if s.is_empty() { return .Err("retry-question input requires an exact question occurrence") } else { s },
+            .None => return .Err("retry-question input requires an exact question occurrence"),
+        }
+        let tid = match json_get_istr(input, "toolCallId") {
+            .Some { value: s } => if s.is_empty() { return .Err("retry-question input requires an exact question occurrence") } else { s },
+            .None => return .Err("retry-question input requires an exact question occurrence"),
+        }
+        let ci = match obj_get(input, "contentIndex") {
+            .Some { value: cv } => match json_safe_int(cv) {
+                .Some { value: n } => if n < 0i64 { return .Err("retry-question input requires an exact question occurrence") } else { n.to_u64() },
+                .None => return .Err("retry-question input requires an exact question occurrence"),
+            },
+            .None => return .Err("retry-question input requires an exact question occurrence"),
+        }
+        return .Ok { value: ChatInput.RetryQuestion { message_id: mid, content_index: ci, tool_call_id: tid } }
+    }
+    if t == "thinking" {
+        let pcid = match json_get_istr(input, "problemCallId") {
+            .Some { value: s } => if s.is_empty() { return .Err("thinking input requires problemCallId") } else { s },
+            .None => return .Err("thinking input requires problemCallId"),
+        }
+        let images = match ie_parse_images(obj_get(input, "images")) {
+            .Ok { value: x } => x,
+            .Err { error } => return .Err(error),
+        }
+        let has_images = images.is_some()
+        let occ = match ie_parse_optional_occurrence(obj_get(input, "occurrence"), has_images) {
+            .Ok { value: o } => o,
+            .Err { error } => return .Err(error),
+        }
+        let text = match json_get_istr(input, "text") {
+            .Some { value: s } => {
+                if js_trim(decode_internal_str(s)).is_empty() && !has_images {
+                    return .Err("thinking input requires non-empty text or images")
+                }
+                s
+            },
+            .None => return .Err("thinking input requires non-empty text or images"),
+        }
+        return .Ok { value: ChatInput.Thinking { problem_call_id: pcid, text, images, occurrence: occ } }
+    }
+    if t == "next" { return .Ok { value: ChatInput.Next } }
+    .Err("unknown input type: ${t}")
+}
+
+pub fn parse_artifact_ui_input(input: std.json.Value) -> Result<ArtifactUiInput, str> {
+    if !input.is_object() {
+        return .Err("input must be { messageId: string, inverted: boolean }")
+    }
+    let message_id = match json_get_istr(input, "messageId") {
+        .Some { value: s } => s,
+        .None => return .Err("input must be { messageId: string, inverted: boolean }"),
+    }
+    let inverted = match obj_get(input, "inverted") {
+        .Some { value: iv } => match iv { .Bool { value: b } => b, _ => return .Err("input must be { messageId: string, inverted: boolean }") },
+        .None => return .Err("input must be { messageId: string, inverted: boolean }"),
+    }
+    .Ok { value: ArtifactUiInput { message_id, inverted } }
+}
+
+pub fn artifact_ui_target_ok(messages: [std.json.Value], message_id: str) -> bool {
+    for i in 0..messages.len {
+        let m = messages[i]
+        if json_get_istr(m, "id") == .Some(message_id.clone()) {
+            match obj_get(m, "details") {
+                .Some { value: d } => {
+                    let kind = json_get_plain(d, "kind") ?? ""
+                    return kind == "demo" || kind == "visual"
+                },
+                .None => return false,
+            }
+        }
+    }
+    false
+}
+
+pub fn apply_artifact_ui_inverted(
+    messages: [std.json.Value],
+    message_id: str,
+    inverted: bool,
+) -> Result<Vec<std.json.Value>, str> {
+    if !artifact_ui_target_ok(messages, message_id) {
+        return .Err("No demo/figure steer with that message id")
+    }
+    .Ok { value: set_steer_ui_inverted(messages, decode_internal_str(message_id), inverted) }
+}

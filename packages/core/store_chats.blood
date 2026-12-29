@@ -203,6 +203,14 @@ pub fn chat_summary(record: ChatRecord) -> ChatRecord {
         .None => {},
     }
     stripped = object_set(stripped, "messageCount", json_u64(record.message_count()))
+    let raw_messages = match obj_get(record.raw, "messages") {
+        .Some { value } => json_items(value),
+        .None => [],
+    }
+    let ms = raw_messages.view_of()
+    stripped = object_set(stripped, "phase", json_str(phase_at_3_lh(ms)))
+    stripped = object_set(stripped, "pendingQuestion", json_bool(dangling_question_of(ms).is_some()))
+    stripped = object_set(stripped, "pendingProblem", json_bool(active_problem_of(ms, false).is_some()))
     ChatRecord { raw: stripped }
 }
 
