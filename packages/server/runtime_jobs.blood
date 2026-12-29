@@ -1,0 +1,1374 @@
+namespace server
+
+// Runtime job wake pipeline, abort registry, pending-delivery restore and
+// stale-job recovery, ported from old-ts packages/server/src/runtime/jobs.ts.
+// Turn runner and respawn do not exist in Blood yet: callers pass seams via
+// the *_with entrypoints, and default entrypoints use no-op seams that never
+// mark an undelivered job delivered or mutate a running job to "recovering".
+// Plugin workers and plugin records are dropped on purpose.
+//
+// Lock ordering: always acquire data_lock BEFORE JobRuntime.state, never the
+// reverse.
+
+const RJ_SWEEP_THROTTLE_MS: u64 = 30_000u64
+
+const RJ_HANDOFF_TEXT: str = "Next: plan the full teaching arc from my current understanding to the goal understanding. Apply the teaching methodology in your system prompt, and find the optimal way to teach me this. Find the unconditional truths, plan the motivated derivations/discoveries, so every reasoning step has to land as obviously true. Take your time here and really think this through. When it's genuinely reasoned out, call plan_init and present the plan; I'll accept it or ask for changes."
+
+@derive(Copy)
+pub struct WakeOutcome {
+    pub status: i64,
+    pub turn_running: bool,
+}
+
+@derive(Copy)
+pub enum TurnRunnerSeam {
+    Noop,
+    Wired,
+}
+
+@derive(Copy)
+pub enum RespawnSeam {
+    Noop,
+    Wired,
+}
+
+pub struct AbortOutcome {
+    pub ok: bool,
+    pub reason: Option<str>,
+}
+
+pub struct QueuedSteer {
+    pub steer: std.json.Value,
+    pub waking: bool,
+    pub deferred: bool,
+    pub handed_to: Option<u64>,
+    pub wake_agent: Option<u64>,
+}
+
+pub struct UserSteerEntry {
+    pub message: std.json.Value,
+    pub handed_to: Option<u64>,
+}
+
+priv struct JobRuntimeState {
+    queues: std.Map<str, Vec<QueuedSteer>>,
+    user_steers: std.Map<str, Vec<UserSteerEntry>>,
+    failed_handoffs: std.Set<str>,
+    live_jobs: std.Set<str>,
+    aborted_jobs: std.Set<str>,
+    running_turns: std.Set<str>,
+    last_sweep_ms: u64,
+    last_sweep_set: bool,
+}
+
+pub struct JobRuntime {
+    state: std.sync.Mutex<JobRuntimeState>,
+}
+
+pub fn job_runtime_new() -> JobRuntime {
+    JobRuntime {
+        state: std.sync.Mutex.new(JobRuntimeState {
+            queues: std.Map.new<str, Vec<QueuedSteer>>(),
+            user_steers: std.Map.new<str, Vec<UserSteerEntry>>(),
+            failed_handoffs: std.Set.new<str>(),
+            live_jobs: std.Set.new<str>(),
+            aborted_jobs: std.Set.new<str>(),
+            running_turns: std.Set.new<str>(),
+            last_sweep_ms: 0u64,
+            last_sweep_set: false,
+        }),
+    }
+}
+
+pub fn job_runtime_close(move rt: JobRuntime) {
+    let _ = std.sync.Mutex.into_inner(move rt.state)
+}
+
+priv fn rj_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 { return 0u64 }
+    (ns / 1_000_000i64).to_u64()
+}
+
+priv fn rj_mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn rj_json_f64(x: f64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: core.js_number(x) } }
+}
+
+priv fn rj_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn rj_starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if rj_ascii_lower_byte(s.byte(i)) != rj_ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rj_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => {
+            let x: f64 = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 }
+            x != 0.0
+        },
+        .Str { value } => !value.is_empty(),
+        _ => true,
+    }
+}
+
+priv fn rj_is_native_session_kind(kind: str) -> bool {
+    kind == "teach" || kind == "practice"
+}
+
+priv fn rj_is_env_test() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("NODE_ENV") {
+        .Some { value } => value == "test",
+        .None => false,
+    }
+}
+
+priv fn rj_steer_id(steer: std.json.Value) -> str {
+    core.obj_get_str(steer, "id") ?? ""
+}
+
+priv fn rj_steer_custom_type(steer: std.json.Value) -> str {
+    core.obj_get_str(steer, "customType") ?? ""
+}
+
+priv fn rj_job_id_of_steer(steer: std.json.Value) -> Option<str> {
+    let details = match core.obj_get_obj(steer, "details") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    core.obj_get_str(details, "jobId")
+}
+
+priv fn rj_chat_id_of_steer(data_dir: str, steer: std.json.Value) -> str needs { std.sys.Fs } {
+    if rj_steer_custom_type(steer) == "probe-handoff" {
+        match core.obj_get_obj(steer, "details") {
+            .Some { value } => return core.obj_get_str(value, "chatId") ?? "",
+            .None => return "",
+        }
+    }
+    match rj_job_id_of_steer(steer) {
+        .Some { value: job_id } => match core.job_store_get(data_dir, job_id) {
+            .Some { value: job } => job.chat_id() ?? "",
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn rj_delivery_status(job: core.JobRecord) -> Option<str> {
+    let delivery = match job.delivery() {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !delivery.is_object() { return .None }
+    core.obj_get_str(delivery, "status")
+}
+
+priv fn rj_delivery_kind(job: core.JobRecord) -> Option<str> {
+    let delivery = match job.delivery() {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !delivery.is_object() { return .None }
+    core.obj_get_str(delivery, "kind")
+}
+
+priv fn rj_chat_messages(chat: core.ChatRecord) -> Vec<std.json.Value> {
+    match chat.messages_json() {
+        .Some { value } => core.json_items(value),
+        .None => Vec.new<std.json.Value>(),
+    }
+}
+
+priv fn rj_delivery_with_status(delivery: std.json.Value, status: str) -> std.json.Value {
+    core.object_set(delivery, "status", core.json_str(status))
+}
+
+priv fn rj_job_has_result(job: core.JobRecord) -> bool {
+    match job.result() {
+        .Some { value } => rj_truthy(value),
+        .None => false,
+    }
+}
+
+// ─── Steer builders & predicates ─────────────────────────────────────────────
+
+pub fn is_subagent_failure(kind: str, result: std.json.Value) -> bool {
+    if kind == "plugin" {
+        let outcome = match core.obj_get_obj(result, "outcome") {
+            .Some { value } => value,
+            .None => return true,
+        }
+        let status = core.obj_get_str(outcome, "status") ?? ""
+        return status != "succeeded"
+    }
+    if kind == "research" {
+        let sources_len = match core.obj_get(result, "sources") {
+            .Some { value } => match value {
+                .List { items } => items.len(),
+                _ => 1u64,
+            },
+            .None => 1u64,
+        }
+        if sources_len != 0u64 { return false }
+        let brief = core.decode_internal_str(core.obj_get_str(result, "brief") ?? "")
+        return rj_starts_with_ci(brief, "Research failed:")
+    }
+    if kind == "demo" {
+        return match core.obj_get_str(result, "html") {
+            .Some { value } => value.is_empty(),
+            .None => true,
+        }
+    }
+    if kind == "pdf" {
+        let brief = core.decode_internal_str(core.obj_get_str(result, "brief") ?? "")
+        return rj_starts_with_ci(brief, "PDF failed:")
+    }
+    match core.obj_get_str(result, "svg") {
+        .Some { value } => value.is_empty(),
+        .None => true,
+    }
+}
+
+priv fn rj_steer_text(kind: str, result: std.json.Value) -> str {
+    if kind == "plugin" {
+        return core.obj_get_str(result, "text") ?? ""
+    }
+    if is_subagent_failure(kind, result) {
+        if kind == "research" {
+            let brief = core.obj_get_str(result, "brief") ?? ""
+            return "${brief}\n\nContinue with what you can establish and flag the uncertainty to the learner."
+        }
+        if kind == "demo" {
+            let title = core.obj_get_str(result, "title") ?? ""
+            let notes = core.obj_get_str(result, "notes") ?? "unknown reason"
+            return "The demo \"${title}\" could not be built: ${notes}. Fall back to explaining in prose; if the brief was the problem, re-call demo with a tighter one."
+        }
+        if kind == "pdf" {
+            let brief = core.obj_get_str(result, "brief") ?? ""
+            return "${brief}\n\nContinue with what you can establish from the session and flag the gap to the learner."
+        }
+        let notes = core.obj_get_str(result, "notes") ?? "unknown reason"
+        return "The figure could not be made: ${notes}. Fall back to prose or mermaid, or re-call visual with a tighter brief."
+    }
+    if kind == "research" {
+        let brief = core.obj_get_str(result, "brief") ?? ""
+        return "Research complete — the researcher's full brief follows. Weave it into the lesson and cite its sources when you use its findings:\n\n${brief}"
+    }
+    if kind == "pdf" {
+        let path = core.obj_get_str(result, "path") ?? ""
+        let brief = core.obj_get_str(result, "brief") ?? ""
+        return "PDF reading complete — the reader's brief on \"${path}\" follows, with page citations. Weave it into the lesson and cite pages when you use it:\n\n${brief}"
+    }
+    if kind == "demo" {
+        let title = core.obj_get_str(result, "title") ?? ""
+        let notes = core.obj_get_str(result, "notes") ?? "(none)"
+        return "The demo \"${title}\" is built, headlessly tested, and rendered in the lesson. Builder notes: ${notes}.\nTeach with it — reference its controls by name and point the learner at what to try."
+    }
+    let has_image = match core.obj_get(result, "image") {
+        .Some { value } => rj_truthy(value),
+        .None => false,
+    }
+    let notes = core.obj_get_str(result, "notes") ?? "(none)"
+    if has_image {
+        return "The annotated image is drawn, verified by inspection, and rendered in the lesson. Maker notes: ${notes}.\nReference its marks as you teach."
+    }
+    "The figure is drawn, verified by inspection, and rendered in the lesson. Maker notes: ${notes}.\nReference its elements as you teach."
+}
+
+priv fn rj_abort_text(kind: str) -> str {
+    if kind == "plugin" {
+        return "The learner aborted the background job before computation completed. Acknowledge it briefly and continue without waiting for a result."
+    }
+    if kind == "research" {
+        return "Research aborted — the learner aborted the research job, so no brief is coming. Acknowledge it in one line and continue teaching without it (or offer to re-dispatch it)."
+    }
+    if kind == "demo" {
+        return "The demo job was aborted by the learner — no demo is coming. Acknowledge it in one line and teach the topic in prose instead (a re-dispatch is fine if the learner wants it)."
+    }
+    if kind == "pdf" {
+        return "The PDF reading job was aborted by the learner — no brief is coming. Acknowledge it in one line and continue without it (a re-dispatch is fine if the learner wants it)."
+    }
+    "The figure job was aborted by the learner — no figure is coming. Acknowledge it in one line and teach without it (a re-dispatch is fine if the learner wants it)."
+}
+
+pub fn build_subagent_steer(job: core.JobRecord, result: std.json.Value, now_ms: u64) -> std.json.Value {
+    let id = job.id() ?? ""
+    let kind = job.kind() ?? ""
+    let tool_call_id = job.tool_call_id() ?? ""
+    let details: Vec<(str, std.json.Value)> = Vec.new()
+    details.push(("jobId", core.json_str(id)))
+    details.push(("kind", core.json_str(kind)))
+    details.push(("toolCallId", core.json_str(tool_call_id)))
+    details.push(("result", result.clone()))
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("id", core.json_str("steer_${id}")))
+    out.push(("role", core.json_str("custom")))
+    out.push(("customType", core.json_str("subagent-steer")))
+    out.push(("content", core.json_str(rj_steer_text(kind, result))))
+    out.push(("display", core.json_bool(true)))
+    out.push(("details", core.json_object(details)))
+    out.push(("timestamp", rj_json_f64(now_ms.to_f64())))
+    core.json_object(out)
+}
+
+pub fn build_abort_steer(job: core.JobRecord, now_ms: u64) -> std.json.Value {
+    let id = job.id() ?? ""
+    let kind = job.kind() ?? ""
+    let tool_call_id = job.tool_call_id() ?? ""
+    let details: Vec<(str, std.json.Value)> = Vec.new()
+    details.push(("jobId", core.json_str(id)))
+    details.push(("kind", core.json_str(kind)))
+    details.push(("toolCallId", core.json_str(tool_call_id)))
+    details.push(("aborted", core.json_bool(true)))
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("id", core.json_str("steer_${id}")))
+    out.push(("role", core.json_str("custom")))
+    out.push(("customType", core.json_str("subagent-abort")))
+    out.push(("content", core.json_str(rj_abort_text(kind))))
+    out.push(("display", core.json_bool(true)))
+    out.push(("details", core.json_object(details)))
+    out.push(("timestamp", rj_json_f64(now_ms.to_f64())))
+    core.json_object(out)
+}
+
+pub fn build_job_failure_steer(job: core.JobRecord, failure: str, now_ms: u64) -> std.json.Value {
+    let id = job.id() ?? ""
+    let kind = job.kind() ?? ""
+    let tool_call_id = job.tool_call_id() ?? ""
+    let failure_int = failure.clone()
+    let details: Vec<(str, std.json.Value)> = Vec.new()
+    details.push(("jobId", core.json_str(id)))
+    details.push(("kind", core.json_str(kind)))
+    details.push(("toolCallId", core.json_str(tool_call_id)))
+    details.push(("failure", core.json_str(failure_int)))
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("id", core.json_str("steer_${id}")))
+    out.push(("role", core.json_str("custom")))
+    out.push(("customType", core.json_str("subagent-abort")))
+    out.push(("content", core.json_str("Background job recovery or delivery failed: ${failure_int}. No worker outcome can be asserted. Acknowledge the failure and continue without waiting for this result.")))
+    out.push(("display", core.json_bool(true)))
+    out.push(("details", core.json_object(details)))
+    out.push(("timestamp", rj_json_f64(now_ms.to_f64())))
+    core.json_object(out)
+}
+
+pub fn build_probe_handoff_steer(chat_id: str, now_ms: u64) -> std.json.Value {
+    let details: Vec<(str, std.json.Value)> = Vec.new()
+    details.push(("chatId", core.json_str(chat_id)))
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("id", core.json_str("steer_probe_${chat_id}")))
+    out.push(("role", core.json_str("custom")))
+    out.push(("customType", core.json_str("probe-handoff")))
+    out.push(("content", core.json_str(RJ_HANDOFF_TEXT)))
+    out.push(("display", core.json_bool(true)))
+    out.push(("details", core.json_object(details)))
+    out.push(("timestamp", rj_json_f64(now_ms.to_f64())))
+    core.json_object(out)
+}
+
+pub fn steer_delivered(messages: [std.json.Value], steer_id: str) -> bool {
+    for m in messages {
+        match core.obj_get_str(m, "id") {
+            .Some { value } => if value == steer_id { return true },
+            .None => {},
+        }
+    }
+    false
+}
+
+// ─── Transcript tail predicates ──────────────────────────────────────────────
+
+priv fn rj_is_neutral_tail_marker(m: std.json.Value) -> bool {
+    if (core.obj_get_str(m, "role") ?? "") != "custom" { return false }
+    let ct = core.obj_get_str(m, "customType") ?? ""
+    ct == "side-question" || ct == "side-question-told" || ct == "compaction" || ct == "plan-block"
+}
+
+priv fn rj_tail_len(messages: [std.json.Value]) -> u64 {
+    let end = messages.len
+    while end > 0u64 && rj_is_neutral_tail_marker(messages[end - 1u64]) {
+        end -= 1u64
+    }
+    end
+}
+
+pub fn has_unresolved_question(messages: [std.json.Value]) -> bool {
+    core.question_calls_of(messages).len() > 0u64
+}
+
+pub fn ends_in_dismissal(messages: [std.json.Value]) -> bool {
+    let end = rj_tail_len(messages)
+    if end == 0u64 { return false }
+    let last = messages[end - 1u64]
+    if (core.obj_get_str(last, "role") ?? "") != "toolResult" { return false }
+    match core.obj_get_obj(last, "details") {
+        .Some { value: d } => match core.obj_get_bool(d, "dismissed") {
+            .Some { value } => value,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn ends_in_question_recovery(messages: [std.json.Value]) -> bool {
+    let end = rj_tail_len(messages)
+    if end == 0u64 { return false }
+    let last = messages[end - 1u64]
+    if (core.obj_get_str(last, "role") ?? "") != "toolResult" { return false }
+    let is_err = match core.obj_get_bool(last, "isError") {
+        .Some { value } => value,
+        .None => false,
+    }
+    if !is_err { return false }
+    match core.obj_get_obj(last, "details") {
+        .Some { value: d } => match core.obj_get_bool(d, "questionRecovery") {
+            .Some { value } => value,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn rj_trailing_tool_result_start(messages: [std.json.Value]) -> Option<u64> {
+    if messages.len == 0u64 { return .None }
+    if (core.obj_get_str(messages[messages.len - 1u64], "role") ?? "") != "toolResult" {
+        return .None
+    }
+    let start = messages.len - 1u64
+    while start > 0u64 && ((core.obj_get_str(messages[start - 1u64], "role") ?? "") == "toolResult" || rj_is_neutral_tail_marker(messages[start - 1u64])) {
+        start -= 1u64
+    }
+    .Some(start)
+}
+
+priv fn rj_is_learner_cause(message: std.json.Value, history: [std.json.Value]) -> bool {
+    let role = core.obj_get_str(message, "role") ?? ""
+    if role == "user" { return true }
+    if role == "custom" {
+        let ct = core.obj_get_str(message, "customType") ?? ""
+        return ct == "practice-thinking" || ct == "plugin-problem-submission" || ct == "practice-next"
+    }
+    if role == "toolResult" {
+        let tool_name = core.obj_get_str(message, "toolName") ?? ""
+        let tool_call_id = core.obj_get_str(message, "toolCallId") ?? ""
+        let is_err = match core.obj_get_bool(message, "isError") {
+            .Some { value } => value,
+            .None => false,
+        }
+        let details = core.obj_get_obj(message, "details")
+        if is_err {
+            let is_recovery = match details {
+                .Some { value: d } => match core.obj_get_bool(d, "questionRecovery") {
+                    .Some { value } => value,
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !is_recovery { return false }
+            for call in core.question_calls_of(history) {
+                if call.status == "malformed" && call.tool_call_id == tool_call_id && call.tool == tool_name {
+                    return true
+                }
+            }
+            return false
+        }
+        if !core.is_question_tool(tool_name) { return false }
+        let d = match details {
+            .Some { value } => value,
+            .None => return false,
+        }
+        let dismissed = match core.obj_get_bool(d, "dismissed") {
+            .Some { value } => value,
+            .None => false,
+        }
+        if dismissed { return false }
+        let kind = core.obj_get_str(d, "kind") ?? ""
+        if kind != "quiz" && kind != "ask" && kind != "explain" { return false }
+        if core.obj_get_str(d, "questionText").is_none() { return false }
+        if core.obj_get_bool(d, "dontKnow").is_none() { return false }
+        let has_answers_list = match core.obj_get(d, "answers") {
+            .Some { value } => match value { .List { .. } => true, _ => false },
+            .None => false,
+        }
+        if !has_answers_list { return false }
+        if core.obj_get_str(d, "answeredAt").is_none() { return false }
+        let match_count = 0u64
+        let match_ok = false
+        for hm in history {
+            if (core.obj_get_str(hm, "role") ?? "") != "assistant" { continue }
+            let blocks = match core.obj_get(hm, "content") {
+                .Some { value: c } => core.json_items(c),
+                .None => Vec.new<std.json.Value>(),
+            }
+            for block in blocks {
+                if (core.obj_get_str(block, "type") ?? "") == "toolCall" && (core.obj_get_str(block, "id") ?? "") == tool_call_id {
+                    match_count += 1u64
+                    match_ok = (core.obj_get_str(block, "name") ?? "") == tool_name
+                }
+            }
+        }
+        return match_count == 1u64 && match_ok
+    }
+    false
+}
+
+pub fn probe_handoff_owed(messages: [std.json.Value]) -> bool {
+    let end = rj_tail_len(messages)
+    let trimmed = messages[0u64..end]
+    let start = match rj_trailing_tool_result_start(trimmed) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if start == 0u64 { return false }
+    if (core.obj_get_str(trimmed[start - 1u64], "role") ?? "") != "assistant" { return false }
+    let concluded_ids = core.probe_done_result_ids(trimmed[(start - 1u64)..end])
+    if concluded_ids.len() == 0u64 { return false }
+    let concluded_at = end
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        let mid = core.obj_get_str(trimmed[i], "id") ?? ""
+        if concluded_ids.contains(mid) {
+            concluded_at = i
+            break
+        }
+    }
+    if concluded_at >= end { return false }
+    let j = concluded_at + 1u64
+    while j < end {
+        if rj_is_learner_cause(trimmed[j], trimmed[0u64..j]) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+// ─── Liveness & turn registries ──────────────────────────────────────────────
+
+pub fn runtime_is_turn_running(rt: JobRuntime, chat_id: str) -> bool {
+    rt.state.with { mut st => st.running_turns.contains(chat_id) }
+}
+
+pub fn runtime_register_turn(rt: JobRuntime, chat_id: str) {
+    rt.state.with { mut st =>
+        let _ = st.running_turns.insert(chat_id.clone())
+    }
+}
+
+pub fn runtime_unregister_turn(rt: JobRuntime, chat_id: str) {
+    rt.state.with { mut st =>
+        let _ = st.running_turns.remove(chat_id)
+    }
+}
+
+pub fn runtime_register_job_live(rt: JobRuntime, job_id: str) {
+    rt.state.with { mut st =>
+        let _ = st.live_jobs.insert(job_id.clone())
+        let _ = st.aborted_jobs.remove(job_id)
+    }
+}
+
+pub fn runtime_unregister_job_live(rt: JobRuntime, job_id: str) {
+    rt.state.with { mut st =>
+        let _ = st.live_jobs.remove(job_id)
+    }
+}
+
+pub fn runtime_is_job_live(rt: JobRuntime, job_id: str) -> bool {
+    rt.state.with { mut st => st.live_jobs.contains(job_id) }
+}
+
+pub fn runtime_was_job_aborted(rt: JobRuntime, job_id: str) -> bool {
+    rt.state.with { mut st => st.aborted_jobs.contains(job_id) }
+}
+
+pub fn runtime_fire_job_abort(rt: JobRuntime, job_id: str) -> bool {
+    rt.state.with { mut st =>
+        let was_live = st.live_jobs.remove(job_id)
+        if was_live {
+            let _ = st.aborted_jobs.insert(job_id.clone())
+        }
+        was_live
+    }
+}
+
+pub fn runtime_queued_steers(rt: JobRuntime, chat_id: str) -> Vec<QueuedSteer> {
+    rt.state.with { mut st =>
+        match st.queues.lookup(chat_id) {
+            .Some { value } => value,
+            .None => Vec.new<QueuedSteer>(),
+        }
+    }
+}
+
+pub fn runtime_has_failed_handoff(rt: JobRuntime, chat_id: str) -> bool {
+    rt.state.with { mut st => st.failed_handoffs.contains(chat_id) }
+}
+
+pub fn runtime_discard_chat_deliveries(rt: JobRuntime, chat_id: str) {
+    rt.state.with { mut st =>
+        let _ = st.queues.remove(chat_id)
+        let _ = st.user_steers.remove(chat_id)
+        let _ = st.failed_handoffs.remove(chat_id)
+    }
+}
+
+pub fn runtime_reset_sweep_throttle(rt: JobRuntime) {
+    rt.state.with { mut st =>
+        st.last_sweep_ms = 0u64
+        st.last_sweep_set = false
+    }
+}
+
+// ─── Queue & delivery bookkeeping (caller holds data_lock) ───────────────────
+
+priv fn rj_queue_steer(rt: JobRuntime, chat_id: str, steer: std.json.Value, first: bool) {
+    let want_id = rj_steer_id(steer)
+    rt.state.with { mut st =>
+        let q: Vec<QueuedSteer> = match st.queues.lookup(chat_id) {
+            .Some { value } => value,
+            .None => Vec.new<QueuedSteer>(),
+        }
+        for existing in q {
+            if rj_steer_id(existing.steer) == want_id { return }
+        }
+        let entry = QueuedSteer {
+            steer: steer.clone(),
+            waking: false,
+            deferred: false,
+            handed_to: .None,
+            wake_agent: .None,
+        }
+        let next: Vec<QueuedSteer> = Vec.new()
+        if first {
+            next.push(entry)
+            for item in q { next.push(item.clone()) }
+        } else {
+            for item in q { next.push(item.clone()) }
+            next.push(entry)
+        }
+        st.queues.insert(chat_id.clone(), next)
+    }
+}
+
+priv fn rj_remove_entry_by_id(rt: JobRuntime, chat_id: str, steer_id: str) {
+    rt.state.with { mut st =>
+        let q: Vec<QueuedSteer> = match st.queues.lookup(chat_id) {
+            .Some { value } => value,
+            .None => return,
+        }
+        let next: Vec<QueuedSteer> = Vec.new()
+        for item in q {
+            if rj_steer_id(item.steer) != steer_id {
+                next.push(item.clone())
+            }
+        }
+        if next.len() == 0u64 {
+            let _ = st.queues.remove(chat_id)
+        } else {
+            st.queues.insert(chat_id.clone(), next)
+        }
+    }
+}
+
+priv fn rj_normalize_legacy_result_locked(data_dir: str, bus: core.EventBus, job: core.JobRecord) -> core.JobRecord needs { std.sys.Fs, std.sys.Clock } {
+    if job.delivery().is_some() { return job.clone() }
+    if (job.status() ?? "") != "running" { return job.clone() }
+    let result = match job.result() {
+        .Some { value } => value,
+        .None => return job.clone(),
+    }
+    if !rj_truthy(result) { return job.clone() }
+    let id = match job.id() {
+        .Some { value } => value,
+        .None => return job.clone(),
+    }
+    let failed = is_subagent_failure(job.kind() ?? "", result)
+    let patch: Vec<(str, std.json.Value)> = Vec.new()
+    patch.push(("status", core.json_str(if failed { "error" } else { "done" })))
+    patch.push(("activity", core.json_str(if failed { "failed" } else { "finished" })))
+    let delivery: Vec<(str, std.json.Value)> = Vec.new()
+    delivery.push(("kind", core.json_str("result")))
+    delivery.push(("status", core.json_str("pending")))
+    patch.push(("delivery", core.json_object(delivery)))
+    let updated: Option<core.JobRecord> = try {
+        core.job_store_update(data_dir, bus, id, core.json_object(patch))?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    updated ?? job.clone()
+}
+
+priv fn rj_finalize_job_locked(data_dir: str, bus: core.EventBus, job_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let initial = match core.job_store_get(data_dir, job_id) {
+        .Some { value } => value,
+        .None => return,
+    }
+    let job = if initial.delivery().is_none() {
+        rj_normalize_legacy_result_locked(data_dir, bus, initial)
+    } else {
+        initial
+    }
+    if rj_delivery_status(job) != .Some("pending") { return }
+    let delivery = match job.delivery() {
+        .Some { value } => value,
+        .None => return,
+    }
+    let patch: Vec<(str, std.json.Value)> = Vec.new()
+    patch.push(("delivery", rj_delivery_with_status(delivery, "delivered")))
+    let _ = try {
+        core.job_store_update(data_dir, bus, job_id, core.json_object(patch))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn rj_finalize_steer_locked(data_dir: str, bus: core.EventBus, steer: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    match rj_job_id_of_steer(steer) {
+        .Some { value: job_id } => rj_finalize_job_locked(data_dir, bus, job_id),
+        .None => {},
+    }
+}
+
+priv fn rj_complete_entry_locked(data_dir: str, bus: core.EventBus, rt: JobRuntime, chat_id: str, steer: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    if rj_steer_custom_type(steer) == "probe-handoff" {
+        rt.state.with { mut st =>
+            let _ = st.failed_handoffs.remove(chat_id)
+        }
+    }
+    rj_finalize_steer_locked(data_dir, bus, steer)
+    rj_remove_entry_by_id(rt, chat_id, rj_steer_id(steer))
+}
+
+priv fn rj_note_steers_durable_locked(data_dir: str, bus: core.EventBus, rt: JobRuntime, chat_id: str, persisted: [std.json.Value]) needs { std.sys.Fs, std.sys.Clock } {
+    for message in persisted {
+        if (core.obj_get_str(message, "role") ?? "") == "custom" {
+            if (core.obj_get_str(message, "customType") ?? "") == "probe-handoff" {
+                rt.state.with { mut st =>
+                    let _ = st.failed_handoffs.remove(chat_id)
+                }
+            }
+            rj_finalize_steer_locked(data_dir, bus, message)
+        }
+    }
+    let snapshot = runtime_queued_steers(rt, chat_id)
+    for entry in snapshot {
+        let sid = rj_steer_id(entry.steer)
+        if steer_delivered(persisted, sid) {
+            rj_complete_entry_locked(data_dir, bus, rt, chat_id, entry.steer)
+        }
+    }
+}
+
+pub fn runtime_note_steers_durable(data_dir: str, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, rt: JobRuntime, chat_id: str, persisted: [std.json.Value]) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Mutex.with<(), ()>(data_lock, |mut _u: ()| -> () {
+        rj_note_steers_durable_locked(data_dir, bus, rt, chat_id, persisted)
+    })
+}
+
+priv fn rj_steer_for_pending_job(job: core.JobRecord, now_ms: u64) -> Option<std.json.Value> {
+    if rj_delivery_status(job) != .Some("pending") { return .None }
+    let dkind = rj_delivery_kind(job) ?? ""
+    if dkind == "abort" {
+        return .Some(build_abort_steer(job, now_ms))
+    }
+    if dkind == "failure" {
+        let failure = job.error() ?? "Background job recovery or delivery failed"
+        return .Some(build_job_failure_steer(job, failure, now_ms))
+    }
+    match job.result() {
+        .Some { value: res } => if rj_truthy(res) { .Some(build_subagent_steer(job, res, now_ms)) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn rj_restore_pending_deliveries_locked(data_dir: str, bus: core.EventBus, rt: JobRuntime, chat_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let record = match core.get_chat(data_dir, core.decode_internal_str(chat_id)) {
+        .Some { value } => value,
+        .None => return,
+    }
+    let messages = rj_chat_messages(record)
+    let msgs_view = messages.view_of()
+    rj_note_steers_durable_locked(data_dir, bus, rt, chat_id, msgs_view)
+    let native_chat = rj_is_native_session_kind(record.kind() ?? "teach")
+    let now_ms = rj_now_ms()
+    for stored in core.job_store_list(data_dir, core.decode_internal_str(chat_id)) {
+        let jid = stored.id() ?? ""
+        let live = runtime_is_job_live(rt, jid)
+        if live && ((stored.kind() ?? "") == "plugin" || !native_chat) {
+            let queued = runtime_queued_steers(rt, chat_id)
+            let owned = for entry in queued {
+                match rj_job_id_of_steer(entry.steer) {
+                    .Some { value: ejid } => if ejid == jid { break true },
+                    .None => {},
+                }
+            } else { false }
+            if !owned { continue }
+        }
+        let job = if live { stored } else { rj_normalize_legacy_result_locked(data_dir, bus, stored) }
+        let steer = match rj_steer_for_pending_job(job, now_ms) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        if steer_delivered(msgs_view, rj_steer_id(steer)) {
+            rj_finalize_steer_locked(data_dir, bus, steer)
+        } else if native_chat && (job.kind() ?? "") != "plugin" {
+            rj_queue_steer(rt, chat_id, steer, false)
+        }
+    }
+}
+
+pub fn runtime_restore_pending_deliveries(data_dir: str, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, rt: JobRuntime, chat_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Mutex.with<(), ()>(data_lock, |mut _u: ()| -> () {
+        rj_restore_pending_deliveries_locked(data_dir, bus, rt, chat_id)
+    })
+}
+
+priv fn rj_restore_probe_handoff_locked(rt: JobRuntime, chat_id: str, messages: [std.json.Value], ignore_failed: bool) -> bool needs { std.sys.Clock } {
+    if runtime_is_turn_running(rt, chat_id) { return false }
+    if !ignore_failed && runtime_has_failed_handoff(rt, chat_id) { return false }
+    if !probe_handoff_owed(messages) { return false }
+    let steer = build_probe_handoff_steer(chat_id, rj_now_ms())
+    let sid = rj_steer_id(steer)
+    if steer_delivered(messages, sid) { return false }
+    for entry in runtime_queued_steers(rt, chat_id) {
+        if rj_steer_id(entry.steer) == sid { return false }
+    }
+    rj_queue_steer(rt, chat_id, steer, true)
+    true
+}
+
+pub fn runtime_restore_probe_handoff(rt: JobRuntime, chat_id: str, messages: [std.json.Value], ignore_failed: bool) -> bool needs { std.sys.Clock } {
+    rj_restore_probe_handoff_locked(rt, chat_id, messages, ignore_failed)
+}
+
+priv fn rj_defer_or_reject(rt: JobRuntime, chat_id: str, steer: std.json.Value) {
+    let sid = rj_steer_id(steer)
+    if rj_job_id_of_steer(steer).is_some() {
+        rt.state.with { mut st =>
+            let q: Vec<QueuedSteer> = match st.queues.lookup(chat_id) {
+                .Some { value } => value,
+                .None => return,
+            }
+            let next: Vec<QueuedSteer> = Vec.new()
+            for item in q {
+                if rj_steer_id(item.steer) == sid {
+                    next.push(QueuedSteer {
+                        steer: item.steer.clone(),
+                        waking: false,
+                        deferred: true,
+                        handed_to: item.handed_to,
+                        wake_agent: .None,
+                    })
+                } else {
+                    next.push(item.clone())
+                }
+            }
+            st.queues.insert(chat_id.clone(), next)
+        }
+    } else {
+        if rj_steer_custom_type(steer) == "probe-handoff" {
+            rt.state.with { mut st =>
+                let _ = st.failed_handoffs.insert(chat_id.clone())
+            }
+        }
+        rj_remove_entry_by_id(rt, chat_id, sid)
+    }
+}
+
+priv fn rj_pump_locked(
+    data_dir: str,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    chat_id: str,
+    runner_seam: TurnRunnerSeam,
+    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if chat_id.is_empty() { return }
+    let q = runtime_queued_steers(rt, chat_id)
+    if q.len() == 0u64 {
+        rt.state.with { mut st =>
+            let _ = st.queues.remove(chat_id)
+        }
+        return
+    }
+    let record = match core.get_chat(data_dir, core.decode_internal_str(chat_id)) {
+        .Some { value } => value,
+        .None => {
+            runtime_discard_chat_deliveries(rt, chat_id)
+            return
+        },
+    }
+    let messages = rj_chat_messages(record)
+    let msgs_view = messages.view_of()
+    rj_note_steers_durable_locked(data_dir, bus, rt, chat_id, msgs_view)
+    if runtime_is_turn_running(rt, chat_id) || has_unresolved_question(msgs_view) {
+        return
+    }
+    if ends_in_dismissal(msgs_view) || ends_in_question_recovery(msgs_view) {
+        return
+    }
+    if !rj_is_native_session_kind(record.kind() ?? "teach") {
+        return
+    }
+    let current = runtime_queued_steers(rt, chat_id)
+    let fire_ids: Vec<str> = Vec.new()
+    let fire_steers: Vec<std.json.Value> = Vec.new()
+    for entry in current {
+        if !entry.waking && !entry.deferred && entry.handed_to.is_none() {
+            fire_ids.push(rj_steer_id(entry.steer))
+            fire_steers.push(entry.steer.clone())
+        }
+    }
+    if fire_steers.len() == 0u64 { return }
+    if runner_seam is TurnRunnerSeam.Noop {
+        for steer in fire_steers {
+            rj_defer_or_reject(rt, chat_id, steer)
+        }
+        return
+    }
+    // Recover a lost planning handoff first when a real wake is about to run.
+    if rj_restore_probe_handoff_locked(rt, chat_id, msgs_view, true) {
+        let handoff = build_probe_handoff_steer(chat_id, rj_now_ms())
+        let merged_ids: Vec<str> = Vec.new()
+        let merged_steers: Vec<std.json.Value> = Vec.new()
+        merged_ids.push(rj_steer_id(handoff))
+        merged_steers.push(handoff)
+        for id in fire_ids { merged_ids.push(id.clone()) }
+        for s in fire_steers { merged_steers.push(s.clone()) }
+        fire_ids = merged_ids
+        fire_steers = merged_steers
+    }
+    // Mark cargo as waking so duplicates cannot re-enter while the runner executes.
+    rt.state.with { mut st =>
+        let cur_q: Vec<QueuedSteer> = match st.queues.lookup(chat_id) {
+            .Some { value } => value,
+            .None => return,
+        }
+        let next: Vec<QueuedSteer> = Vec.new()
+        for item in cur_q {
+            let sid = rj_steer_id(item.steer)
+            if fire_ids.contains(sid) {
+                next.push(QueuedSteer {
+                    steer: item.steer.clone(),
+                    waking: true,
+                    deferred: item.deferred,
+                    handed_to: item.handed_to,
+                    wake_agent: item.wake_agent,
+                })
+            } else {
+                next.push(item.clone())
+            }
+        }
+        st.queues.insert(chat_id.clone(), next)
+    }
+    let outcome = run_turn(chat_id, fire_steers.clone())
+    // Re-read persisted chat record: only canonical persistence acknowledges job delivery.
+    match core.get_chat(data_dir, core.decode_internal_str(chat_id)) {
+        .Some { value: saved } => {
+            let saved_msgs = rj_chat_messages(saved)
+            rj_note_steers_durable_locked(data_dir, bus, rt, chat_id, saved_msgs.view_of())
+        },
+        .None => {},
+    }
+    if outcome.status == 403i64 || outcome.status == 409i64 {
+        rt.state.with { mut st =>
+            let cur_q: Vec<QueuedSteer> = match st.queues.lookup(chat_id) {
+                .Some { value } => value,
+                .None => return,
+            }
+            let next: Vec<QueuedSteer> = Vec.new()
+            for item in cur_q {
+                let sid = rj_steer_id(item.steer)
+                if fire_ids.contains(sid) {
+                    next.push(QueuedSteer {
+                        steer: item.steer.clone(),
+                        waking: false,
+                        deferred: item.deferred,
+                        handed_to: item.handed_to,
+                        wake_agent: .None,
+                    })
+                } else {
+                    next.push(item.clone())
+                }
+            }
+            st.queues.insert(chat_id.clone(), next)
+        }
+        return
+    }
+    let still_queued = runtime_queued_steers(rt, chat_id)
+    for entry in still_queued {
+        let sid = rj_steer_id(entry.steer)
+        if !fire_ids.contains(sid) { continue }
+        let is_job = rj_job_id_of_steer(entry.steer).is_some()
+        if outcome.status == 200i64 && !is_job {
+            rj_complete_entry_locked(data_dir, bus, rt, chat_id, entry.steer)
+        } else if outcome.status != 200i64 || (!outcome.turn_running && !runtime_is_turn_running(rt, chat_id)) {
+            rj_defer_or_reject(rt, chat_id, entry.steer)
+        }
+    }
+}
+
+pub fn runtime_settle_steers(
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    chat_id: str,
+    persisted: [std.json.Value],
+    failed: bool,
+    settled_agent: Option<u64>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Mutex.with<(), ()>(data_lock, |mut _u: ()| -> () {
+        let queue = runtime_queued_steers(rt, chat_id)
+        if queue.len() == 0u64 { return }
+        let remaining: Vec<QueuedSteer> = Vec.new()
+        for entry in queue {
+            let sid = rj_steer_id(entry.steer)
+            if steer_delivered(persisted, sid) {
+                if rj_steer_custom_type(entry.steer) == "probe-handoff" {
+                    rt.state.with { mut st =>
+                        let _ = st.failed_handoffs.remove(chat_id)
+                    }
+                }
+                rj_finalize_steer_locked(data_dir, bus, entry.steer)
+            } else {
+                let handed_here = match entry.handed_to {
+                    .Some { value: ha } => match settled_agent {
+                        .Some { value: sa } => ha == sa,
+                        .None => true,
+                    },
+                    .None => false,
+                }
+                let wake_here = match settled_agent {
+                    .Some { value: sa } => match entry.wake_agent {
+                        .Some { value: wa } => wa == sa,
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                let next_handed = if handed_here { Option<u64>.None } else { entry.handed_to }
+                let next_waking = if wake_here { false } else { entry.waking }
+                let next_wake_agent = if wake_here { Option<u64>.None } else { entry.wake_agent }
+                let next_deferred = if failed && (handed_here || wake_here) && rj_job_id_of_steer(entry.steer).is_some() {
+                    true
+                } else {
+                    entry.deferred
+                }
+                remaining.push(QueuedSteer {
+                    steer: entry.steer.clone(),
+                    waking: next_waking,
+                    deferred: next_deferred,
+                    handed_to: next_handed,
+                    wake_agent: next_wake_agent,
+                })
+            }
+        }
+        rt.state.with { mut st =>
+            if remaining.len() == 0u64 {
+                let _ = st.queues.remove(chat_id)
+            } else {
+                st.queues.insert(chat_id.clone(), remaining)
+            }
+        }
+    })
+}
+
+pub fn runtime_deliver_job_result_with(
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    steer: std.json.Value,
+    runner_seam: TurnRunnerSeam,
+    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Mutex.with<(), bool>(data_lock, |mut _u: ()| -> bool {
+        let chat_id = rj_chat_id_of_steer(data_dir, steer)
+        if chat_id.is_empty() { return false }
+        match core.get_chat(data_dir, core.decode_internal_str(chat_id)) {
+            .Some { value: saved } => if !rj_is_native_session_kind(saved.kind() ?? "teach") { return false },
+            .None => {},
+        }
+        if rj_steer_custom_type(steer) == "probe-handoff" {
+            rt.state.with { mut st =>
+                let _ = st.failed_handoffs.remove(chat_id)
+            }
+        }
+        rj_queue_steer(rt, chat_id, steer, false)
+        rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
+        true
+    })
+}
+
+pub fn runtime_deliver_job_result(
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    steer: std.json.Value,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    runtime_deliver_job_result_with(
+        data_dir,
+        data_lock,
+        bus,
+        rt,
+        steer,
+        TurnRunnerSeam.Noop,
+        |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
+            WakeOutcome { status: -1i64, turn_running: false }
+        },
+    )
+}
+
+pub fn runtime_abort_job_with(
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    job_id: str,
+    runner_seam: TurnRunnerSeam,
+    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
+) -> AbortOutcome needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Mutex.with<(), AbortOutcome>(data_lock, |mut _u: ()| -> AbortOutcome {
+        let job = match core.job_store_get(data_dir, job_id) {
+            .Some { value } => value,
+            .None => return AbortOutcome { ok: false, reason: .Some("not_found") },
+        }
+        if (job.status() ?? "") != "running" {
+            return AbortOutcome { ok: false, reason: .Some("not_running") }
+        }
+        if rj_job_has_result(job) {
+            let _ = rj_normalize_legacy_result_locked(data_dir, bus, job)
+            return AbortOutcome { ok: false, reason: .Some("not_running") }
+        }
+        let delivery: Vec<(str, std.json.Value)> = Vec.new()
+        delivery.push(("kind", core.json_str("abort")))
+        delivery.push(("status", core.json_str("pending")))
+        let patch: Vec<(str, std.json.Value)> = Vec.new()
+        patch.push(("status", core.json_str("error")))
+        patch.push(("error", core.json_str("Aborted by learner")))
+        patch.push(("activity", core.json_str("aborted")))
+        patch.push(("delivery", core.json_object(delivery)))
+        let _ = try {
+            core.job_store_update(data_dir, bus, job_id, core.json_object(patch))?
+            true
+        } catch {
+            std.sys.IoError { .. } => return AbortOutcome { ok: false, reason: .Some("not_running") },
+        }
+        let chat_id = job.chat_id() ?? ""
+        rj_queue_steer(rt, chat_id, build_abort_steer(job, rj_now_ms()), false)
+        let _ = runtime_fire_job_abort(rt, job_id)
+        rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
+        AbortOutcome { ok: true, reason: .None }
+    })
+}
+
+pub fn runtime_abort_job(
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    job_id: str,
+) -> AbortOutcome needs { std.sys.Fs, std.sys.Clock } {
+    runtime_abort_job_with(
+        data_dir,
+        data_lock,
+        bus,
+        rt,
+        job_id,
+        TurnRunnerSeam.Noop,
+        |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
+            WakeOutcome { status: -1i64, turn_running: false }
+        },
+    )
+}
+
+pub fn runtime_recover_stale_jobs_locked_with(
+    data_dir: str,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    runner_seam: TurnRunnerSeam,
+    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
+    respawn_seam: RespawnSeam,
+    respawn: (str) -> (),
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_mono = rj_mono_ms()
+    let should_run = rt.state.with { mut st =>
+        if st.last_sweep_set && now_mono >= st.last_sweep_ms && (now_mono - st.last_sweep_ms) < RJ_SWEEP_THROTTLE_MS {
+            false
+        } else {
+            st.last_sweep_ms = now_mono
+            st.last_sweep_set = true
+            true
+        }
+    }
+    if !should_run { return }
+    for chat in core.list_chats(data_dir) {
+        let chat_id = match chat.id() {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let plain_chat_id = core.decode_internal_str(chat_id)
+        for job in core.job_store_list(data_dir, plain_chat_id) {
+            let job_id = match job.id() {
+                .Some { value } => value,
+                .None => continue,
+            }
+            if runtime_is_job_live(rt, job_id) { continue }
+            let saved = match core.get_chat(data_dir, plain_chat_id) {
+                .Some { value } => value,
+                .None => continue,
+            }
+            if runtime_is_turn_running(rt, chat_id) { continue }
+            let recovered = rj_normalize_legacy_result_locked(data_dir, bus, job)
+            if rj_delivery_status(recovered) == .Some("pending") {
+                rj_restore_pending_deliveries_locked(data_dir, bus, rt, chat_id)
+                rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
+            } else if (job.status() ?? "") == "running" && !rj_job_has_result(job) {
+                if (job.kind() ?? "") == "plugin" { continue }
+                if !rj_is_native_session_kind(saved.kind() ?? "teach") { continue }
+                if respawn_seam is RespawnSeam.Noop { continue }
+                let patch: Vec<(str, std.json.Value)> = Vec.new()
+                patch.push(("activity", core.json_str("recovering: re-running")))
+                let _ = try {
+                    core.job_store_update(data_dir, bus, job_id, core.json_object(patch))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                respawn(job_id)
+            }
+        }
+    }
+}
+
+pub fn runtime_recover_stale_jobs_with(
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    runner_seam: TurnRunnerSeam,
+    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
+    respawn_seam: RespawnSeam,
+    respawn: (str) -> (),
+) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Mutex.with<(), ()>(data_lock, |mut _u: ()| -> () {
+        runtime_recover_stale_jobs_locked_with(data_dir, bus, rt, runner_seam, run_turn, respawn_seam, respawn)
+    })
+}
+
+pub fn runtime_recover_stale_jobs(
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+) needs { std.sys.Fs, std.sys.Clock } {
+    runtime_recover_stale_jobs_with(
+        data_dir,
+        data_lock,
+        bus,
+        rt,
+        TurnRunnerSeam.Noop,
+        |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
+            WakeOutcome { status: -1i64, turn_running: false }
+        },
+        RespawnSeam.Noop,
+        |_job_id: str| -> () {},
+    )
+}
+
+pub fn runtime_list_jobs_with(
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    chat_id_plain: str,
+    runner_seam: TurnRunnerSeam,
+    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
+    respawn_seam: RespawnSeam,
+    respawn: (str) -> (),
+) -> Vec<core.JobRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    std.sync.Mutex.with<(), Vec<core.JobRecord>>(data_lock, |mut _u: ()| -> Vec<core.JobRecord> {
+        let chat_id = core.encode_plain_str(chat_id_plain)
+        if !runtime_is_turn_running(rt, chat_id) && !runtime_has_failed_handoff(rt, chat_id) {
+            match core.get_chat(data_dir, chat_id_plain) {
+                .Some { value: record } => {
+                    let messages = rj_chat_messages(record)
+                    if rj_restore_probe_handoff_locked(rt, chat_id, messages.view_of(), false) {
+                        rj_restore_pending_deliveries_locked(data_dir, bus, rt, chat_id)
+                        rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !rj_is_env_test() {
+            runtime_recover_stale_jobs_locked_with(data_dir, bus, rt, runner_seam, run_turn, respawn_seam, respawn)
+        }
+        core.job_store_list(data_dir, chat_id_plain)
+    })
+}
+
+pub fn runtime_list_jobs(
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    chat_id_plain: str,
+) -> Vec<core.JobRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    runtime_list_jobs_with(
+        data_dir,
+        data_lock,
+        bus,
+        rt,
+        chat_id_plain,
+        TurnRunnerSeam.Noop,
+        |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
+            WakeOutcome { status: -1i64, turn_running: false }
+        },
+        RespawnSeam.Noop,
+        |_job_id: str| -> () {},
+    )
+}
+
+pub fn runtime_read_dispatch_job_statuses(data_dir: str, chat_id_plain: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = Vec.new()
+    for job in core.job_store_list(data_dir, chat_id_plain) {
+        let entries: Vec<(str, std.json.Value)> = Vec.new()
+        match job.id() { .Some { value } => entries.push(("id", core.json_str(value))), .None => {} }
+        match job.kind() { .Some { value } => entries.push(("kind", core.json_str(value))), .None => {} }
+        match job.tool_call_id() { .Some { value } => entries.push(("toolCallId", core.json_str(value))), .None => {} }
+        match job.status() { .Some { value } => entries.push(("status", core.json_str(value))), .None => {} }
+        match job.activity() { .Some { value } => entries.push(("activity", core.json_str(value))), .None => {} }
+        match job.created_at() { .Some { value } => entries.push(("createdAt", core.json_str(value))), .None => {} }
+        match job.error() { .Some { value } => entries.push(("error", core.json_str(value))), .None => {} }
+        match job.plugin() {
+            .Some { value: plugin } => if plugin.is_object() {
+                let pe: Vec<(str, std.json.Value)> = Vec.new()
+                match core.obj_get_str(plugin, "label") { .Some { value } => pe.push(("label", core.json_str(value))), .None => {} }
+                match core.obj_get_str(plugin, "toolName") { .Some { value } => pe.push(("toolName", core.json_str(value))), .None => {} }
+                entries.push(("plugin", core.json_object(pe)))
+            },
+            .None => {},
+        }
+        out.push(core.json_object(entries))
+    }
+    out
+}

@@ -1,0 +1,204 @@
+namespace server
+
+// GET /api/activity, POST /api/activity/abort and runtime-backed GET /api/jobs,
+// ported from old-ts handlers/routes/activity and runtime/observability.ts.
+// Plugin workers are dropped on purpose (pluginWorkers is always empty).
+
+priv fn act_json_f64(x: f64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: core.js_number(x) } }
+}
+
+priv fn act_is_env_test() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("NODE_ENV") {
+        .Some { value } => value == "test",
+        .None => false,
+    }
+}
+
+priv fn act_valid_abort_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    let bytes: [u8] = id
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        let ok = (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8) || (b >= 0x30u8 && b <= 0x39u8) || b == 0x3au8 || b == 0x5fu8 || b == 0x2du8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn activity_feed(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    price_catalog: core.PriceCatalog,
+    rt: JobRuntime,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    std.sync.Mutex.with<(), std.json.Value>(data_lock, |mut _u: ()| -> std.json.Value {
+        if !act_is_env_test() {
+            runtime_recover_stale_jobs_locked_with(
+                paths.data,
+                bus,
+                rt,
+                TurnRunnerSeam.Noop,
+                |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
+                    WakeOutcome { status: -1i64, turn_running: false }
+                },
+                RespawnSeam.Noop,
+                |_job_id: str| -> () {},
+            )
+        }
+        let chats = core.list_chats(paths.data)
+        let pairs: Vec<(str, std.json.Value)> = Vec.new()
+        for chat in chats {
+            let chat_id = match chat.id() {
+                .Some { value } => value,
+                .None => continue,
+            }
+            let chat_title = chat.title() ?? chat_id.clone()
+            let plain_chat_id = core.decode_internal_str(chat_id)
+            for job in core.job_store_list(paths.data, plain_chat_id) {
+                if (job.status() ?? "") != "running" { continue }
+                let row = job.raw.clone()
+                let cost_val = match core.job_cost(price_catalog, job) {
+                    .Some { value } => act_json_f64(value),
+                    .None => core.json_null(),
+                }
+                row = core.object_set(row, "costUsd", cost_val)
+                row = core.object_set(row, "title", core.json_str(chat_title))
+                // pi-ai contextWindow catalog is not yet ported into Blood.
+                row = core.object_set(row, "contextLimit", core.json_null())
+                let updated = job.updated_at() ?? "undefined"
+                pairs.push((updated, row))
+            }
+        }
+        // Oldest-first on last activity (ascending updatedAt, matching old-ts observability.ts).
+        pairs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        let job_items: Vec<std.json.Value> = Vec.new()
+        for pair in pairs {
+            job_items.push(pair.1.clone())
+        }
+        let out: Vec<(str, std.json.Value)> = Vec.new()
+        out.push(("jobs", core.json_list(job_items)))
+        out.push(("pluginWorkers", core.json_list(Vec.new<std.json.Value>())))
+        out.push(("extractions", core.json_list(Vec.new<std.json.Value>())))
+        out.push(("graphRevision", act_json_f64(graph_revision(paths.data))))
+        core.json_object(out)
+    })
+}
+
+pub fn activity_response(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    price_catalog: core.PriceCatalog,
+    rt: JobRuntime,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    json_response(200u16, activity_feed(paths, data_lock, bus, price_catalog, rt))
+}
+
+priv fn act_abort_fail(status: u16, reason: str) -> http.Response {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("ok", core.json_bool(false)))
+    entries.push(("reason", core.json_str(core.encode_plain_str(reason))))
+    json_response(status, core.json_object(entries))
+}
+
+priv fn act_abort_ok() -> http.Response {
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("ok", core.json_bool(true)))
+    json_response(200u16, core.json_object(entries))
+}
+
+pub fn abort_activity_response(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    body: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let parsed = match core.parse_json(body) {
+        .Some { value } => value,
+        .None => return error_response(400u16, "Invalid JSON body"),
+    }
+    let kind_opt: Option<str> = if parsed.is_object() {
+        match core.obj_get_str(parsed, "kind") {
+            .Some { value } => .Some(core.decode_internal_str(value)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let id_opt: Option<str> = if parsed.is_object() {
+        match core.obj_get_str(parsed, "id") {
+            .Some { value } => .Some(core.decode_internal_str(value)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let kind = match kind_opt {
+        .Some { value } => value,
+        .None => return error_response(400u16, "Body must be {kind: \"job\"|\"plugin-worker\"|\"extraction\"|\"turn\", id: string}"),
+    }
+    let id = match id_opt {
+        .Some { value } => value,
+        .None => return error_response(400u16, "Body must be {kind: \"job\"|\"plugin-worker\"|\"extraction\"|\"turn\", id: string}"),
+    }
+    if (kind != "job" && kind != "plugin-worker" && kind != "extraction" && kind != "turn") || id.is_empty() {
+        return error_response(400u16, "Body must be {kind: \"job\"|\"plugin-worker\"|\"extraction\"|\"turn\", id: string}")
+    }
+    if !act_valid_abort_id(id) {
+        return error_response(400u16, "Invalid id")
+    }
+    if kind == "job" {
+        let outcome = runtime_abort_job(paths.data, data_lock, bus, rt, core.encode_plain_str(id))
+        if !outcome.ok {
+            let reason = outcome.reason ?? "not_running"
+            let status = if reason == "not_found" { 404u16 } else { 409u16 }
+            return act_abort_fail(status, reason)
+        }
+        return act_abort_ok()
+    }
+    if kind == "plugin-worker" {
+        // Plugin workers are dropped on purpose.
+        return act_abort_fail(404u16, "not_found")
+    }
+    if kind == "turn" {
+        if !runtime_is_turn_running(rt, core.encode_plain_str(id)) {
+            return act_abort_fail(409u16, "not_running")
+        }
+        // Turn runner is not yet implemented in Blood; never report aborted when no turn exists to kill.
+        return act_abort_fail(409u16, "not_running")
+    }
+    // kind == "extraction": idempotent by design.
+    act_abort_ok()
+}
+
+pub fn jobs_response_with_runtime(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    raw_path: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let chat = match jobs_query_param(raw_path, "chatId") {
+        QueryParam.Missing => return http.Response.empty(400u16),
+        QueryParam.Duplicate => return http.Response.empty(400u16),
+        QueryParam.One { value } => value,
+    }
+    if chat.is_empty() {
+        return jobs_error(400u16, "chatId query parameter is required")
+    }
+    if !jobs_valid_chat_id(chat) {
+        return jobs_error(400u16, "Invalid chatId")
+    }
+    let jobs = runtime_list_jobs(paths.data, data_lock, bus, rt, chat)
+    let items: Vec<std.json.Value> = Vec.new()
+    for job in jobs {
+        items.push(job.raw.clone())
+    }
+    let entries: Vec<(str, std.json.Value)> = Vec.new()
+    entries.push(("jobs", core.json_list(items)))
+    entries.push(("turnInFlight", core.json_bool(runtime_is_turn_running(rt, core.encode_plain_str(chat)))))
+    json_response(200u16, core.json_object(entries))
+}

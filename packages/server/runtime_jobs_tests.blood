@@ -1,0 +1,320 @@
+namespace server
+
+fn rjt_data_dir() -> str { "/data" }
+
+fn rjt_write_chat(id: str, kind: str, messages_json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/data/chats")?
+    let body = "{\"id\":\"${id}\",\"kind\":\"${kind}\",\"title\":\"Chat ${id}\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":${messages_json}}"
+    std.sys.Fs.write("/data/chats/${id}.json", std.bytes.of_str(body))?
+}
+
+fn rjt_write_job(id: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/data/jobs")?
+    std.sys.Fs.write("/data/jobs/${id}.json", std.bytes.of_str(body))?
+}
+
+fn rjt_delivery_status(job: core.JobRecord) -> str {
+    match job.delivery() {
+        .Some { value } => core.obj_get_str(value, "status") ?? "",
+        .None => "",
+    }
+}
+
+fn rjt_delivery_kind(job: core.JobRecord) -> str {
+    match job.delivery() {
+        .Some { value } => core.obj_get_str(value, "kind") ?? "",
+        .None => "",
+    }
+}
+
+test "is_subagent_failure matches old contract for every kind" {
+    let empty_obj = core.parse_json("{}") ?? core.json_null()
+    let research_fail = core.parse_json("{\"brief\":\"research FAILED: timeout\",\"sources\":[]}") ?? empty_obj
+    let research_with_src = core.parse_json("{\"brief\":\"Research failed: partial\",\"sources\":[{\"url\":\"https://x\"}]}") ?? empty_obj
+    let research_ok = core.parse_json("{\"brief\":\"Done\",\"sources\":[]}") ?? empty_obj
+    assert is_subagent_failure("research", research_fail)
+    assert !is_subagent_failure("research", research_with_src)
+    assert !is_subagent_failure("research", research_ok)
+
+    let demo_fail = core.parse_json("{\"title\":\"T\",\"html\":\"\"}") ?? empty_obj
+    let demo_missing = core.parse_json("{\"title\":\"T\"}") ?? empty_obj
+    let demo_ok = core.parse_json("{\"title\":\"T\",\"html\":\"<p>ok</p>\"}") ?? empty_obj
+    assert is_subagent_failure("demo", demo_fail)
+    assert is_subagent_failure("demo", demo_missing)
+    assert !is_subagent_failure("demo", demo_ok)
+
+    let pdf_fail = core.parse_json("{\"path\":\"a.pdf\",\"brief\":\"pdf failed: encrypted\"}") ?? empty_obj
+    let pdf_ok = core.parse_json("{\"path\":\"a.pdf\",\"brief\":\"Summary\"}") ?? empty_obj
+    assert is_subagent_failure("pdf", pdf_fail)
+    assert !is_subagent_failure("pdf", pdf_ok)
+
+    let visual_fail = core.parse_json("{\"svg\":\"\"}") ?? empty_obj
+    let visual_ok = core.parse_json("{\"svg\":\"<svg/>\"}") ?? empty_obj
+    assert is_subagent_failure("visual", visual_fail)
+    assert !is_subagent_failure("visual", visual_ok)
+}
+
+test "steer builders produce deterministic ids and expected fields" {
+    let raw = core.parse_json("{\"id\":\"job_1\",\"kind\":\"demo\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc_1\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}") ?? core.json_null()
+    let job = core.JobRecord { raw }
+    let res = core.parse_json("{\"title\":\"Waves\",\"html\":\"<div/>\",\"notes\":\"Try slider\"}") ?? core.json_null()
+    let steer = build_subagent_steer(job, res, 1234u64)
+    std.test.assert_eq_str("id", core.obj_get_str(steer, "id") ?? "", "steer_job_1")
+    std.test.assert_eq_str("customType", core.obj_get_str(steer, "customType") ?? "", "subagent-steer")
+    assert (core.obj_get_str(steer, "content") ?? "").contains("The demo \"Waves\" is built")
+
+    let abort_s = build_abort_steer(job, 1234u64)
+    std.test.assert_eq_str("abort id", core.obj_get_str(abort_s, "id") ?? "", "steer_job_1")
+    std.test.assert_eq_str("abort customType", core.obj_get_str(abort_s, "customType") ?? "", "subagent-abort")
+    assert (core.obj_get_str(abort_s, "content") ?? "").contains("demo job was aborted")
+
+    let fail_s = build_job_failure_steer(job, "boom", 1234u64)
+    std.test.assert_eq_str("fail id", core.obj_get_str(fail_s, "id") ?? "", "steer_job_1")
+    assert (core.obj_get_str(fail_s, "content") ?? "").contains("boom")
+
+    let probe = build_probe_handoff_steer("chat_1", 1234u64)
+    std.test.assert_eq_str("probe id", core.obj_get_str(probe, "id") ?? "", "steer_probe_chat_1")
+    std.test.assert_eq_str("probe customType", core.obj_get_str(probe, "customType") ?? "", "probe-handoff")
+}
+
+test "tail predicates detect dismissal, recovery and probe handoff" {
+    let dismissed = core.json_items(core.parse_json("[{\"role\":\"toolResult\",\"details\":{\"dismissed\":true}},{\"role\":\"custom\",\"customType\":\"plan-block\"}]") ?? core.json_null())
+    assert ends_in_dismissal(dismissed.view_of())
+    assert !ends_in_question_recovery(dismissed.view_of())
+
+    let recovery = core.json_items(core.parse_json("[{\"role\":\"toolResult\",\"isError\":true,\"details\":{\"questionRecovery\":true}},{\"role\":\"custom\",\"customType\":\"compaction\"}]") ?? core.json_null())
+    assert ends_in_question_recovery(recovery.view_of())
+    assert !ends_in_dismissal(recovery.view_of())
+
+    let owed = core.json_items(core.parse_json("[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"pd1\",\"name\":\"probe_done\",\"arguments\":{}}]},{\"id\":\"r1\",\"role\":\"toolResult\",\"toolCallId\":\"pd1\",\"toolName\":\"probe_done\",\"isError\":false,\"details\":{\"ok\":true}},{\"id\":\"p1\",\"role\":\"custom\",\"customType\":\"side-question\"}]") ?? core.json_null())
+    assert probe_handoff_owed(owed.view_of())
+
+    let answered_after = core.json_items(core.parse_json("[{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"pd1\",\"name\":\"probe_done\",\"arguments\":{}}]},{\"id\":\"r1\",\"role\":\"toolResult\",\"toolCallId\":\"pd1\",\"toolName\":\"probe_done\",\"isError\":false,\"details\":{\"ok\":true}},{\"id\":\"u1\",\"role\":\"user\",\"content\":\"hi\"}]") ?? core.json_null())
+    assert !probe_handoff_owed(answered_after.view_of())
+}
+
+test "abort job kills live job, writes pending abort delivery, and never marks delivered with noop runner" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        rjt_write_chat("chat_1", "teach", "[]")?
+        rjt_write_job("job_live", "{\"id\":\"job_live\",\"kind\":\"research\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc_1\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}")?
+        rjt_write_job("job_done", "{\"id\":\"job_done\",\"kind\":\"visual\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc_2\",\"status\":\"done\",\"activity\":\"delivered\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}")?
+        rjt_write_job("job_res", "{\"id\":\"job_res\",\"kind\":\"visual\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc_3\",\"status\":\"running\",\"activity\":\"finishing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"result\":{\"svg\":\"<svg/>\"}}")?
+
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(8u64)
+        let rt: JobRuntime = job_runtime_new()
+        let sub = core.subscribe(bus)
+        runtime_register_job_live(rt, "job_live")
+
+        let missing = runtime_abort_job(rjt_data_dir(), lock, bus, rt, "job_missing")
+        assert !missing.ok
+        std.test.assert_eq_str("missing reason", missing.reason ?? "", "not_found")
+
+        let done = runtime_abort_job(rjt_data_dir(), lock, bus, rt, "job_done")
+        assert !done.ok
+        std.test.assert_eq_str("done reason", done.reason ?? "", "not_running")
+
+        // Running job with stored result cannot be aborted: normalized to done + pending delivery.
+        let with_res = runtime_abort_job(rjt_data_dir(), lock, bus, rt, "job_res")
+        assert !with_res.ok
+        std.test.assert_eq_str("res reason", with_res.reason ?? "", "not_running")
+        let normalized = core.job_store_get(rjt_data_dir(), "job_res") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("normalized status", normalized.status() ?? "", "done")
+        std.test.assert_eq_str("normalized activity", normalized.activity() ?? "", "finished")
+        std.test.assert_eq_str("normalized delivery kind", rjt_delivery_kind(normalized), "result")
+        std.test.assert_eq_str("normalized delivery status", rjt_delivery_status(normalized), "pending")
+
+        // Live running job without result is killed and queued for abort delivery.
+        let killed = runtime_abort_job(rjt_data_dir(), lock, bus, rt, "job_live")
+        assert killed.ok
+        assert !runtime_is_job_live(rt, "job_live")
+        assert runtime_was_job_aborted(rt, "job_live")
+        let aborted = core.job_store_get(rjt_data_dir(), "job_live") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("abort status", aborted.status() ?? "", "error")
+        std.test.assert_eq_str("abort error", aborted.error() ?? "", "Aborted by learner")
+        std.test.assert_eq_str("abort activity", aborted.activity() ?? "", "aborted")
+        std.test.assert_eq_str("abort delivery kind", rjt_delivery_kind(aborted), "abort")
+        std.test.assert_eq_str("abort delivery status", rjt_delivery_status(aborted), "pending")
+
+        let q = runtime_queued_steers(rt, "chat_1")
+        std.test.assert_eq("queued len", q.len(), 1u64)
+        assert q[0].deferred
+        assert core.pending(bus, sub) > 0u64
+
+        // Re-abort returns not_running.
+        let again = runtime_abort_job(rjt_data_dir(), lock, bus, rt, "job_live")
+        assert !again.ok
+        std.test.assert_eq_str("again reason", again.reason ?? "", "not_running")
+
+        job_runtime_close(move rt)
+        core.close(move bus)
+        let _ = std.sync.Mutex.into_inner<()>(move lock)
+    }
+}
+
+test "recover_stale_jobs normalizes orphans, skips live and plugin jobs, respects throttle and NODE_ENV" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NODE_ENV", "production")
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            rjt_write_chat("chat_n", "teach", "[]")?
+            rjt_write_chat("chat_p", "acme.plugin", "[]")?
+            // Orphan with stored result -> normalized to done + pending delivery.
+            rjt_write_job("job_orphan_res", "{\"id\":\"job_orphan_res\",\"kind\":\"demo\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc_1\",\"status\":\"running\",\"activity\":\"finishing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"result\":{\"title\":\"D\",\"html\":\"<p>ok</p>\"}}")?
+            // Live running job -> never touched.
+            rjt_write_job("job_is_live", "{\"id\":\"job_is_live\",\"kind\":\"research\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc_2\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}")?
+            // Orphan running job without result -> untouched with noop respawn seam.
+            rjt_write_job("job_orphan_run", "{\"id\":\"job_orphan_run\",\"kind\":\"research\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc_3\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}")?
+            // Legacy terminal job without delivery metadata -> never replayed.
+            rjt_write_job("job_legacy", "{\"id\":\"job_legacy\",\"kind\":\"research\",\"chatId\":\"chat_n\",\"toolCallId\":\"tc_4\",\"status\":\"done\",\"activity\":\"delivered\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"result\":{\"brief\":\"ok\",\"sources\":[]}}")?
+            // Plugin job -> ignored.
+            rjt_write_job("job_plugin", "{\"id\":\"job_plugin\",\"kind\":\"plugin\",\"chatId\":\"chat_p\",\"toolCallId\":\"tc_5\",\"status\":\"running\",\"activity\":\"working\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}")?
+
+            let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let bus: core.EventBus = core.new(8u64)
+            let rt: JobRuntime = job_runtime_new()
+            runtime_register_job_live(rt, "job_is_live")
+
+            let jobs = runtime_list_jobs(rjt_data_dir(), lock, bus, rt, "chat_n")
+            std.test.assert_eq("chat_n job count", jobs.len(), 4u64)
+
+            let orphan_res = core.job_store_get(rjt_data_dir(), "job_orphan_res") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("orphan_res status", orphan_res.status() ?? "", "done")
+            std.test.assert_eq_str("orphan_res delivery", rjt_delivery_status(orphan_res), "pending")
+
+            let live = core.job_store_get(rjt_data_dir(), "job_is_live") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("live status", live.status() ?? "", "running")
+            std.test.assert_eq_str("live activity", live.activity() ?? "", "searching")
+
+            let orphan_run = core.job_store_get(rjt_data_dir(), "job_orphan_run") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("orphan_run status", orphan_run.status() ?? "", "running")
+            std.test.assert_eq_str("orphan_run activity", orphan_run.activity() ?? "", "searching")
+
+            let legacy = core.job_store_get(rjt_data_dir(), "job_legacy") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("legacy delivery", rjt_delivery_status(legacy), "")
+
+            let plugin = core.job_store_get(rjt_data_dir(), "job_plugin") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("plugin status", plugin.status() ?? "", "running")
+
+            // Only orphan_res steer is queued; never marked delivered.
+            let q = runtime_queued_steers(rt, "chat_n")
+            std.test.assert_eq("queued len", q.len(), 1u64)
+            std.test.assert_eq_str("queued id", core.obj_get_str(q[0].steer, "id") ?? "", "steer_job_orphan_res")
+
+            // Wired respawn seam runs after 30s throttle expires.
+            let respawned: Vec<str> = Vec.new()
+            runtime_recover_stale_jobs_with(
+                rjt_data_dir(), lock, bus, rt,
+                TurnRunnerSeam.Noop,
+                |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome { WakeOutcome { status: -1i64, turn_running: false } },
+                RespawnSeam.Wired,
+                |jid: str| -> () { respawned.push(jid.clone()) },
+            )
+            std.test.assert_eq("throttled respawn count", respawned.len(), 0u64)
+
+            std.sys.Clock.Test.advance(std.time.millis(31_000i64))
+            runtime_recover_stale_jobs_with(
+                rjt_data_dir(), lock, bus, rt,
+                TurnRunnerSeam.Noop,
+                |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome { WakeOutcome { status: -1i64, turn_running: false } },
+                RespawnSeam.Wired,
+                |jid: str| -> () { respawned.push(jid.clone()) },
+            )
+            std.test.assert_eq("respawned count", respawned.len(), 1u64)
+            std.test.assert_eq_str("respawned id", respawned[0], "job_orphan_run")
+            let orphan_after = core.job_store_get(rjt_data_dir(), "job_orphan_run") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("orphan_run activity after", orphan_after.activity() ?? "", "recovering: re-running")
+
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+    }
+}
+
+test "deliver_job_result delivers only after canonical persistence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        rjt_write_chat("chat_d", "teach", "[]")?
+        rjt_write_job("job_d", "{\"id\":\"job_d\",\"kind\":\"research\",\"chatId\":\"chat_d\",\"toolCallId\":\"tc_d\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"brief\":\"Found it\",\"sources\":[]}}")?
+
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(8u64)
+        let rt: JobRuntime = job_runtime_new()
+        defer {
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+        let job = core.job_store_get(rjt_data_dir(), "job_d") ?? core.JobRecord { raw: core.json_null() }
+        let res = job.result() ?? core.json_null()
+        let steer = build_subagent_steer(job, res, 1000u64)
+
+        // Runner returning 200 without persisting must NOT acknowledge delivery.
+        let ok = runtime_deliver_job_result_with(
+            rjt_data_dir(), lock, bus, rt, steer.clone(),
+            TurnRunnerSeam.Wired,
+            |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome { WakeOutcome { status: 200i64, turn_running: false } },
+        )
+        assert ok
+        let after_fake = core.job_store_get(rjt_data_dir(), "job_d") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("still pending after unpersisted 200", rjt_delivery_status(after_fake), "pending")
+
+        // Persisting the steer marker into the chat record acknowledges delivery on restore.
+        rjt_write_chat("chat_d", "teach", "[{\"id\":\"steer_job_d\",\"role\":\"custom\",\"customType\":\"subagent-steer\",\"details\":{\"jobId\":\"job_d\"}}]")?
+        runtime_restore_pending_deliveries(rjt_data_dir(), lock, bus, rt, "chat_d")
+        let after_save = core.job_store_get(rjt_data_dir(), "job_d") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("delivered after persist", rjt_delivery_status(after_save), "delivered")
+        std.test.assert_eq("queue drained", runtime_queued_steers(rt, "chat_d").len(), 0u64)
+    }
+}
+
+test "NODE_ENV=test skips stale job recovery on runtime_list_jobs" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NODE_ENV", "test")
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            rjt_write_chat("chat_t", "teach", "[]")?
+            rjt_write_job("job_t", "{\"id\":\"job_t\",\"kind\":\"demo\",\"chatId\":\"chat_t\",\"toolCallId\":\"tc_t\",\"status\":\"running\",\"activity\":\"finishing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"result\":{\"title\":\"D\",\"html\":\"<p>ok</p>\"}}")?
+
+            let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let bus: core.EventBus = core.new(8u64)
+            let rt: JobRuntime = job_runtime_new()
+            let _ = runtime_list_jobs(rjt_data_dir(), lock, bus, rt, "chat_t")
+            let job = core.job_store_get(rjt_data_dir(), "job_t") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("still running under NODE_ENV=test", job.status() ?? "", "running")
+            std.test.assert_eq_str("still no delivery", rjt_delivery_status(job), "")
+
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+    }
+}
+
+test "runtime_settle_steers and discard_chat_deliveries manage queued entries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        rjt_write_chat("chat_s", "teach", "[]")?
+        rjt_write_job("job_s1", "{\"id\":\"job_s1\",\"kind\":\"research\",\"chatId\":\"chat_s\",\"toolCallId\":\"tc_1\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"brief\":\"ok\",\"sources\":[]}}")?
+        rjt_write_job("job_s2", "{\"id\":\"job_s2\",\"kind\":\"research\",\"chatId\":\"chat_s\",\"toolCallId\":\"tc_2\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"brief\":\"ok2\",\"sources\":[]}}")?
+
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(8u64)
+        let rt: JobRuntime = job_runtime_new()
+        runtime_restore_pending_deliveries(rjt_data_dir(), lock, bus, rt, "chat_s")
+        std.test.assert_eq("two restored", runtime_queued_steers(rt, "chat_s").len(), 2u64)
+
+        let persisted = core.json_items(core.parse_json("[{\"id\":\"steer_job_s1\",\"role\":\"custom\",\"customType\":\"subagent-steer\",\"details\":{\"jobId\":\"job_s1\"}}]") ?? core.json_null())
+        runtime_settle_steers(rjt_data_dir(), lock, bus, rt, "chat_s", persisted.view_of(), false, .None)
+
+        let j1 = core.job_store_get(rjt_data_dir(), "job_s1") ?? core.JobRecord { raw: core.json_null() }
+        let j2 = core.job_store_get(rjt_data_dir(), "job_s2") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("j1 delivered", rjt_delivery_status(j1), "delivered")
+        std.test.assert_eq_str("j2 pending", rjt_delivery_status(j2), "pending")
+        std.test.assert_eq("one remains", runtime_queued_steers(rt, "chat_s").len(), 1u64)
+
+        runtime_discard_chat_deliveries(rt, "chat_s")
+        std.test.assert_eq("discarded", runtime_queued_steers(rt, "chat_s").len(), 0u64)
+
+        job_runtime_close(move rt)
+        core.close(move bus)
+        let _ = std.sync.Mutex.into_inner<()>(move lock)
+    }
+}

@@ -1,0 +1,226 @@
+namespace server
+
+fn act_test_paths() -> core.Paths {
+    core.Paths {
+        root: "/",
+        data: "/data",
+        settings_file: "/data/settings.json",
+        prompts_override_dir: "/data/prompts",
+        themes_dir: "/data/themes",
+        auth_file: "/auth.json",
+        prompts_dir: "/prompts",
+        shared_data_dir: "/schema-data",
+    }
+}
+
+fn act_body_text(res: http.Response) -> str {
+    match res.body {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_lossy(v),
+        .SizedEmpty(_) => "",
+    }
+}
+
+fn act_assert_json(res: http.Response, status: u16, body: str) needs { std.test.Asserts } {
+    std.test.assert_eq("status", res.status, status)
+    std.test.assert_eq_str("content-type", http.Response.header(res, "Content-Type") ?? "", "application/json")
+    assert http.Response.header(res, "Cache-Control").is_none()
+    std.test.assert_eq_str("body", act_body_text(res), body)
+}
+
+test "activity_response returns empty feed with graphRevision" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NODE_ENV", "production")
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let paths = act_test_paths()
+            let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let bus: core.EventBus = core.new(8u64)
+            let prices: core.PriceCatalog = core.load_price_catalog()
+            let rt: JobRuntime = job_runtime_new()
+
+            let res = activity_response(paths, lock, bus, prices, rt)
+            act_assert_json(res, 200u16, "{\"jobs\":[],\"pluginWorkers\":[],\"extractions\":[],\"graphRevision\":0}")
+
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+    }
+}
+
+test "activity_response returns running jobs oldest first with costUsd, title and null contextLimit" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NODE_ENV", "test")
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/data/jobs")?
+            std.sys.Fs.write("/data/chats/chat_a.json", std.bytes.of_str("{\"id\":\"chat_a\",\"title\":\"Alpha\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":[]}"))?
+            std.sys.Fs.write("/data/chats/chat_b.json", std.bytes.of_str("{\"id\":\"chat_b\",\"title\":\"Beta\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":[]}"))?
+            std.sys.Fs.write("/data/jobs/job_new.json", std.bytes.of_str("{\"id\":\"job_new\",\"kind\":\"research\",\"chatId\":\"chat_a\",\"toolCallId\":\"tc_1\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:01:00.000Z\",\"updatedAt\":\"2026-12-01T00:05:00.000Z\"}"))?
+            std.sys.Fs.write("/data/jobs/job_old.json", std.bytes.of_str("{\"id\":\"job_old\",\"kind\":\"demo\",\"chatId\":\"chat_b\",\"toolCallId\":\"tc_2\",\"status\":\"running\",\"activity\":\"building\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:02:00.000Z\"}"))?
+            std.sys.Fs.write("/data/jobs/job_done.json", std.bytes.of_str("{\"id\":\"job_done\",\"kind\":\"visual\",\"chatId\":\"chat_a\",\"toolCallId\":\"tc_3\",\"status\":\"done\",\"activity\":\"delivered\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:01:00.000Z\"}"))?
+
+            let paths = act_test_paths()
+            let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let bus: core.EventBus = core.new(8u64)
+            let prices: core.PriceCatalog = core.load_price_catalog()
+            let rt: JobRuntime = job_runtime_new()
+
+            let res = activity_response(paths, lock, bus, prices, rt)
+            std.test.assert_eq("status", res.status, 200u16)
+            let parsed = core.parse_json(act_body_text(res)) ?? core.json_null()
+            let jobs = core.json_items(core.obj_get(parsed, "jobs") ?? core.json_null())
+            std.test.assert_eq("running jobs count", jobs.len(), 2u64)
+            std.test.assert_eq_str("oldest first id", core.obj_get_str(jobs[0], "id") ?? "", "job_old")
+            std.test.assert_eq_str("oldest title", core.obj_get_str(jobs[0], "title") ?? "", "Beta")
+            assert (core.obj_get(jobs[0], "costUsd") ?? core.json_null()).is_null()
+            assert (core.obj_get(jobs[0], "contextLimit") ?? core.json_null()).is_null()
+            std.test.assert_eq_str("second id", core.obj_get_str(jobs[1], "id") ?? "", "job_new")
+            std.test.assert_eq_str("second title", core.obj_get_str(jobs[1], "title") ?? "", "Alpha")
+            let pw = core.json_items(core.obj_get(parsed, "pluginWorkers") ?? core.json_null())
+            std.test.assert_eq("pluginWorkers empty", pw.len(), 0u64)
+            let ex = core.json_items(core.obj_get(parsed, "extractions") ?? core.json_null())
+            std.test.assert_eq("extractions empty", ex.len(), 0u64)
+
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+    }
+}
+
+test "abort_activity_response validates body and handles all kinds" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data/chats")?
+        std.sys.Fs.make_dir_all("/data/jobs")?
+        std.sys.Fs.write("/data/chats/chat_1.json", std.bytes.of_str("{\"id\":\"chat_1\",\"title\":\"One\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":[]}"))?
+        std.sys.Fs.write("/data/jobs/job_r.json", std.bytes.of_str("{\"id\":\"job_r\",\"kind\":\"research\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc_1\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}"))?
+
+        let paths = act_test_paths()
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(8u64)
+        let rt: JobRuntime = job_runtime_new()
+
+        act_assert_json(abort_activity_response(paths, lock, bus, rt, "{bad"), 400u16, "{\"error\":\"Invalid JSON body\"}")
+        let shape_err = "{\"error\":\"Body must be {kind: \\\"job\\\"|\\\"plugin-worker\\\"|\\\"extraction\\\"|\\\"turn\\\", id: string}\"}"
+        act_assert_json(abort_activity_response(paths, lock, bus, rt, "null"), 400u16, shape_err)
+        act_assert_json(abort_activity_response(paths, lock, bus, rt, "{\"kind\":\"other\",\"id\":\"x\"}"), 400u16, shape_err)
+        act_assert_json(abort_activity_response(paths, lock, bus, rt, "{\"kind\":\"job\",\"id\":\"\"}"), 400u16, shape_err)
+        act_assert_json(abort_activity_response(paths, lock, bus, rt, "{\"kind\":\"job\",\"id\":\"bad id!\"}"), 400u16, "{\"error\":\"Invalid id\"}")
+
+        act_assert_json(abort_activity_response(paths, lock, bus, rt, "{\"kind\":\"plugin-worker\",\"id\":\"p:1\"}"), 404u16, "{\"ok\":false,\"reason\":\"not_found\"}")
+        act_assert_json(abort_activity_response(paths, lock, bus, rt, "{\"kind\":\"turn\",\"id\":\"chat_1\"}"), 409u16, "{\"ok\":false,\"reason\":\"not_running\"}")
+        act_assert_json(abort_activity_response(paths, lock, bus, rt, "{\"kind\":\"extraction\",\"id\":\"chat_1\"}"), 200u16, "{\"ok\":true}")
+
+        act_assert_json(abort_activity_response(paths, lock, bus, rt, "{\"kind\":\"job\",\"id\":\"job_nope\"}"), 404u16, "{\"ok\":false,\"reason\":\"not_found\"}")
+        act_assert_json(abort_activity_response(paths, lock, bus, rt, "{\"kind\":\"job\",\"id\":\"job_r\"}"), 200u16, "{\"ok\":true}")
+        act_assert_json(abort_activity_response(paths, lock, bus, rt, "{\"kind\":\"job\",\"id\":\"job_r\"}"), 409u16, "{\"ok\":false,\"reason\":\"not_running\"}")
+
+        let stored = core.job_store_get(paths.data, "job_r") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("status error", stored.status() ?? "", "error")
+        std.test.assert_eq_str("error msg", stored.error() ?? "", "Aborted by learner")
+
+        job_runtime_close(move rt)
+        core.close(move bus)
+        let _ = std.sync.Mutex.into_inner<()>(move lock)
+    }
+}
+
+test "activity_response triggers recovery under NODE_ENV=production" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NODE_ENV", "production")
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/data/jobs")?
+            std.sys.Fs.write("/data/chats/chat_1.json", std.bytes.of_str("{\"id\":\"chat_1\",\"title\":\"One\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":[]}"))?
+            std.sys.Fs.write("/data/jobs/job_o.json", std.bytes.of_str("{\"id\":\"job_o\",\"kind\":\"demo\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc_1\",\"status\":\"running\",\"activity\":\"finishing\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"result\":{\"title\":\"D\",\"html\":\"<p>ok</p>\"}}"))?
+
+            let paths = act_test_paths()
+            let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let bus: core.EventBus = core.new(8u64)
+            let prices: core.PriceCatalog = core.load_price_catalog()
+            let rt: JobRuntime = job_runtime_new()
+
+            let res = activity_response(paths, lock, bus, prices, rt)
+            act_assert_json(res, 200u16, "{\"jobs\":[],\"pluginWorkers\":[],\"extractions\":[],\"graphRevision\":0}")
+
+            let stored = core.job_store_get(paths.data, "job_o") ?? core.JobRecord { raw: core.json_null() }
+            std.test.assert_eq_str("normalized status", stored.status() ?? "", "done")
+            std.test.assert_eq_str("normalized activity", stored.activity() ?? "", "finished")
+
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+    }
+}
+
+test "jobs_response_with_runtime reports turnInFlight and empty 400 without chatId" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NODE_ENV", "test")
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let paths = act_test_paths()
+            let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            let bus: core.EventBus = core.new(8u64)
+            let rt: JobRuntime = job_runtime_new()
+            runtime_register_turn(rt, "chat_1")
+
+            let missing = jobs_response_with_runtime(paths, lock, bus, rt, "/api/jobs")
+            std.test.assert_eq("missing status", missing.status, 400u16)
+            std.test.assert_eq_str("missing body", act_body_text(missing), "")
+            assert http.Response.header(missing, "Content-Type").is_none()
+
+            let ok = jobs_response_with_runtime(paths, lock, bus, rt, "/api/jobs?chatId=chat_1")
+            act_assert_json(ok, 200u16, "{\"jobs\":[],\"turnInFlight\":true}")
+
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+    }
+}
+
+test "activity routes dispatch through ServerExchange" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        std.sys.Env.Test.set("NODE_ENV", "production")
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.make_dir_all("/data/jobs")?
+            std.sys.Fs.write("/data/chats/chat_1.json", std.bytes.of_str("{\"id\":\"chat_1\",\"title\":\"One\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":[]}"))?
+            std.sys.Fs.write("/data/jobs/job_live.json", std.bytes.of_str("{\"id\":\"job_live\",\"kind\":\"research\",\"chatId\":\"chat_1\",\"toolCallId\":\"tc_1\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}"))?
+            let static_config = resolve_config("/")
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
+                let feed = http.call_exchange(http.TestReq.get("/api/activity"))
+                assert feed.status == 200u16
+                let feed_body = feed.body_text()?
+                assert feed_body.contains("\"job_live\"")
+                assert feed_body.contains("\"pluginWorkers\":[]")
+                assert feed_body.contains("\"extractions\":[]")
+                assert feed_body.contains("\"graphRevision\":0")
+
+                let aborted = http.call_exchange(http.TestReq.post("/api/activity/abort").body_text("{\"kind\":\"job\",\"id\":\"job_live\"}"))
+                assert aborted.status == 200u16
+                std.test.assert_eq_str("abort body", aborted.body_text()?, "{\"ok\":true}")
+
+                let second = http.call_exchange(http.TestReq.post("/api/activity/abort").body_text("{\"kind\":\"job\",\"id\":\"job_live\"}"))
+                assert second.status == 409u16
+                std.test.assert_eq_str("second abort", second.body_text()?, "{\"ok\":false,\"reason\":\"not_running\"}")
+
+                let after = http.call_exchange(http.TestReq.get("/api/activity"))
+                assert after.status == 200u16
+                std.test.assert_eq_str("after feed", after.body_text()?, "{\"jobs\":[],\"pluginWorkers\":[],\"extractions\":[],\"graphRevision\":0}")
+
+                let jobs_res = http.call_exchange(http.TestReq.get("/api/jobs?chatId=chat_1"))
+                assert jobs_res.status == 200u16
+                let jobs_body = jobs_res.body_text()?
+                assert jobs_body.contains("\"status\":\"error\"")
+                assert jobs_body.contains("\"Aborted by learner\"")
+            }
+        }
+    }
+}

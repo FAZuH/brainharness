@@ -492,6 +492,12 @@ priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core
 }
 
 priv fn respond_raw(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, price_catalog: core.PriceCatalog, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let rt = job_runtime_new()
+    defer job_runtime_close(move rt)
+    respond_raw_with_runtime(paths, data_lock, bus, price_catalog, rt, static_config, url_host, scheme, raw_path, method, headers, body_bytes, if_none_match)
+}
+
+priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, price_catalog: core.PriceCatalog, job_runtime: JobRuntime, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let path = normalize_api_path(raw_path)
     let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
     if !is_api {
@@ -602,6 +608,9 @@ priv fn respond_raw(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: 
         }
         return http.Response.empty(404u16)
     }
+    if method is http.Method.Post && path == "/api/activity/abort" {
+        return abort_activity_response(paths, data_lock, bus, job_runtime, body)
+    }
     if !(method is http.Method.Get) && !(method is http.Method.Head) {
         return http.Response.empty(404u16)
     }
@@ -614,7 +623,9 @@ priv fn respond_raw(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: 
     } else if path == "/api/settings/prompts" {
         json_response(200u16, prompts_response(paths))
     } else if path == "/api/jobs" {
-        jobs_response(paths, raw_path)
+        jobs_response_with_runtime(paths, data_lock, bus, job_runtime, raw_path)
+    } else if path == "/api/activity" {
+        activity_response(paths, data_lock, bus, price_catalog, job_runtime)
     } else if path == "/api/graph" {
         get_graph_response(paths, data_lock)
     } else if path == "/api/graph/sources" {
@@ -881,6 +892,8 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
     let paths: core.Paths = core.resolve_paths()
     let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
     let price_catalog: core.PriceCatalog = core.load_price_catalog()
+    let job_runtime: JobRuntime = job_runtime_new()
+    defer job_runtime_close(move job_runtime)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_server_routes(mut b)?
@@ -940,7 +953,7 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
             }
         }
         let body_bytes = http.Request.body_bytes(req)
-        let response = respond_raw(paths, data_lock, streams.events.bus, price_catalog, static_config, url_host, scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
+        let response = respond_raw_with_runtime(paths, data_lock, streams.events.bus, price_catalog, job_runtime, static_config, url_host, scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
         let mode = if wire.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
         http.write_response(mut tx, response, date, close, mode)
         http.StreamAction.Respond
@@ -961,6 +974,8 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
     let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
     defer core.close(move bus)
     let price_catalog: core.PriceCatalog = core.load_price_catalog()
+    let job_runtime: JobRuntime = job_runtime_new()
+    defer job_runtime_close(move job_runtime)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/api/*rest", 1u32)?
@@ -984,7 +999,7 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         let raw_path = cr_request_target(wire.head, rx)
         let headers = request_headers(wire, rx)
         let scheme = request_scheme(wire.head, rx)
-        let response = respond_raw(paths, data_lock, bus, price_catalog, static_config, "", scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
+        let response = respond_raw_with_runtime(paths, data_lock, bus, price_catalog, job_runtime, static_config, "", scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
         http.Outcome.Reply(response)
     }
 }
