@@ -710,3 +710,47 @@ test "POST /api/chats/:id/steer validates input and returns 409 when no live tur
         }
     }
 }
+
+priv fn ce_repeat_str(chunk: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count {
+        out.push(chunk)
+    }
+    out
+}
+
+test "POST dismiss, artifact-ui and steer accept bodies over 1 MiB without changing other routes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ce_setup_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat_json = "{\"version\":3,\"id\":\"chat_big\",\"title\":\"Big\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_big.json", std.bytes.of_str(chat_json))?
+            let static_config = resolve_config("/")
+            // 1,100,000 bytes of canonical base64 ("AAAA" * 275,000) exceeds the 1 MiB (1,048,576) default.
+            let big_b64 = ce_repeat_str("AAAA", 275_000u64)
+            let steer_body = "{\"input\":{\"type\":\"steer\",\"id\":\"st_big\",\"text\":\"\",\"images\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${big_b64}\"}]}}"
+            assert steer_body.len() > 1_048_576u64
+            let big_dismiss = "{\"input\":{\"type\":\"x\",\"pad\":\"${big_b64}\"}}"
+            assert big_dismiss.len() > 1_048_576u64
+            let big_artifact_ui = "{\"input\":{\"messageId\":\"s1\",\"pad\":\"${big_b64}\"}}"
+            assert big_artifact_ui.len() > 1_048_576u64
+            provide { ServerExchange(static_config) } {
+                let steer = http.call_exchange(ce_post_req("/api/chats/chat_big/steer", steer_body))
+                assert steer.status == 409u16
+                std.test.assert_eq_str("steer big", steer.body_text()?, "{\"error\":\"no live turn to steer\"}")
+
+                let dismiss = http.call_exchange(ce_post_req("/api/chats/chat_big/dismiss", big_dismiss))
+                assert dismiss.status == 400u16
+                std.test.assert_eq_str("dismiss big", dismiss.body_text()?, "{\"error\":\"unknown input type: x\"}")
+
+                let ui = http.call_exchange(ce_post_req("/api/chats/chat_big/artifact-ui", big_artifact_ui))
+                assert ui.status == 400u16
+                std.test.assert_eq_str("ui big", ui.body_text()?, "{\"error\":\"input must be { messageId: string, inverted: boolean }\"}")
+
+                let other = http.call_exchange(ce_post_req("/api/chats/chat_big/other", steer_body))
+                assert other.status == 413u16
+            }
+        }
+    }
+}

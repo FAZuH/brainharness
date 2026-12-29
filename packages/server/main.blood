@@ -840,6 +840,10 @@ priv fn register_server_routes(mut b: http.RouterBuilder) fails { http.RouteConf
     b.add(http.Method.Options, "/*rest", 9u32)?
     b.add(http.Method.Trace, "/*rest", 10u32)?
     b.add(http.Method.Query, "/*rest", 11u32)?
+    let chat_extra_policy = http.RoutePolicy { max_body: .Some(IMPORT_MAX_BODY_BYTES) }
+    b.add(http.Method.Post, "/api/chats/{id}/dismiss", 14u32, chat_extra_policy)?
+    b.add(http.Method.Post, "/api/chats/{id}/artifact-ui", 15u32, chat_extra_policy)?
+    b.add(http.Method.Post, "/api/chats/{id}/steer", 16u32, chat_extra_policy)?
 }
 
 priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig, streams: view EventStreams): http.StreamApp needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
@@ -933,6 +937,10 @@ priv layer ServerExchange(move static_config: StaticConfig): http.Exchange needs
         b.add(http.Method.Put, "/api/*rest", 3u32)?
         b.add(http.Method.Delete, "/api/*rest", 4u32)?
         b.add(http.Method.Get, "/openapi.json", 5u32)?
+        let chat_extra_policy = http.RoutePolicy { max_body: .Some(IMPORT_MAX_BODY_BYTES) }
+        b.add(http.Method.Post, "/api/chats/{id}/dismiss", 14u32, chat_extra_policy)?
+        b.add(http.Method.Post, "/api/chats/{id}/artifact-ui", 15u32, chat_extra_policy)?
+        b.add(http.Method.Post, "/api/chats/{id}/steer", 16u32, chat_extra_policy)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -1338,6 +1346,26 @@ test "server routes compile and allow encoded slashes" {
     assert head is http.TargetMatch.Found { .. }
     let patch = router.match_target_bytes(http.Method.Patch, b"/api/boot", mut spans)
     assert patch is http.TargetMatch.Found { .. }
+    match router.match_target_bytes(http.Method.Post, b"/api/chats/c1/dismiss", mut spans) {
+        .Found { policy, .. } => assert policy.max_body == .Some(IMPORT_MAX_BODY_BYTES),
+        _ => assert false,
+    }
+    match router.match_target_bytes(http.Method.Post, b"/api/chats/c1/artifact-ui", mut spans) {
+        .Found { policy, .. } => assert policy.max_body == .Some(IMPORT_MAX_BODY_BYTES),
+        _ => assert false,
+    }
+    match router.match_target_bytes(http.Method.Post, b"/api/chats/c1/steer", mut spans) {
+        .Found { policy, .. } => assert policy.max_body == .Some(IMPORT_MAX_BODY_BYTES),
+        _ => assert false,
+    }
+    match router.match_target_bytes(http.Method.Post, b"/api/chats/c1/other", mut spans) {
+        .Found { policy, .. } => assert policy.max_body is .None,
+        _ => assert false,
+    }
+    match router.match_target_bytes(http.Method.Post, b"/api/themes", mut spans) {
+        .Found { policy, .. } => assert policy.max_body is .None,
+        _ => assert false,
+    }
 }
 
 test "event_streams assigns unique request ids and removes closed streams" {
