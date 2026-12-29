@@ -1,0 +1,187 @@
+namespace server
+
+pub const ANTIGRAVITY_MINIMUM_VERSION: str = "1.5.28"
+pub const CLAUDE_CODE_MINIMUM_VERSION: str = "2.1.259"
+
+pub const ANTIGRAVITY_ORIGIN_ERROR: str = "Antigravity checks require a same-origin LearnHarness request."
+pub const ANTIGRAVITY_DISABLED_ERROR: str = "Antigravity is disabled."
+pub const CLAUDE_CODE_ORIGIN_ERROR: str = "Claude Code checks require a same-origin LearnHarness request."
+pub const CLAUDE_CODE_DISABLED_ERROR: str = "Claude Code is disabled."
+
+// Seam: the old server calls initAuthEnv() before spawning a vendor CLI child so
+// key provenance is initialized before copying the child environment. Another
+// worker owns the key/auth store, and this server never spawns a vendor CLI.
+pub fn init_auth_env_for_cli_seam() {}
+
+// Seam: spawning `agy` / probing ACP is not approved. Returns the exact
+// absent-CLI status JSON produced by refreshAntigravityCatalog when no binary
+// is found.
+pub fn antigravity_status_seam(_force_refresh: bool) -> std.json.Value {
+    init_auth_env_for_cli_seam()
+    let o = std.json.object()
+    o.push("minimumVersion", core.json_str(ANTIGRAVITY_MINIMUM_VERSION))
+    o.push("version", core.json_null())
+    o.push("state", core.json_str("not-found"))
+    o.finish()
+}
+
+// Seam: spawning `claude` is not approved. Returns the exact absent-CLI status
+// JSON produced by resolveClaudeInstallation when no binary is found.
+pub fn claude_code_status_seam() -> std.json.Value {
+    init_auth_env_for_cli_seam()
+    let o = std.json.object()
+    o.push("state", core.json_str("not-found"))
+    o.push("version", core.json_null())
+    o.push("minimumVersion", core.json_str(CLAUDE_CODE_MINIMUM_VERSION))
+    o.finish()
+}
+
+priv fn cli_json_response(status: u16, value: std.json.Value) -> http.Response {
+    json_response(status, value)
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn cli_error_response(message: str) -> http.Response {
+    let o = std.json.object()
+    o.push("error", core.json_str(core.encode_plain_str(message)))
+    cli_json_response(403u16, o.finish())
+}
+
+priv fn cli_provider_enabled(paths: core.Paths, section: str) -> bool needs { std.sys.Fs } {
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let record = match core.read_settings(paths, dictation) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let sec = match core.obj_get_obj(record, section) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    match core.obj_get_bool(sec, "enabled") {
+        .Some { value } => value,
+        .None => false,
+    }
+}
+
+priv fn cli_same_origin_ok(method: http.Method, headers: [Header], config: AccessConfig, gate_header: str) -> bool {
+    if !(method is http.Method.Get) { return false }
+    let host_header = access_header_value(headers, "host")
+    let origin = match subscription_request_origin(config.scheme, host_header, config.url_host) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    match access_header_value(headers, gate_header) {
+        .Some { value } => if value != "1" { return false },
+        .None => return false,
+    }
+    match access_header_value(headers, "sec-fetch-site") {
+        .Some { value } => if value == "cross-site" { return false },
+        .None => {},
+    }
+    match access_header_value(headers, "origin") {
+        .Some { value } => if value != origin { return false },
+        .None => {},
+    }
+    true
+}
+
+priv fn cli_decode_query_part(raw: str) -> str {
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 43u8 {
+            bytes.push(32u8)
+            i += 1u64
+        } else if b == 37u8 && i + 2u64 < n {
+            match (dr_hex_val(raw.byte(i + 1u64)), dr_hex_val(raw.byte(i + 2u64))) {
+                (.Some { value: hi }, .Some { value: lo }) => {
+                    bytes.push(hi * 16u8 + lo)
+                    i += 3u64
+                },
+                _ => {
+                    bytes.push(b)
+                    i += 1u64
+                },
+            }
+        } else {
+            bytes.push(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn cli_query_param(raw_path: str, name: str) -> Option<str> {
+    let q_start: Option<u64> = .None
+    let q_end: u64 = raw_path.len()
+    for i in 0..raw_path.len() {
+        let b = raw_path.byte(i)
+        if b == 35u8 {
+            q_end = i
+            break
+        }
+        if b == 63u8 && q_start is .None {
+            q_start = .Some(i + 1u64)
+        }
+    }
+    let start = match q_start {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if start >= q_end { return .None }
+    let query = raw_path[start..q_end].clone()
+    for part in std.text.split(query, "&") {
+        if part.len() == 0u64 { continue }
+        let eq: u64 = part.len()
+        for j in 0..part.len() {
+            if part.byte(j) == 61u8 {
+                eq = j
+                break
+            }
+        }
+        let key = cli_decode_query_part(part[0u64..eq])
+        if key == name {
+            let val = if eq < part.len() { cli_decode_query_part(part[eq + 1u64..part.len()]) } else { "" }
+            return .Some(val)
+        }
+    }
+    .None
+}
+
+pub fn cli_provider_route_response(paths: core.Paths, config: AccessConfig, method: http.Method, raw_path: str, path: str, headers: [Header]) -> Option<http.Response> needs { std.sys.Fs } {
+    let normalized = match dr_normalize_path(path, true) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let segs = dr_segments(normalized)
+    if segs.len() != 2u64 || !dr_eq_ci(segs[0], "api") { return .None }
+    let is_agy = dr_eq_ci(segs[1], "antigravity")
+    let is_cc = dr_eq_ci(segs[1], "claude-code")
+    if !is_agy && !is_cc { return .None }
+    if !(method is http.Method.Get) && !(method is http.Method.Head) {
+        return .Some(http.Response.empty(404u16))
+    }
+    if is_agy {
+        if !cli_same_origin_ok(method, headers, config, "x-learnharness-antigravity") {
+            return .Some(cli_error_response(ANTIGRAVITY_ORIGIN_ERROR))
+        }
+        if !cli_provider_enabled(paths, "antigravity") {
+            return .Some(cli_error_response(ANTIGRAVITY_DISABLED_ERROR))
+        }
+        let force_refresh = match cli_query_param(raw_path, "refresh") {
+            .Some { value } => value != "cached",
+            .None => true,
+        }
+        return .Some(cli_json_response(200u16, antigravity_status_seam(force_refresh)))
+    }
+    if !cli_same_origin_ok(method, headers, config, "x-learnharness-claude-code") {
+        return .Some(cli_error_response(CLAUDE_CODE_ORIGIN_ERROR))
+    }
+    if !cli_provider_enabled(paths, "claudeCode") {
+        return .Some(cli_error_response(CLAUDE_CODE_DISABLED_ERROR))
+    }
+    .Some(cli_json_response(200u16, claude_code_status_seam()))
+}

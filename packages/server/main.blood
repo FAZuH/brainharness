@@ -553,6 +553,10 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
         .Some { value } => return value,
         .None => {},
     }
+    match cli_provider_route_response(paths, config, method, raw_path, path, headers) {
+        .Some { value } => return value,
+        .None => {},
+    }
     let collapsed = collapse_slashes(path)
     if method is http.Method.Post && collapsed == "/api/themes" {
         return std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {

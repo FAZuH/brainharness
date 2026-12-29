@@ -1,0 +1,227 @@
+namespace server
+
+priv fn cli_test_paths() -> core.Paths {
+    core.Paths {
+        root: "/",
+        data: "/data",
+        settings_file: "/data/settings.json",
+        prompts_override_dir: "/data/prompts",
+        themes_dir: "/data/themes",
+        auth_file: "/auth.json",
+        prompts_dir: "/prompts",
+        shared_data_dir: "/schema-data",
+    }
+}
+
+priv fn cli_test_config() -> AccessConfig {
+    AccessConfig {
+        desktop_server: false,
+        desktop_api_secret: .None,
+        allowed_hosts: "",
+        scheme: "http",
+        url_host: "127.0.0.1:3001",
+    }
+}
+
+priv fn cli_test_call(paths: core.Paths, config: AccessConfig, method: http.Method, raw_path: str, headers: [Header]) -> http.Response needs { std.sys.Fs } {
+    let path = normalize_api_path(raw_path)
+    match cli_provider_route_response(paths, config, method, raw_path, path, headers) {
+        .Some { value } => value,
+        .None => http.Response.empty(404u16),
+    }
+}
+
+priv fn cli_assert_headers(res: http.Response) needs { std.test.Asserts } {
+    std.test.assert_eq_str("content-type", res.header("content-type") ?? "", "application/json")
+    std.test.assert_eq_str("cache-control", res.header("cache-control") ?? "", "no-store")
+    std.test.assert_eq_str("x-content-type-options", res.header("x-content-type-options") ?? "", "nosniff")
+}
+
+priv fn cli_body_text(res: http.Response) -> str {
+    dropped_body_text(res)
+}
+
+test "cli_query_param parses refresh parameter" {
+    match cli_query_param("/api/antigravity", "refresh") {
+        .None => {},
+        .Some { .. } => assert false,
+    }
+    match cli_query_param("/api/antigravity?refresh=cached", "refresh") {
+        .Some { value } => std.test.assert_eq_str("cached", value, "cached"),
+        .None => assert false,
+    }
+    match cli_query_param("/api/antigravity?foo=1&refresh=%63ached#frag", "refresh") {
+        .Some { value } => std.test.assert_eq_str("pct cached", value, "cached"),
+        .None => assert false,
+    }
+    match cli_query_param("/api/antigravity?refresh=1&refresh=cached", "refresh") {
+        .Some { value } => std.test.assert_eq_str("first wins", value, "1"),
+        .None => assert false,
+    }
+}
+
+test "antigravity and claude-code enforce same-origin header and disabled gates" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":2,\"claudeCode\":{\"enabled\":false},\"antigravity\":{\"enabled\":\"yes\"}}"))?
+        let paths = cli_test_paths()
+        let config = cli_test_config()
+        let host = Header { name: "Host", value: "127.0.0.1:3001" }
+
+        let agy_no_hdr = cli_test_call(paths, config, http.Method.Get, "/api/antigravity", [host.clone()])
+        assert agy_no_hdr.status == 403u16
+        cli_assert_headers(agy_no_hdr)
+        std.test.assert_eq_str("agy origin err", cli_body_text(agy_no_hdr), "{\"error\":\"Antigravity checks require a same-origin LearnHarness request.\"}")
+
+        let agy_hdr = Header { name: "x-learnharness-antigravity", value: "1" }
+        let agy_disabled = cli_test_call(paths, config, http.Method.Get, "/api/antigravity", [host.clone(), agy_hdr.clone()])
+        assert agy_disabled.status == 403u16
+        cli_assert_headers(agy_disabled)
+        std.test.assert_eq_str("agy disabled", cli_body_text(agy_disabled), "{\"error\":\"Antigravity is disabled.\"}")
+
+        let agy_cross = cli_test_call(paths, config, http.Method.Get, "/api/antigravity", [host.clone(), agy_hdr.clone(), Header { name: "sec-fetch-site", value: "cross-site" }])
+        assert agy_cross.status == 403u16
+        std.test.assert_eq_str("agy cross", cli_body_text(agy_cross), "{\"error\":\"Antigravity checks require a same-origin LearnHarness request.\"}")
+
+        let agy_same_site = cli_test_call(paths, config, http.Method.Get, "/api/antigravity", [host.clone(), agy_hdr.clone(), Header { name: "sec-fetch-site", value: "same-site" }])
+        assert agy_same_site.status == 403u16
+        std.test.assert_eq_str("agy same-site passes gate", cli_body_text(agy_same_site), "{\"error\":\"Antigravity is disabled.\"}")
+
+        let agy_cross_upper = cli_test_call(paths, config, http.Method.Get, "/api/antigravity", [host.clone(), agy_hdr.clone(), Header { name: "sec-fetch-site", value: "CROSS-SITE" }])
+        assert agy_cross_upper.status == 403u16
+        std.test.assert_eq_str("agy CROSS-SITE passes gate", cli_body_text(agy_cross_upper), "{\"error\":\"Antigravity is disabled.\"}")
+
+        let agy_bad_origin = cli_test_call(paths, config, http.Method.Get, "/api/antigravity", [host.clone(), agy_hdr.clone(), Header { name: "origin", value: "http://evil.example" }])
+        assert agy_bad_origin.status == 403u16
+        std.test.assert_eq_str("agy bad origin", cli_body_text(agy_bad_origin), "{\"error\":\"Antigravity checks require a same-origin LearnHarness request.\"}")
+
+        let agy_empty_origin = cli_test_call(paths, config, http.Method.Get, "/api/antigravity", [host.clone(), agy_hdr.clone(), Header { name: "origin", value: "" }])
+        assert agy_empty_origin.status == 403u16
+        std.test.assert_eq_str("agy empty origin", cli_body_text(agy_empty_origin), "{\"error\":\"Antigravity checks require a same-origin LearnHarness request.\"}")
+
+        let agy_dup = cli_test_call(paths, config, http.Method.Get, "/api/antigravity", [host.clone(), agy_hdr.clone(), agy_hdr.clone()])
+        assert agy_dup.status == 403u16
+        std.test.assert_eq_str("agy dup header", cli_body_text(agy_dup), "{\"error\":\"Antigravity checks require a same-origin LearnHarness request.\"}")
+
+        let agy_head = cli_test_call(paths, config, http.Method.Head, "/api/antigravity", [host.clone(), agy_hdr.clone()])
+        assert agy_head.status == 403u16
+        cli_assert_headers(agy_head)
+        std.test.assert_eq_str("agy head", cli_body_text(agy_head), "{\"error\":\"Antigravity checks require a same-origin LearnHarness request.\"}")
+
+        let cc_no_hdr = cli_test_call(paths, config, http.Method.Get, "/api/claude-code", [host.clone()])
+        assert cc_no_hdr.status == 403u16
+        cli_assert_headers(cc_no_hdr)
+        std.test.assert_eq_str("cc origin err", cli_body_text(cc_no_hdr), "{\"error\":\"Claude Code checks require a same-origin LearnHarness request.\"}")
+
+        let cc_hdr = Header { name: "x-learnharness-claude-code", value: "1" }
+        let cc_disabled = cli_test_call(paths, config, http.Method.Get, "/api/claude-code", [host.clone(), cc_hdr.clone()])
+        assert cc_disabled.status == 403u16
+        cli_assert_headers(cc_disabled)
+        std.test.assert_eq_str("cc disabled", cli_body_text(cc_disabled), "{\"error\":\"Claude Code is disabled.\"}")
+
+        let cc_head = cli_test_call(paths, config, http.Method.Head, "/api/claude-code", [host.clone(), cc_hdr.clone()])
+        assert cc_head.status == 403u16
+        cli_assert_headers(cc_head)
+        std.test.assert_eq_str("cc head", cli_body_text(cc_head), "{\"error\":\"Claude Code checks require a same-origin LearnHarness request.\"}")
+
+        let cc_ws = cli_test_call(paths, config, http.Method.Get, "/api/claude-code", [host.clone(), Header { name: "x-learnharness-claude-code", value: " 1 " }])
+        assert cc_ws.status == 403u16
+        std.test.assert_eq_str("cc trimmed 1", cli_body_text(cc_ws), "{\"error\":\"Claude Code is disabled.\"}")
+
+        let cc_bad_host = cli_test_call(paths, config, http.Method.Get, "/api/claude-code", [Header { name: "Host", value: "127.0.0.1:3001/foo" }, cc_hdr.clone()])
+        assert cc_bad_host.status == 403u16
+        std.test.assert_eq_str("cc bad host", cli_body_text(cc_bad_host), "{\"error\":\"Claude Code checks require a same-origin LearnHarness request.\"}")
+    }
+}
+
+test "enabled antigravity and claude-code return absent-CLI seam responses and route quirks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":2,\"claudeCode\":{\"enabled\":true},\"antigravity\":{\"enabled\":true}}"))?
+        let paths = cli_test_paths()
+        let config = cli_test_config()
+        let host = Header { name: "Host", value: "127.0.0.1:3001" }
+        let origin = Header { name: "Origin", value: "http://127.0.0.1:3001" }
+        let agy_hdr = Header { name: "x-learnharness-antigravity", value: "1" }
+        let cc_hdr = Header { name: "x-learnharness-claude-code", value: "1" }
+
+        let agy_ok = cli_test_call(paths, config, http.Method.Get, "/api/antigravity", [host.clone(), origin.clone(), agy_hdr.clone()])
+        assert agy_ok.status == 200u16
+        cli_assert_headers(agy_ok)
+        std.test.assert_eq_str("agy body", cli_body_text(agy_ok), "{\"minimumVersion\":\"1.5.28\",\"version\":null,\"state\":\"not-found\"}")
+
+        let agy_cached = cli_test_call(paths, config, http.Method.Get, "/api/antigravity?refresh=cached", [host.clone(), origin.clone(), agy_hdr.clone()])
+        assert agy_cached.status == 200u16
+        std.test.assert_eq_str("agy cached", cli_body_text(agy_cached), "{\"minimumVersion\":\"1.5.28\",\"version\":null,\"state\":\"not-found\"}")
+
+        let agy_slash = cli_test_call(paths, config, http.Method.Get, "/api/antigravity/", [host.clone(), origin.clone(), agy_hdr.clone()])
+        assert agy_slash.status == 200u16
+
+        let agy_dbl = cli_test_call(paths, config, http.Method.Get, "/api//antigravity", [host.clone(), origin.clone(), agy_hdr.clone()])
+        assert agy_dbl.status == 200u16
+
+        let agy_upper = cli_test_call(paths, config, http.Method.Get, "/api/ANTIGRAVITY", [host.clone(), origin.clone(), agy_hdr.clone()])
+        assert agy_upper.status == 200u16
+
+        let cc_ok = cli_test_call(paths, config, http.Method.Get, "/api/claude-code", [host.clone(), origin.clone(), cc_hdr.clone()])
+        assert cc_ok.status == 200u16
+        cli_assert_headers(cc_ok)
+        std.test.assert_eq_str("cc body", cli_body_text(cc_ok), "{\"state\":\"not-found\",\"version\":null,\"minimumVersion\":\"2.1.259\"}")
+
+        let cc_pct = cli_test_call(paths, config, http.Method.Get, "/api/%63laude-code", [host.clone(), origin.clone(), cc_hdr.clone()])
+        assert cc_pct.status == 200u16
+
+        let cc_semi = cli_test_call(paths, config, http.Method.Get, "/api/claude-code;foo", [host.clone(), origin.clone(), cc_hdr.clone()])
+        assert cc_semi.status == 200u16
+
+        let cc_dotdot = cli_test_call(paths, config, http.Method.Get, "/api/antigravity/%2e%2e/claude-code", [host.clone(), origin.clone(), cc_hdr.clone()])
+        assert cc_dotdot.status == 200u16
+
+        assert cli_test_call(paths, config, http.Method.Get, "/api/antigravity/extra", [host.clone(), agy_hdr.clone()]).status == 404u16
+        assert cli_test_call(paths, config, http.Method.Get, "/api/claude-code/extra", [host.clone(), cc_hdr.clone()]).status == 404u16
+        assert cli_test_call(paths, config, http.Method.Post, "/api/antigravity", [host.clone(), origin.clone(), agy_hdr.clone()]).status == 404u16
+        assert cli_test_call(paths, config, http.Method.Put, "/api/antigravity", [host.clone(), origin.clone(), agy_hdr.clone()]).status == 404u16
+        assert cli_test_call(paths, config, http.Method.Delete, "/api/antigravity", [host.clone(), origin.clone(), agy_hdr.clone()]).status == 404u16
+        assert cli_test_call(paths, config, http.Method.Patch, "/api/antigravity", [host.clone(), origin.clone(), agy_hdr.clone()]).status == 404u16
+        assert cli_test_call(paths, config, http.Method.Options, "/api/antigravity", [host.clone(), origin.clone(), agy_hdr.clone()]).status == 404u16
+        assert cli_test_call(paths, config, http.Method.Post, "/api/claude-code", [host.clone(), origin.clone(), cc_hdr.clone()]).status == 404u16
+        assert cli_test_call(paths, config, http.Method.Put, "/api/claude-code", [host.clone(), origin.clone(), cc_hdr.clone()]).status == 404u16
+        assert cli_test_call(paths, config, http.Method.Delete, "/api/claude-code", [host.clone(), origin.clone(), cc_hdr.clone()]).status == 404u16
+        assert cli_test_call(paths, config, http.Method.Patch, "/api/claude-code", [host.clone(), origin.clone(), cc_hdr.clone()]).status == 404u16
+        assert cli_test_call(paths, config, http.Method.Options, "/api/claude-code", [host.clone(), origin.clone(), cc_hdr.clone()]).status == 404u16
+
+        let lh_host = Header { name: "Host", value: "LOCALHOST:3001" }
+        let upper_origin = cli_test_call(paths, config, http.Method.Get, "/api/claude-code", [lh_host.clone(), Header { name: "Origin", value: "http://LOCALHOST:3001" }, cc_hdr.clone()])
+        assert upper_origin.status == 403u16
+        let lower_origin = cli_test_call(paths, config, http.Method.Get, "/api/claude-code", [lh_host.clone(), Header { name: "Origin", value: "http://localhost:3001" }, cc_hdr.clone()])
+        assert lower_origin.status == 200u16
+    }
+}
+
+test "desktop access gate runs before cli provider route gates" {
+    provide { std.sys.Env.Test } {
+        let secret = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Env.Test.set("LH_SERVER_ROOT", "/")
+        std.sys.Env.Test.set("LH_DATA_DIR", "/data")
+        std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        std.sys.Env.Test.set("LH_DESKTOP_SERVER", "1")
+        std.sys.Env.Test.set("LH_DESKTOP_API_SECRET", secret)
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":2,\"claudeCode\":{\"enabled\":true}}"))?
+            let static_config = resolve_config("/")
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, ServerExchange(static_config) } {
+                let no_desktop = http.call_exchange(http.TestReq.get("/api/claude-code").header("x-learnharness-claude-code", "1"))
+                assert no_desktop.status == 403u16
+                std.test.assert_eq_str("desktop gate first", no_desktop.body_text()?, "{\"error\":\"Desktop API access requires the trusted LearnHarness window.\"}")
+                let with_desktop = http.call_exchange(http.TestReq.get("/api/claude-code").header("x-learnharness-desktop", secret).header("Host", "127.0.0.1:3001"))
+                assert with_desktop.status == 403u16
+                std.test.assert_eq_str("cli gate second", with_desktop.body_text()?, "{\"error\":\"Claude Code checks require a same-origin LearnHarness request.\"}")
+                let ok = http.call_exchange(http.TestReq.get("/api/claude-code").header("x-learnharness-desktop", secret).header("Host", "127.0.0.1:3001").header("x-learnharness-claude-code", "1"))
+                assert ok.status == 200u16
+                std.test.assert_eq_str("ok", ok.body_text()?, "{\"state\":\"not-found\",\"version\":null,\"minimumVersion\":\"2.1.259\"}")
+            }
+        }
+    }
+}
