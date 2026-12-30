@@ -38,18 +38,31 @@ fn cpw_started(dir: str, count: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.T
     Vec.new()
 }
 
-fn cpw_wait_joined(host: view SttHost, count: u64) needs { std.tasks.Tasks } {
+fn cpw_wait_joined(host: view SttHost, count: u64) needs { std.tasks.Tasks, std.test.Asserts } {
     for _ in 0u64..2000u64 {
         let joined: u64 = host.state.with { mut st => st.agy_waiting.len() }
         if joined == count { return }
         try { std.tasks.sleep(std.time.millis(5i64))? } catch { std.tasks.Cancelled { .. } => return }
     }
+    std.test.fail_msg("the request never reached the expected number of waiters")
+}
+
+// Asks and hangs up once the server has put the request on the probe.
+fn cpw_leave(port: u16, host: view SttHost) needs { std.sys.Net, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let client = cpw_probe(port)?
+    cpw_wait_joined(host, 1u64)
+    std.sys.Net.close_quiet(move client)
+    cpw_wait_joined(host, 0u64)
 }
 
 fn cpw_drive(dir: str, port: u16, host: view SttHost) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.test.Asserts, http.Client, std.sys.Signals.TestControl } fails { std.sys.IoError } {
     for _ in 0u64..2000u64 {
         if stt_host_enabled(host) { break }
         try { std.tasks.sleep(std.time.millis(2i64))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+    // Clients that give up neither end the probe nor start another one.
+    for _ in 0u64..5u64 {
+        cpw_leave(port, host)?
     }
     let first = cpw_probe(port)?
     defer std.sys.Net.close_quiet(move first)
@@ -122,5 +135,29 @@ test "a slow CLI probe leaves the server serving, is shared, and is killed on st
         let pids = cpw_started(dir, 2u64)
         assert !(try std.sys.Fs.exists("/proc/${pids[1u64]}"))?
     }
+    }
+}
+
+test "a probe asked for during shutdown is refused, not run on the loop" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":2,\"antigravity\":{\"enabled\":true}}"))?
+        let host = stt_host_new()
+        defer stt_host_close(move host)
+        let clis = core.cli_catalog_new()
+        defer core.cli_catalog_close(move clis)
+        probe_shutdown(host, clis)
+        let config = AccessConfig { desktop_server: false, desktop_api_secret: .None, allowed_hosts: "", scheme: "http", url_host: "127.0.0.1:3001" }
+        let headers = [Header { name: "Host", value: "127.0.0.1:3001" }, Header { name: "x-learnharness-antigravity", value: "1" }]
+
+        let deferred = probe_defer(trt_paths("/data"), host, http.ConnId { slot: 1u32, gen: 1u32 }, config, http.Method.Get, "/api/antigravity", "/api/antigravity", headers)
+
+        match deferred {
+            .Some { value } => match value {
+                .Reply { response } => assert response.status == 503u16,
+                .Queued => assert false,
+            },
+            .None => assert false,
+        }
     }
 }

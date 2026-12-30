@@ -95,11 +95,16 @@ fn cli_search_dirs(name: str) -> Vec<str> needs { std.sys.Env } {
     dirs
 }
 
-/// Every executable `name` in `dirs`. POSIX only.
+/// Every executable `name` in `dirs`, as absolute paths: a relative folder is
+/// relative to the server's directory, but the CLI runs elsewhere. POSIX only.
 fn cli_binaries(dirs: Vec<str>, name: str) -> Vec<str> needs { std.sys.Fs } {
     let found: Vec<str> = Vec.new()
+    let server_dir: str = try { std.path.resolve(".")? } catch { std.sys.IoError { .. } => "" }
     for dir in dirs {
-        let candidate = std.path.normalize(std.path.join(dir, name))
+        let base: str = if dir.starts_with("/") { dir.clone() } else { std.path.join(server_dir, dir) }
+        // Without the server's directory a relative folder names nothing safe.
+        if !base.starts_with("/") { continue }
+        let candidate = std.path.normalize(std.path.join(base, name))
         if !found.contains(candidate) && cli_is_executable(candidate) { found.push(candidate) }
     }
     found

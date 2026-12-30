@@ -1045,8 +1045,15 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
             let config = config_from_env()
             config.url_host = url_host.clone()
             config.scheme = scheme.clone()
-            if probe_defer(state.paths, state.stt, id, config, wire.head.method, raw_path, path, headers) {
-                return stt_await_reply(mut tx)
+            match probe_defer(state.paths, state.stt, id, config, wire.head.method, raw_path, path, headers) {
+                .Some { value } => match value {
+                    .Queued => return stt_await_reply(mut tx),
+                    .Reply { response } => {
+                        http.write_response(mut tx, response, date, close, http.BodyMode.Full)
+                        return http.StreamAction.Respond
+                    },
+                },
+                .None => {},
             }
         }
         if wire.head.method is http.Method.Post && stt_host_enabled(state.stt) {

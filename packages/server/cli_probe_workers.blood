@@ -8,11 +8,14 @@ namespace server
 pub const PROBE_RUNNERS: u64 = 2u64
 pub const PROBE_QUEUE_CAPACITY: u64 = 2u64
 
-priv fn probe_waiting_take(host: view SttHost, agy: bool) -> Vec<http.ConnId> {
+// Ends the probe of one CLI and hands over who was waiting for it.
+priv fn probe_finish(host: view SttHost, agy: bool) -> Vec<http.ConnId> {
     host.state.with { mut st =>
         if agy {
+            st.agy_running = false
             std.mem.replace(mut st.agy_waiting, Vec.new())
         } else {
+            st.claude_running = false
             std.mem.replace(mut st.claude_waiting, Vec.new())
         }
     }
@@ -21,35 +24,39 @@ priv fn probe_waiting_take(host: view SttHost, agy: bool) -> Vec<http.ConnId> {
 // Never blocks. False when the server is shutting down.
 pub fn probe_queue(host: view SttHost, id: http.ConnId, move probe: CliProbe) -> bool {
     let agy: bool = probe is CliProbe.Antigravity { .. }
-    let first: bool = host.state.with { mut st =>
+    let running: bool = host.state.with { mut st =>
         if agy {
             st.agy_waiting.push(id)
-            st.agy_waiting.len() == 1u64
+            std.mem.replace(mut st.agy_running, true)
         } else {
             st.claude_waiting.push(id)
-            st.claude_waiting.len() == 1u64
+            std.mem.replace(mut st.claude_running, true)
         }
     }
-    if !first { return true }
+    if running { return true }
     match host.probes.try_send(move probe) {
         .Ok(_) => true,
         .Err(_) => {
-            let _ = probe_waiting_take(host, agy)
+            let _ = probe_finish(host, agy)
             false
         },
     }
 }
 
-// Defers a request that has to run a CLI. False leaves it to the ordinary
-// handlers, which answer the refusals.
-pub fn probe_defer(paths: core.Paths, host: view SttHost, id: http.ConnId, config: AccessConfig, method: http.Method, raw_path: str, path: str, headers: [Header]) -> bool needs { std.sys.Fs, std.sys.Env } {
-    if !(method is http.Method.Get) || check("GET", path, headers, config).is_some() { return false }
+// Answers every request that would run a CLI, so the server loop never does.
+// `None` leaves the request to the ordinary handlers, which only refuse it.
+pub fn probe_defer(paths: core.Paths, host: view SttHost, id: http.ConnId, config: AccessConfig, method: http.Method, raw_path: str, path: str, headers: [Header]) -> Option<SttDeferred> needs { std.sys.Fs, std.sys.Env } {
+    if !(method is http.Method.Get) || check("GET", path, headers, config).is_some() { return .None }
     match cli_provider_route_step(paths, config, method, raw_path, path, headers) {
         .Some { value } => match value {
-            .Probe { probe } => probe_queue(host, id, probe),
-            .Reply { .. } => false,
+            .Probe { probe } => if probe_queue(host, id, move probe) {
+                .Some(SttDeferred.Queued)
+            } else {
+                .Some(SttDeferred.Reply { response: cli_stopping_response() })
+            },
+            .Reply { response } => .Some(SttDeferred.Reply { response }),
         },
-        .None => false,
+        .None => .None,
     }
 }
 
@@ -58,7 +65,7 @@ pub fn run_probe_worker(paths: core.Paths, host: view SttHost, clis: view core.C
         let probe = try { host.probes.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         let agy: bool = probe is CliProbe.Antigravity { .. }
         let response = cli_probe_run(paths, clis, probe)
-        for id in probe_waiting_take(host, agy) {
+        for id in probe_finish(host, agy) {
             let _ = host.done.send(SttDone { id, response: response.clone() })
         }
         waker.wake()

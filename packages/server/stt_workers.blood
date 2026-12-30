@@ -32,7 +32,10 @@ struct SttHostState {
     pending: std.Map<u64, bool>,
     // Replies being written out. Only the server loop touches it.
     flushing: Vec<http.ConnId>,
-    // Connections waiting on the one running probe of each CLI.
+    // Whether each CLI has a probe queued or running, and who waits for it.
+    // A probe outlives its waiters.
+    agy_running: bool,
+    claude_running: bool,
     agy_waiting: Vec<http.ConnId>,
     claude_waiting: Vec<http.ConnId>,
 }
@@ -59,6 +62,8 @@ pub fn stt_host_new() -> SttHost {
             closing: false,
             pending: std.Map.new<u64, bool>(),
             flushing: Vec.new(),
+            agy_running: false,
+            claude_running: false,
             agy_waiting: Vec.new(),
             claude_waiting: Vec.new(),
         }),

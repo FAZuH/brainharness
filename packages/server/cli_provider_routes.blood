@@ -98,6 +98,12 @@ priv fn cli_error_response(message: str) -> http.Response {
     cli_json_response(403u16, o.finish())
 }
 
+priv fn cli_stopping_response() -> http.Response {
+    let o = std.json.object()
+    o.push("error", core.json_str("The server is shutting down."))
+    cli_json_response(503u16, o.finish())
+}
+
 priv fn cli_provider_enabled(paths: core.Paths, section: str) -> bool needs { std.sys.Fs } {
     let dictation = load_dictation_or_empty(paths.shared_data_dir)
     let record = match core.read_settings(paths, dictation) {
