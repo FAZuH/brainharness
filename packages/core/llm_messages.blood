@@ -1,0 +1,159 @@
+namespace core
+
+// The message model sent to and built by providers. Every `str` field holds the
+// internal string form of jsonx.blood. `rest` keeps the key order of decoded
+// JSON and every value the typed fields cannot hold (unknown keys, known keys
+// of an unexpected type), so decode then encode is lossless. Build a new value
+// with `JsonRest.new()`.
+
+pub struct JsonRest {
+    pub order: Vec<str>,
+    pub extra: Vec<(str, std.json.Value)>,
+}
+
+pub fn JsonRest.new() -> JsonRest {
+    JsonRest { order: Vec.new(), extra: Vec.new() }
+}
+
+@derive(Copy, std.Eq)
+pub enum StopReason {
+    Pending,
+    Stop,
+    Length,
+    ToolUse,
+    Error,
+    Aborted,
+    Deferred,
+}
+
+pub fn StopReason.as_str(reason: StopReason) -> str {
+    match reason {
+        .Pending => "pending",
+        .Stop => "stop",
+        .Length => "length",
+        .ToolUse => "toolUse",
+        .Error => "error",
+        .Aborted => "aborted",
+        .Deferred => "deferred",
+    }
+}
+
+pub fn parse_stop_reason(s: str) -> Option<StopReason> {
+    if s == "pending" { .Some(StopReason.Pending) }
+    else if s == "stop" { .Some(StopReason.Stop) }
+    else if s == "length" { .Some(StopReason.Length) }
+    else if s == "toolUse" { .Some(StopReason.ToolUse) }
+    else if s == "error" { .Some(StopReason.Error) }
+    else if s == "aborted" { .Some(StopReason.Aborted) }
+    else if s == "deferred" { .Some(StopReason.Deferred) }
+    else { .None }
+}
+
+pub struct TextContent {
+    pub text: str,
+    pub text_signature: Option<str>,
+    pub rest: JsonRest,
+}
+
+pub struct ThinkingContent {
+    pub thinking: str,
+    pub thinking_signature: Option<str>,
+    pub redacted: Option<bool>,
+    pub rest: JsonRest,
+}
+
+pub struct ImageContent {
+    pub data: str,
+    pub mime_type: str,
+    pub rest: JsonRest,
+}
+
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: std.json.Value,
+    pub thought_signature: Option<str>,
+    pub namespace_name: Option<str>,
+    pub arguments_error: Option<str>,
+    pub rest: JsonRest,
+}
+
+pub enum ContentBlock {
+    Text { block: TextContent },
+    Thinking { block: ThinkingContent },
+    Image { block: ImageContent },
+    ToolCall { call: ToolCall },
+    Unknown { raw: std.json.Value },
+}
+
+pub struct UsageCost {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub total: f64,
+    pub total_from_provider: Option<bool>,
+    pub rest: JsonRest,
+}
+
+pub struct Usage {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub cache_write_1h: Option<f64>,
+    pub reasoning: Option<f64>,
+    pub image_output: Option<f64>,
+    pub total_tokens: f64,
+    pub cost: Option<UsageCost>,
+    pub rest: JsonRest,
+}
+
+pub enum UserContent {
+    Text { text: str },
+    Blocks { blocks: Vec<ContentBlock> },
+}
+
+pub struct UserMessage {
+    pub content: Option<UserContent>,
+    pub timestamp: Option<f64>,
+    pub rest: JsonRest,
+}
+
+pub struct AssistantMessage {
+    pub content: Vec<ContentBlock>,
+    pub api: Option<Api>,
+    pub provider: str,
+    pub model: str,
+    pub response_model: Option<str>,
+    pub response_id: Option<str>,
+    pub provider_thinking_level: Option<str>,
+    pub thinking_level: Option<str>,
+    pub usage: Option<Usage>,
+    pub stop_reason: Option<StopReason>,
+    pub error_message: Option<str>,
+    pub raw_stop_reason: Option<str>,
+    pub timestamp: Option<f64>,
+    pub duration_ms: Option<f64>,
+    pub rest: JsonRest,
+}
+
+pub struct ToolResultMessage {
+    pub tool_call_id: str,
+    pub tool_name: str,
+    pub content: Vec<ContentBlock>,
+    pub details: Option<std.json.Value>,
+    pub usage: Option<Usage>,
+    pub is_error: Option<bool>,
+    pub timestamp: Option<f64>,
+    pub rest: JsonRest,
+}
+
+/// `Other` is any entry without a user, assistant or toolResult role (a leading
+/// system message, or a shape this server does not know), passed through as is.
+pub enum Message {
+    User { message: UserMessage },
+    Assistant { message: AssistantMessage },
+    ToolResult { message: ToolResultMessage },
+    Other { raw: std.json.Value },
+}

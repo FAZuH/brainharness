@@ -1,0 +1,197 @@
+namespace core
+
+// Provider-facing LLM types. Every `str` field holds the internal string form
+// of jsonx.blood unless a comment says it is plain.
+
+@derive(Copy, std.Eq)
+pub enum ThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+pub fn ThinkingLevel.as_str(level: ThinkingLevel) -> str {
+    match level {
+        .Off => "off",
+        .Minimal => "minimal",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .Xhigh => "xhigh",
+        .Max => "max",
+    }
+}
+
+pub fn parse_thinking_level(s: str) -> Option<ThinkingLevel> {
+    if s == "off" { .Some(ThinkingLevel.Off) }
+    else if s == "minimal" { .Some(ThinkingLevel.Minimal) }
+    else if s == "low" { .Some(ThinkingLevel.Low) }
+    else if s == "medium" { .Some(ThinkingLevel.Medium) }
+    else if s == "high" { .Some(ThinkingLevel.High) }
+    else if s == "xhigh" { .Some(ThinkingLevel.Xhigh) }
+    else if s == "max" { .Some(ThinkingLevel.Max) }
+    else { .None }
+}
+
+/// Prompt cache preference. `Disabled` is the wire value "none".
+@derive(Copy, std.Eq)
+pub enum CacheRetention {
+    Disabled,
+    Short,
+    Long,
+}
+
+pub fn CacheRetention.as_str(retention: CacheRetention) -> str {
+    match retention {
+        .Disabled => "none",
+        .Short => "short",
+        .Long => "long",
+    }
+}
+
+pub fn parse_cache_retention(s: str) -> Option<CacheRetention> {
+    if s == "none" { .Some(CacheRetention.Disabled) }
+    else if s == "short" { .Some(CacheRetention.Short) }
+    else if s == "long" { .Some(CacheRetention.Long) }
+    else { .None }
+}
+
+/// Wire protocol of a model. Ids this server has no variant for stay in `Other`.
+pub enum Api {
+    AnthropicMessages,
+    OpenAICompletions,
+    OpenAIResponses,
+    OpenAICodexResponses,
+    GoogleGenerativeAI,
+    ClaudeCodeCli,
+    AntigravityAcp,
+    Other { name: str },
+}
+
+pub fn Api.as_str(api: Api) -> str {
+    match api {
+        .AnthropicMessages => "anthropic-messages",
+        .OpenAICompletions => "openai-completions",
+        .OpenAIResponses => "openai-responses",
+        .OpenAICodexResponses => "openai-codex-responses",
+        .GoogleGenerativeAI => "google-generative-ai",
+        .ClaudeCodeCli => "claude-code-cli",
+        .AntigravityAcp => "antigravity-acp",
+        .Other { name } => name.clone(),
+    }
+}
+
+pub fn parse_api(s: str) -> Api {
+    if s == "anthropic-messages" { Api.AnthropicMessages }
+    else if s == "openai-completions" { Api.OpenAICompletions }
+    else if s == "openai-responses" { Api.OpenAIResponses }
+    else if s == "openai-codex-responses" { Api.OpenAICodexResponses }
+    else if s == "google-generative-ai" { Api.GoogleGenerativeAI }
+    else if s == "claude-code-cli" { Api.ClaudeCodeCli }
+    else if s == "antigravity-acp" { Api.AntigravityAcp }
+    else { Api.Other { name: s.clone() } }
+}
+
+pub struct ModelCostTier {
+    pub input_tokens_above: f64,
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub rest: JsonRest,
+}
+
+pub struct ModelCost {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub tiers: Option<Vec<ModelCostTier>>,
+    pub rest: JsonRest,
+}
+
+pub struct Model {
+    pub id: str,
+    pub name: str,
+    pub api: Option<Api>,
+    pub provider: str,
+    pub base_url: str,
+    pub reasoning: Option<bool>,
+    /// Level name to provider value; `.None` marks a level as unsupported.
+    pub thinking_level_map: Option<Vec<(str, Option<str>)>>,
+    pub input: Option<Vec<str>>,
+    pub cost: Option<ModelCost>,
+    pub context_window: f64,
+    pub max_tokens: f64,
+    pub headers: Option<Vec<(str, str)>>,
+    /// Provider-specific compatibility switches, read by the adapter.
+    pub compat: Option<std.json.Value>,
+    /// Keys this server has no field for, see llm_messages.blood.
+    pub rest: JsonRest,
+}
+
+pub struct Provider {
+    pub id: str,
+    pub name: str,
+    pub base_url: Option<str>,
+}
+
+/// Request credentials. Holds secrets: never log, show or encode it.
+/// All strings are plain.
+pub struct Auth {
+    pub api_key: Option<str>,
+    /// A `.None` value suppresses the adapter's default header of that name.
+    pub headers: Vec<(str, Option<str>)>,
+    pub base_url: Option<str>,
+}
+
+/// A failed provider request. `message` and `body` must not carry secrets.
+pub struct ProviderError {
+    pub status: Option<u64>,
+    pub message: str,
+    pub body: Option<str>,
+}
+
+/// A tool as declared to the model; `parameters` is its JSON Schema.
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub parameters: std.json.Value,
+}
+
+pub fn ToolSpec.to_json(tool: ToolSpec) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", json_istr(tool.name))
+    o.push("description", json_istr(tool.description))
+    o.push("parameters", tool.parameters.clone())
+    o.finish()
+}
+
+/// What one provider request is made from.
+pub struct Context {
+    pub system_prompt: Option<str>,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+}
+
+/// One step of a streamed reply. Events carry only what changed; the adapter
+/// keeps the partial `AssistantMessage` and `Done`/`Error` hand over the whole
+/// one (with its usage). `content_index` indexes that message's `content`.
+pub enum StreamEvent {
+    Start,
+    TextStart { content_index: u64 },
+    TextDelta { content_index: u64, delta: str },
+    TextEnd { content_index: u64, content: str },
+    ThinkingStart { content_index: u64 },
+    ThinkingDelta { content_index: u64, delta: str },
+    ThinkingEnd { content_index: u64, content: str },
+    ToolCallStart { content_index: u64 },
+    ToolCallDelta { content_index: u64, delta: str },
+    ToolCallEnd { content_index: u64, tool_call: ToolCall },
+    Done { reason: StopReason, message: AssistantMessage },
+    Error { reason: StopReason, message: AssistantMessage },
+}

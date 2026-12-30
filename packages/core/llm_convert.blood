@@ -1,0 +1,198 @@
+namespace core
+
+// Saved chat messages to provider messages: toLlmMessages from
+// packages/util/src/native-messages.ts, without its plugin paths.
+
+pub fn interrupted_text() -> str {
+    "The question was interrupted — the learner never answered; continue without holding a result for it."
+}
+
+// Record-only keys the provider never sees.
+fn app_keys() -> Vec<str> {
+    [
+        "id",
+        "cliContextWindow",
+        "cliContextUsed",
+        "lhQuestions",
+        "lhQuestionOccurrence",
+        "lhPracticeTarget",
+        "lhPracticePose",
+        "lhPracticeClose",
+        "lhPracticeAttempt",
+        "lhPracticePoseAttempts",
+        "lhPracticeCloseAttempts",
+    ]
+}
+
+/// Index of the newest compaction marker that names a first kept message.
+pub fn active_compaction_index(messages: [std.json.Value]) -> Option<u64> {
+    let i = messages.len
+    while i > 0u64 {
+        i -= 1u64
+        let m = messages[i]
+        if nm_role(m) != "custom" || json_get_plain(m, "customType") != .Some("compaction") { continue }
+        if obj_get(m, "details") is .Some(d) {
+            if json_get_istr(d, "firstKeptMessageId").is_some() { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Index of the first message the marker keeps, `.None` when its id is gone.
+pub fn compaction_kept_index(messages: [std.json.Value], marker: std.json.Value) -> Option<u64> {
+    let details = match obj_get(marker, "details") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let id = match json_get_istr(details, "firstKeptMessageId") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    for i in 0..messages.len {
+        if json_get_istr(messages[i], "id") == .Some(id.clone()) { return .Some(i) }
+    }
+    .None
+}
+
+fn text_block_of(text: Option<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", json_pstr("text"))
+    if text is .Some(value) { o.push("text", value.clone()) }
+    o.finish()
+}
+
+fn user_of(blocks: Vec<std.json.Value>, timestamp: Option<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("role", json_pstr("user"))
+    o.push("content", json_list(blocks))
+    if timestamp is .Some(value) { o.push("timestamp", value.clone()) }
+    o.finish()
+}
+
+fn expand_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str { value } => json_istr(nm_expand_citations_istr(value)),
+        _ => v.clone(),
+    }
+}
+
+fn expand_user_citations(message: std.json.Value) -> std.json.Value {
+    let content = match obj_get(message, "content") {
+        .Some { value } => value,
+        .None => return message.clone(),
+    }
+    match content {
+        .Str { .. } => object_set(message, "content", expand_value(content)),
+        .List { .. } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            for block in json_items(content) {
+                if json_get_plain(block, "type") == .Some("text") && obj_get(block, "text") is .Some(text) {
+                    out.push(object_set(block, "text", expand_value(text)))
+                } else {
+                    out.push(block.clone())
+                }
+            }
+            object_set(message, "content", json_list(out))
+        },
+        _ => message.clone(),
+    }
+}
+
+// `.None` for markers the model never sees.
+fn marker_message(marker: std.json.Value, has_head: bool) -> Option<std.json.Value> {
+    let kind = json_get_plain(marker, "customType") ?? ""
+    if kind == "plan-block" || kind == "problem-dismissed" { return .None }
+    if kind == "compaction" && has_head { return .None }
+    let content = obj_get(marker, "content")
+    if kind == "side-question" {
+        let empty = match content {
+            .Some { value } => !nm_is_truthy(value),
+            .None => true,
+        }
+        if empty { return .None }
+    }
+    let expand = kind == "practice-thinking" || kind == "side-question"
+    let text: Option<std.json.Value> = match content {
+        .Some { value } => .Some(if expand { expand_value(value) } else { value.clone() }),
+        .None => .None,
+    }
+    let blocks: Vec<std.json.Value> = Vec.new()
+    blocks.push(text_block_of(text))
+    if kind == "practice-thinking" {
+        if obj_get(marker, "details") is .Some(details) {
+            if obj_get(details, "images") is .Some(images) {
+                for image in json_items(images) { blocks.push(image.clone()) }
+            }
+        }
+    }
+    .Some(user_of(blocks, obj_get(marker, "timestamp")))
+}
+
+fn interrupted_result(call: std.json.Value, assistant: std.json.Value) -> std.json.Value {
+    let content: Vec<std.json.Value> = Vec.new()
+    content.push(text_block_of(.Some(json_pstr(interrupted_text()))))
+    let o = std.json.object()
+    o.push("role", json_pstr("toolResult"))
+    if obj_get(call, "id") is .Some(id) { o.push("toolCallId", id.clone()) }
+    if obj_get(call, "name") is .Some(name) { o.push("toolName", name.clone()) }
+    o.push("content", json_list(content))
+    o.push("isError", json_bool(false))
+    if obj_get(assistant, "timestamp") is .Some(at) { o.push("timestamp", at.clone()) }
+    o.finish()
+}
+
+/// Saved record messages in order, as the provider must see them: the active
+/// compaction summary replaces what came before it, markers become user
+/// messages, and unanswered tool calls get an interrupted result.
+pub fn to_llm_messages(messages: [std.json.Value]) -> Vec<Message> {
+    let out: Vec<Message> = Vec.new()
+    let start: u64 = 0u64
+    let head: Option<std.json.Value> = .None
+    if active_compaction_index(messages) is .Some(at) {
+        let marker = messages[at]
+        let kept = compaction_kept_index(messages, marker) ?? 0u64
+        if kept > 0u64 {
+            start = kept
+            let blocks: Vec<std.json.Value> = Vec.new()
+            blocks.push(text_block_of(obj_get(marker, "content")))
+            head = .Some(user_of(blocks, obj_get(marker, "timestamp")))
+        }
+    }
+    // A leading system message is request setup and stays ahead of the summary.
+    if messages.len > 0u64 && nm_role(messages[0u64]) == "system" {
+        out.push(parse_message(messages[0u64]))
+        start = std.num.max<u64>(start, 1u64)
+    }
+    let has_head = head.is_some()
+    if head is .Some(value) { out.push(parse_message(value)) }
+    for i in start..messages.len {
+        let m = messages[i]
+        let role = nm_role(m)
+        if role == "custom" {
+            if marker_message(m, has_head) is .Some(user) { out.push(parse_message(user)) }
+            continue
+        }
+        let native = m.clone()
+        if native.is_object() {
+            for key in app_keys() { native = object_without(native, key) }
+        }
+        if role == "user" { native = expand_user_citations(native) }
+        out.push(parse_message(native))
+        if role != "assistant" { continue }
+        let stop = json_get_plain(m, "stopReason") ?? ""
+        if stop == "error" || stop == "aborted" { continue }
+        let blocks = match obj_get(m, "content") {
+            .Some { value } => json_items(value),
+            .None => [],
+        }
+        let answered = nm_result_ids_from(messages, i + 1u64)
+        for block in blocks {
+            if json_get_plain(block, "type") != .Some("toolCall") { continue }
+            if json_get_istr(block, "id") is .Some(id) {
+                if answered.contains(id) { continue }
+            }
+            out.push(parse_message(interrupted_result(block, m)))
+        }
+    }
+    out
+}

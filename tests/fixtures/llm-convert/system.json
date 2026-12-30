@@ -1,0 +1,55 @@
+{
+ "input": [
+  {
+   "role": "system",
+   "content": "You teach.",
+   "timestamp": 1
+  },
+  {
+   "id": "m1",
+   "role": "user",
+   "content": "old",
+   "timestamp": 1700000000000
+  },
+  {
+   "id": "m2",
+   "role": "user",
+   "content": "kept",
+   "timestamp": 1700000000000
+  },
+  {
+   "id": "k1",
+   "role": "custom",
+   "customType": "compaction",
+   "content": "summary",
+   "display": true,
+   "details": {
+    "firstKeptMessageId": "m2",
+    "tokensBefore": 9000
+   },
+   "timestamp": 1700000000003
+  }
+ ],
+ "expected": [
+  {
+   "role": "system",
+   "content": "You teach.",
+   "timestamp": 1
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "summary"
+    }
+   ],
+   "timestamp": 1700000000003
+  },
+  {
+   "role": "user",
+   "content": "kept",
+   "timestamp": 1700000000000
+  }
+ ]
+}

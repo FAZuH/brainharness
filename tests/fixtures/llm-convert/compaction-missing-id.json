@@ -1,0 +1,50 @@
+{
+ "input": [
+  {
+   "id": "m1",
+   "role": "user",
+   "content": "old",
+   "timestamp": 1700000000000
+  },
+  {
+   "id": "k1",
+   "role": "custom",
+   "customType": "compaction",
+   "content": "lost summary",
+   "display": true,
+   "details": {
+    "firstKeptMessageId": "gone",
+    "tokensBefore": 9000
+   },
+   "timestamp": 1700000000003
+  },
+  {
+   "id": "m2",
+   "role": "user",
+   "content": "new",
+   "timestamp": 1700000000000
+  }
+ ],
+ "expected": [
+  {
+   "role": "user",
+   "content": "old",
+   "timestamp": 1700000000000
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "lost summary"
+    }
+   ],
+   "timestamp": 1700000000003
+  },
+  {
+   "role": "user",
+   "content": "new",
+   "timestamp": 1700000000000
+  }
+ ]
+}

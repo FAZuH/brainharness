@@ -1,0 +1,158 @@
+{
+ "input": [
+  {
+   "id": "m1",
+   "role": "user",
+   "content": "old",
+   "timestamp": 1700000000000
+  },
+  {
+   "id": "k1",
+   "role": "custom",
+   "customType": "compaction",
+   "content": "first summary",
+   "display": true,
+   "details": {
+    "firstKeptMessageId": "m1",
+    "tokensBefore": 9000
+   },
+   "timestamp": 1700000000003
+  },
+  {
+   "id": "m2",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "old answer"
+    }
+   ],
+   "api": "anthropic-messages",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875
+    }
+   },
+   "stopReason": "stop",
+   "timestamp": 1700000000001
+  },
+  {
+   "id": "m3",
+   "role": "user",
+   "content": "kept",
+   "timestamp": 1700000000000
+  },
+  {
+   "id": "k2",
+   "role": "custom",
+   "customType": "compaction",
+   "content": "second summary",
+   "display": true,
+   "details": {
+    "firstKeptMessageId": "m3",
+    "tokensBefore": 9000
+   },
+   "timestamp": 1700000000003
+  },
+  {
+   "id": "m4",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "new"
+    }
+   ],
+   "api": "anthropic-messages",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875
+    }
+   },
+   "stopReason": "stop",
+   "timestamp": 1700000000001
+  },
+  {
+   "id": "k3",
+   "role": "custom",
+   "customType": "compaction",
+   "content": "names nothing",
+   "display": true,
+   "details": {
+    "firstKeptMessageId": 7,
+    "tokensBefore": 9000
+   },
+   "timestamp": 1700000000003
+  }
+ ],
+ "expected": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "second summary"
+    }
+   ],
+   "timestamp": 1700000000003
+  },
+  {
+   "role": "user",
+   "content": "kept",
+   "timestamp": 1700000000000
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "new"
+    }
+   ],
+   "api": "anthropic-messages",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875
+    }
+   },
+   "stopReason": "stop",
+   "timestamp": 1700000000001
+  }
+ ]
+}

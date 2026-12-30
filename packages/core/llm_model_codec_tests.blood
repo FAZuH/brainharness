@@ -1,0 +1,24 @@
+namespace core
+
+test "a catalog model decodes and round-trips unchanged with unknown fields" {
+    let text = "{\"id\":\"m\",\"name\":\"M\",\"api\":\"pi-messages\",\"provider\":\"p\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":null,\"high\":\"max\"},\"input\":[\"text\",\"image\"],\"cost\":{\"input\":3,\"output\":15,\"cacheRead\":0.3,\"cacheWrite\":3.75,\"imageOutput\":1,\"tiers\":[{\"input\":6,\"output\":22.5,\"cacheRead\":0.6,\"cacheWrite\":7.5,\"inputTokensAbove\":200000,\"note\":\"x\"}]},\"contextWindow\":200000,\"maxTokens\":64000,\"headers\":{\"x-a\":\"b\"},\"compat\":{\"supportsStore\":false},\"rank\":2,\"type\":null}"
+    let value = parse_json(text) ?? std.json.Value.Null
+    let model = parse_model(value)
+    assert model.id == "m"
+    assert (model.api.clone().map { move api => api.as_str() } ?? "") == "pi-messages"
+    assert model.context_window == 200000.0
+    std.test.assert_eq_str("model", write_json_compact(model.to_json()), text)
+}
+
+test "a model field of an unexpected type survives a round trip" {
+    let text = "{\"id\":7,\"thinkingLevelMap\":{\"low\":1},\"input\":[\"text\",2],\"cost\":\"free\",\"headers\":{\"a\":null}}"
+    let value = parse_json(text) ?? std.json.Value.Null
+    std.test.assert_eq_str("model", write_json_compact(parse_model(value).to_json()), text)
+}
+
+test "thinking levels, cache retention and apis keep their wire names" {
+    assert (parse_thinking_level("xhigh").map { move l => l.as_str() } ?? "") == "xhigh"
+    assert parse_thinking_level("ultra").is_none()
+    assert parse_cache_retention("none") == .Some(CacheRetention.Disabled)
+    assert parse_api("antigravity-acp").as_str() == "antigravity-acp"
+}

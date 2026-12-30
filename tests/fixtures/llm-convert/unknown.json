@@ -1,0 +1,164 @@
+{
+ "input": [
+  {
+   "3": true,
+   "id": "m1",
+   "role": "user",
+   "content": [
+    {
+     "type": "audio",
+     "ref": "x"
+    },
+    {
+     "type": "text",
+     "text": "t",
+     "extra": {
+      "2": 2,
+      "10": 1
+     }
+    }
+   ],
+   "timestamp": 1700000000000,
+   "zed": null
+  },
+  {
+   "id": "m2",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "a",
+     "textSignature": null
+    },
+    {
+     "type": "thinking",
+     "thinking": "t",
+     "redacted": true
+    }
+   ],
+   "api": "bedrock-converse-stream",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875,
+     "totalFromProvider": true
+    },
+    "extra": "u",
+    "cacheWrite1h": 3
+   },
+   "stopReason": "weird",
+   "timestamp": 1700000000001,
+   "responseModel": 5,
+   "diagnostics": [
+    {
+     "a": 1
+    }
+   ]
+  },
+  {
+   "id": "m3",
+   "role": "toolResult",
+   "toolCallId": "zz",
+   "toolName": "read",
+   "content": "not a list",
+   "timestamp": "later"
+  },
+  {
+   "id": "m4",
+   "role": "mystery",
+   "payload": [
+    1
+   ]
+  }
+ ],
+ "expected": [
+  {
+   "3": true,
+   "role": "user",
+   "content": [
+    {
+     "type": "audio",
+     "ref": "x"
+    },
+    {
+     "type": "text",
+     "text": "t",
+     "extra": {
+      "2": 2,
+      "10": 1
+     }
+    }
+   ],
+   "timestamp": 1700000000000,
+   "zed": null
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "a",
+     "textSignature": null
+    },
+    {
+     "type": "thinking",
+     "thinking": "t",
+     "redacted": true
+    }
+   ],
+   "api": "bedrock-converse-stream",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875,
+     "totalFromProvider": true
+    },
+    "extra": "u",
+    "cacheWrite1h": 3
+   },
+   "stopReason": "weird",
+   "timestamp": 1700000000001,
+   "responseModel": 5,
+   "diagnostics": [
+    {
+     "a": 1
+    }
+   ]
+  },
+  {
+   "role": "toolResult",
+   "toolCallId": "zz",
+   "toolName": "read",
+   "content": "not a list",
+   "timestamp": "later"
+  },
+  {
+   "role": "mystery",
+   "payload": [
+    1
+   ]
+  }
+ ]
+}

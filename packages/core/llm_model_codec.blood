@@ -1,0 +1,227 @@
+namespace core
+
+// JSON codec for `Model`, in the shape of the model catalog files.
+
+// A map or list is typed only when every value has the expected type.
+fn level_map_of(v: std.json.Value) -> Option<Vec<(str, Option<str>)>> {
+    if !v.is_object() { return .None }
+    let out: Vec<(str, Option<str>)> = Vec.new()
+    for e in object_entries(v) {
+        match e.1 {
+            .Str { value } => out.push((e.0.clone(), .Some(value.clone()))),
+            .Null => out.push((e.0.clone(), .None)),
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+fn headers_of(v: std.json.Value) -> Option<Vec<(str, str)>> {
+    if !v.is_object() { return .None }
+    let out: Vec<(str, str)> = Vec.new()
+    for e in object_entries(v) {
+        match value_istr(e.1) {
+            .Some { value } => out.push((e.0.clone(), value)),
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+fn strings_of(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = Vec.new()
+    for item in json_items(v) {
+        match value_istr(item) {
+            .Some { value } => out.push(value),
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+fn parse_cost_tier(v: std.json.Value) -> ModelCostTier {
+    let t = ModelCostTier {
+        input_tokens_above: 0.0,
+        input: 0.0,
+        output: 0.0,
+        cache_read: 0.0,
+        cache_write: 0.0,
+        rest: JsonRest.new(),
+    }
+    for e in object_entries(v) {
+        t.rest.order.push(e.0.clone())
+        if e.0 == "inputTokensAbove" { take_num(mut t.rest, e.0, e.1, mut t.input_tokens_above) }
+        else if e.0 == "input" { take_num(mut t.rest, e.0, e.1, mut t.input) }
+        else if e.0 == "output" { take_num(mut t.rest, e.0, e.1, mut t.output) }
+        else if e.0 == "cacheRead" { take_num(mut t.rest, e.0, e.1, mut t.cache_read) }
+        else if e.0 == "cacheWrite" { take_num(mut t.rest, e.0, e.1, mut t.cache_write) }
+        else { keep(mut t.rest, e.0, e.1) }
+    }
+    t
+}
+
+fn cost_tier_json(t: ModelCostTier) -> std.json.Value {
+    encode_object(t.rest, [
+        f_num("input", t.input),
+        f_num("output", t.output),
+        f_num("cacheRead", t.cache_read),
+        f_num("cacheWrite", t.cache_write),
+        f_num("inputTokensAbove", t.input_tokens_above),
+    ])
+}
+
+fn parse_model_cost(v: std.json.Value) -> ModelCost {
+    let c = ModelCost { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0, tiers: .None, rest: JsonRest.new() }
+    for e in object_entries(v) {
+        c.rest.order.push(e.0.clone())
+        if e.0 == "input" { take_num(mut c.rest, e.0, e.1, mut c.input) }
+        else if e.0 == "output" { take_num(mut c.rest, e.0, e.1, mut c.output) }
+        else if e.0 == "cacheRead" { take_num(mut c.rest, e.0, e.1, mut c.cache_read) }
+        else if e.0 == "cacheWrite" { take_num(mut c.rest, e.0, e.1, mut c.cache_write) }
+        else if e.0 == "tiers" && e.1.is_array() {
+            let tiers: Vec<ModelCostTier> = Vec.new()
+            for item in json_items(e.1) { tiers.push(parse_cost_tier(item)) }
+            c.tiers = .Some(tiers)
+        } else { keep(mut c.rest, e.0, e.1) }
+    }
+    c
+}
+
+fn model_cost_json(c: ModelCost) -> std.json.Value {
+    let tiers: Option<std.json.Value> = match c.tiers {
+        .Some { value } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            for t in value { out.push(cost_tier_json(t)) }
+            .Some(json_list(out))
+        },
+        .None => .None,
+    }
+    encode_object(c.rest, [
+        f_num("input", c.input),
+        f_num("output", c.output),
+        f_num("cacheRead", c.cache_read),
+        f_num("cacheWrite", c.cache_write),
+        f_oval("tiers", tiers),
+    ])
+}
+
+pub fn parse_model(v: std.json.Value) -> Model {
+    let m = Model {
+        id: "",
+        name: "",
+        api: .None,
+        provider: "",
+        base_url: "",
+        reasoning: .None,
+        thinking_level_map: .None,
+        input: .None,
+        cost: .None,
+        context_window: 0.0,
+        max_tokens: 0.0,
+        headers: .None,
+        compat: .None,
+        rest: JsonRest.new(),
+    }
+    for e in object_entries(v) {
+        m.rest.order.push(e.0.clone())
+        if e.0 == "id" { take_str(mut m.rest, e.0, e.1, mut m.id) }
+        else if e.0 == "name" { take_str(mut m.rest, e.0, e.1, mut m.name) }
+        else if e.0 == "api" {
+            match value_istr(e.1) {
+                .Some { value } => { m.api = .Some(parse_api(value)) },
+                .None => keep(mut m.rest, e.0, e.1),
+            }
+        } else if e.0 == "provider" { take_str(mut m.rest, e.0, e.1, mut m.provider) }
+        else if e.0 == "baseUrl" { take_str(mut m.rest, e.0, e.1, mut m.base_url) }
+        else if e.0 == "reasoning" { take_obool(mut m.rest, e.0, e.1, mut m.reasoning) }
+        else if e.0 == "thinkingLevelMap" {
+            match level_map_of(e.1) {
+                .Some { value } => { m.thinking_level_map = .Some(value) },
+                .None => keep(mut m.rest, e.0, e.1),
+            }
+        } else if e.0 == "input" {
+            match strings_of(e.1) {
+                .Some { value } => { m.input = .Some(value) },
+                .None => keep(mut m.rest, e.0, e.1),
+            }
+        } else if e.0 == "cost" && e.1.is_object() { m.cost = .Some(parse_model_cost(e.1)) }
+        else if e.0 == "contextWindow" { take_num(mut m.rest, e.0, e.1, mut m.context_window) }
+        else if e.0 == "maxTokens" { take_num(mut m.rest, e.0, e.1, mut m.max_tokens) }
+        else if e.0 == "headers" {
+            match headers_of(e.1) {
+                .Some { value } => { m.headers = .Some(value) },
+                .None => keep(mut m.rest, e.0, e.1),
+            }
+        } else if e.0 == "compat" { m.compat = .Some(e.1.clone()) }
+        else { keep(mut m.rest, e.0, e.1) }
+    }
+    m
+}
+
+// Map keys are already internal strings, as in `encode_object`.
+fn object_of(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for e in entries { o.push(e.0.clone(), e.1.clone()) }
+    o.finish()
+}
+
+pub fn Model.to_json(m: Model) -> std.json.Value {
+    let api: Option<str> = match m.api {
+        .Some { value } => .Some(value.as_str()),
+        .None => .None,
+    }
+    let levels: Option<std.json.Value> = match m.thinking_level_map {
+        .Some { value } => {
+            let out: Vec<(str, std.json.Value)> = Vec.new()
+            for e in value {
+                let mapped: std.json.Value = match e.1 {
+                    .Some { value: s } => json_istr(s),
+                    .None => std.json.Value.Null,
+                }
+                out.push((e.0.clone(), mapped))
+            }
+            .Some(object_of(out))
+        },
+        .None => .None,
+    }
+    let input: Option<std.json.Value> = match m.input {
+        .Some { value } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            for s in value { out.push(json_istr(s)) }
+            .Some(json_list(out))
+        },
+        .None => .None,
+    }
+    let cost: Option<std.json.Value> = match m.cost {
+        .Some { value } => .Some(model_cost_json(value)),
+        .None => .None,
+    }
+    let headers: Option<std.json.Value> = match m.headers {
+        .Some { value } => {
+            let out: Vec<(str, std.json.Value)> = Vec.new()
+            for e in value { out.push((e.0.clone(), json_istr(e.1))) }
+            .Some(object_of(out))
+        },
+        .None => .None,
+    }
+    let compat: Option<std.json.Value> = match m.compat {
+        .Some { value } => .Some(value.clone()),
+        .None => .None,
+    }
+    encode_object(m.rest, [
+        f_str("id", m.id),
+        f_str("name", m.name),
+        f_ostr("api", api),
+        f_str("provider", m.provider),
+        f_str("baseUrl", m.base_url),
+        f_obool("reasoning", m.reasoning),
+        f_oval("thinkingLevelMap", levels),
+        f_oval("input", input),
+        f_oval("cost", cost),
+        f_num("contextWindow", m.context_window),
+        f_num("maxTokens", m.max_tokens),
+        f_oval("headers", headers),
+        f_oval("compat", compat),
+    ])
+}

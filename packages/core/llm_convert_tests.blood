@@ -1,0 +1,124 @@
+namespace core
+
+// Fixtures under tests/fixtures/llm-convert hold saved messages and the output
+// of the old TypeScript toLlmMessages for them.
+
+struct LlmFixture {
+    input: Vec<std.json.Value>,
+    expected: std.json.Value,
+}
+
+fn llm_fixture(name: str) -> LlmFixture needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("tests/fixtures/llm-convert/$name.json")?
+    let doc = parse_json(text) ?? std.json.Value.Null
+    LlmFixture {
+        input: json_items(obj_get(doc, "input") ?? std.json.Value.Null),
+        expected: obj_get(doc, "expected") ?? std.json.Value.Null,
+    }
+}
+
+fn llm_wire(messages: Vec<Message>) -> str {
+    let out: Vec<std.json.Value> = Vec.new()
+    for m in messages { out.push(m.to_json()) }
+    write_json_compact(json_list(out))
+}
+
+fn llm_assert_converts(name: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let fixture = llm_fixture(name)?
+    std.test.assert_msg(!fixture.input.is_empty(), "fixture $name has no input")
+    std.test.assert_eq_str(name, llm_wire(to_llm_messages(fixture.input.view_of())), write_json_compact(fixture.expected))
+}
+
+fn llm_assert_round_trips(name: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let fixture = llm_fixture(name)?
+    std.test.assert_msg(!fixture.input.is_empty(), "fixture $name has no input")
+    for m in fixture.input {
+        std.test.assert_eq_str(name, write_json_compact(parse_message(m).to_json()), write_json_compact(m))
+    }
+}
+
+test "conversion matches the old server for a full tool turn with citations" {
+    provide { std.sys.SystemFs } { llm_assert_converts("turn")? }
+}
+
+test "conversion matches the old server for unanswered and failed tool calls" {
+    provide { std.sys.SystemFs } { llm_assert_converts("interrupted")? }
+}
+
+test "conversion matches the old server for every marker kind" {
+    provide { std.sys.SystemFs } { llm_assert_converts("markers")? }
+}
+
+test "conversion matches the old server for chained compactions" {
+    provide { std.sys.SystemFs } { llm_assert_converts("compaction")? }
+}
+
+test "conversion matches the old server when the kept id is gone" {
+    provide { std.sys.SystemFs } { llm_assert_converts("compaction-missing-id")? }
+}
+
+test "conversion matches the old server when the first message is kept" {
+    provide { std.sys.SystemFs } { llm_assert_converts("compaction-first")? }
+}
+
+test "conversion keeps a leading system message ahead of the summary" {
+    provide { std.sys.SystemFs } { llm_assert_converts("system")? }
+}
+
+test "conversion matches the old server for unknown shapes and fields" {
+    provide { std.sys.SystemFs } { llm_assert_converts("unknown")? }
+}
+
+test "saved messages round-trip through the codec unchanged" {
+    provide { std.sys.SystemFs } {
+        llm_assert_round_trips("turn")?
+        llm_assert_round_trips("interrupted")?
+        llm_assert_round_trips("markers")?
+        llm_assert_round_trips("unknown")?
+    }
+}
+
+test "decoding exposes typed assistant fields" {
+    let v = parse_json("{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}],\"api\":\"openai-completions\",\"usage\":{\"input\":7,\"totalTokens\":9},\"stopReason\":\"toolUse\"}") ?? std.json.Value.Null
+    let m = parse_message(v)
+    let .Assistant(a) = m else {
+        assert false
+        return
+    }
+    assert a.stop_reason == .Some(StopReason.ToolUse)
+    assert (a.api.map { move api => api.as_str() } ?? "") == "openai-completions"
+    assert (a.usage.map { move u => u.total_tokens } ?? 0.0) == 9.0
+    let .ToolCall(call) = a.content[0u64] else {
+        assert false
+        return
+    }
+    assert call.name == "read"
+    assert write_json_compact(call.arguments) == "{\"path\":\"a\"}"
+}
+
+test "a freshly built assistant message encodes in the old key order" {
+    let content: Vec<ContentBlock> = Vec.new()
+    content.push(ContentBlock.Text { block: TextContent { text: "", text_signature: .None, rest: JsonRest.new() } })
+    let message = AssistantMessage {
+        content,
+        api: .Some(Api.AnthropicMessages),
+        provider: "anthropic",
+        model: "claude-x",
+        response_model: .None,
+        response_id: .Some("r1"),
+        provider_thinking_level: .None,
+        thinking_level: .None,
+        usage: .None,
+        stop_reason: .Some(StopReason.Stop),
+        error_message: .None,
+        raw_stop_reason: .None,
+        timestamp: .Some(5.0),
+        duration_ms: .None,
+        rest: JsonRest.new(),
+    }
+    std.test.assert_eq_str(
+        "fresh assistant",
+        write_json_compact(message.to_json()),
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"}],\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"claude-x\",\"stopReason\":\"stop\",\"timestamp\":5,\"responseId\":\"r1\"}",
+    )
+}

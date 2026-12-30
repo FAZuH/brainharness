@@ -1,0 +1,361 @@
+{
+ "input": [
+  {
+   "id": "m1",
+   "role": "user",
+   "content": "go",
+   "timestamp": 1700000000000
+  },
+  {
+   "id": "m2",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "c1",
+     "name": "quiz",
+     "arguments": {}
+    },
+    {
+     "type": "toolCall",
+     "id": "c2",
+     "name": "read",
+     "arguments": {}
+    }
+   ],
+   "api": "anthropic-messages",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875
+    }
+   },
+   "stopReason": "toolUse",
+   "timestamp": 1700000000001
+  },
+  {
+   "id": "m3",
+   "role": "toolResult",
+   "toolCallId": "c2",
+   "toolName": "read",
+   "content": [
+    {
+     "type": "text",
+     "text": "done"
+    }
+   ],
+   "details": {
+    "ok": true,
+    "n": [
+     1,
+     null
+    ]
+   },
+   "isError": false,
+   "timestamp": 1700000000002
+  },
+  {
+   "id": "m4",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "c3",
+     "name": "read",
+     "arguments": {}
+    }
+   ],
+   "api": "anthropic-messages",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875
+    }
+   },
+   "stopReason": "error",
+   "timestamp": 1700000000001,
+   "errorMessage": "boom"
+  },
+  {
+   "id": "m5",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "c4",
+     "name": "read",
+     "arguments": {}
+    }
+   ],
+   "api": "anthropic-messages",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875
+    }
+   },
+   "stopReason": "aborted",
+   "timestamp": 1700000000001
+  },
+  {
+   "id": "m6",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "c5",
+     "name": "ask_user_question",
+     "arguments": {}
+    }
+   ],
+   "api": "anthropic-messages",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875
+    }
+   },
+   "stopReason": "length",
+   "timestamp": 1700000000001
+  },
+  {
+   "id": "m7",
+   "role": "user",
+   "content": "next",
+   "timestamp": 1700000000000
+  }
+ ],
+ "expected": [
+  {
+   "role": "user",
+   "content": "go",
+   "timestamp": 1700000000000
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "c1",
+     "name": "quiz",
+     "arguments": {}
+    },
+    {
+     "type": "toolCall",
+     "id": "c2",
+     "name": "read",
+     "arguments": {}
+    }
+   ],
+   "api": "anthropic-messages",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875
+    }
+   },
+   "stopReason": "toolUse",
+   "timestamp": 1700000000001
+  },
+  {
+   "role": "toolResult",
+   "toolCallId": "c1",
+   "toolName": "quiz",
+   "content": [
+    {
+     "type": "text",
+     "text": "The question was interrupted — the learner never answered; continue without holding a result for it."
+    }
+   ],
+   "isError": false,
+   "timestamp": 1700000000001
+  },
+  {
+   "role": "toolResult",
+   "toolCallId": "c2",
+   "toolName": "read",
+   "content": [
+    {
+     "type": "text",
+     "text": "done"
+    }
+   ],
+   "details": {
+    "ok": true,
+    "n": [
+     1,
+     null
+    ]
+   },
+   "isError": false,
+   "timestamp": 1700000000002
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "c3",
+     "name": "read",
+     "arguments": {}
+    }
+   ],
+   "api": "anthropic-messages",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875
+    }
+   },
+   "stopReason": "error",
+   "timestamp": 1700000000001,
+   "errorMessage": "boom"
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "c4",
+     "name": "read",
+     "arguments": {}
+    }
+   ],
+   "api": "anthropic-messages",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875
+    }
+   },
+   "stopReason": "aborted",
+   "timestamp": 1700000000001
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "c5",
+     "name": "ask_user_question",
+     "arguments": {}
+    }
+   ],
+   "api": "anthropic-messages",
+   "provider": "anthropic",
+   "model": "claude-x",
+   "usage": {
+    "input": 1200,
+    "output": 340,
+    "cacheRead": 0,
+    "cacheWrite": 5,
+    "reasoning": 20,
+    "totalTokens": 1565,
+    "cost": {
+     "input": 0.0036,
+     "output": 0.0051,
+     "cacheRead": 0,
+     "cacheWrite": 0.000018750000000000002,
+     "total": 0.00871875
+    }
+   },
+   "stopReason": "length",
+   "timestamp": 1700000000001
+  },
+  {
+   "role": "toolResult",
+   "toolCallId": "c5",
+   "toolName": "ask_user_question",
+   "content": [
+    {
+     "type": "text",
+     "text": "The question was interrupted — the learner never answered; continue without holding a result for it."
+    }
+   ],
+   "isError": false,
+   "timestamp": 1700000000001
+  },
+  {
+   "role": "user",
+   "content": "next",
+   "timestamp": 1700000000000
+  }
+ ]
+}

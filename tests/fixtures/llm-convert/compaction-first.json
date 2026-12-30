@@ -1,0 +1,39 @@
+{
+ "input": [
+  {
+   "id": "m1",
+   "role": "user",
+   "content": "old",
+   "timestamp": 1700000000000
+  },
+  {
+   "id": "k1",
+   "role": "custom",
+   "customType": "compaction",
+   "content": "summary of nothing",
+   "display": true,
+   "details": {
+    "firstKeptMessageId": "m1",
+    "tokensBefore": 9000
+   },
+   "timestamp": 1700000000003
+  }
+ ],
+ "expected": [
+  {
+   "role": "user",
+   "content": "old",
+   "timestamp": 1700000000000
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "summary of nothing"
+    }
+   ],
+   "timestamp": 1700000000003
+  }
+ ]
+}
