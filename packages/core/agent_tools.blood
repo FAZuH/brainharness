@@ -92,17 +92,32 @@ priv fn agent_fail_truncated(calls: Vec<ToolCall>) -> AgentBatch needs { AgentHo
     AgentBatch { results, terminate: false }
 }
 
-priv fn agent_sequential(config: AgentConfig, control: AgentControl, calls: Vec<ToolCall>) -> AgentBatch
+priv fn agent_sequential(
+    config: AgentConfig,
+    control: AgentControl,
+    calls: Vec<ToolCall>,
+    reply: AssistantMessage,
+    mut guard: NarrationGuard,
+) -> AgentBatch
     needs { AgentHost, AgentTools, std.tasks.Tasks, std.sys.Clock } {
     let executions: Vec<ToolExecution> = []
     let results: Vec<ToolResultMessage> = []
+    // Whether this reply's prose has reached the learner.
+    let delivered = false
     for call in calls {
         agent_emit_start(call)
         let execution: ToolExecution = match agent_prepare(config, control.cancel.token(), call) {
             .Refused { execution: refusal } => refusal.clone(),
             .Ready { call: ready } => {
-                let (elapsed_ms, outcome) = agent_run_body(ready.name, ready.invocation, config.tool_timeout_ms, control.cancel.token())
-                finish_tool_call(config.hooks, ready.checked, elapsed_ms, outcome)
+                match guard.refusal(reply.content, ready.name, delivered, .None) {
+                    .Some { value: reason } => agent_error_execution(call, reason),
+                    .None => {
+                        let (elapsed_ms, outcome) = agent_run_body(ready.name, ready.invocation, config.tool_timeout_ms, control.cancel.token())
+                        let ran: ToolExecution = finish_tool_call(config.hooks, ready.checked, elapsed_ms, outcome)
+                        if delivers_prose(call, ran) { delivered = true }
+                        ran
+                    },
+                }
             },
         }
         agent_emit_end(execution)
@@ -229,4 +244,13 @@ priv fn agent_parallel(config: AgentConfig, control: AgentControl, calls: Vec<To
         executions.push(execution)
     }
     AgentBatch { results, terminate: batch_terminates(executions) }
+}
+
+// A successful `send_to_user` with something in it, judged by the call as the
+// model made it.
+priv fn delivers_prose(call: ToolCall, execution: ToolExecution) -> bool {
+    call.name == send_to_user_tool()
+        && !(execution.message.is_error ?? false)
+        && !execution.result_is_error
+        && !js_trim(obj_get_str(call.arguments, "message") ?? "").is_empty()
 }

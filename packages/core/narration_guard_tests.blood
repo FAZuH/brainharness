@@ -1,0 +1,105 @@
+namespace core
+
+// The expected decisions were recorded from the old server's narration-guard.ts
+// and `makeQuestionStopper` on the same inputs.
+
+const NG_CASES: str = r#"{"sigs":[["",false],["EhBuYXJyYXRpb24tc3VtbWFyeQ==",true],["dGhpbmtpbmc=",false],["eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4bmFycmF0aW9u",true],["eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eG5hcnJhdGlvbg==",false],["EhBu\n YXJy\n YXRp\n b24t\n c3Vt\n bWFy\n eQ==\n ",true],["!!EhBuYXJyYXRpb24tc3VtbWFyeQ==",true],["EhBuYX=JyYXRpb24tc3VtbWFyeQ==",false],["==EhBuYXJyYXRpb24tc3VtbWFyeQ==",false],["-_9uYXJyYXRpb24",true],["EhBuY\u00e9XJyYXRpb24tc3VtbWFyeQ==",true],["EhBuY\u0141XJyYXRpb24tc3VtbWFyeQ==",false],["EhBuY\u2603XJyYXRpb24tc3VtbWFyeQ==",true],["EhBuY\ud83d\ude00XJyYXRpb24tc3VtbWFyeQ==",false],["EhBuYXJyYXRpb24tc3VtbWFye",true],["aEhBuYXJyYXRpb24tc3VtbWFyeQ==",false],["TmFycmF0aW9u",false],["narration",false]],"guard":[[{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="}],"rejected":null,"calls":[["quiz",{},false]],"want":["This response contains narration but no delivered learner-facing prose. Write the explanation or commentary the learner needs through `send_to_user`, then retry this question. Deliver learner-facing content, not internal reasoning."]},{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="}],"rejected":null,"calls":[["probe",{},false]],"want":["This response contains narration but no delivered learner-facing prose. Write the explanation or commentary the learner needs through `send_to_user`, then retry this question. Deliver learner-facing content, not internal reasoning."]},{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="}],"rejected":null,"calls":[["explain",{},false]],"want":[null]}],[{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="},{"type":"text","text":"  \n\u00a0"}],"rejected":null,"calls":[["recall",{},false]],"want":["This response contains narration but no delivered learner-facing prose. Write the explanation or commentary the learner needs through `send_to_user`, then retry this question. Deliver learner-facing content, not internal reasoning."]},{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="},{"type":"text","text":"x"}],"rejected":null,"calls":[["quiz",{},false]],"want":[null]},{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="}],"rejected":null,"calls":[["send_to_user",{"message":"hello"},false],["quiz",{},false]],"want":[null,null]},{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="}],"rejected":null,"calls":[["ask_user_question",{},false],["send_to_user",{"message":"hello"},false]],"want":["This response contains narration but no delivered learner-facing prose. Write the explanation or commentary the learner needs through `send_to_user`, then retry this question. Deliver learner-facing content, not internal reasoning.",null]}],[{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="}],"rejected":null,"calls":[["send_to_user",{"message":"a"},true],["quiz",{},false]],"want":[null,"This response contains narration but no delivered learner-facing prose. Write the explanation or commentary the learner needs through `send_to_user`, then retry this question. Deliver learner-facing content, not internal reasoning."]},{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="}],"rejected":null,"calls":[["send_to_user",{"message":" \u2003 "},false],["quiz",{},false]],"want":[null,"This response contains narration but no delivered learner-facing prose. Write the explanation or commentary the learner needs through `send_to_user`, then retry this question. Deliver learner-facing content, not internal reasoning."]},{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="}],"rejected":null,"calls":[["send_to_user",{"message":"hello"},false],["quiz",{},false]],"want":[null,null]}],[{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="}],"rejected":null,"calls":[["send_to_user",{"message":5},false],["send_to_user","x",false],["plan_init",{},false],["problem",{},false],["quiz",{},false]],"want":[null,null,null,null,"This response contains narration but no delivered learner-facing prose. Write the explanation or commentary the learner needs through `send_to_user`, then retry this question. Deliver learner-facing content, not internal reasoning."]}],[{"content":[],"rejected":"bare-name","calls":[["plan_init",{},false],["quiz",{},false]],"want":[null,"Your `send_to_user` call used the bare tool name, so it was rejected and the learner has not seen that message. Resend it through `send_to_user` (exposed as `mcp__learnharness__send_to_user`), then retry this question."]},{"content":[{"type":"thinking","thinking":"","thinkingSignature":"EhBuYXJyYXRpb24tc3VtbWFyeQ=="}],"rejected":"invalid-json","calls":[["quiz",{},false]],"want":["Your `send_to_user` call had invalid JSON input, so the learner has not seen that message. Resend it through `send_to_user` (exposed as `mcp__learnharness__send_to_user`) with valid JSON input, then retry this question."]},{"content":[],"rejected":"bare-name","calls":[["quiz",{},false]],"want":[null]}],[{"content":[],"rejected":"invalid-json","calls":[["send_to_user",{"message":"hello"},false],["quiz",{},false]],"want":[null,null]},{"content":[{"type":"thinking","thinking":"","thinkingSignature":"dGhpbmtpbmc="}],"rejected":null,"calls":[["quiz",{},false]],"want":[null]},{"content":[],"rejected":null,"calls":[["quiz",{},false]],"want":[null]}]],"stop":[{"kind":"prober","content":[],"results":[],"want":false},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":true},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[{"toolCallId":"1","isError":true}],"want":false},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[],"want":false},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"read","arguments":{}}],"results":[{"toolCallId":"1","isError":false},{"toolCallId":"2","isError":true}],"want":true},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"probe","arguments":{}}],"results":[{"toolCallId":"1","isError":false},{"toolCallId":"2","isError":true}],"want":false},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"problem","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":false},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":true},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":false}}],"want":false},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":0}}],"want":true},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}},{"type":"toolCall","id":"2","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":false}},{"toolCallId":"2","isError":false,"details":{"ok":true}}],"want":true},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":true},{"toolCallId":"2","isError":false}],"want":true},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"read","arguments":{}}],"results":[{"toolCallId":"2","isError":false}],"want":false},{"kind":"prober","content":[{"type":"toolCall","id":"1","name":"read","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":false},{"kind":"teacher","content":[],"results":[],"want":false},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":true},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[{"toolCallId":"1","isError":true}],"want":false},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[],"want":false},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"read","arguments":{}}],"results":[{"toolCallId":"1","isError":false},{"toolCallId":"2","isError":true}],"want":true},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"probe","arguments":{}}],"results":[{"toolCallId":"1","isError":false},{"toolCallId":"2","isError":true}],"want":false},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"problem","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":false},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":false},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":false}}],"want":false},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":0}}],"want":false},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}},{"type":"toolCall","id":"2","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":false}},{"toolCallId":"2","isError":false,"details":{"ok":true}}],"want":false},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":true},{"toolCallId":"2","isError":false}],"want":false},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"read","arguments":{}}],"results":[{"toolCallId":"2","isError":false}],"want":false},{"kind":"teacher","content":[{"type":"toolCall","id":"1","name":"read","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":false},{"kind":"practice","content":[],"results":[],"want":false},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":true},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[{"toolCallId":"1","isError":true}],"want":false},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[],"want":false},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"read","arguments":{}}],"results":[{"toolCallId":"1","isError":false},{"toolCallId":"2","isError":true}],"want":true},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"probe","arguments":{}}],"results":[{"toolCallId":"1","isError":false},{"toolCallId":"2","isError":true}],"want":false},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"problem","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":true},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":false},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":false}}],"want":false},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":0}}],"want":false},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}},{"type":"toolCall","id":"2","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":false}},{"toolCallId":"2","isError":false,"details":{"ok":true}}],"want":false},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":true},{"toolCallId":"2","isError":false}],"want":false},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"read","arguments":{}}],"results":[{"toolCallId":"2","isError":false}],"want":false},{"kind":"practice","content":[{"type":"toolCall","id":"1","name":"read","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":false},{"kind":"free","content":[],"results":[],"want":false},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":true},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[{"toolCallId":"1","isError":true}],"want":false},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}}],"results":[],"want":false},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"read","arguments":{}}],"results":[{"toolCallId":"1","isError":false},{"toolCallId":"2","isError":true}],"want":true},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"probe","arguments":{}}],"results":[{"toolCallId":"1","isError":false},{"toolCallId":"2","isError":true}],"want":false},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"problem","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":false},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":false},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":false}}],"want":false},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":0}}],"want":false},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"probe_done","arguments":{}},{"type":"toolCall","id":"2","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":false,"details":{"ok":false}},{"toolCallId":"2","isError":false,"details":{"ok":true}}],"want":false},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"probe_done","arguments":{}}],"results":[{"toolCallId":"1","isError":true},{"toolCallId":"2","isError":false}],"want":false},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"quiz","arguments":{}},{"type":"toolCall","id":"2","name":"read","arguments":{}}],"results":[{"toolCallId":"2","isError":false}],"want":false},{"kind":"free","content":[{"type":"toolCall","id":"1","name":"read","arguments":{}}],"results":[{"toolCallId":"1","isError":false}],"want":false}]}"#
+
+fn ng_list(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match obj_get_list(v, key) {
+        .Some { value } => json_items(value),
+        .None => Vec.new(),
+    }
+}
+
+fn ng_reply(content: std.json.Value) -> AssistantMessage {
+    let o = std.json.object()
+    o.push("role", json_str("assistant"))
+    o.push("content", content)
+    parse_assistant_message(o.finish())
+}
+
+fn ng_field(v: std.json.Value, key: str) -> std.json.Value {
+    obj_get(v, key) ?? std.json.Value.Null
+}
+
+test "narration signatures read as the old server read them" {
+    let cases = parse_json(NG_CASES) ?? std.json.Value.Null
+    let checked: u64 = 0u64
+    for entry in ng_list(cases, "sigs") {
+        let pair = json_items(entry)
+        let want: bool = write_json_compact(pair[1]) == "true"
+        let got: bool = is_narration_signature(value_as_str(pair[0]) ?? "")
+        std.test.assert_eq_str("signature $checked", "$got", "$want")
+        checked += 1u64
+    }
+    assert checked == 18u64
+}
+
+test "guard decisions match the old server over whole runs" {
+    let cases = parse_json(NG_CASES) ?? std.json.Value.Null
+    let run_at: u64 = 0u64
+    for run in ng_list(cases, "guard") {
+        let guard = NarrationGuard.new(true)
+        for turn in json_items(run) {
+            let reply = ng_reply(ng_field(turn, "content"))
+            let rejected: Option<RejectedSendToUser> = match obj_get_str(turn, "rejected") {
+                .Some { value } => if value == "bare-name" { .Some(.BareName) } else { .Some(.InvalidJson) },
+                .None => .None,
+            }
+            let calls = ng_list(turn, "calls")
+            let want = ng_list(turn, "want")
+            let delivered = false
+            for i in 0..calls.len() {
+                let call = json_items(calls[i])
+                let name: str = value_as_str(call[0]) ?? ""
+                let got: str = match guard.refusal(reply.content, name, delivered, rejected) {
+                    .Some { value } => value.clone(),
+                    .None => {
+                        let is_error: bool = write_json_compact(call[2]) == "true"
+                        if name == "send_to_user" && !is_error && !js_trim(obj_get_str(call[1], "message") ?? "").is_empty() { delivered = true }
+                        ""
+                    },
+                }
+                std.test.assert_eq_str("run $run_at call $i", got, value_as_str(want[i]) ?? "")
+            }
+        }
+        run_at += 1u64
+    }
+    assert run_at == 6u64
+}
+
+test "a turn stops for the learner exactly when the old server stopped" {
+    let cases = parse_json(NG_CASES) ?? std.json.Value.Null
+    let checked: u64 = 0u64
+    for entry in ng_list(cases, "stop") {
+        let name: str = obj_get_str(entry, "kind") ?? ""
+        let kind: SessionKind = if name == "prober" {
+            SessionKind.Prober
+        } else if name == "teacher" {
+            SessionKind.Teacher
+        } else if name == "practice" {
+            SessionKind.Practice
+        } else {
+            SessionKind.Free
+        }
+        let results: Vec<ToolResultMessage> = Vec.new()
+        for r in ng_list(entry, "results") {
+            results.push(ToolResultMessage {
+                tool_call_id: obj_get_str(r, "toolCallId") ?? "",
+                tool_name: "",
+                content: Vec.new(),
+                details: obj_get(r, "details"),
+                usage: .None,
+                is_error: obj_get_bool(r, "isError"),
+                timestamp: .None,
+                rest: JsonRest.new(),
+            })
+        }
+        let want: bool = obj_get_bool(entry, "want") ?? false
+        let got: bool = turn_waits_for_learner(kind, ng_reply(ng_field(entry, "content")), results)
+        std.test.assert_eq_str("stop case $checked", "$got", "$want")
+        checked += 1u64
+    }
+    assert checked == 56u64
+}

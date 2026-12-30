@@ -192,6 +192,8 @@ pub struct AgentConfig {
     pub session_id: str,
     pub registry: ToolRegistry,
     pub hooks: Hooks,
+    /// `narration_guard_applies` for this turn.
+    pub narration_guard: bool = false,
     pub tool_timeout_ms: u64 = TOOL_TIMEOUT_MS,
     pub transport: TransportOptions = TransportOptions {},
 }
@@ -247,6 +249,7 @@ pub fn run_agent(
 
     let turned = false
     let go_on = false
+    let guard: NarrationGuard = NarrationGuard.new(config.narration_guard)
     while true {
         let more = true
         while more || !pending.is_empty() {
@@ -285,7 +288,7 @@ pub fn run_agent(
                 let batch: AgentBatch = if stop == StopReason.Length {
                     agent_fail_truncated(calls)
                 } else if config.registry.batch_is_sequential(calls) {
-                    agent_sequential(config, control, calls)
+                    agent_sequential(config, control, calls, reply, mut guard)
                 } else {
                     agent_parallel(config, control, calls)
                 }

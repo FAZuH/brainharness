@@ -4,9 +4,8 @@ namespace core
 // declares it on a registry, and `run_learning_tool` is their body. Nothing is
 // registered for a chat route here; the settings filter is the caller's.
 //
-// Seams left open: the practice-target ledgers (plugin and selected practice)
-// sit in front of `run_problem` and `run_conclude`, and the narration guard
-// belongs in the registry's `Hooks`. Both are out of scope.
+// The old practice-target ledgers only served plugin session kinds, so they
+// are not ported. The narration guard runs in the agent loop.
 
 /// What the tools close over.
 pub struct LearnContext {

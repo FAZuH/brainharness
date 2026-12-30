@@ -1,0 +1,36 @@
+namespace core
+
+// The old `makeQuestionStopper`: a cleanly posed question or problem, or a
+// clean `probe_done`, ends the turn even when other calls ran beside it.
+
+/// For the server's `AgentHost.finish_turn`: `End` when this is true.
+pub fn turn_waits_for_learner(kind: SessionKind, message: AssistantMessage, results: Vec<ToolResultMessage>) -> bool {
+    let by_id: std.Map<str, u64> = std.Map.new<str, u64>()
+    for i in 0..results.len() {
+        by_id.insert(results[i].tool_call_id.clone(), i)
+    }
+    let asked = false
+    let clean = true
+    let probed = false
+    for block in message.content {
+        if block is .ToolCall { call } {
+            let found: Option<u64> = by_id.lookup(call.id)
+            if is_question_tool(call.name) || (kind is SessionKind.Practice && call.name == practice_problem_tool()) {
+                asked = true
+                match found {
+                    .Some(i) => if results[i].is_error ?? false { clean = false },
+                    .None => clean = false,
+                }
+            } else if kind is SessionKind.Prober && call.name == "probe_done" {
+                if found is .Some(i) {
+                    let ok: Option<bool> = match results[i].details {
+                        .Some { value: details } => obj_get_bool(details, "ok"),
+                        .None => .None,
+                    }
+                    if !(results[i].is_error ?? false) && (ok ?? true) { probed = true }
+                }
+            }
+        }
+    }
+    (asked && clean) || probed
+}

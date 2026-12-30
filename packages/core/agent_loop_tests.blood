@@ -54,6 +54,9 @@ priv fn al_reply(model: Model, script: std.json.Value) -> Reply {
             let at: u64 = reply_open(mut reply, ReplyBlock { kind: ReplyKind.Text })
             for chunk in al_list(block, "chunks") { reply_delta(mut reply, at, value_as_str(chunk) ?? "") }
             reply_finish_block(mut reply, at)
+        } else if al_str(block, "type") == "thinking" {
+            let at: u64 = reply_open(mut reply, ReplyBlock { kind: ReplyKind.Thinking, signature: al_str(block, "signature") })
+            reply_finish_block(mut reply, at)
         } else {
             let at: u64 = reply_open(mut reply, ReplyBlock { kind: ReplyKind.ToolCall, id: al_str(block, "id"), name: al_str(block, "name") })
             reply_delta(mut reply, at, al_str(block, "args"))
@@ -171,7 +174,7 @@ priv layer AgentTools.Replay(move abort: std.tasks.CancelSource): AgentTools nee
             return ToolReturn.Failed { message: "stopped" }
         }
         if name == "fail" { return ToolReturn.Failed { message: "boom" } }
-        if name == "pose" { return ToolReturn.Question }
+        if name == "pose" || name == "quiz" { return ToolReturn.Question }
         ToolReturn.Text { text: "$name $q" }
     }
 }
@@ -185,8 +188,8 @@ priv fn al_model() -> Model {
 priv fn al_config() -> AgentConfig {
     let schema = parse_json("{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}") ?? std.json.Value.Null
     let registry: ToolRegistry = ToolRegistry.new()
-    for name in ["echo", "seq", "slow", "fail", "pose", "stop"] {
-        let mode: ExecutionMode = if name == "seq" || name == "stop" { ExecutionMode.Sequential } else { ExecutionMode.Parallel }
+    for name in ["echo", "seq", "slow", "fail", "pose", "stop", "quiz"] {
+        let mode: ExecutionMode = if name == "seq" || name == "stop" || name == "quiz" { ExecutionMode.Sequential } else { ExecutionMode.Parallel }
         let def = ToolDef { spec: ToolSpec { name: name.clone(), description: name.clone(), parameters: schema.clone() }, mode, prepare: .None }
         assert registry.register(move def) is .Ok(_)
     }
@@ -214,6 +217,7 @@ priv struct AlRun {
 // `decisions` answers `finish_turn`, last first.
 priv fn al_run(scenario: std.json.Value, move start: Vec<Message>, move decisions: Vec<TurnDecision>) -> AlRun needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
     let config: AgentConfig = al_config()
+    config.narration_guard = al_str(scenario, "guard") == "on"
     let control: AgentControl = AgentControl.new()
     let replies: Vec<std.json.Value> = al_list(scenario, "replies")
     let log: Vec<str> = []
@@ -268,6 +272,23 @@ test "events and saved messages match the old library on the same replies" {
                 count += 1
             }
             assert count == 13
+        }
+    }
+}
+
+test "the narration guard refuses a question twice, then lets it through" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let reply = "{\"content\":[{\"type\":\"thinking\",\"signature\":\"EhBuYXJyYXRpb24=\"},{\"type\":\"toolCall\",\"id\":\"c\",\"name\":\"quiz\",\"args\":\"{\\\"q\\\":\\\"a\\\"}\"}],\"stop\":\"toolUse\"}"
+            let got: AlRun = al_run(al_script("{\"guard\":\"on\",\"replies\":[$reply,$reply,$reply]}"), [al_user("hi")], [])
+            assert got.requests == 3
+            assert got.messages.len() == 7
+            for at in [2u64, 4u64] {
+                let refused = al_script(got.messages[at])
+                assert obj_get_bool(refused, "isError") == .Some(true)
+                assert al_str(al_list(refused, "content")[0], "text") == NARRATION_BLOCK_REASON
+            }
+            assert obj_get_bool(al_script(got.messages[6]), "isError") == .Some(false)
         }
     }
 }
