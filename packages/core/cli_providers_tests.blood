@@ -3,9 +3,13 @@ namespace core
 // Every CLI here is a fake shell script in a temporary directory.
 
 priv fn clip_script(dir: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    clip_executable(dir, name, "#!/bin/sh\n$body\n")?
+}
+
+priv fn clip_executable(dir: str, name: str, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir, name)
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 493u32)?
-    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\n$body\n").view_of())
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())
     std.sys.Fs.close(move fd)?
     assert written.is_ok()
     path
@@ -235,5 +239,28 @@ test "relative search folders give absolute candidates that run from elsewhere" 
         std.test.assert_eq_str("path entry", found[0u64], on_path)
         assert found.contains(in_home)
         std.test.assert_eq_str("state", checked.status.state, "meets-minimum")
+    }
+}
+
+test "an interpreter planted in the temporary directory is not picked up" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-planted-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("$dir/real")?
+        std.sys.Fs.make_dir_all("$dir/run/bin")?
+        let _ = clip_script("$dir/real", "clip-interpreter", "echo 2.1.259")?
+        // Where the relative and the empty entry would lead from the CLI's directory.
+        let _ = clip_script("$dir/run/bin", "clip-interpreter", "echo 9.9.9")?
+        let _ = clip_script("$dir/run", "clip-interpreter", "echo 9.9.9")?
+        let cli = clip_executable(dir, "claude", "#!/usr/bin/env clip-interpreter\n")?
+        std.sys.Env.Test.set("PATH", "bin::$dir/real")
+        std.sys.Env.Test.set("TMPDIR", "$dir/run")
+        let catalog = cli_catalog_new()
+        defer cli_catalog_close(move catalog)
+
+        let found = claude_installation(catalog, cli_system(clip_paths(dir), false), [cli.clone()])
+
+        assert found.status.version == .Some("2.1.259")
     }
 }

@@ -95,15 +95,28 @@ fn cli_search_dirs(name: str) -> Vec<str> needs { std.sys.Env } {
     dirs
 }
 
-/// Every executable `name` in `dirs`, as absolute paths: a relative folder is
-/// relative to the server's directory, but the CLI runs elsewhere. POSIX only.
+fn cli_server_dir() -> str needs { std.sys.Fs } {
+    try { std.path.resolve(".")? } catch { std.sys.IoError { .. } => "" }
+}
+
+/// A search folder as seen from the server's directory: CLIs run elsewhere, so
+/// a relative one (empty means the current directory) must not reach them.
+/// `.None` when the server's directory is unknown.
+fn cli_absolute_dir(server_dir: str, dir: str) -> Option<str> {
+    if dir.starts_with("/") { return .Some(dir.clone()) }
+    let base = std.path.normalize(std.path.join(server_dir, dir))
+    if base.starts_with("/") { .Some(base) } else { .None }
+}
+
+/// Every executable `name` in `dirs`, as absolute paths. POSIX only.
 fn cli_binaries(dirs: Vec<str>, name: str) -> Vec<str> needs { std.sys.Fs } {
     let found: Vec<str> = Vec.new()
-    let server_dir: str = try { std.path.resolve(".")? } catch { std.sys.IoError { .. } => "" }
+    let server_dir = cli_server_dir()
     for dir in dirs {
-        let base: str = if dir.starts_with("/") { dir.clone() } else { std.path.join(server_dir, dir) }
-        // Without the server's directory a relative folder names nothing safe.
-        if !base.starts_with("/") { continue }
+        let base = match cli_absolute_dir(server_dir, dir) {
+            .Some { value } => value,
+            .None => continue,
+        }
         let candidate = std.path.normalize(std.path.join(base, name))
         if !found.contains(candidate) && cli_is_executable(candidate) { found.push(candidate) }
     }
@@ -135,8 +148,20 @@ pub fn cli_child_env(paths: Paths, agy: bool) -> Vec<str> needs { std.sys.Env, s
         let _ = hidden.insert(CUSTOM_PROVIDER_ENV_VAR.clone())
     }
     let out: Vec<str> = Vec.new()
+    let server_dir = cli_server_dir()
     for entry in std.sys.Env.vars() {
         if entry.0.len() == 0u64 || hidden.contains(entry.0) { continue }
+        if entry.0 == "PATH" {
+            let dirs: Vec<str> = Vec.new()
+            for dir in entry.1.split(":") {
+                match cli_absolute_dir(server_dir, dir.clone()) {
+                    .Some { value } => dirs.push(value),
+                    .None => {},
+                }
+            }
+            out.push("PATH=${std.text.join(dirs, ":")}")
+            continue
+        }
         out.push("${entry.0}=${entry.1}")
     }
     if agy { out.push("AGY_CLI_DISABLE_AUTO_UPDATE=true") }
