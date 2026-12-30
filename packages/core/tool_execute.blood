@@ -1,0 +1,133 @@
+namespace core
+
+// One tool call from the model to its tool result message. Every failure ends
+// as an error result; aborting is cancelling the caller's scope.
+
+pub const TOOL_TIMEOUT_MS: u64 = 30000u64
+
+// How late a tool may still hand back a partial result after its timeout.
+const TOOL_ABORT_GRACE_MS: u64 = 250u64
+
+pub struct ToolInvocation {
+    pub tool_call_id: str,
+    pub tool_name: str,
+    /// Repaired, coerced and checked against the tool's schema.
+    pub arguments: std.json.Value,
+}
+
+pub struct ToolExecution {
+    pub message: ToolResultMessage,
+    /// The turn ends if every result of the batch says so.
+    pub terminate: bool,
+}
+
+/// True when the batch is not empty and every result ends the turn.
+pub fn batch_terminates(results: Vec<ToolExecution>) -> bool {
+    if results.is_empty() { return false }
+    for i in 0..results.len() {
+        if results.get_view(i) is .Some(r) {
+            if !r.terminate { return false }
+        }
+    }
+    true
+}
+
+fn epoch_ms() -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000i64).to_f64()
+}
+
+fn finish(call: ToolCall, outcome: ToolOutcome, duration_ms: Option<f64>) -> ToolExecution needs { std.sys.Clock } {
+    let message = tool_result_message(call, outcome, duration_ms, epoch_ms())
+    ToolExecution { message, terminate: outcome.terminate }
+}
+
+fn blocked_outcome(verdict: ToolVerdict) -> Option<ToolOutcome> {
+    match verdict {
+        .Allow => .None,
+        .Block { reason, terminate } => {
+            let text: str = if reason.is_empty() { "Tool execution was blocked" } else { reason.clone() }
+            let outcome = error_outcome(text)
+            outcome.terminate = terminate
+            .Some(outcome)
+        },
+    }
+}
+
+fn prepared_arguments(def: ToolDef, call: ToolCall) -> std.json.Value {
+    let own: std.json.Value = match def.prepare {
+        .Some { value } => value(call.arguments).clone(),
+        .None => call.arguments.clone(),
+    }
+    heal_encoded_arguments(own, def.spec.parameters)
+}
+
+fn human_timeout(ms: u64) -> str {
+    if ms >= 1000u64 {
+        let seconds = (ms + 500u64) / 1000u64
+        "${seconds}s"
+    } else {
+        "${ms}ms"
+    }
+}
+
+fn discarded_outcome(name: str, timeout_ms: u64) -> ToolOutcome needs { std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() { return error_outcome("Operation aborted") }
+    let limit: str = human_timeout(timeout_ms)
+    error_outcome("Tool \"$name\" timed out after $limit — the result was discarded")
+}
+
+// The body's running time and its result, `None` when there is none to keep.
+fn run_timed(name: str, invocation: ToolInvocation, timeout_ms: u64, run: (ToolInvocation) -> ToolReturn) -> (u64, Option<ToolOutcome>) needs { std.tasks.Tasks, std.sys.Clock } {
+    let slot: std.sync.Mutex<Option<ToolOutcome>> = std.sync.Mutex.new(.None)
+    let started: u64 = std.sys.Clock.now()
+    try {
+        with_timeout(std.time.millis(timeout_ms.to_i64())) {
+            let produced = tool_outcome(name, run(invocation))
+            slot.with { mut s => s = .Some(produced.clone()) }
+        }
+    } catch { std.tasks.Timeout { .. } => {} }
+    let elapsed_ms: u64 = (std.sys.Clock.now() - started + 500_000u64) / 1_000_000u64
+    let produced: Option<ToolOutcome> = std.sync.Mutex.into_inner(move slot)
+    // A result that arrives after the grace is discarded.
+    if elapsed_ms > timeout_ms + TOOL_ABORT_GRACE_MS { return (elapsed_ms, .None) }
+    (elapsed_ms, produced)
+}
+
+/// `run` is the tool's body; it reports failure as `ToolReturn.Failed` or
+/// `ToolReturn.Invalid` and is expected to notice scope cancellation. A body
+/// that ignores it holds the call until it returns.
+pub fn execute_tool_call(registry: ToolRegistry, hooks: Hooks, call: ToolCall, timeout_ms: u64, run: (ToolInvocation) -> ToolReturn) -> ToolExecution needs { std.tasks.Tasks, std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return finish(call, error_outcome("Operation aborted"), .None) }
+    let name: str = decode_internal_str(call.name)
+    let at: u64 = match tool_position(registry, call.name) {
+        .Some { value } => value,
+        .None => return finish(call, error_outcome("Tool $name not found"), .None),
+    }
+    if call.arguments_error is .Some(problem) {
+        let detail: str = decode_internal_str(problem)
+        return finish(call, error_outcome("Invalid arguments for tool \"$name\": $detail"), .None)
+    }
+    if blocked_outcome(hooks.run_permission_evaluate(call)) is .Some(outcome) {
+        return finish(call, outcome.clone(), .None)
+    }
+    if blocked_outcome(hooks.run_tool_execute_before(call)) is .Some(outcome) {
+        return finish(call, outcome.clone(), .None)
+    }
+    let checked: std.Result<std.json.Value, str> = match registry.tools.get_view(at) {
+        .Some { value: def } => validate_tool_arguments(call.name, def.spec.parameters, prepared_arguments(def, call)),
+        .None => .Err("Tool $name not found"),
+    }
+    let arguments: std.json.Value = match checked {
+        .Ok { value } => value.clone(),
+        .Err { error } => return finish(call, error_outcome(error.clone()), .None),
+    }
+    let invocation = ToolInvocation { tool_call_id: call.id.clone(), tool_name: call.name.clone(), arguments }
+
+    let (elapsed_ms, produced) = run_timed(name, invocation, timeout_ms, run)
+    let outcome: ToolOutcome = match produced {
+        .Some { value } => value.clone(),
+        .None => discarded_outcome(name, timeout_ms),
+    }
+    let finished = hooks.run_tool_execute_after(call, outcome)
+    finish(call, finished, .Some(elapsed_ms.to_f64()))
+}

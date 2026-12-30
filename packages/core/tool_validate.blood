@@ -1,0 +1,205 @@
+namespace core
+
+// Why coerced arguments do not match a tool schema, in the order and wording of
+// the old server's validator. An empty list means they match.
+
+pub struct SchemaError {
+    /// A JSON pointer: "" for the root, "/options/0/label".
+    pub path: str,
+    pub message: str,
+}
+
+fn json_type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => {
+            let x = json_number(v)
+            if std.f64.is_finite(x) && std.f64.trunc(x) == x { "integer" } else if std.f64.is_finite(x) { "number" } else { "Infinity" }
+        },
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+// Only for `.Number`; a literal too big for f64 reads as infinity, like JS.
+fn json_number(v: std.json.Value) -> f64 {
+    value_number_f64(v) ?? (1.0 / 0.0)
+}
+
+fn matches_schema_type(v: std.json.Value, name: str) -> bool {
+    let actual = json_type_name(v)
+    if name == "number" {
+        v is std.json.Value.Number { .. } && std.f64.is_finite(json_number(v))
+    } else {
+        actual == name
+    }
+}
+
+fn scalar_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is std.json.Value.Null,
+        .Bool { value } => b.as_bool() is .Some(other) && other == value,
+        .Number { .. } => b is std.json.Value.Number { .. } && json_number(a) == json_number(b),
+        .Str { value } => value_as_str(b) is .Some(other) && other == value,
+        _ => false,
+    }
+}
+
+fn pointer_child(path: str, key: str) -> str {
+    let escaped: str = key.replace("~", "~0").replace("/", "~1")
+    "$path/$escaped"
+}
+
+fn schema_bound(node: std.json.Value, key: str) -> Option<f64> {
+    match schema_get(node, key) {
+        .Some { value } => value_number_f64(value),
+        .None => .None,
+    }
+}
+
+fn passes_schema(node: std.json.Value, v: std.json.Value) -> bool {
+    let errors: Vec<SchemaError> = Vec.new()
+    explain_schema(node, v, "", mut errors)
+    errors.is_empty()
+}
+
+fn push_error(mut out: Vec<SchemaError>, path: str, move message: str) {
+    out.push(SchemaError { path: path.clone(), message })
+}
+
+fn explain_schema(node: std.json.Value, v: std.json.Value, path: str, mut out: Vec<SchemaError>) {
+    if schema_type_name(node) is .Some(name) {
+        if !matches_schema_type(v, name) {
+            push_error(mut out, path, "expected $name, got ${json_type_name(v)}")
+            return
+        }
+    }
+    if schema_get(node, "const") is .Some(expected) {
+        if !scalar_equal(expected, v) {
+            push_error(mut out, path, "expected ${write_json_compact(expected)}")
+        }
+    }
+    match v {
+        .Str { value } => explain_string(node, value, path, mut out),
+        .Number { .. } => explain_number(node, json_number(v), path, mut out),
+        .Object { .. } => explain_object(node, v, path, mut out),
+        .List { .. } => explain_list(node, v, path, mut out),
+        _ => {},
+    }
+    if schema_get(node, "anyOf") is .Some(branches) {
+        explain_union(json_items(branches), v, path, mut out)
+    }
+}
+
+fn explain_string(node: std.json.Value, s: str, path: str, mut out: Vec<SchemaError>) {
+    let plain: str = decode_internal_str(s)
+    let length: u64 = 0u64
+    for _ in std.text.chars(plain) { length += 1u64 }
+    if schema_bound(node, "minLength") is .Some(min) {
+        if length.to_f64() < min { push_error(mut out, path, "expected at least ${js_number(min)} characters") }
+    }
+    if schema_bound(node, "maxLength") is .Some(max) {
+        if length.to_f64() > max { push_error(mut out, path, "expected at most ${js_number(max)} characters") }
+    }
+    if schema_get(node, "pattern") is .Some(_) {
+        if js_trim(plain).is_empty() { push_error(mut out, path, "expected to match \\S") }
+    }
+}
+
+fn explain_number(node: std.json.Value, x: f64, path: str, mut out: Vec<SchemaError>) {
+    if schema_bound(node, "minimum") is .Some(min) {
+        if x < min { push_error(mut out, path, "expected >= ${js_number(min)}") }
+    }
+    if schema_bound(node, "maximum") is .Some(max) {
+        if x > max { push_error(mut out, path, "expected <= ${js_number(max)}") }
+    }
+}
+
+fn explain_object(node: std.json.Value, v: std.json.Value, path: str, mut out: Vec<SchemaError>) {
+    let entries = object_entries(v)
+    let values: std.Map<str, std.json.Value> = std.Map.new()
+    for e in entries { values.insert(e.0.clone(), e.1.clone()) }
+    if schema_get(node, "required") is .Some(required) {
+        for item in json_items(required) {
+            let name = value_as_str(item) ?? ""
+            if !values.contains(name) { push_error(mut out, pointer_child(path, name), "missing") }
+        }
+    }
+    let declared: std.Set<str> = std.Set.new()
+    if schema_get(node, "properties") is .Some(properties) {
+        for prop in object_entries(properties) {
+            declared.insert(prop.0.clone())
+            if values.lookup(prop.0) is .Some(child) {
+                explain_schema(prop.1, child, pointer_child(path, prop.0), mut out)
+            }
+        }
+    }
+    if schema_get(node, "additionalProperties") is .Some(_) {
+        for e in entries {
+            if !declared.contains(e.0) { push_error(mut out, pointer_child(path, e.0), "unknown field") }
+        }
+    }
+}
+
+fn explain_list(node: std.json.Value, v: std.json.Value, path: str, mut out: Vec<SchemaError>) {
+    let items = json_items(v)
+    if schema_get(node, "items") is .Some(item_schema) {
+        for i in 0..items.len() {
+            explain_schema(item_schema, items.get_cloned(i) ?? std.json.Value.Null, "$path/$i", mut out)
+        }
+    }
+    if schema_bound(node, "minItems") is .Some(min) {
+        if items.len().to_f64() < min { push_error(mut out, path, "expected at least ${js_number(min)} items") }
+    }
+}
+
+// The errors of the branch whose first error is deepest, the earliest winning.
+fn explain_union(branches: Vec<std.json.Value>, v: std.json.Value, path: str, mut out: Vec<SchemaError>) {
+    let best: Vec<SchemaError> = Vec.new()
+    let best_depth: u64 = 0u64
+    for branch in branches {
+        let errors: Vec<SchemaError> = Vec.new()
+        explain_schema(branch, v, path, mut errors)
+        if errors.is_empty() { return }
+        let depth: u64 = match errors.get_view(0u64) {
+            .Some { value } => value.path.len(),
+            .None => 0u64,
+        }
+        if best.is_empty() || depth > best_depth {
+            best = errors
+            best_depth = depth
+        }
+    }
+    for e in best { out.push(SchemaError { path: e.path.clone(), message: e.message.clone() }) }
+}
+
+fn dotted_path(pointer: str) -> str {
+    if pointer.is_empty() { return "root" }
+    let rest: str = pointer[1u64..].clone()
+    rest.replace("/", ".").replace("~1", "/").replace("~0", "~").clone()
+}
+
+/// Coerces `args` towards the tool's schema and checks them. The error text is
+/// what the model sees, as ordinary (not internal form) text. `args` itself is
+/// what "Received arguments" shows.
+pub fn validate_tool_arguments(name: str, schema: std.json.Value, args: std.json.Value) -> std.Result<std.json.Value, str> {
+    let coerced = coerce_arguments(schema, args)
+    let errors: Vec<SchemaError> = Vec.new()
+    explain_schema(schema, coerced, "", mut errors)
+    if errors.is_empty() { return .Ok(coerced) }
+    let tool: str = decode_internal_str(name)
+    let message: str = "Validation failed for tool \"$tool\":\n"
+    for i in 0..errors.len() {
+        if i > 0u64 { message.push("\n") }
+        if errors.get_view(i) is .Some(e) {
+            let where_: str = decode_internal_str(dotted_path(e.path))
+            message.push("  - $where_: ${e.message}")
+        }
+    }
+    let pretty: str = write_json_pretty(args).replace("\t", "  ")
+    message.push("\n\nReceived arguments:\n")
+    message.push(pretty)
+    .Err(message)
+}

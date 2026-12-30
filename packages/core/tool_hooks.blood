@@ -1,0 +1,89 @@
+namespace core
+
+// The seven named extension points, run in registration order. Nothing
+// registers yet. Tool calls run the middle three; the loop runs the rest.
+
+pub enum ToolVerdict {
+    Allow,
+    /// An empty reason reads "Tool execution was blocked".
+    Block { reason: str, terminate: bool },
+}
+
+pub struct Hooks {
+    /// "session.prompt": rewrites the system prompt.
+    pub session_prompt: Vec<fn(move str) -> str>,
+    /// "session.context": rewrites the transcript sent to the model.
+    pub session_context: Vec<fn(move Vec<Message>) -> Vec<Message>>,
+    /// "model.request": rewrites one provider request.
+    pub model_request: Vec<fn(move Context) -> Context>,
+    /// "permission.evaluate": the first Block wins.
+    pub permission_evaluate: Vec<fn(ToolCall) -> ToolVerdict>,
+    /// "tool.execute.before": the first Block wins.
+    pub tool_execute_before: Vec<fn(ToolCall) -> ToolVerdict>,
+    /// "tool.execute.after": may replace the result of a tool that ran.
+    pub tool_execute_after: Vec<fn(ToolCall, ToolOutcome) -> Option<ToolOutcome>>,
+    /// "session.idle": told the final transcript.
+    pub session_idle: Vec<fn(Vec<Message>) -> ()>,
+}
+
+pub fn Hooks.new() -> Hooks {
+    Hooks {
+        session_prompt: Vec.new(),
+        session_context: Vec.new(),
+        model_request: Vec.new(),
+        permission_evaluate: Vec.new(),
+        tool_execute_before: Vec.new(),
+        tool_execute_after: Vec.new(),
+        session_idle: Vec.new(),
+    }
+}
+
+pub fn Hooks.run_session_prompt(hooks: Hooks, prompt: str) -> str {
+    let out: str = prompt.clone()
+    for hook in hooks.session_prompt { out = hook(move out) }
+    out
+}
+
+pub fn Hooks.run_session_context(hooks: Hooks, move messages: Vec<Message>) -> Vec<Message> {
+    let out = messages
+    for hook in hooks.session_context { out = hook(move out) }
+    out
+}
+
+pub fn Hooks.run_model_request(hooks: Hooks, move request: Context) -> Context {
+    let out = request
+    for hook in hooks.model_request { out = hook(move out) }
+    out
+}
+
+pub fn Hooks.run_permission_evaluate(hooks: Hooks, call: ToolCall) -> ToolVerdict {
+    for hook in hooks.permission_evaluate {
+        match hook(call) {
+            .Allow => {},
+            .Block { reason, terminate } => return ToolVerdict.Block { reason: reason.clone(), terminate },
+        }
+    }
+    ToolVerdict.Allow
+}
+
+pub fn Hooks.run_tool_execute_before(hooks: Hooks, call: ToolCall) -> ToolVerdict {
+    for hook in hooks.tool_execute_before {
+        match hook(call) {
+            .Allow => {},
+            .Block { reason, terminate } => return ToolVerdict.Block { reason: reason.clone(), terminate },
+        }
+    }
+    ToolVerdict.Allow
+}
+
+pub fn Hooks.run_tool_execute_after(hooks: Hooks, call: ToolCall, outcome: ToolOutcome) -> ToolOutcome {
+    let out: ToolOutcome = outcome.clone()
+    for hook in hooks.tool_execute_after {
+        if hook(call, out) is .Some(next) { out = next.clone() }
+    }
+    out
+}
+
+pub fn Hooks.run_session_idle(hooks: Hooks, messages: Vec<Message>) {
+    for hook in hooks.session_idle { hook(messages) }
+}

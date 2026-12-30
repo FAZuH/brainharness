@@ -1,0 +1,145 @@
+namespace core
+
+// What a tool hands back, and the tool result the model and the record see.
+
+pub struct ImageData {
+    /// Base64.
+    pub data: str,
+    pub mime_type: str,
+}
+
+/// Plain `str` fields are ordinary text, not the internal JSON string form.
+pub enum ToolReturn {
+    Text { text: str },
+    /// An object with a string `text` is an image result, as in the old server.
+    Json { value: std.json.Value },
+    Image { text: str, images: Vec<ImageData>, details: Option<std.json.Value> },
+    /// Checks a schema cannot express failed.
+    Invalid { problems: Vec<str> },
+    Failed { message: str },
+    /// The question and problem poses end the turn.
+    Question,
+    Problem,
+    Conclude,
+}
+
+pub struct ToolOutcome {
+    pub content: Vec<ContentBlock>,
+    pub details: std.json.Value,
+    pub is_error: bool,
+    pub terminate: bool,
+}
+
+pub const QUESTION_POSED_TEXT: str = "Question posed — the turn ends here; the learner's graded answer arrives as this call's result."
+pub const PROBLEM_POSED_TEXT: str = "Problem posed — the turn ends here; the learner's thinking traces and answer commits arrive as labeled messages."
+pub const CONCLUDE_ACK_TEXT: str = "Problem concluded. Say your closing words about the learner's work if useful, then END YOUR TURN — no further tool calls. The next problem is NEVER posed here: it waits for the learner's explicit go-ahead (a *Next problem* message, or their own words asking for the next one). Between problems, answer their questions about the concluded one."
+
+fn text_block(text: str) -> ContentBlock {
+    ContentBlock.Text { block: TextContent { text: encode_plain_str(text), text_signature: .None, rest: JsonRest.new() } }
+}
+
+// `text` is already in the internal form.
+fn internal_text_block(text: str) -> ContentBlock {
+    ContentBlock.Text { block: TextContent { text: text.clone(), text_signature: .None, rest: JsonRest.new() } }
+}
+
+fn image_block(data: str, mime_type: str) -> ContentBlock {
+    ContentBlock.Image { block: ImageContent { data: data.clone(), mime_type: mime_type.clone(), rest: JsonRest.new() } }
+}
+
+fn text_outcome(text: str, move details: std.json.Value, is_error: bool, terminate: bool) -> ToolOutcome {
+    let content: Vec<ContentBlock> = Vec.new()
+    content.push(text_block(text))
+    ToolOutcome { content, details, is_error, terminate }
+}
+
+fn empty_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+pub fn error_outcome(message: str) -> ToolOutcome {
+    text_outcome(message, empty_object(), true, false)
+}
+
+pub fn invalid_input_outcome(tool_name: str, problems: Vec<str>) -> ToolOutcome {
+    let text: str = "Invalid tool input for tool \"$tool_name\":\n"
+    let listed: Vec<std.json.Value> = Vec.new()
+    for i in 0..problems.len() {
+        if i > 0u64 { text.push("\n") }
+        let problem: str = problems.get_cloned(i) ?? ""
+        text.push("- $problem")
+        listed.push(json_istr(encode_plain_str(problem)))
+    }
+    let details = std.json.object()
+    details.push("tool", json_istr(encode_plain_str(tool_name)))
+    details.push("problems", json_list(listed))
+    text_outcome(text, details.finish(), true, false)
+}
+
+fn json_return(value: std.json.Value) -> ToolOutcome {
+    let content: Vec<ContentBlock> = Vec.new()
+    if value_as_str(value) is .Some(s) {
+        content.push(internal_text_block(s))
+        return ToolOutcome { content, details: value.clone(), is_error: false, terminate: false }
+    }
+    if value.is_object() && obj_get_str(value, "text") is .Some(text) {
+        content.push(internal_text_block(text))
+        if obj_get_list(value, "images") is .Some(images) {
+            for image in json_items(images) {
+                content.push(image_block(obj_get_str(image, "data") ?? "", obj_get_str(image, "mimeType") ?? ""))
+            }
+        }
+        let details = obj_get(value, "details") ?? std.json.Value.Null
+        return ToolOutcome { content, details, is_error: false, terminate: false }
+    }
+    content.push(text_block(write_json_compact(value)))
+    ToolOutcome { content, details: value.clone(), is_error: false, terminate: false }
+}
+
+pub fn tool_outcome(tool_name: str, result: ToolReturn) -> ToolOutcome {
+    match result {
+        .Text { text } => text_outcome(text, json_istr(encode_plain_str(text)), false, false),
+        .Json { value } => json_return(value),
+        .Image { text, images, details } => {
+            let content: Vec<ContentBlock> = Vec.new()
+            content.push(text_block(text))
+            for image in images { content.push(image_block(encode_plain_str(image.data), encode_plain_str(image.mime_type))) }
+            let record: std.json.Value = match details {
+                .Some { value } => value.clone(),
+                .None => std.json.Value.Null,
+            }
+            ToolOutcome { content, details: record, is_error: false, terminate: false }
+        },
+        .Invalid { problems } => {
+            let listed: Vec<str> = Vec.new()
+            for p in problems { listed.push(p.clone()) }
+            invalid_input_outcome(tool_name, listed)
+        },
+        .Failed { message } => error_outcome(message),
+        .Question => text_outcome(QUESTION_POSED_TEXT, std.json.Value.Null, false, true),
+        .Problem => text_outcome(PROBLEM_POSED_TEXT, std.json.Value.Null, false, true),
+        .Conclude => text_outcome(CONCLUDE_ACK_TEXT, std.json.Value.Null, false, false),
+    }
+}
+
+/// `duration_ms` is set only for a call whose tool actually ran.
+pub fn tool_result_message(call: ToolCall, outcome: ToolOutcome, duration_ms: Option<f64>, timestamp: f64) -> ToolResultMessage {
+    let rest = JsonRest.new()
+    if duration_ms is .Some(ms) {
+        for key in ["role", "toolCallId", "toolName", "content", "details", "isError", "durationMs", "timestamp"] {
+            rest.order.push(key.clone())
+        }
+        rest.extra.push(("durationMs", json_f64(ms)))
+    }
+    let content: Vec<ContentBlock> = outcome.content.clone()
+    ToolResultMessage {
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        content,
+        details: .Some(outcome.details.clone()),
+        usage: .None,
+        is_error: .Some(outcome.is_error),
+        timestamp: .Some(timestamp),
+        rest,
+    }
+}

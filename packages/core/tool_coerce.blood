@@ -1,0 +1,300 @@
+namespace core
+
+// The old validator's coercion of loosely typed arguments, in its three passes:
+// drop optional nulls, convert by schema structure, coerce primitives by type.
+
+fn coerce_arguments(schema: std.json.Value, args: std.json.Value) -> std.json.Value {
+    coerce_types(schema, convert_value(schema, drop_optional_nulls(schema, args)))
+}
+
+fn property_schemas(node: std.json.Value) -> std.Map<str, std.json.Value> {
+    let out: std.Map<str, std.json.Value> = std.Map.new()
+    if schema_get(node, "properties") is .Some(properties) {
+        for p in object_entries(properties) { out.insert(p.0.clone(), p.1.clone()) }
+    }
+    out
+}
+
+fn args_object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for e in entries { o.push(e.0.clone(), e.1.clone()) }
+    o.finish()
+}
+
+fn drop_optional_nulls(schema: std.json.Value, v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { .. } => {
+            if schema_get(schema, "items") is .Some(item_schema) {
+                let out: Vec<std.json.Value> = Vec.new()
+                for item in json_items(v) { out.push(drop_optional_nulls(item_schema, item)) }
+                return json_list(out)
+            }
+            v.clone()
+        },
+        .Object { .. } => {
+            if schema_get(schema, "properties") is .None { return v.clone() }
+            let properties = property_schemas(schema)
+            let required: std.Set<str> = std.Set.new()
+            if schema_get(schema, "required") is .Some(names) {
+                for n in json_items(names) { required.insert(value_as_str(n) ?? "") }
+            }
+            let out: Vec<(str, std.json.Value)> = Vec.new()
+            for e in object_entries(v) {
+                match properties.lookup(e.0) {
+                    .Some { value: property } => {
+                        let is_null = e.1 is std.json.Value.Null
+                        if is_null && !required.contains(e.0) && !passes_schema(property, e.1) { continue }
+                        out.push((e.0.clone(), drop_optional_nulls(property, e.1)))
+                    },
+                    .None => out.push((e.0.clone(), e.1.clone())),
+                }
+            }
+            args_object(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+fn convert_value(schema: std.json.Value, v: std.json.Value) -> std.json.Value {
+    if schema_get(schema, "const") is .Some(literal) { return convert_literal(literal, v) }
+    if schema_get(schema, "anyOf") is .Some(branches) { return convert_union(schema, json_items(branches), v) }
+    let name = schema_type_name(schema) ?? ""
+    if name == "string" { convert_string(v) ?? v.clone() }
+    else if name == "number" { match convert_number(v) { .Some { value } => json_f64(value), .None => v.clone() } }
+    else if name == "integer" { match convert_number(v) { .Some { value } => json_f64(std.f64.trunc(value)), .None => v.clone() } }
+    else if name == "boolean" { convert_boolean(v) ?? v.clone() }
+    else if name == "null" { convert_null(v) ?? v.clone() }
+    else if name == "array" { convert_list(schema, v) }
+    else if name == "object" { convert_object(schema, v) }
+    else if schema_get(schema, "properties") is .Some(_) { convert_object(schema, v) }
+    else if schema_get(schema, "items") is .Some(_) { convert_list(schema, v) }
+    else { v.clone() }
+}
+
+fn convert_union(schema: std.json.Value, branches: Vec<std.json.Value>, v: std.json.Value) -> std.json.Value {
+    for branch in branches {
+        if passes_schema(branch, v) { return v.clone() }
+    }
+    for branch in branches {
+        let candidate = convert_value(branch, v)
+        if passes_schema(schema, candidate) { return candidate }
+    }
+    v.clone()
+}
+
+// A single value becomes a one-item list.
+fn convert_list(schema: std.json.Value, v: std.json.Value) -> std.json.Value {
+    let item_schema = schema_get(schema, "items")
+    if v is std.json.Value.List { .. } {
+        if item_schema is .Some(s) {
+            let out: Vec<std.json.Value> = Vec.new()
+            for item in json_items(v) { out.push(convert_value(s, item)) }
+            return json_list(out)
+        }
+        return v.clone()
+    }
+    let one: Vec<std.json.Value> = Vec.new()
+    one.push(match item_schema {
+        .Some { value } => convert_value(value, v),
+        .None => v.clone(),
+    })
+    json_list(one)
+}
+
+fn convert_object(schema: std.json.Value, v: std.json.Value) -> std.json.Value {
+    if !v.is_object() { return v.clone() }
+    let properties = property_schemas(schema)
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    for e in object_entries(v) {
+        match properties.lookup(e.0) {
+            .Some { value: property } => out.push((e.0.clone(), convert_value(property, e.1))),
+            .None => out.push((e.0.clone(), e.1.clone())),
+        }
+    }
+    args_object(out)
+}
+
+fn convert_literal(literal: std.json.Value, v: std.json.Value) -> std.json.Value {
+    if scalar_equal(literal, v) { return v.clone() }
+    let converted: Option<std.json.Value> = match literal {
+        .Str { .. } => convert_string(v),
+        .Number { .. } => match convert_number(v) { .Some { value } => .Some(json_f64(value)), .None => .None },
+        .Bool { .. } => convert_boolean(v),
+        _ => .None,
+    }
+    match converted {
+        .Some { value } => if scalar_equal(literal, value) { value.clone() } else { v.clone() },
+        .None => v.clone(),
+    }
+}
+
+fn convert_string(v: std.json.Value) -> Option<std.json.Value> {
+    match v {
+        .Bool { value } => .Some(json_istr(if value { "true" } else { "false" })),
+        .Number { .. } => {
+            let x = json_number(v)
+            if std.f64.is_finite(x) { .Some(json_istr(js_number(x))) } else { .None }
+        },
+        .Null => .Some(json_istr("null")),
+        .Str { .. } => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+fn convert_number(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 }),
+        .Number { .. } => {
+            let x = json_number(v)
+            if std.f64.is_finite(x) { .Some(x) } else { .None }
+        },
+        .Null => .Some(0.0),
+        .Str { value } => {
+            let x = js_string_to_number(value)
+            if std.f64.is_finite(x) { return .Some(x) }
+            let lower: str = ascii_lowercase(value)
+            if lower == "false" { return .Some(0.0) }
+            if lower == "true" { return .Some(1.0) }
+            bigint_literal(value)
+        },
+        _ => .None,
+    }
+}
+
+// "12n" within the safe integer range; other forms are already plain numbers.
+fn bigint_literal(s: str) -> Option<f64> {
+    if s.len() < 2u64 || !s.ends_with("n") { return .None }
+    let body: str = s[0u64..s.len() - 1u64]
+    let digits: str = if body.starts_with("-") { body[1u64..].clone() } else { body.clone() }
+    if digits.is_empty() || (digits.len() > 1u64 && digits.starts_with("0")) { return .None }
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+    }
+    let x = js_string_to_number(body)
+    if x >= -9007199254740991.0 && x <= 9007199254740991.0 { .Some(x) } else { .None }
+}
+
+fn ascii_lowercase(s: str) -> str {
+    let out: str = ""
+    for c in std.text.chars(s) {
+        let lower: u32 = if c >= 0x41u32 && c <= 0x5au32 { c + 32u32 } else { c }
+        std.text.push_scalar(mut out, lower)
+    }
+    out
+}
+
+fn convert_boolean(v: std.json.Value) -> Option<std.json.Value> {
+    match v {
+        .Bool { .. } => .Some(v.clone()),
+        .Number { .. } => {
+            let x = json_number(v)
+            if x == 0.0 { .Some(json_bool(false)) } else if x == 1.0 { .Some(json_bool(true)) } else { .None }
+        },
+        .Null => .Some(json_bool(false)),
+        .Str { value } => {
+            let lower: str = ascii_lowercase(value)
+            if lower == "false" || value == "0" { .Some(json_bool(false)) }
+            else if lower == "true" || value == "1" { .Some(json_bool(true)) }
+            else { .None }
+        },
+        _ => .None,
+    }
+}
+
+fn convert_null(v: std.json.Value) -> Option<std.json.Value> {
+    let is_null: bool = match v {
+        .Bool { value } => !value,
+        .Number { .. } => json_number(v) == 0.0,
+        .Null => true,
+        .Str { value } => {
+            let lower: str = ascii_lowercase(value)
+            lower == "undefined" || lower == "null" || value.is_empty() || value == "0"
+        },
+        _ => false,
+    }
+    if is_null { .Some(std.json.Value.Null) } else { .None }
+}
+
+fn coerce_types(schema: std.json.Value, v: std.json.Value) -> std.json.Value {
+    let next = v.clone()
+    if schema_get(schema, "anyOf") is .Some(branches) {
+        next = coerce_union(json_items(branches), next)
+    }
+    let name = schema_type_name(schema) ?? ""
+    if name.is_empty() { return next }
+    next = coerce_primitive(next, name)
+    if name == "object" && next.is_object() {
+        let properties = property_schemas(schema)
+        let out: Vec<(str, std.json.Value)> = Vec.new()
+        for e in object_entries(next) {
+            match properties.lookup(e.0) {
+                .Some { value: property } => out.push((e.0.clone(), coerce_types(property, e.1))),
+                .None => out.push((e.0.clone(), e.1.clone())),
+            }
+        }
+        return args_object(out)
+    }
+    if name == "array" && next is std.json.Value.List { .. } {
+        if schema_get(schema, "items") is .Some(item_schema) {
+            let out: Vec<std.json.Value> = Vec.new()
+            for item in json_items(next) { out.push(coerce_types(item_schema, item)) }
+            return json_list(out)
+        }
+    }
+    next
+}
+
+fn coerce_union(branches: Vec<std.json.Value>, v: std.json.Value) -> std.json.Value {
+    for branch in branches {
+        if passes_schema(branch, v) { return v.clone() }
+    }
+    for branch in branches {
+        let coerced = coerce_types(branch, v)
+        if passes_schema(branch, coerced) { return coerced }
+    }
+    v.clone()
+}
+
+fn coerce_primitive(v: std.json.Value, name: str) -> std.json.Value {
+    if name == "number" || name == "integer" {
+        match v {
+            .Null => return json_f64(0.0),
+            .Bool { value } => return json_f64(if value { 1.0 } else { 0.0 }),
+            .Str { value } => {
+                if js_trim(value).is_empty() { return v.clone() }
+                let x = js_string_to_number(value)
+                let fits = std.f64.is_finite(x) && (name == "number" || std.f64.trunc(x) == x)
+                return if fits { json_f64(x) } else { v.clone() }
+            },
+            _ => return v.clone(),
+        }
+    }
+    if name == "boolean" {
+        if v is std.json.Value.Null { return json_bool(false) }
+        if value_as_str(v) is .Some(s) {
+            if s == "true" { return json_bool(true) }
+            if s == "false" { return json_bool(false) }
+        }
+        if v is std.json.Value.Number { .. } {
+            if json_number(v) == 1.0 { return json_bool(true) }
+            if json_number(v) == 0.0 { return json_bool(false) }
+        }
+        return v.clone()
+    }
+    if name == "string" {
+        return match v {
+            .Null => json_istr(""),
+            .Bool { value } => json_istr(if value { "true" } else { "false" }),
+            .Number { .. } => json_istr(js_number(json_number(v))),
+            _ => v.clone(),
+        }
+    }
+    if name == "null" {
+        let empty = (value_as_str(v) is .Some(s) && s.is_empty())
+            || (v is std.json.Value.Number { .. } && json_number(v) == 0.0)
+            || (v.as_bool() is .Some(flag) && !flag)
+        return if empty { std.json.Value.Null } else { v.clone() }
+    }
+    v.clone()
+}

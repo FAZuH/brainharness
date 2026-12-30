@@ -1,0 +1,83 @@
+namespace core
+
+// Repair of the malformed arguments weak models send, before validation. A
+// call that needs no repair comes back unchanged.
+
+fn literals_of(prop: std.json.Value, mut out: Vec<std.json.Value>) {
+    if schema_get(prop, "anyOf") is .Some(members) {
+        for m in json_items(members) { literals_of(m, mut out) }
+        return
+    }
+    if schema_get(prop, "const") is .Some(literal) { out.push(literal.clone()) }
+}
+
+fn accepts_null(prop: std.json.Value) -> bool {
+    if (schema_type_name(prop) ?? "") == "null" { return true }
+    if schema_get(prop, "anyOf") is .Some(members) {
+        for m in json_items(members) {
+            if (schema_type_name(m) ?? "") == "null" { return true }
+        }
+    }
+    false
+}
+
+fn contains_scalar(literals: Vec<std.json.Value>, v: std.json.Value) -> bool {
+    for l in literals {
+        if scalar_equal(l, v) { return true }
+    }
+    false
+}
+
+fn heal_one(prop: std.json.Value, raw: std.json.Value) -> Option<std.json.Value> {
+    let text: str = value_as_str(raw) ?? return .None
+    let parsed: Option<std.json.Value> = parse_json(decode_internal_str(text))
+    let literals: Vec<std.json.Value> = Vec.new()
+    literals_of(prop, mut literals)
+    if !literals.is_empty() {
+        if contains_scalar(literals, raw) { return .None }
+    }
+    let value = parsed ?? return .None
+    if contains_scalar(literals, value) { return .Some(value.clone()) }
+    let name = schema_type_name(prop) ?? ""
+    let fits: bool = match value {
+        .Null => accepts_null(prop),
+        .Bool { .. } => name == "boolean",
+        .Number { .. } => name == "number" || name == "integer",
+        .List { .. } => name == "array",
+        _ => false,
+    }
+    if fits { .Some(value.clone()) } else { .None }
+}
+
+/// Decodes a JSON-encoded string where a top-level property expects a literal,
+/// null, a boolean, a number or a list.
+pub fn heal_encoded_arguments(args: std.json.Value, schema: std.json.Value) -> std.json.Value {
+    if !args.is_object() { return args.clone() }
+    if schema_get(schema, "properties") is .None { return args.clone() }
+    let properties = property_schemas(schema)
+    let changed = false
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    for e in object_entries(args) {
+        let healed: Option<std.json.Value> = match properties.lookup(e.0) {
+            .Some { value: prop } => heal_one(prop, e.1),
+            .None => .None,
+        }
+        match healed {
+            .Some { value } => {
+                changed = true
+                out.push((e.0.clone(), value.clone()))
+            },
+            .None => out.push((e.0.clone(), e.1.clone())),
+        }
+    }
+    if changed { args_object(out) } else { args.clone() }
+}
+
+/// The question tools' own repair: `options` sent as a JSON-encoded list.
+pub fn prepare_question_arguments(args: std.json.Value) -> std.json.Value {
+    let text: str = obj_get_str(args, "options") ?? return args.clone()
+    match parse_json(decode_internal_str(text)) {
+        .Some { value } => if value.is_array() { object_set(args, "options", value) } else { args.clone() },
+        .None => args.clone(),
+    }
+}

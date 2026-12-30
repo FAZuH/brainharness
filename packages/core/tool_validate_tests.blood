@@ -1,0 +1,69 @@
+namespace core
+
+// Fixtures under tests/fixtures/tool-validate hold the old server's tool
+// schemas and what its TypeScript healing and validator did with each input.
+
+fn tv_read(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/tool-validate/$name")?
+}
+
+fn tv_json(text: str) -> std.json.Value {
+    parse_json(text) ?? std.json.Value.Null
+}
+
+fn tv_def(name: str, schema: std.json.Value) -> ToolDef {
+    ToolDef {
+        spec: ToolSpec { name: name.clone(), description: "", parameters: schema.clone() },
+        mode: ExecutionMode.Parallel,
+        prepare: .None,
+    }
+}
+
+test "every old tool schema is inside the supported subset" {
+    provide { std.sys.SystemFs } {
+        let schemas = object_entries(tv_json(tv_read("schemas.json")?))
+        assert schemas.len() == 30u64
+        let registry = ToolRegistry.new()
+        for entry in schemas {
+            std.test.assert_msg(registry.register(tv_def(entry.0, entry.1)) is .Ok(_), "refused ${entry.0}")
+        }
+        assert registry.specs().len() == 30u64
+    }
+}
+
+test "healing, coercion and messages match the old server on the same inputs" {
+    provide { std.sys.SystemFs } {
+        let schemas: std.Map<str, std.json.Value> = std.Map.new()
+        for entry in object_entries(tv_json(tv_read("schemas.json")?)) { schemas.insert(entry.0.clone(), entry.1.clone()) }
+        let count: u64 = 0u64
+        for line in tv_read("cases.jsonl")?.split("\n") {
+            if line.is_empty() { continue }
+            let case = tv_json(line.clone())
+            let name: str = obj_get_str(case, "tool") ?? ""
+            let schema: std.json.Value = schemas.lookup(name) ?? std.json.Value.Null
+            let args = obj_get(case, "args") ?? std.json.Value.Null
+            let prepared = heal_encoded_arguments(prepare_question_arguments(args), schema)
+            let actual: str = match validate_tool_arguments(name, schema, prepared) {
+                .Ok { value } => "ok ${write_json_compact(value)}",
+                .Err { error } => "error $error",
+            }
+            let expected: str = match obj_get_str(case, "ok") {
+                .Some { value } => "ok ${decode_internal_str(value)}",
+                .None => {
+                    let message: str = decode_internal_str(obj_get_str(case, "error") ?? "")
+                    "error $message"
+                },
+            }
+            std.test.assert_eq_str(write_json_compact(case), actual, expected)
+            count += 1u64
+        }
+        assert count > 100u64
+    }
+}
+
+test "a schema outside the subset is refused" {
+    let registry = ToolRegistry.new()
+    let schema = tv_json("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"x\"]}}}")
+    assert registry.register(tv_def("t", schema)) is .Err(problem) && problem == "unsupported schema for tool \"t\": enum"
+    assert !registry.has("t")
+}

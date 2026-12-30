@@ -1,0 +1,80 @@
+namespace core
+
+// The tools a turn can call. Built-in and, later, plugin tools register the
+// same way. The body of a tool is not stored: `execute_tool_call` takes it.
+
+@derive(Copy, std.Eq)
+pub enum ExecutionMode {
+    Parallel,
+    /// A batch holding such a call runs one call at a time.
+    Sequential,
+}
+
+pub struct ToolDef {
+    pub spec: ToolSpec,
+    pub mode: ExecutionMode,
+    /// The tool's own argument repair, before the shared one.
+    pub prepare: Option<fn(std.json.Value) -> std.json.Value>,
+}
+
+pub struct ToolRegistry {
+    pub tools: Vec<ToolDef>,
+}
+
+pub fn ToolRegistry.new() -> ToolRegistry {
+    ToolRegistry { tools: Vec.new() }
+}
+
+fn tool_position(registry: ToolRegistry, name: str) -> Option<u64> {
+    for i in 0..registry.tools.len() {
+        if registry.tools.get_view(i) is .Some(def) {
+            if def.spec.name == name { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// A tool of the same name is replaced in place. A schema that validation
+/// cannot check in full is refused, naming what it cannot check.
+pub fn ToolRegistry.register(mut registry: ToolRegistry, move def: ToolDef) -> std.Result<(), str> {
+    if unsupported_schema(def.spec.parameters, 0u64) is .Some(problem) {
+        return .Err("unsupported schema for tool \"${def.spec.name}\": $problem")
+    }
+    match tool_position(registry, def.spec.name) {
+        .Some { value } => registry.tools[value] = def,
+        .None => registry.tools.push(def),
+    }
+    .Ok(())
+}
+
+pub fn ToolRegistry.has(registry: ToolRegistry, name: str) -> bool {
+    tool_position(registry, name) is .Some(_)
+}
+
+/// The declarations sent to the model, in registration order.
+pub fn ToolRegistry.specs(registry: ToolRegistry) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = Vec.new()
+    for i in 0..registry.tools.len() {
+        if registry.tools.get_view(i) is .Some(def) {
+            out.push(ToolSpec {
+                name: def.spec.name.clone(),
+                description: def.spec.description.clone(),
+                parameters: def.spec.parameters.clone(),
+            })
+        }
+    }
+    out
+}
+
+pub fn ToolRegistry.batch_is_sequential(registry: ToolRegistry, calls: Vec<ToolCall>) -> bool {
+    for i in 0..calls.len() {
+        if calls.get_view(i) is .Some(call) {
+            if tool_position(registry, call.name) is .Some(at) {
+                if registry.tools.get_view(at) is .Some(def) {
+                    if def.mode == ExecutionMode.Sequential { return true }
+                }
+            }
+        }
+    }
+    false
+}

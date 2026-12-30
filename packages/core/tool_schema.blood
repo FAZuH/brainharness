@@ -1,0 +1,85 @@
+namespace core
+
+// The JSON Schema subset the old server's tool schemas use. Anything outside
+// it is refused at registration, so validation never silently skips a rule.
+//
+//   type: object | array | string | integer | number | boolean | null
+//   properties, required, additionalProperties: false
+//   items (one schema), minItems
+//   minLength, maxLength, pattern: "\S" only
+//   minimum, maximum
+//   const (a scalar), anyOf (branches without properties)
+//   description
+
+fn schema_get(node: std.json.Value, key: str) -> Option<std.json.Value> {
+    match node {
+        .Object { .. } => obj_get(node, key),
+        _ => .None,
+    }
+}
+
+fn schema_type_name(node: std.json.Value) -> Option<str> {
+    match schema_get(node, "type") {
+        .Some { value } => value_as_str(value),
+        .None => .None,
+    }
+}
+
+fn is_schema_type(name: str) -> bool {
+    name == "object" || name == "array" || name == "string" || name == "integer" || name == "number" || name == "boolean" || name == "null"
+}
+
+fn is_scalar(v: std.json.Value) -> bool {
+    match v {
+        .List { .. } => false,
+        .Object { .. } => false,
+        _ => true,
+    }
+}
+
+// The first thing in `node` that is outside the subset.
+fn unsupported_schema(node: std.json.Value, depth: u64) -> Option<str> {
+    if depth > 32u64 { return .Some("schema nested too deeply") }
+    if !node.is_object() { return .Some("schema is not an object") }
+    for entry in object_entries(node) {
+        let key: str = entry.0.clone()
+        let value = entry.1.clone()
+        if key == "description" {
+            continue
+        }
+        if key == "type" {
+            let name = value_as_str(value) ?? ""
+            if !is_schema_type(name) { return .Some("type") }
+        } else if key == "properties" {
+            if !value.is_object() { return .Some("properties") }
+            for prop in object_entries(value) {
+                if unsupported_schema(prop.1, depth + 1u64) is .Some(problem) { return .Some(problem.clone()) }
+            }
+        } else if key == "items" {
+            if unsupported_schema(value, depth + 1u64) is .Some(problem) { return .Some(problem.clone()) }
+        } else if key == "anyOf" {
+            if !value.is_array() || list_len(value) == 0u64 { return .Some("anyOf") }
+            for branch in json_items(value) {
+                if schema_get(branch, "properties") is .Some(_) { return .Some("anyOf of objects with properties") }
+                if unsupported_schema(branch, depth + 1u64) is .Some(problem) { return .Some(problem.clone()) }
+            }
+        } else if key == "required" {
+            if !value.is_array() { return .Some("required") }
+            for name in json_items(value) {
+                if value_as_str(name) is .None { return .Some("required") }
+            }
+        } else if key == "additionalProperties" {
+            let closed = value.as_bool() is .Some(flag) && !flag
+            if !closed { return .Some("additionalProperties other than false") }
+        } else if key == "minItems" || key == "minLength" || key == "maxLength" || key == "minimum" || key == "maximum" {
+            if value_number_f64(value) is .None { return .Some(key.clone()) }
+        } else if key == "pattern" {
+            if (value_as_str(value) ?? "") != "\\S" { return .Some("pattern other than \\S") }
+        } else if key == "const" {
+            if !is_scalar(value) { return .Some("const of a list or object") }
+        } else {
+            return .Some(key.clone())
+        }
+    }
+    .None
+}

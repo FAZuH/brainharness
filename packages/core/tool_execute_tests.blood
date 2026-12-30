@@ -1,0 +1,232 @@
+namespace core
+
+fn te_registry(name: str, mode: ExecutionMode) -> ToolRegistry {
+    let registry = ToolRegistry.new()
+    let schema = tv_json("{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}")
+    let def = ToolDef { spec: ToolSpec { name: name.clone(), description: "", parameters: schema }, mode, prepare: .None }
+    assert registry.register(move def) is .Ok(_)
+    registry
+}
+
+fn te_call(name: str, args: str) -> ToolCall {
+    ToolCall {
+        id: "call-1",
+        name: name.clone(),
+        arguments: tv_json(args),
+        thought_signature: .None,
+        namespace_name: .None,
+        arguments_error: .None,
+        rest: JsonRest.new(),
+    }
+}
+
+// The message without its two clock readings.
+fn te_wire(message: ToolResultMessage) -> str {
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    for entry in object_entries(message.to_json()) {
+        if entry.0 == "timestamp" || entry.0 == "durationMs" { continue }
+        out.push((entry.0.clone(), entry.1.clone()))
+    }
+    write_json_compact(args_object(out))
+}
+
+fn te_outcome_wire(outcome: ToolOutcome, with_error: bool) -> str {
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("content", blocks_to_json(outcome.content)))
+    out.push(("details", outcome.details.clone()))
+    if with_error { out.push(("isError", json_bool(outcome.is_error))) }
+    if outcome.terminate { out.push(("terminate", json_bool(true))) }
+    write_json_compact(args_object(out))
+}
+
+fn te_error(text: str) -> str {
+    "{\"role\":\"toolResult\",\"toolCallId\":\"call-1\",\"toolName\":\"echo\",\"content\":[{\"type\":\"text\",\"text\":${write_json_string(text)}}],\"details\":{},\"isError\":true}"
+}
+
+fn te_run(hooks: Hooks, call: ToolCall, timeout_ms: u64, run: (ToolInvocation) -> ToolReturn) -> ToolExecution needs { std.tasks.Tasks, std.sys.Clock } {
+    execute_tool_call(te_registry("echo", ExecutionMode.Parallel), hooks, call, timeout_ms, run)
+}
+
+test "results, invalid input and placeholders match the old server" {
+    provide { std.sys.SystemFs } {
+        let fixture = tv_json(tv_read("results.json")?)
+        for entry in json_items(obj_get(fixture, "values") ?? std.json.Value.Null) {
+            let value = obj_get(entry, "value") ?? std.json.Value.Null
+            let expected = obj_get(entry, "result") ?? std.json.Value.Null
+            let actual = tool_outcome("t", ToolReturn.Json { value: value.clone() })
+            std.test.assert_eq_str(write_json_compact(value), te_outcome_wire(actual, false), write_json_compact(expected))
+        }
+        let problems: Vec<str> = Vec.new()
+        problems.push("first problem")
+        problems.push("second \"one\"")
+        let invalid = tool_outcome("probe", ToolReturn.Invalid { problems })
+        assert invalid.is_error
+        let expected_invalid = obj_get(fixture, "invalid") ?? std.json.Value.Null
+        assert te_outcome_wire(invalid, false) == write_json_compact(args_object(te_without(expected_invalid, "isError")))
+        for pair in [("question", ToolReturn.Question), ("problem", ToolReturn.Problem), ("conclude", ToolReturn.Conclude)] {
+            let expected = obj_get(fixture, pair.0) ?? std.json.Value.Null
+            std.test.assert_eq_str(pair.0, te_outcome_wire(tool_outcome("t", pair.1), false), write_json_compact(expected))
+        }
+    }
+}
+
+fn te_without(value: std.json.Value, key: str) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    for entry in object_entries(value) {
+        if entry.0 != key { out.push((entry.0.clone(), entry.1.clone())) }
+    }
+    out
+}
+
+test "a tool that runs gets coerced arguments and its duration is recorded" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let done = te_run(Hooks.new(), te_call("echo", "{\"q\":5}"), 5000u64) { invocation =>
+            ToolReturn.Text { text: obj_get_str(invocation.arguments, "q") ?? "?" }
+        }
+        assert !done.terminate
+        assert te_wire(done.message) == "{\"role\":\"toolResult\",\"toolCallId\":\"call-1\",\"toolName\":\"echo\",\"content\":[{\"type\":\"text\",\"text\":\"5\"}],\"details\":\"5\",\"isError\":false}"
+        assert write_json_compact(done.message.to_json()).contains("durationMs")
+    }
+}
+
+test "unknown tools, broken arguments and failures are error results" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let unknown = te_run(Hooks.new(), te_call("echo2", "{}"), 5000u64) { _ => ToolReturn.Conclude }
+        assert unknown.message.is_error == .Some(true)
+        assert te_wire(unknown.message).contains("Tool echo2 not found")
+
+        let call = te_call("echo", "{}")
+        call.arguments_error = .Some("bad JSON")
+        let broken = te_run(Hooks.new(), call, 5000u64) { _ => ToolReturn.Conclude }
+        assert te_wire(broken.message) == te_error("Invalid arguments for tool \"echo\": bad JSON")
+
+        let invalid = te_run(Hooks.new(), te_call("echo", "{}"), 5000u64) { _ => ToolReturn.Conclude }
+        assert te_wire(invalid.message) == te_error("Validation failed for tool \"echo\":\n  - q: missing\n\nReceived arguments:\n{}")
+
+        let failed = te_run(Hooks.new(), te_call("echo", "{\"q\":\"a\"}"), 5000u64) { _ => ToolReturn.Failed { message: "disk gone" } }
+        assert te_wire(failed.message) == te_error("disk gone")
+    }
+}
+
+test "a slow tool times out and a partial result within the grace is kept" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let discarded = te_run(Hooks.new(), te_call("echo", "{\"q\":\"a\"}"), 10u64) { _ =>
+            std.sys.Clock.sleep(std.time.millis(400))
+            ToolReturn.Text { text: "too late" }
+        }
+        assert te_wire(discarded.message) == te_error("Tool \"echo\" timed out after 10ms — the result was discarded")
+
+        let partial = te_run(Hooks.new(), te_call("echo", "{\"q\":\"a\"}"), 20u64) { _ =>
+            try { std.tasks.sleep(std.time.millis(5000))? } catch { std.tasks.Cancelled { .. } => return ToolReturn.Text { text: "partial" } }
+            ToolReturn.Text { text: "full" }
+        }
+        assert te_wire(partial.message).contains("\"partial\"")
+    }
+}
+
+test "cancelling the caller aborts the tool" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        scope {
+            let token = std.tasks.scope_token()
+            let killer = fork {
+                std.tasks.sleep(std.time.millis(20)) ?? ()
+                token.cancel()
+            }
+            let running = te_run(Hooks.new(), te_call("echo", "{\"q\":\"a\"}"), 5000u64) { _ =>
+                try { std.tasks.sleep(std.time.millis(2000))? } catch { std.tasks.Cancelled { .. } => return ToolReturn.Failed { message: "Operation aborted" } }
+                ToolReturn.Text { text: "full" }
+            }
+            assert te_wire(running.message) == te_error("Operation aborted")
+            let after = te_run(Hooks.new(), te_call("echo", "{\"q\":\"a\"}"), 5000u64) { _ => ToolReturn.Conclude }
+            assert te_wire(after.message) == te_error("Operation aborted")
+            killer.join_ok()
+        }
+    }
+}
+
+fn te_deny(call: ToolCall) -> ToolVerdict {
+    ToolVerdict.Block { reason: "not allowed", terminate: true }
+}
+
+fn te_silent_block(call: ToolCall) -> ToolVerdict {
+    ToolVerdict.Block { reason: "", terminate: false }
+}
+
+fn te_mark(call: ToolCall, outcome: ToolOutcome) -> Option<ToolOutcome> {
+    .Some(error_outcome("rewritten"))
+}
+
+fn te_suffix(move prompt: str) -> str {
+    "$prompt!"
+}
+
+fn te_context(move messages: Vec<Message>) -> Vec<Message> {
+    let out = messages
+    out.push(Message.Other { raw: json_bool(true) })
+    out
+}
+
+fn te_request(move request: Context) -> Context {
+    let out = request
+    out.system_prompt = .Some("changed")
+    out
+}
+
+fn te_idle(messages: Vec<Message>) {
+    assert messages.len() == 1u64
+}
+
+test "the loop's hook sites run their lists" {
+    let hooks = Hooks.new()
+    hooks.session_context.push(te_context)
+    hooks.model_request.push(te_request)
+    hooks.session_idle.push(te_idle)
+    let messages = hooks.run_session_context(Vec.new())
+    assert messages.len() == 1u64
+    let request = hooks.run_model_request(Context { system_prompt: .None, messages: Vec.new(), tools: Vec.new() })
+    assert request.system_prompt == .Some("changed")
+    hooks.run_session_idle(messages)
+}
+
+test "hooks block a call, rewrite a result and rewrite a prompt" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let denied = Hooks.new()
+        denied.permission_evaluate.push(te_deny)
+        denied.tool_execute_before.push(te_silent_block)
+        let first = te_run(denied, te_call("echo", "{}"), 5000u64) { _ => ToolReturn.Conclude }
+        assert first.terminate
+        assert te_wire(first.message) == te_error("not allowed")
+
+        let silent = Hooks.new()
+        silent.tool_execute_before.push(te_silent_block)
+        silent.tool_execute_after.push(te_mark)
+        let second = te_run(silent, te_call("echo", "{}"), 5000u64) { _ => ToolReturn.Conclude }
+        assert te_wire(second.message) == te_error("Tool execution was blocked")
+
+        let after = Hooks.new()
+        after.tool_execute_after.push(te_mark)
+        after.session_prompt.push(te_suffix)
+        after.session_prompt.push(te_suffix)
+        let third = te_run(after, te_call("echo", "{\"q\":\"a\"}"), 5000u64) { _ => ToolReturn.Conclude }
+        assert te_wire(third.message) == te_error("rewritten")
+        assert after.run_session_prompt("hi") == "hi!!"
+    }
+}
+
+test "a batch is sequential if any tool is and terminates only if all results do" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let registry = te_registry("echo", ExecutionMode.Sequential)
+        let calls: Vec<ToolCall> = Vec.new()
+        calls.push(te_call("other", "{}"))
+        assert !registry.batch_is_sequential(calls)
+        calls.push(te_call("echo", "{}"))
+        assert registry.batch_is_sequential(calls)
+
+        let results: Vec<ToolExecution> = Vec.new()
+        assert !batch_terminates(results)
+        results.push(execute_tool_call(registry, Hooks.new(), te_call("echo", "{\"q\":\"a\"}"), 5000u64) { _ => ToolReturn.Question })
+        assert batch_terminates(results)
+        results.push(execute_tool_call(registry, Hooks.new(), te_call("echo", "{\"q\":\"a\"}"), 5000u64) { _ => ToolReturn.Conclude })
+        assert !batch_terminates(results)
+    }
+}
