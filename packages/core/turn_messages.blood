@@ -1,0 +1,290 @@
+namespace core
+
+// What a chat turn appends to the saved transcript around the model's own
+// messages (old util/native-messages, util/input-events and core/plan-blocks).
+// Every string inside a message is in the internal form.
+
+pub const THINKING_LABEL: str = "Your thinking"
+
+pub const NEXT_PROBLEM_TEXT: str = "[NEXT PROBLEM] — the learner's explicit go-ahead: pose the next problem now per the selection rules, or wrap the session in text if the arc is complete."
+
+/// A typed user message; `text` is internal form.
+pub fn new_user_message_at(msg_id: str, timestamp_ms: u64, text: str) -> std.json.Value {
+    json_object([
+        ("id", json_istr(msg_id)),
+        ("role", json_pstr("user")),
+        ("content", json_istr(text)),
+        ("timestamp", json_u64(timestamp_ms)),
+    ])
+}
+
+fn tm_marker(msg_id: str, timestamp_ms: u64, custom_type: str, content: str, details: std.json.Value) -> std.json.Value {
+    json_object([
+        ("id", json_istr(msg_id)),
+        ("role", json_pstr("custom")),
+        ("customType", json_pstr(custom_type)),
+        ("content", content_value(content)),
+        ("display", json_bool(true)),
+        ("details", details.clone()),
+        ("timestamp", json_u64(timestamp_ms)),
+    ])
+}
+
+fn content_value(internal: str) -> std.json.Value { json_istr(internal) }
+
+pub fn new_thinking_message_at(msg_id: str, timestamp_ms: u64, problem_call_id: str, text: str) -> std.json.Value {
+    let content: str = encode_plain_str("$THINKING_LABEL:\n")
+    content.push(text)
+    tm_marker(msg_id, timestamp_ms, "practice-thinking", content, json_object([
+        ("problemCallId", json_istr(problem_call_id)),
+        ("text", json_istr(text)),
+    ]))
+}
+
+pub fn new_next_message_at(msg_id: str, timestamp_ms: u64) -> std.json.Value {
+    tm_marker(msg_id, timestamp_ms, "practice-next", encode_plain_str(NEXT_PROBLEM_TEXT), json_object([]))
+}
+
+/// The error result that makes the model pose a malformed question again.
+pub fn new_recovery_result_at(msg_id: str, timestamp_ms: u64, tool_call_id: str, tool_name: str) -> std.json.Value {
+    let text: str = "Tool call \"$tool_name\" could not be displayed as a complete question. The learner requested a replacement, not an answer. Re-issue the question with complete, valid arguments."
+    json_object([
+        ("id", json_istr(msg_id)),
+        ("role", json_pstr("toolResult")),
+        ("toolCallId", json_istr(tool_call_id)),
+        ("toolName", json_pstr(tool_name)),
+        ("content", json_list([json_object([("type", json_pstr("text")), ("text", json_pstr(text))])])),
+        ("details", json_object([("questionRecovery", json_bool(true))])),
+        ("isError", json_bool(true)),
+        ("timestamp", json_u64(timestamp_ms)),
+    ])
+}
+
+/// The call a problem dismissal still waits to be concluded by, newest first.
+pub fn pending_problem_dismissal_of(messages: [std.json.Value]) -> Option<str> {
+    let clean: std.Set<str> = std.Set.new()
+    for m in messages {
+        if (json_get_plain(m, "role") ?? "") != "toolResult" { continue }
+        if obj_get(m, "isError") is .Some(std.json.Value.Bool { value: true }) { continue }
+        clean.insert(json_get_istr(m, "toolCallId") ?? "")
+    }
+    let i: u64 = messages.len
+    while i > 0u64 {
+        i -= 1u64
+        let m = messages[i]
+        let role = json_get_plain(m, "role") ?? ""
+        if role == "custom" {
+            if (json_get_plain(m, "customType") ?? "") == "problem-dismissed" {
+                let details = obj_get(m, "details") ?? std.json.Value.Null
+                return json_get_istr(details, "problemCallId")
+            }
+            continue
+        }
+        if role != "assistant" { continue }
+        let blocks = json_items(obj_get(m, "content") ?? std.json.Value.Null)
+        let at = blocks.len()
+        while at > 0u64 {
+            at -= 1u64
+            let block = blocks[at]
+            if (json_get_plain(block, "type") ?? "") != "toolCall" { continue }
+            let name = json_get_plain(block, "name") ?? ""
+            // A clean conclude or a newer clean pose settles the dismissal.
+            if (name == practice_conclude_tool() || name == practice_problem_tool()) &&
+               clean.contains(json_get_istr(block, "id") ?? "") {
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// The synthetic conclude call and its result that ride ahead of the next
+/// input after a problem was dismissed.
+pub fn concluded_by_dismissal_pair(call_id: str, assistant_id: str, result_id: str, timestamp_ms: u64) -> Vec<std.json.Value> {
+    let conclude_id: str = encode_plain_str("call_conc_")
+    conclude_id.push(call_id)
+    let cost = json_object([
+        ("input", json_u64(0u64)), ("output", json_u64(0u64)), ("cacheRead", json_u64(0u64)),
+        ("cacheWrite", json_u64(0u64)), ("total", json_u64(0u64)),
+    ])
+    let usage = json_object([
+        ("input", json_u64(0u64)), ("output", json_u64(0u64)), ("cacheRead", json_u64(0u64)),
+        ("cacheWrite", json_u64(0u64)), ("totalTokens", json_u64(0u64)), ("cost", cost),
+    ])
+    let call = json_object([
+        ("type", json_pstr("toolCall")),
+        ("id", json_istr(conclude_id)),
+        ("name", json_pstr(practice_conclude_tool())),
+        ("arguments", json_object([("outcome", json_pstr("dismissed"))])),
+    ])
+    let assistant = json_object([
+        ("id", json_istr(assistant_id)),
+        ("role", json_pstr("assistant")),
+        ("content", json_list([call])),
+        ("timestamp", json_u64(timestamp_ms)),
+        ("api", json_pstr("faux")),
+        ("provider", json_pstr("synthetic")),
+        ("model", json_pstr("synthetic-conclude")),
+        ("usage", usage),
+        ("stopReason", json_pstr("toolUse")),
+    ])
+    let result = json_object([
+        ("id", json_istr(result_id)),
+        ("role", json_pstr("toolResult")),
+        ("toolCallId", json_istr(conclude_id)),
+        ("toolName", json_pstr(practice_conclude_tool())),
+        ("content", json_list([json_object([("type", json_pstr("text")), ("text", json_pstr(CONCLUDE_ACK_TEXT))])])),
+        ("details", json_object([("outcome", json_pstr("dismissed")), ("problemCallId", json_istr(call_id))])),
+        ("isError", json_bool(false)),
+        ("timestamp", json_u64(timestamp_ms)),
+    ])
+    [assistant, result]
+}
+
+/// The ids a retry leaves out of the history it sends: the failed replies at
+/// the end. They stay saved.
+pub fn retry_drop_ids(messages: [std.json.Value]) -> std.Set<str> {
+    let ids: std.Set<str> = std.Set.new()
+    let i: u64 = messages.len
+    while i > 0u64 {
+        i -= 1u64
+        let m = messages[i]
+        if (json_get_plain(m, "role") ?? "") == "assistant" && (json_get_plain(m, "stopReason") ?? "") == "error" {
+            ids.insert(json_get_istr(m, "id") ?? "")
+        } else if !((json_get_plain(m, "role") ?? "") == "custom" && (json_get_plain(m, "customType") ?? "") == "plan-block") {
+            break
+        }
+    }
+    ids
+}
+
+// ─── Plan blocks ─────────────────────────────────────────────────────────────
+
+// Node ids of the quiz calls in order, adjacent repeats collapsed.
+fn tm_quizzed_nodes(messages: [std.json.Value], known: std.Set<str>) -> Vec<str> {
+    let runs: Vec<str> = []
+    for m in messages {
+        if (json_get_plain(m, "role") ?? "") != "assistant" { continue }
+        for block in json_items(obj_get(m, "content") ?? std.json.Value.Null) {
+            if (json_get_plain(block, "type") ?? "") != "toolCall" { continue }
+            let name = json_get_plain(block, "name") ?? ""
+            if name != "quiz" && name != "explain" { continue }
+            let args = obj_get(block, "arguments") ?? std.json.Value.Null
+            let node = json_get_istr(args, "nodeId") ?? ""
+            if !known.contains(node) { continue }
+            if runs.len() == 0u64 || runs[runs.len() - 1u64] != node { runs.push(node) }
+        }
+    }
+    runs
+}
+
+/// The `plan-block` marker for this turn's last successful `plan_init` that
+/// has none yet. `record` is what was saved before, `added` the turn's own.
+pub fn plan_block_for(
+    record: [std.json.Value],
+    added: [std.json.Value],
+    tree: Option<std.json.Value>,
+    msg_id: str,
+    timestamp_ms: u64,
+    at_iso: str,
+) -> Option<std.json.Value> {
+    let tree_value = tree ?? std.json.Value.Null
+    let nodes = json_items(obj_get(tree_value, "nodes") ?? std.json.Value.Null)
+    if nodes.len() == 0u64 { return .None }
+    let emitted: std.Set<str> = std.Set.new()
+    for m in record {
+        if (json_get_plain(m, "role") ?? "") != "custom" || (json_get_plain(m, "customType") ?? "") != "plan-block" { continue }
+        let details = obj_get(m, "details") ?? std.json.Value.Null
+        if json_get_istr(details, "planCallId") is .Some(id) { emitted.insert(id) }
+    }
+    let last: Option<str> = .None
+    for m in added {
+        if (json_get_plain(m, "role") ?? "") != "toolResult" || (json_get_plain(m, "toolName") ?? "") != "plan_init" { continue }
+        let details = obj_get(m, "details") ?? std.json.Value.Null
+        if !(obj_get(details, "ok") is .Some(std.json.Value.Bool { value: true })) { continue }
+        let call = json_get_istr(m, "toolCallId") ?? ""
+        if !emitted.contains(call) { last = .Some(call) }
+    }
+    let plan_call: str = match last {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    let known: std.Set<str> = std.Set.new()
+    for n in nodes { known.insert(json_get_istr(n, "id") ?? "") }
+    let all: Vec<std.json.Value> = []
+    for m in record { all.push(m.clone()) }
+    for m in added { all.push(m.clone()) }
+    let runs = tm_quizzed_nodes(all.view_of(), known)
+    let current: str = if runs.len() > 0u64 { runs[runs.len() - 1u64] } else { "" }
+    let visited: std.Set<str> = std.Set.new()
+    for i in 0u64..runs.len() {
+        if i + 1u64 < runs.len() { visited.insert(runs[i].clone()) }
+    }
+    let out_nodes: Vec<std.json.Value> = []
+    for n in nodes {
+        let id = json_get_istr(n, "id") ?? ""
+        let status: str = if id == current { "current" } else if visited.contains(id) { "visited" } else { "upcoming" }
+        out_nodes.push(json_object([
+            ("id", json_istr(id)),
+            ("title", json_istr(json_get_istr(n, "title") ?? "")),
+            ("status", json_pstr(status)),
+        ]))
+    }
+    let out_edges: Vec<std.json.Value> = []
+    for e in json_items(obj_get(tree_value, "edges") ?? std.json.Value.Null) {
+        out_edges.push(json_object([
+            ("from", json_istr(json_get_istr(e, "from") ?? "")),
+            ("to", json_istr(json_get_istr(e, "to") ?? "")),
+        ]))
+    }
+    let snapshot = json_object([
+        ("kind", json_pstr("full")),
+        ("at", json_pstr(at_iso)),
+        ("current", if current.is_empty() { std.json.Value.Null } else { json_istr(current) }),
+        ("nodes", json_list(out_nodes)),
+        ("edges", json_list(out_edges)),
+    ])
+    .Some(tm_marker(msg_id, timestamp_ms, "plan-block", "", json_object([
+        ("planCallId", json_istr(plan_call)),
+        ("block", snapshot),
+    ])))
+}
+
+// ─── Tool-call ids ───────────────────────────────────────────────────────────
+
+/// Keeps tool-call ids unique across a chat: some providers restart their
+/// numbering with every reply. One table per assistant message.
+pub struct CallIds {
+    pub seen: std.Set<str>,
+    pub table: std.Map<str, str>,
+}
+
+pub fn call_ids_new(record: [std.json.Value]) -> CallIds {
+    let seen: std.Set<str> = std.Set.new()
+    for m in record {
+        if (json_get_plain(m, "role") ?? "") == "toolResult" {
+            if json_get_istr(m, "toolCallId") is .Some(id) { seen.insert(id) }
+        }
+        if (json_get_plain(m, "role") ?? "") != "assistant" { continue }
+        for block in json_items(obj_get(m, "content") ?? std.json.Value.Null) {
+            if (json_get_plain(block, "type") ?? "") == "toolCall" {
+                if json_get_istr(block, "id") is .Some(id) { seen.insert(id) }
+            }
+        }
+    }
+    CallIds { seen, table: std.Map.new<str, str>() }
+}
+
+/// The unique form of `id` within the current reply.
+pub fn call_ids_map(mut ids: CallIds, id: str) -> str {
+    if ids.table.lookup(id) is .Some { value } { return value.clone() }
+    let out: str = id.clone()
+    let n: u64 = 2u64
+    while ids.seen.contains(out) {
+        out = "$id~$n"
+        n += 1u64
+    }
+    ids.seen.insert(out.clone())
+    ids.table.insert(id.clone(), out.clone())
+    out
+}

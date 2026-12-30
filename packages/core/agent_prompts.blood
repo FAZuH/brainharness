@@ -135,6 +135,15 @@ pub fn compose_system_prompt(kind: SessionKind, turn: SessionTurn, prompts_dir: 
     encode_plain_str(prompt)
 }
 
+/// `prompt` without the rule about a `send_to_user` tool, for a server that
+/// does not offer it. Both are in the internal form.
+pub fn without_delivery_rule(prompt: str) -> str {
+    let plain: str = decode_internal_str(prompt)
+    let rule: str = "\n\n---\n\n$SEND_TO_USER_DELIVERY_RULE"
+    if !plain.ends_with(rule) { return prompt.clone() }
+    encode_plain_str(plain[0u64..plain.len() - rule.len()])
+}
+
 /// The builtin tool names for one turn. A tool switched off in `turn.tools` is
 /// dropped, except where the session cannot work without it.
 pub fn session_tool_names(kind: SessionKind, turn: SessionTurn) -> Vec<str> {

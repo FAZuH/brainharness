@@ -1,0 +1,41 @@
+namespace core
+
+priv fn tmt_json(text: str) -> std.json.Value {
+    parse_json(text) ?? std.json.Value.Null
+}
+
+test "a retry leaves the trailing failed replies out, plan blocks between them included" {
+    let messages: Vec<std.json.Value> = [
+        tmt_json("{\"id\":\"a0\",\"role\":\"assistant\",\"stopReason\":\"error\"}"),
+        tmt_json("{\"id\":\"u1\",\"role\":\"user\"}"),
+        tmt_json("{\"id\":\"a1\",\"role\":\"assistant\",\"stopReason\":\"error\"}"),
+        tmt_json("{\"id\":\"p1\",\"role\":\"custom\",\"customType\":\"plan-block\"}"),
+        tmt_json("{\"id\":\"a2\",\"role\":\"assistant\",\"stopReason\":\"error\"}"),
+    ]
+    let drop = retry_drop_ids(messages.view_of())
+    assert drop.contains("a1") && drop.contains("a2")
+    assert !drop.contains("a0")
+}
+
+test "a dismissed problem still owes its conclusion until a later clean pose" {
+    let dismissed = tmt_json("{\"role\":\"custom\",\"customType\":\"problem-dismissed\",\"details\":{\"problemCallId\":\"call_1\"}}")
+    let owed: Vec<std.json.Value> = [dismissed.clone()]
+    assert pending_problem_dismissal_of(owed.view_of()) == .Some("call_1")
+
+    let posed: Vec<std.json.Value> = [
+        dismissed,
+        tmt_json("{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call_2\",\"name\":\"problem\"}]}"),
+        tmt_json("{\"role\":\"toolResult\",\"toolCallId\":\"call_2\",\"isError\":false}"),
+    ]
+    assert pending_problem_dismissal_of(posed.view_of()).is_none()
+}
+
+test "a tool-call id the chat already used gets a suffix, the same one within a reply" {
+    let record: Vec<std.json.Value> = [
+        tmt_json("{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call_0\",\"name\":\"quiz\"}]}"),
+    ]
+    let ids = call_ids_new(record.view_of())
+    std.test.assert_eq_str("first", call_ids_map(mut ids, "call_0"), "call_0~2")
+    std.test.assert_eq_str("again", call_ids_map(mut ids, "call_0"), "call_0~2")
+    std.test.assert_eq_str("fresh", call_ids_map(mut ids, "call_1"), "call_1")
+}
