@@ -1,0 +1,37 @@
+namespace core
+
+// `plan_init`: parse the mermaid block, check it, save it on the chat.
+
+const PLAN_NODE_IDS_REMINDER: str = "These are the plan's node ids — the only valid nodeId values for every quiz and explain call from here on. Reference them exactly."
+
+pub fn register_plan_tools(mut registry: ToolRegistry) -> std.Result<(), str> {
+    registry.register(learn_def("plan_init", ExecutionMode.Parallel, .None))
+}
+
+fn run_plan_init(ctx: LearnContext, args: std.json.Value) -> ToolReturn needs { std.sys.Fs } {
+    let chat_id: str = encode_plain_str(ctx.chat_id)
+    if get_chat(ctx.data_dir, ctx.chat_id) is .None { return learn_refusal("Chat not found: $chat_id") }
+    let plan: ParsedPlan = match parse_mermaid_plan(obj_get_str(args, "mermaid") ?? "") {
+        .Ok { value } => value,
+        .Err { error } => return learn_refusal(std.text.join(error, "\n")),
+    }
+    let tree: std.json.Value = match create_plan_tree(plan) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return learn_refusal(error),
+    }
+    if save_tree(ctx.data_dir, ctx.chat_id, tree) is .Err(problem) {
+        return ToolReturn.Failed { message: problem.clone() }
+    }
+    let ids: Vec<std.json.Value> = Vec.new()
+    if obj_get_list(tree, "nodes") is .Some(nodes) {
+        for node in json_items(nodes) { ids.push(json_istr(obj_get_str(node, "id") ?? "")) }
+    }
+    let content = std.json.object()
+    content.push("ok", json_bool(true))
+    content.push("nodeIds", json_list(ids))
+    content.push("reminder", json_istr(PLAN_NODE_IDS_REMINDER))
+    let details = std.json.object()
+    details.push("ok", json_bool(true))
+    details.push("tree", tree)
+    learn_result(encode_plain_str(write_json_compact(content.finish())), details.finish())
+}

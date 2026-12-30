@@ -1,0 +1,118 @@
+namespace core
+
+// Fixtures under tests/fixtures/learn-tools hold the old server's learning tool
+// declarations, and its result and written files for each scenario.
+
+fn lt_lines(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<std.json.Value> = Vec.new()
+    for line in std.sys.Fs.read_text("tests/fixtures/learn-tools/$name")?.split("\n") {
+        if !line.is_empty() { out.push(parse_json(line) ?? std.json.Value.Null) }
+    }
+    out
+}
+
+fn lt_get(v: std.json.Value, key: str) -> std.json.Value {
+    obj_get(v, key) ?? std.json.Value.Null
+}
+
+fn lt_registry() -> ToolRegistry {
+    let registry = ToolRegistry.new()
+    assert register_ask_user_question(mut registry) is .Ok(_)
+    assert register_prober_quiz_tool(mut registry, false) is .Ok(_)
+    assert register_prober_quiz_tool(mut registry, true) is .Ok(_)
+    assert register_teacher_quiz_tool(mut registry, false) is .Ok(_)
+    assert register_teacher_quiz_tool(mut registry, true) is .Ok(_)
+    assert register_plan_tools(mut registry) is .Ok(_)
+    assert register_probe_done(mut registry) is .Ok(_)
+    assert register_graph_tools(mut registry) is .Ok(_)
+    assert register_practice_tools(mut registry) is .Ok(_)
+    registry
+}
+
+test "declarations match the old server" {
+    provide { std.sys.SystemFs } {
+        let registry = lt_registry()
+        let expected = lt_lines("specs.jsonl")?
+        assert registry.tools.len() == expected.len()
+        for want in expected {
+            let name: str = obj_get_str(want, "name") ?? ""
+            let at: u64 = tool_position(registry, name) ?? registry.tools.len()
+            let got: str = match registry.tools.get_view(at) {
+                .Some { value: def } => {
+                    let o = std.json.object()
+                    o.push("name", json_istr(def.spec.name))
+                    o.push("description", json_pstr(def.spec.description))
+                    o.push("parameters", def.spec.parameters.clone())
+                    o.push("sequential", json_bool(def.mode == ExecutionMode.Sequential))
+                    write_json_compact(o.finish())
+                },
+                .None => "not registered",
+            }
+            std.test.assert_eq_str(name, got, write_json_compact(want))
+        }
+    }
+}
+
+// The parts of a result the old server saves or sends.
+priv fn lt_wire(content: std.json.Value, details: std.json.Value, is_error: bool, terminate: bool) -> str {
+    let o = std.json.object()
+    o.push("content", content)
+    o.push("details", details)
+    o.push("isError", json_bool(is_error))
+    o.push("terminate", json_bool(terminate))
+    write_json_compact(o.finish())
+}
+
+fn lt_write(dir: str, files: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in object_entries(files) {
+        let file: str = std.path.join(dir, entry.0)
+        std.sys.Fs.make_dir_all(try { std.path.parent(file)? } catch { NotFound {} => "." })?
+        std.sys.write_text(file, decode_internal_str(value_as_str(entry.1) ?? ""))?
+    }
+}
+
+test "results and written files match the old server" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let registry = lt_registry()
+        let scenarios = lt_lines("scenarios.jsonl")?
+        assert scenarios.len() > 70u64
+        for scenario in scenarios {
+            let name: str = obj_get_str(scenario, "name") ?? ""
+            let td = std.r#test.TempDir.with_prefix("learn_tools")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir: str = std.r#test.TempDir.path(td)
+            lt_write(dir, lt_get(scenario, "files"))?
+            let ctx = LearnContext { data_dir: dir.clone(), chat_id: "chat_t1" }
+            let gate = create_practice_gate(dir, "chat_t1")
+            let delivered: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+            for step in json_items(lt_get(scenario, "steps")) {
+                let call = ToolCall {
+                    id: "call-1",
+                    name: obj_get_str(step, "tool") ?? "",
+                    arguments: lt_get(step, "args"),
+                    thought_signature: .None,
+                    namespace_name: .None,
+                    arguments_error: .None,
+                    rest: JsonRest.new(),
+                }
+                let done = execute_tool_call(registry, Hooks.new(), call, 5000u64) { invocation =>
+                    run_learning_tool(ctx, gate, { chat_id: str => delivered.with { mut n => n += chat_id.len() } }, invocation) ?? ToolReturn.Failed { message: "not a learning tool" }
+                }
+                let got: str = lt_wire(blocks_to_json(done.message.content), done.message.details ?? std.json.Value.Null, done.message.is_error ?? false, done.terminate)
+                let want = lt_get(step, "expected")
+                std.test.assert_eq_str(name, got, lt_wire(lt_get(want, "content"), lt_get(want, "details"), obj_get_bool(want, "isError") ?? false, obj_get_bool(want, "terminate") ?? false))
+            }
+            for entry in object_entries(lt_get(scenario, "written")) {
+                let got: str = read_text_file(std.path.join(dir, entry.0)) ?? "<missing>"
+                std.test.assert_eq_str(name, got, decode_internal_str(value_as_str(entry.1) ?? ""))
+            }
+            for entry in object_entries(lt_get(scenario, "files")) {
+                if obj_get(lt_get(scenario, "written"), entry.0) is .Some(_) { continue }
+                let kept: str = read_text_file(std.path.join(dir, entry.0)) ?? "<missing>"
+                std.test.assert_eq_str(name, kept, decode_internal_str(value_as_str(entry.1) ?? ""))
+            }
+            let handoffs: u64 = std.sync.Mutex.into_inner(move delivered)
+            assert handoffs == (obj_get_u64(scenario, "delivered") ?? 0u64) * "chat_t1".len()
+        }
+    }
+}

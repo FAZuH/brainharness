@@ -1,0 +1,113 @@
+namespace core
+
+// The question tools. A valid call returns the "question posed" placeholder,
+// which ends the turn and is not to be saved: the learner's answer arrives as
+// this call's result.
+
+fn register_question_def(mut registry: ToolRegistry, name: str) -> std.Result<(), str> {
+    registry.register(learn_def(name, ExecutionMode.Sequential, .Some(prepare_question_arguments)))
+}
+
+pub fn register_ask_user_question(mut registry: ToolRegistry) -> std.Result<(), str> {
+    register_question_def(mut registry, "ask_user_question")
+}
+
+/// `recall` when free-recall checks are on, else `probe`.
+pub fn register_prober_quiz_tool(mut registry: ToolRegistry, free_recall: bool) -> std.Result<(), str> {
+    register_question_def(mut registry, if free_recall { "recall" } else { "probe" })
+}
+
+/// `explain` when free-recall checks are on, else `quiz`.
+pub fn register_teacher_quiz_tool(mut registry: ToolRegistry, free_recall: bool) -> std.Result<(), str> {
+    register_question_def(mut registry, if free_recall { "explain" } else { "quiz" })
+}
+
+fn option_items(args: std.json.Value) -> Vec<std.json.Value> {
+    match obj_get_list(args, "options") {
+        .Some { value } => json_items(value),
+        .None => Vec.new(),
+    }
+}
+
+fn quiz_problems(args: std.json.Value) -> Vec<str> {
+    let options = option_items(args)
+    let (problems, keys) = qp_option_problems(options.view_of())
+    let answer = obj_get(args, "correctAnswer") ?? std.json.Value.Null
+    let unique: Vec<str> = Vec.new()
+    for entry in coerce_correct_answer(answer, keys.view_of()) {
+        if !unique.contains(entry) { unique.push(entry.clone()) }
+    }
+    let blank: bool = for entry in unique {
+        if entry.is_empty() { break true }
+    } else { false }
+    if unique.is_empty() || blank {
+        problems.push("correctAnswer is required — provide the value (or label) of the correct option(s).")
+        return problems
+    }
+    for value in unique {
+        if keys.contains(value) { continue }
+        let listed: str = ""
+        for i in 0..keys.len() {
+            if i > 0u64 { listed.push(", ") }
+            listed.push("\"${keys[i]}\"")
+        }
+        problems.push("correctAnswer \"$value\" does not match any option value. Valid values: $listed. Copy the exact value (or label) of the intended option — never a paraphrase or slug.")
+    }
+    if unique.len() > 1u64 && !(obj_get_bool(args, "multiSelect") ?? false) {
+        problems.push("correctAnswer lists ${unique.len()} values but multiSelect is not true — a single-select question with several correct answers can never be answered correctly. Set multiSelect: true, or make exactly one option correct.")
+    }
+    problems
+}
+
+fn explain_problems(args: std.json.Value) -> Vec<str> {
+    let problems: Vec<str> = Vec.new()
+    if js_trim(obj_get_str(args, "correctAnswer") ?? "").is_empty() {
+        problems.push("correctAnswer is required — commit to the full correct answer BEFORE posing the question.")
+    }
+    problems
+}
+
+// The teacher's questions name a node of the chat's live plan.
+fn node_id_problem(ctx: LearnContext, node_id: str) -> Option<str> needs { std.sys.Fs } {
+    let known: Vec<str> = Vec.new()
+    if get_chat(ctx.data_dir, ctx.chat_id) is .Some(record) {
+        if obj_get(record.raw, "tree") is .Some(tree) {
+            if obj_get_list(tree, "nodes") is .Some(nodes) {
+                for node in json_items(nodes) { known.push(obj_get_str(node, "id") ?? "") }
+            }
+        }
+    }
+    if known.contains(node_id) { return .None }
+    let hint: str = "No plan map exists yet — call plan_init before posing quizzes."
+    if !known.is_empty() {
+        let shown: str = ""
+        for i in 0..known.len() {
+            if i == 5u64 { break }
+            if i > 0u64 { shown.push(", ") }
+            shown.push(known[i])
+        }
+        let more: str = if known.len() > 5u64 { ", …" } else { "" }
+        hint = "Copy one of your plan_init slugs exactly ($shown$more)."
+    }
+    .Some("nodeId \"$node_id\" matches no node in this session's plan map. $hint")
+}
+
+fn run_question_tool(ctx: LearnContext, name: str, args: std.json.Value) -> ToolReturn needs { std.sys.Fs } {
+    let found: Vec<str> = if name == "ask_user_question" {
+        let options = option_items(args)
+        qp_option_problems(options.view_of()).0.clone()
+    } else if name == "probe" || name == "quiz" {
+        quiz_problems(args)
+    } else {
+        explain_problems(args)
+    }
+    if name == "quiz" || name == "explain" {
+        if node_id_problem(ctx, obj_get_str(args, "nodeId") ?? "") is .Some(problem) {
+            found.push(problem.clone())
+        }
+    }
+    if found.is_empty() { return ToolReturn.Question }
+    let problems: Vec<str> = Vec.new()
+    for problem in found { problems.push(decode_internal_str(problem)) }
+    ToolReturn.Invalid { problems }
+}

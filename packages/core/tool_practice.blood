@@ -1,0 +1,96 @@
+namespace core
+
+// The practice pose and its conclusion. Only one problem is active at a time.
+
+/// Whether a problem is active, for one turn. It is seeded once from the saved
+/// record, because the record does not see this turn's calls until it ends.
+pub struct PracticeGate {
+    pub active: std.sync.Atomic<bool>,
+}
+
+pub fn create_practice_gate(data_dir: str, chat_id: str) -> PracticeGate needs { std.sys.Fs } {
+    let active = false
+    if get_chat(data_dir, chat_id) is .Some(record) {
+        if obj_get_list(record.raw, "messages") is .Some(messages) {
+            let items = json_items(messages)
+            active = active_problem_of(items.view_of(), false) is .Some(_)
+        }
+    }
+    PracticeGate { active: std.sync.Atomic.new(active) }
+}
+
+pub fn register_practice_tools(mut registry: ToolRegistry) -> std.Result<(), str> {
+    registry.register(learn_def("problem", ExecutionMode.Sequential, .Some(prepare_problem_arguments)))?
+    registry.register(learn_def("conclude", ExecutionMode.Sequential, .None))
+}
+
+// `target: []`, or anything that is not a list, means an untagged problem.
+fn prepare_problem_arguments(args: std.json.Value) -> std.json.Value {
+    let declared: std.json.Value = parse_json(PROBLEM_DEF) ?? std.json.Value.Null
+    let healed = heal_encoded_arguments(args, obj_get(declared, "parameters") ?? std.json.Value.Null)
+    let target: std.json.Value = obj_get(healed, "target") ?? return healed
+    if target.is_array() && list_len(target) > 0u64 { return healed }
+    object_without(healed, "target")
+}
+
+/// A target given as a proposition id or name, as the id.
+pub fn resolve_target_id(target: str, nodes: Vec<GraphNode>) -> Option<str> {
+    let wanted: str = strip_model_value_debris(target)
+    if wanted.is_empty() { return .None }
+    for i in 0..nodes.len() {
+        if nodes.get_view(i) is .Some(node) {
+            if obj_get_str(node.raw, "id") is .Some(id) {
+                if id == wanted { return .Some(id.clone()) }
+            }
+        }
+    }
+    let lower: str = std.text.lower(wanted)
+    for i in 0..nodes.len() {
+        if nodes.get_view(i) is .Some(node) {
+            let name: str = strip_model_value_debris(obj_get_str(node.raw, "name") ?? "")
+            if std.text.lower(name) == lower { return .Some(obj_get_str(node.raw, "id") ?? "") }
+        }
+    }
+    .None
+}
+
+fn practice_refusal(tool: str, problem: str) -> ToolReturn {
+    let problems: Vec<str> = Vec.new()
+    problems.push(problem.clone())
+    ToolReturn.Invalid { problems }
+}
+
+fn unknown_targets(data_dir: str, targets: Vec<std.json.Value>) -> std.Result<Vec<std.json.Value>, str> needs { std.sys.Fs } {
+    let nodes: Vec<GraphNode> = try { graph_store_read_nodes(data_dir)? } catch {
+        GraphFormatError { version, current } => return .Err(graph_format_text(version, current)),
+    }
+    let unknown: Vec<std.json.Value> = Vec.new()
+    for target in targets {
+        let text: str = value_as_str(target) ?? ""
+        if resolve_target_id(text, nodes) is .None { unknown.push(json_istr(text)) }
+    }
+    .Ok(unknown)
+}
+
+fn run_problem(ctx: LearnContext, gate: PracticeGate, args: std.json.Value) -> ToolReturn needs { std.sys.Fs } {
+    let busy: str = "a problem is already active — call conclude on it before posing the next one"
+    if gate.active.load(std.sync.Ordering.SeqCst) { return practice_refusal("problem", busy) }
+    if obj_get_list(args, "target") is .Some(target) {
+        let unknown: Vec<std.json.Value> = match unknown_targets(ctx.data_dir, json_items(target)) {
+            .Ok { value } => value.clone(),
+            .Err { error } => return ToolReturn.Failed { message: error.clone() },
+        }
+        if !unknown.is_empty() {
+            let listed: str = write_json_compact(json_list(unknown))
+            return practice_refusal("problem", "target $listed is not a known proposition — targets must be proposition ids from the session context; if the material is not in the map, omit target entirely")
+        }
+    }
+    gate.active.store(true, std.sync.Ordering.SeqCst)
+    ToolReturn.Problem
+}
+
+fn run_conclude(gate: PracticeGate) -> ToolReturn {
+    let was_active: bool = gate.active.swap(false, std.sync.Ordering.SeqCst)
+    if !was_active { return practice_refusal("conclude", "no active problem to conclude — pose one first") }
+    ToolReturn.Conclude
+}

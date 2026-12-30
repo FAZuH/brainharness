@@ -1,0 +1,59 @@
+namespace core
+
+// The built-in learning tools. Each group has a `register_*` function that
+// declares it on a registry, and `run_learning_tool` is their body. Nothing is
+// registered for a chat route here; the settings filter is the caller's.
+//
+// Seams left open: the practice-target ledgers (plugin and selected practice)
+// sit in front of `run_problem` and `run_conclude`, and the narration guard
+// belongs in the registry's `Hooks`. Both are out of scope.
+
+/// What the tools close over.
+pub struct LearnContext {
+    pub data_dir: str,
+    pub chat_id: str,
+}
+
+fn learn_def(name: str, mode: ExecutionMode, prepare: Option<fn(std.json.Value) -> std.json.Value>) -> ToolDef {
+    let declared: std.json.Value = parse_json(learn_def_text(name)) ?? std.json.Value.Null
+    ToolDef {
+        spec: ToolSpec {
+            name: name.clone(),
+            description: decode_internal_str(obj_get_str(declared, "description") ?? ""),
+            parameters: obj_get(declared, "parameters") ?? std.json.Value.Null,
+        },
+        mode,
+        prepare,
+    }
+}
+
+/// The body of every learning tool; `None` for a name that is not one.
+/// `deliver` queues the probe handoff steer for a chat.
+pub fn run_learning_tool(ctx: LearnContext, gate: PracticeGate, deliver: (str) -> (), invocation: ToolInvocation) -> Option<ToolReturn> needs { std.sys.Fs } {
+    let name: str = invocation.tool_name.clone()
+    let args = invocation.arguments.clone()
+    if is_question_tool(name) { return .Some(run_question_tool(ctx, name, args)) }
+    if name == "probe_done" { return .Some(run_probe_done(ctx, deliver)) }
+    if name == "plan_init" { return .Some(run_plan_init(ctx, args)) }
+    if name == "list_sessions" { return .Some(run_list_sessions(ctx)) }
+    if name == "list_propositions" { return .Some(run_list_propositions(ctx, args)) }
+    if name == "problem" { return .Some(run_problem(ctx, gate, args)) }
+    if name == "conclude" { return .Some(run_conclude(gate)) }
+    .None
+}
+
+// `text` and `details` are already in the internal form.
+fn learn_result(text: str, move details: std.json.Value) -> ToolReturn {
+    let o = std.json.object()
+    o.push("text", json_istr(text))
+    o.push("details", details)
+    ToolReturn.Json { value: o.finish() }
+}
+
+// The old tools' `{ok:false, error}`: a result the model reads, not an error.
+fn learn_refusal(error: str) -> ToolReturn {
+    let o = std.json.object()
+    o.push("ok", json_bool(false))
+    o.push("error", json_istr(error))
+    ToolReturn.Json { value: o.finish() }
+}

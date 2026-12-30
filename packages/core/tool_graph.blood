@@ -1,0 +1,130 @@
+namespace core
+
+// The prober's read-only view of the knowledge graph: names, counts and dates,
+// never statements.
+
+pub fn register_graph_tools(mut registry: ToolRegistry) -> std.Result<(), str> {
+    registry.register(learn_def("list_sessions", ExecutionMode.Parallel, .None))?
+    registry.register(learn_def("list_propositions", ExecutionMode.Parallel, .None))
+}
+
+struct GraphSessionRow {
+    id: str,
+    name: str,
+    kind: str,
+    created_at: Option<str>,
+    updated_at: Option<str>,
+    propositions: u64,
+}
+
+fn graph_format_text(version: f64, current: u64) -> str {
+    "Graph data is stamped with format version ${js_number(version)}, but this build understands only $current. The app is older than its data — upgrade the app before touching the knowledge map."
+}
+
+fn graph_session_rows(data_dir: str) -> Vec<GraphSessionRow> needs { std.sys.Fs } fails { GraphFormatError } {
+    let born = get_graph(graph_store_read_nodes(data_dir)?, graph_store_read_chains(data_dir)?)
+    let chats: std.Map<str, std.json.Value> = std.Map.new()
+    for chat in list_chats(data_dir) {
+        chats.insert(obj_get_str(chat.raw, "id") ?? "", chat.raw.clone())
+    }
+    let sources: std.Map<str, std.json.Value> = std.Map.new()
+    for source in graph_store_read_sources(data_dir)? {
+        sources.insert(obj_get_str(source.raw, "id") ?? "", source.raw.clone())
+    }
+    let rows: Vec<GraphSessionRow> = Vec.new()
+    for cluster in birth_session_partition(graph_cluster_nodes(born.nodes)) {
+        let id: str = cluster.id.clone()
+        let count: u64 = cluster.members.len()
+        if chats.lookup(id) is .Some(chat) {
+            rows.push(GraphSessionRow {
+                id,
+                name: obj_get_str(chat, "title") ?? "undefined",
+                kind: "chat",
+                created_at: obj_get_str(chat, "createdAt"),
+                updated_at: obj_get_str(chat, "updatedAt"),
+                propositions: count,
+            })
+            continue
+        }
+        let source: std.json.Value = sources.lookup(id) ?? std.json.Value.Null
+        rows.push(GraphSessionRow {
+            id,
+            name: obj_get_str(source, "filePath") ?? id.clone(),
+            kind: "file",
+            created_at: obj_get_str(source, "importedAt"),
+            updated_at: obj_get_str(source, "importedAt"),
+            propositions: count,
+        })
+    }
+    rows.sort_by { a, b =>
+        match utf16_cmp(b.updated_at ?? "", a.updated_at ?? "") {
+            .Equal => match utf16_cmp(b.created_at ?? "", a.created_at ?? "") {
+                .Equal => utf16_cmp(a.id, b.id),
+                .Less => std.Ordering.Less,
+                .Greater => std.Ordering.Greater,
+            },
+            .Less => std.Ordering.Less,
+            .Greater => std.Ordering.Greater,
+        }
+    }
+    rows
+}
+
+fn learn_text(text: str) -> ToolReturn {
+    ToolReturn.Json { value: json_istr(text) }
+}
+
+fn run_list_sessions(ctx: LearnContext) -> ToolReturn needs { std.sys.Fs } {
+    let rows: Vec<GraphSessionRow> = try { graph_session_rows(ctx.data_dir)? } catch {
+        GraphFormatError { version, current } => return ToolReturn.Failed { message: graph_format_text(version, current) },
+    }
+    if rows.is_empty() { return learn_text("The knowledge graph is empty — no session has contributed propositions yet.") }
+    let out: str = "${rows.len()} session(s) in the knowledge graph, most recent first:"
+    for i in 0..rows.len() {
+        if rows.get_view(i) is .Some(s) {
+            let number: u64 = i + 1u64
+            let plural: str = if s.propositions == 1u64 { "" } else { "s" }
+            let born: str = s.created_at ?? "unknown date"
+            let updated: str = s.updated_at ?? ""
+            let active: str = if updated.is_empty() { "" } else { ", last active $updated" }
+            out.push("\n$number. ${s.name} (${s.kind}, ${s.propositions} proposition$plural, born $born$active) — id: ${s.id}")
+        }
+    }
+    learn_text(out)
+}
+
+struct GraphPropositionRow {
+    node_id: str,
+    name: str,
+}
+
+fn graph_born_in(data_dir: str, session: str) -> Vec<GraphPropositionRow> needs { std.sys.Fs } fails { GraphFormatError } {
+    let born = get_graph(graph_store_read_nodes(data_dir)?, graph_store_read_chains(data_dir)?)
+    let names: std.Map<str, str> = std.Map.new()
+    for node in born.nodes {
+        names.insert(obj_get_str(node.raw, "id") ?? "", obj_get_str(node.raw, "name") ?? "undefined")
+    }
+    let rows: Vec<GraphPropositionRow> = Vec.new()
+    for node in graph_cluster_nodes(born.nodes) {
+        if birth_session_of(node) is .Some(birth) {
+            if birth == session {
+                rows.push(GraphPropositionRow { node_id: node.id.clone(), name: names.lookup(node.id) ?? "undefined" })
+            }
+        }
+    }
+    rows.sort_by { a, b => utf16_cmp(a.node_id, b.node_id) }
+    rows
+}
+
+fn run_list_propositions(ctx: LearnContext, args: std.json.Value) -> ToolReturn needs { std.sys.Fs } {
+    let session: str = obj_get_str(args, "session") ?? ""
+    let rows: Vec<GraphPropositionRow> = try { graph_born_in(ctx.data_dir, session)? } catch {
+        GraphFormatError { version, current } => return ToolReturn.Failed { message: graph_format_text(version, current) },
+    }
+    if rows.is_empty() {
+        return learn_text("No propositions born in session \"$session\". Call list_sessions for the current ids.")
+    }
+    let out: str = "${rows.len()} proposition(s) covered in this session:"
+    for row in rows { out.push("\n- ${row.name}") }
+    learn_text(out)
+}

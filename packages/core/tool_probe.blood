@@ -1,0 +1,34 @@
+namespace core
+
+// `probe_done`: ends the probing phase and queues the handoff to the teacher.
+// The assessment is the call's arguments; nothing else is written.
+
+const PROBE_DONE_ACK_TEXT: str = "Assessment recorded — it is shown to the learner now and the teacher plans from it. The turn ends here; the teaching phase takes over from here."
+
+pub fn register_probe_done(mut registry: ToolRegistry) -> std.Result<(), str> {
+    registry.register(learn_def("probe_done", ExecutionMode.Parallel, .None))
+}
+
+fn run_probe_done(ctx: LearnContext, deliver: (str) -> ()) -> ToolReturn needs { std.sys.Fs } {
+    let record = match get_chat(ctx.data_dir, ctx.chat_id) {
+        .Some { value } => value,
+        .None => {
+            let chat_id: str = encode_plain_str(ctx.chat_id)
+            return learn_refusal("Chat not found: $chat_id")
+        },
+    }
+    let messages: Vec<std.json.Value> = match obj_get_list(record.raw, "messages") {
+        .Some { value } => json_items(value),
+        .None => Vec.new(),
+    }
+    if !question_calls_of(messages.view_of()).is_empty() {
+        return learn_refusal("A question is still open — resolve it (or let him answer) before concluding the probe. probe_done only fires with no question outstanding.")
+    }
+    if probe_done_result_ids(messages.view_of()).len() > 0u64 {
+        return learn_refusal("The probe is already concluded — probe_done fires exactly once.")
+    }
+    deliver(ctx.chat_id)
+    let details = std.json.object()
+    details.push("ok", json_bool(true))
+    learn_result(encode_plain_str(PROBE_DONE_ACK_TEXT), details.finish())
+}

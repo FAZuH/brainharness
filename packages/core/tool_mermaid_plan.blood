@@ -1,0 +1,286 @@
+namespace core
+
+// The mermaid subset `plan_init` takes, and the plan tree it becomes. Text is
+// in the internal form throughout.
+
+pub struct PlanNodeSpec {
+    pub id: str,
+    pub title: str,
+}
+
+pub struct PlanEdgeSpec {
+    pub from: str,
+    pub to: str,
+}
+
+pub struct ParsedPlan {
+    pub nodes: Vec<PlanNodeSpec>,
+    pub edges: Vec<PlanEdgeSpec>,
+}
+
+struct PlanEndpoint {
+    id: str,
+    label: str,
+}
+
+struct PlanDraft {
+    nodes: Vec<PlanNodeSpec>,
+    index: std.Map<str, u64>,
+    edges: Vec<PlanEdgeSpec>,
+    seen_edges: std.Set<str>,
+    problems: Vec<str>,
+}
+
+fn plan_is_header(line: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(line)
+    let rest: str = if lower.starts_with("graph") {
+        lower[5u64..].clone()
+    } else if lower.starts_with("flowchart") {
+        lower[9u64..].clone()
+    } else {
+        return false
+    }
+    let direction: str = js_trim(rest).clone()
+    // At least one space between the keyword and the direction.
+    if direction.len() == rest.len() { return false }
+    direction == "td" || direction == "tb" || direction == "lr" || direction == "rl" || direction == "bt"
+}
+
+fn plan_is_slug(id: str) -> bool {
+    let after_separator = true
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b >= 0x61u8 && b <= 0x7au8) || (b >= 0x30u8 && b <= 0x39u8) {
+            after_separator = false
+        } else if (b == 0x5fu8 || b == 0x2du8) && !after_separator {
+            after_separator = true
+        } else {
+            return false
+        }
+    }
+    !after_separator
+}
+
+// Splits on `-->`, `==>` and `-.->`, leftmost first.
+fn plan_segments(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n = line.len()
+    while i + 3u64 <= n {
+        let a = line.byte(i)
+        let b = line.byte(i + 1u64)
+        let c = line.byte(i + 2u64)
+        let width: u64 = if c == 0x3eu8 && a == b && (a == 0x2du8 || a == 0x3du8) {
+            3u64
+        } else if a == 0x2du8 && b == 0x2eu8 && c == 0x2du8 && i + 3u64 < n && line.byte(i + 3u64) == 0x3eu8 {
+            4u64
+        } else {
+            0u64
+        }
+        if width == 0u64 {
+            i += 1u64
+        } else {
+            out.push(line[start..i].clone())
+            i += width
+            start = i
+        }
+    }
+    out.push(line[start..n].clone())
+    out
+}
+
+fn plan_is_bracket(b: u8) -> bool {
+    b == 0x28u8 || b == 0x29u8 || b == 0x5bu8 || b == 0x5du8
+}
+
+// The id is the run up to whitespace or a bracket.
+fn plan_id_end(text: str) -> u64 {
+    let end: u64 = 0u64
+    let bytes: [u8] = text
+    while end < bytes.len {
+        if plan_is_bracket(bytes[end]) || js_ws_len_at(bytes, end) > 0u64 { break }
+        end += 1u64
+    }
+    end
+}
+
+fn plan_lacks(text: str, banned: str) -> bool {
+    for i in 0..text.len() {
+        for j in 0..banned.len() {
+            if text.byte(i) == banned.byte(j) { return false }
+        }
+    }
+    true
+}
+
+// The label of `[..]`, `("..")` or `(..)`, which must be all of `rest`.
+fn plan_label(rest: str) -> Option<str> {
+    if rest.is_empty() { return .Some("") }
+    let n = rest.len()
+    if n < 2u64 { return .None }
+    if rest.starts_with("[") && rest.ends_with("]") {
+        let inner: str = rest[1u64..n - 1u64].clone()
+        return if plan_lacks(inner, "[]") { .Some(inner) } else { .None }
+    }
+    if !rest.starts_with("(") || !rest.ends_with(")") { return .None }
+    let inner: str = rest[1u64..n - 1u64].clone()
+    let quoted: str = js_trim(inner).clone()
+    if quoted.len() >= 2u64 && quoted.starts_with("\"") && quoted.ends_with("\"") {
+        let body: str = quoted[1u64..quoted.len() - 1u64].clone()
+        if plan_lacks(body, "\"") { return .Some(body) }
+    }
+    if plan_lacks(inner, "()") { .Some(inner) } else { .None }
+}
+
+fn plan_endpoint(text: str) -> Option<PlanEndpoint> {
+    let trimmed: str = js_trim(text).clone()
+    let end = plan_id_end(trimmed)
+    if end == 0u64 { return .None }
+    let rest: str = js_trim(trimmed[end..]).clone()
+    let raw: str = plan_label(rest) ?? return .None
+    let label: str = js_trim(raw).clone()
+    let n = label.len()
+    let paired: bool = n >= 2u64 && ((label.starts_with("\"") && label.ends_with("\"")) || (label.starts_with("'") && label.ends_with("'")))
+    if paired { label = js_trim(label[1u64..n - 1u64]).clone() }
+    .Some(PlanEndpoint { id: trimmed[0u64..end].clone(), label })
+}
+
+fn plan_register(mut draft: PlanDraft, endpoint: PlanEndpoint, line_no: u64) {
+    let id: str = endpoint.id.clone()
+    if !plan_is_slug(id) {
+        draft.problems.push("line $line_no: node id `$id` must be a lowercase slug (a-z, 0-9, joined by hyphens or underscores — e.g. `chain-rule-intuition`); ids are permanent and checks reference them.")
+        return
+    }
+    match draft.index.lookup(id) {
+        .Some { value: at } => {
+            if !endpoint.label.is_empty() && draft.nodes[at].title == id {
+                draft.nodes[at] = PlanNodeSpec { id: id.clone(), title: endpoint.label.clone() }
+            }
+        },
+        .None => {
+            draft.index.insert(id.clone(), draft.nodes.len())
+            let title: str = if endpoint.label.is_empty() { id.clone() } else { endpoint.label.clone() }
+            draft.nodes.push(PlanNodeSpec { id: id.clone(), title })
+        },
+    }
+}
+
+fn plan_edge_line(mut draft: PlanDraft, line: str, segments: Vec<str>, line_no: u64) {
+    let endpoints: Vec<PlanEndpoint> = Vec.new()
+    for segment in segments {
+        match plan_endpoint(segment) {
+            .Some { value } => endpoints.push(PlanEndpoint { id: value.id.clone(), label: value.label.clone() }),
+            .None => {
+                draft.problems.push("line $line_no: can't read the edge `$line` — expected `a[title] --> b[title]` (chains like `a --> b --> c` are fine).")
+                return
+            },
+        }
+    }
+    for i in 0..endpoints.len() {
+        if endpoints.get_view(i) is .Some(endpoint) { plan_register(mut draft, endpoint, line_no) }
+    }
+    for i in 1..endpoints.len() {
+        let from: str = endpoints[i - 1u64].id.clone()
+        let to: str = endpoints[i].id.clone()
+        if from == to {
+            draft.problems.push("line $line_no: self-loop `$from --> $to` — a node can't require itself.")
+            continue
+        }
+        if draft.seen_edges.insert("$from->$to") {
+            draft.edges.push(PlanEdgeSpec { from, to })
+        }
+    }
+}
+
+/// Every problem in the block, not just the first.
+pub fn parse_mermaid_plan(mermaid: str) -> std.Result<ParsedPlan, Vec<str>> {
+    let lines = mermaid.split("\n")
+    let draft = PlanDraft { nodes: Vec.new(), index: std.Map.new(), edges: Vec.new(), seen_edges: std.Set.new(), problems: Vec.new() }
+    let seen_header = false
+    for i in 0..lines.len() {
+        let line: str = js_trim(lines[i]).clone()
+        let line_no: u64 = i + 1u64
+        if line.is_empty() || line.starts_with("%%") { continue }
+        if !seen_header {
+            seen_header = true
+            if !plan_is_header(line) {
+                draft.problems.push("line $line_no: expected the header `graph TD` (or flowchart TD/TB) first, got `$line`.")
+            }
+            continue
+        }
+        let segments = plan_segments(line)
+        if segments.len() >= 2u64 {
+            plan_edge_line(mut draft, line, segments, line_no)
+            continue
+        }
+        match plan_endpoint(line) {
+            .Some { value } => plan_register(mut draft, value, line_no),
+            .None => draft.problems.push("line $line_no: can't parse `$line` — ids are the strict part (lowercase slugs: a-z, 0-9, hyphens, underscores); node lines (`slug[title]`) and requires-edges (`a --> b`) are the accepted forms; subgraphs, styles, and classes are not part of the subset."),
+        }
+    }
+    let problems: Vec<str> = Vec.new()
+    if !seen_header {
+        problems.push("The plan is empty — expected a `graph TD` block with nodes and `-->` requires-edges.")
+        return .Err(problems)
+    }
+    for problem in draft.problems { problems.push(problem.clone()) }
+    if problems.is_empty() && draft.nodes.is_empty() {
+        problems.push("No nodes found — the plan needs at least one.")
+    }
+    if !problems.is_empty() { return .Err(problems) }
+    let nodes: Vec<PlanNodeSpec> = Vec.new()
+    for node in draft.nodes { nodes.push(PlanNodeSpec { id: node.id.clone(), title: node.title.clone() }) }
+    let edges: Vec<PlanEdgeSpec> = Vec.new()
+    for edge in draft.edges { edges.push(PlanEdgeSpec { from: edge.from.clone(), to: edge.to.clone() }) }
+    .Ok(ParsedPlan { nodes, edges })
+}
+
+// Whether `from` is already reachable from `to`.
+fn plan_closes_cycle(after: std.Map<str, Vec<str>>, from: str, to: str) -> bool {
+    let stack: Vec<str> = Vec.new()
+    stack.push(to.clone())
+    let seen: std.Set<str> = std.Set.new()
+    while !stack.is_empty() {
+        let current: str = try { stack.pop()? } catch { NotFound {} => break }
+        if current == from { return true }
+        if !seen.insert(current.clone()) { continue }
+        if after.get_view(current) is .Some(next) {
+            for id in next { stack.push(id.clone()) }
+        }
+    }
+    false
+}
+
+/// The stored tree (version 1), or why the edges are not a DAG. The parser has
+/// already ruled out duplicate nodes and edges, self-loops and unknown ends.
+pub fn create_plan_tree(plan: ParsedPlan) -> std.Result<std.json.Value, str> {
+    let after: std.Map<str, Vec<str>> = std.Map.new()
+    let edges: Vec<std.json.Value> = Vec.new()
+    for edge in plan.edges {
+        let from: str = edge.from.clone()
+        let to: str = edge.to.clone()
+        if plan_closes_cycle(after, from, to) {
+            return .Err("Edge \"$from\" → \"$to\" would create a cycle: \"$to\" already leads (directly or transitively) back to \"$from\". \"from\" must be understood before \"to\" — the tree is a DAG.")
+        }
+        let next: Vec<str> = after.lookup(from) ?? Vec.new()
+        next.push(to.clone())
+        after.insert(from.clone(), next)
+        let o = std.json.object()
+        o.push("from", json_istr(from))
+        o.push("to", json_istr(to))
+        edges.push(o.finish())
+    }
+    let nodes: Vec<std.json.Value> = Vec.new()
+    for node in plan.nodes {
+        let o = std.json.object()
+        o.push("id", json_istr(node.id))
+        o.push("title", json_istr(node.title))
+        nodes.push(o.finish())
+    }
+    let tree = std.json.object()
+    tree.push("nodes", json_list(nodes))
+    tree.push("edges", json_list(edges))
+    tree.push("version", json_u64(1u64))
+    .Ok(tree.finish())
+}
