@@ -1,11 +1,19 @@
 namespace core
 
-priv fn adapter_model(base: str) -> Model {
-    custom_model(
-        parse_json("{\"id\":\"m1\"}") ?? std.json.Value.Null,
-        parse_json("{}") ?? std.json.Value.Null,
-        base,
-    )
+// The custom endpoint as `resolve_turn` hands it over.
+priv fn adapter_target(base: str) -> TurnTarget {
+    let model: Model = blank_model(CUSTOM_PROVIDER_ID, "m1")
+    model.api = .Some(Api.OpenAICompletions)
+    model.base_url = base.clone()
+    model.context_window = 8192.0
+    model.max_tokens = 4096.0
+    TurnTarget {
+        provider: Provider { id: CUSTOM_PROVIDER_ID, name: "Custom endpoint", base_url: .Some(base.clone()) },
+        model,
+        auth: Auth { api_key: .Some("not-needed"), headers: [], base_url: .None },
+        level: ThinkingLevel.Off,
+        cache_retention: .None,
+    }
 }
 
 priv fn adapter_context() -> Context {
@@ -43,7 +51,7 @@ test "a scripted adapter replays its events once" {
         provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
             let script: Vec<StreamEvent> = [StreamEvent.Start, StreamEvent.TextDelta { content_index: 0, delta: "hi" }]
             let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
-            let request: LlmRequest = custom_request(adapter_model("http://127.0.0.1:1/v1"), adapter_context(), RequestOptions {}, .None)
+            let request: LlmRequest = turn_request(adapter_target("http://127.0.0.1:1/v1"), adapter_context(), RequestOptions {})
             let got: str = provide { Llm.Scripted(script) } { adapter_drain(request, source) }
             std.tasks.CancelSource.close(move source)
             std.test.assert_eq_str("events", got, "start;text_delta hi")
@@ -58,7 +66,7 @@ test "cancelling during a blocked read ends the reply as aborted and keeps the t
             defer std.sys.Net.close_quiet(move listener)
             let port: u16 = std.sys.Net.local_port(listener)?
             let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
-            let request: LlmRequest = custom_request(adapter_model("http://127.0.0.1:${port}/v1"), adapter_context(), RequestOptions {}, .None)
+            let request: LlmRequest = turn_request(adapter_target("http://127.0.0.1:${port}/v1"), adapter_context(), RequestOptions {})
             request.options.cancel = .Some(source.token())
             let before: u64 = std.sys.Clock.now()
             scope {
@@ -86,7 +94,7 @@ test "a request cancelled before it starts is never sent" {
             let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
             source.cancel()
             // Nothing listens on port 1: an attempt would report a connection error.
-            let request: LlmRequest = custom_request(adapter_model("http://127.0.0.1:1/v1"), adapter_context(), RequestOptions {}, .None)
+            let request: LlmRequest = turn_request(adapter_target("http://127.0.0.1:1/v1"), adapter_context(), RequestOptions {})
             request.options.cancel = .Some(source.token())
             let got: str = provide { Llm.Live } { adapter_drain(request, source) }
             std.tasks.CancelSource.close(move source)
@@ -95,23 +103,18 @@ test "a request cancelled before it starts is never sent" {
     }
 }
 
-test "custom models take the user pin, then the server row, then the default" {
-    let row: std.json.Value = parse_json("{\"id\":\"q\",\"context\":32000,\"maxTokens\":2000,\"image\":true,\"reasoning\":true}") ?? std.json.Value.Null
-    let pins: std.json.Value = parse_json("{\"q\":{\"context\":64000,\"reasoning\":false}}") ?? std.json.Value.Null
-    let pinned: Model = custom_model(row, pins, "http://x/v1")
-    assert pinned.context_window == 64000.0
-    assert pinned.max_tokens == 2000.0
-    assert !(pinned.reasoning ?? true)
-    let bare: Model = adapter_model("http://x/v1")
-    assert bare.context_window == CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW
-    assert bare.max_tokens == CUSTOM_MODEL_DEFAULT_MAX_TOKENS
-}
-
-test "a keyless custom endpoint sends the placeholder key and allows images" {
-    let request: LlmRequest = custom_request(adapter_model("http://x/v1"), adapter_context(), RequestOptions {}, .None)
-    std.test.assert_eq_str("key", request.auth.api_key ?? "", "not-needed")
-    assert llm_accepts_images(request.model)
+test "a resolved turn keeps its level and retention, and trusts only the custom endpoint" {
+    let target: TurnTarget = adapter_target("http://x/v1")
+    target.level = ThinkingLevel.High
+    target.cache_retention = .Some(CacheRetention.Long)
+    let request: LlmRequest = turn_request(target, adapter_context(), RequestOptions {})
     assert request.trust is .Configured
+    assert request.options.thinking_level == .Some(ThinkingLevel.High)
+    assert request.options.cache_retention == .Some(CacheRetention.Long)
+    target.provider.id = "openai"
+    let builtin: LlmRequest = turn_request(target, adapter_context(), RequestOptions { thinking_level: .Some(ThinkingLevel.Low) })
+    assert builtin.trust is .Public
+    assert builtin.options.thinking_level == .Some(ThinkingLevel.Low)
 }
 
 test "a later write wins over a wrong-typed value the message was read with" {
@@ -147,7 +150,7 @@ test "keys from auth headers are redacted from an error inside the stream" {
             defer std.sys.Net.close_quiet(move listener)
             let port: u16 = std.sys.Net.local_port(listener)?
             let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
-            let request: LlmRequest = custom_request(adapter_model("http://127.0.0.1:${port}/v1"), adapter_context(), RequestOptions {}, .None)
+            let request: LlmRequest = turn_request(adapter_target("http://127.0.0.1:${port}/v1"), adapter_context(), RequestOptions {})
             request.auth.headers = [("cf-aig-authorization", .Some("Bearer gw-secret-1")), ("x-custom", .Some("sk-secret-2"))]
             scope {
                 let server = fork {

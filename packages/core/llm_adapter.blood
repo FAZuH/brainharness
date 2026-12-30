@@ -18,6 +18,20 @@ pub struct LlmRequest {
     pub transport: TransportOptions = TransportOptions {}
 }
 
+/// The request for a resolved turn. Only the custom endpoint's address is the
+/// user's own, so only it is trusted. What `options` already sets wins.
+pub fn turn_request(target: TurnTarget, move context: Context, move options: RequestOptions) -> LlmRequest {
+    if options.thinking_level is .None { options.thinking_level = .Some(target.level) }
+    if options.cache_retention is .None { options.cache_retention = target.cache_retention }
+    LlmRequest {
+        model: target.model.clone(),
+        context,
+        options,
+        auth: target.auth.clone(),
+        trust: if target.provider.id == CUSTOM_PROVIDER_ID { EndpointTrust.Configured } else { EndpointTrust.Public },
+    }
+}
+
 // Turns one provider's stream into reply events. One variant per wire protocol.
 pub enum LlmDecoder {
     Completions { state: CompletionsState },
