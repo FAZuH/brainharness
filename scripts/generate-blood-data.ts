@@ -33,6 +33,10 @@ for (const provider of builtinProviders()) {
 	levels[provider.id] = byId;
 }
 
+// Providers whose turns the Blood server resolves: their rows also carry the
+// wire fields of a full model. The catalog route emits only the fields above them.
+const WIRE_PROVIDERS = new Set(["anthropic", "google", "openai"]);
+
 const providers = [...builtinProviders()].sort((a, b) => a.id.localeCompare(b.id));
 const catalog: Record<string, unknown[]> = {};
 for (const provider of providers) {
@@ -50,9 +54,17 @@ for (const provider of providers) {
 				output: model.cost.output,
 				cacheRead: model.cost.cacheRead,
 				cacheWrite: model.cost.cacheWrite,
+				...(WIRE_PROVIDERS.has(provider.id) && model.cost.tiers ? { tiers: model.cost.tiers } : {}),
 			},
 			contextWindow: model.contextWindow,
 			maxTokens: model.maxTokens,
+			...(WIRE_PROVIDERS.has(provider.id) ? {
+				api: model.api,
+				baseUrl: model.baseUrl,
+				thinkingLevelMap: model.thinkingLevelMap,
+				headers: model.headers,
+				compat: model.compat,
+			} : {}),
 		});
 	}
 	catalog[provider.id] = rows;

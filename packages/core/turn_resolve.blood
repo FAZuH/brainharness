@@ -1,0 +1,435 @@
+namespace core
+
+// What a turn runs on, resolved fresh from settings, the chat and the request:
+// provider, model, credentials, thinking level and cache retention. The port of
+// the old `piEngineForSpec` up to the first byte on the wire. No network.
+
+pub enum TurnRequest {
+    /// A conversation turn (prober or teacher), under the chat's own settings.
+    Conversation { chat_settings: Option<std.json.Value> },
+    SideQuestion { chat_settings: Option<std.json.Value> },
+    /// A background role: its override, else its slot.
+    Role { role: str },
+}
+
+/// Holds secrets in `auth`: never log, show or encode it.
+pub struct TurnTarget {
+    pub provider: Provider,
+    pub model: Model,
+    pub auth: Auth,
+    /// The level to request, already clamped to the model.
+    pub level: ThinkingLevel,
+    /// The stored slot preference; `.None` leaves the adapter's default.
+    pub cache_retention: Option<CacheRetention>,
+}
+
+pub enum TurnResolveError {
+    /// No model anywhere in the chain; `slot` is the tier to set up.
+    NotConfigured { slot: str },
+    UnknownModel { provider: str, id: str },
+    /// A provider the old server has and this one cannot run yet.
+    UnsupportedProvider { provider: str },
+}
+
+/// `connection` holds the models that only a live connection can list
+/// (antigravity, chatgpt and the native subscriptions). Nothing fills it yet:
+/// that is the seam for the CLI and desktop discovery.
+pub fn resolve_turn(
+    paths: Paths,
+    key_store: KeyStore,
+    record: Option<std.json.Value>,
+    defaults: SettingsDefaults,
+    dictation: DictationData,
+    connection: Vec<Model>,
+    request: TurnRequest,
+) -> Result<TurnTarget, TurnResolveError> needs { std.sys.Fs, std.sys.Env } {
+    let slot: str = match request {
+        .Role { role } => defaults.role_slot.lookup(role) ?? "strong",
+        _ => "strong",
+    }
+    let spec: Option<EffectiveModelSpec> = match request {
+        .Conversation { chat_settings } => resolve_conversation_spec(chat_settings.clone(), record.clone()),
+        .SideQuestion { chat_settings } => resolve_side_question_spec(chat_settings.clone(), record.clone()),
+        .Role { role } => resolve_role_spec(role, record.clone(), defaults.clone()),
+    }
+    let spec = match spec {
+        .Some { value } => value,
+        .None => return .Err(TurnResolveError.NotConfigured { slot }),
+    }
+    let custom = spec.provider == CUSTOM_PROVIDER_ID
+    let model = if custom {
+        custom_turn_model(paths, key_store, record.clone(), defaults.clone(), dictation, spec.id)
+    } else if spec.provider == "claude-code" {
+        claude_code_model(spec.id)
+    } else if spec.provider == "anthropic" || spec.provider == "openai" || spec.provider == "google" {
+        catalog_model(paths.shared_data_dir, spec.provider, spec.id)
+    } else if spec.provider == "antigravity" || spec.provider == "chatgpt" || is_native_subscription_id(spec.provider) {
+        connection_model(connection, spec.provider, spec.id)
+    } else {
+        return .Err(TurnResolveError.UnsupportedProvider { provider: spec.provider.clone() })
+    }
+    let model = match model {
+        .Some { value } => value,
+        .None => return .Err(TurnResolveError.UnknownModel { provider: spec.provider.clone(), id: spec.id.clone() }),
+    }
+    let level = turn_thinking_level(model, spec.thinking_level.clone(), defaults.default_thinking_order.clone())
+    let auth = turn_auth(paths, key_store, record.clone(), spec.provider)
+    let provider = turn_provider(spec.provider, model.base_url)
+    let cache_retention = slot_cache_retention(record.clone(), slot)
+    .Ok(TurnTarget { provider, model, auth, level, cache_retention })
+}
+
+/// Override, else slot, else nothing. Only background roles have overrides.
+pub fn resolve_role_spec(role: str, record: Option<std.json.Value>, defaults: SettingsDefaults) -> Option<EffectiveModelSpec> {
+    let rec = record ?? std.json.Value.Null
+    let models = obj_get_obj(rec, "models") ?? std.json.Value.Null
+    let override_spec: Option<std.json.Value> = if defaults.background_model_roles.contains(role.clone()) {
+        let agent = obj_get_obj(rec, "agent") ?? std.json.Value.Null
+        let agent_models = obj_get_obj(agent, "models") ?? std.json.Value.Null
+        obj_get(agent_models, role)
+    } else {
+        .None
+    }
+    resolve_model_spec(role, override_spec, models, defaults)
+}
+
+/// The slot's preference, whether or not the slot names a model.
+pub fn slot_cache_retention(record: Option<std.json.Value>, slot: str) -> Option<CacheRetention> {
+    let rec = record ?? std.json.Value.Null
+    let models = obj_get_obj(rec, "models") ?? std.json.Value.Null
+    let entry = obj_get_obj(models, slot) ?? std.json.Value.Null
+    match obj_get_str(entry, "cacheRetention") {
+        .Some { value } => parse_cache_retention(value),
+        .None => .None,
+    }
+}
+
+/// pi-ai's getSupportedThinkingLevels, as level names.
+pub fn model_thinking_levels(model: Model) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if model.reasoning != .Some(true) {
+        out.push("off")
+        return out
+    }
+    let ladder: [str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    for i in 0..7u64 {
+        // 0: unmapped, 1: mapped to a value, 2: mapped to null.
+        let mapped: u8 = 0
+        match model.thinking_level_map {
+            .Some { value } => for e in value {
+                if e.0 == ladder[i] { mapped = if e.1.is_some() { 1u8 } else { 2u8 } }
+            },
+            .None => {},
+        }
+        if mapped == 2u8 { continue }
+        if i >= 5u64 && mapped != 1u8 { continue }
+        out.push(ladder[i].clone())
+    }
+    out
+}
+
+/// A set preference clamps to the nearest supported level; an unset one takes
+/// the first entry of `order` the model supports.
+pub fn turn_thinking_level(model: Model, preference: Option<str>, order: Vec<str>) -> ThinkingLevel {
+    let supported = model_thinking_levels(model)
+    let name: str = match preference {
+        .Some { value } => clamp_level(supported, value),
+        .None => default_level_name(supported, order),
+    }
+    parse_thinking_level(name) ?? ThinkingLevel.Off
+}
+
+fn default_level_name(supported: Vec<str>, order: Vec<str>) -> str {
+    for level in order {
+        if supported.contains(level.clone()) { return level.clone() }
+    }
+    supported.get_cloned(0u64) ?? "off"
+}
+
+/// A full model from the catalog snapshot. Only providers whose rows carry
+/// `api` and `baseUrl` (anthropic, openai, google) resolve here.
+pub fn catalog_model(shared_data_dir: str, provider: str, id: str) -> Option<Model> needs { std.sys.Fs } {
+    let root = match read_json_file(std.path.join(shared_data_dir, "model-catalog.json")) {
+        .Ok { value } => value,
+        _ => return .None,
+    }
+    let rows = match obj_get(root, provider) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    for row in json_items(rows) {
+        if obj_get_str(row, "id") != .Some(id.clone()) { continue }
+        let o = std.json.object()
+        for e in object_entries(row) {
+            if e.0 != "supportedLevels" { o.push(e.0.clone(), e.1.clone()) }
+        }
+        let model = parse_model(o.finish())
+        if model.api.is_none() { return .None }
+        model.provider = provider.clone()
+        return .Some(model)
+    }
+    .None
+}
+
+fn blank_model(provider: str, id: str) -> Model {
+    Model {
+        id: id.clone(),
+        name: id.clone(),
+        api: .None,
+        provider: provider.clone(),
+        base_url: "",
+        reasoning: .Some(false),
+        thinking_level_map: .None,
+        input: .None,
+        cost: .Some(ModelCost { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0, tiers: .None, rest: JsonRest.new() }),
+        context_window: 0.0,
+        max_tokens: 0.0,
+        headers: .None,
+        compat: .None,
+        rest: JsonRest.new(),
+    }
+}
+
+fn text_and_image() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("text")
+    out.push("image")
+    out
+}
+
+/// The CLI's model aliases; it routes and prices them itself.
+pub fn claude_code_model(id: str) -> Option<Model> {
+    let name: str = match id {
+        "opus" => "Claude Opus",
+        "sonnet" => "Claude Sonnet",
+        "haiku" => "Claude Haiku",
+        "fable" => "Claude Fable",
+        _ => return .None,
+    }
+    let levels: Vec<(str, Option<str>)> = Vec.new()
+    levels.push(("off", .None))
+    levels.push(("minimal", .None))
+    for level in ["low", "medium", "high", "xhigh", "max"] {
+        levels.push((level.clone(), .Some(level.clone())))
+    }
+    let m = blank_model("claude-code", id)
+    m.name = name
+    m.api = .Some(Api.ClaudeCodeCli)
+    m.reasoning = .Some(true)
+    m.thinking_level_map = .Some(levels)
+    m.input = .Some(text_and_image())
+    m.context_window = 1000000.0
+    m.max_tokens = 128000.0
+    .Some(m)
+}
+
+/// `.None` unless the endpoint is ready and lists `id`.
+fn custom_turn_model(
+    paths: Paths,
+    key_store: KeyStore,
+    record: Option<std.json.Value>,
+    defaults: SettingsDefaults,
+    dictation: DictationData,
+    id: str,
+) -> Option<Model> needs { std.sys.Fs, std.sys.Env } {
+    let custom = resolve_settings(record.clone(), defaults, dictation).custom_provider
+    let usable = custom.base_url.len() > 0u64
+    if !custom_provider_ready(paths, key_store, record.clone(), usable) { return .None }
+    for entry in custom_model_entries(custom) {
+        if entry.id != id { continue }
+        let m = blank_model(CUSTOM_PROVIDER_ID, id)
+        m.api = .Some(Api.OpenAICompletions)
+        m.base_url = custom.base_url.clone()
+        m.reasoning = .Some(entry.reasoning)
+        // The endpoint's owner authorizes image attempts, whatever discovery said.
+        m.input = .Some(text_and_image())
+        m.context_window = entry.context_window.as_f64() ?? 0.0
+        m.max_tokens = entry.max_tokens.as_f64() ?? 0.0
+        return .Some(m)
+    }
+    .None
+}
+
+fn connection_model(connection: Vec<Model>, provider: str, id: str) -> Option<Model> {
+    for i in 0..connection.len() {
+        if connection[i].provider == provider && connection[i].id == id {
+            return connection.get_cloned(i)
+        }
+    }
+    .None
+}
+
+fn turn_provider(id: str, base_url: str) -> Provider {
+    let name: str = match id {
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        "google" => "Google",
+        "claude-code" => "Claude Code",
+        "antigravity" => "Antigravity",
+        "chatgpt" => "ChatGPT",
+        "github-copilot-subscription" => "GitHub Copilot",
+        "xai-subscription" => "Grok",
+        _ => "Custom endpoint",
+    }
+    let url: Option<str> = if base_url.len() > 0u64 { .Some(base_url.clone()) } else { .None }
+    Provider { id: id.clone(), name, base_url: url }
+}
+
+/// A variable as the old adapters saw it: plain, and absent when blank.
+fn turn_env_value(paths: Paths, key_store: KeyStore, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let raw: Option<str> = if is_writable_auth_key(name) {
+        key_store_key_value(key_store, paths, name)
+    } else {
+        // Not a managed name: the real variable shows even when keys are
+        // ignored, unless auth.json also holds it.
+        let file = read_auth_vars(paths).lookup(name)
+        if file.is_some() && env_keys_ignored() {
+            file
+        } else {
+            match std.sys.Env.var(name) {
+                .Some { value } => .Some(encode_plain_str(value)),
+                .None => file,
+            }
+        }
+    }
+    match raw {
+        .Some { value } => {
+            let plain = decode_internal_str(value)
+            if settings_js_trim(plain).len() > 0u64 { .Some(plain) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+/// CLI and subscription providers own their sign-in, so they get nothing here.
+fn turn_auth(paths: Paths, key_store: KeyStore, record: Option<std.json.Value>, provider: str) -> Auth needs { std.sys.Fs, std.sys.Env } {
+    let auth = Auth { api_key: .None, headers: Vec.new<(str, Option<str>)>(), base_url: .None }
+    if provider == CUSTOM_PROVIDER_ID {
+        // Readiness was checked with the model; a key is read only in apiKey
+        // mode, and only one bound to the configured endpoint.
+        let cp = obj_get_obj(record ?? std.json.Value.Null, "customProvider")
+        let inspect = match cp {
+            .Some { value } => obj_get_str(value, "authMode") == .Some("apiKey"),
+            .None => false,
+        }
+        let state = key_store_custom_auth_state(key_store, paths, inspect, cp)
+        auth.api_key = match state.key {
+            .Some { value } => .Some(decode_internal_str(value)),
+            .None => .Some("not-needed"),
+        }
+    } else if provider == "anthropic" {
+        match turn_env_value(paths, key_store, "ANTHROPIC_AUTH_TOKEN") {
+            .Some { value } => auth.headers.push(("Authorization", .Some("Bearer ${value}"))),
+            .None => {
+                auth.api_key = match turn_env_value(paths, key_store, "ANTHROPIC_OAUTH_TOKEN") {
+                    .Some { value } => .Some(value),
+                    .None => turn_env_value(paths, key_store, "ANTHROPIC_API_KEY"),
+                }
+            },
+        }
+    } else if provider == "openai" {
+        auth.api_key = turn_env_value(paths, key_store, "OPENAI_API_KEY")
+    } else if provider == "google" {
+        auth.api_key = turn_env_value(paths, key_store, "GEMINI_API_KEY")
+    }
+    auth
+}
+
+// ─── Conversation model resolution (settings-resolution.ts) ──────────────────
+
+pub fn resolve_conversation_spec(
+    chat_settings: Option<std.json.Value>,
+    user_settings: Option<std.json.Value>,
+) -> Option<EffectiveModelSpec> {
+    let cs: std.json.Value = chat_settings ?? std.json.Value.Null
+    let us: std.json.Value = user_settings ?? std.json.Value.Null
+    let models = obj_get_obj(us, "models") ?? std.json.Value.Null
+    let strong = obj_get_obj(models, "strong") ?? std.json.Value.Null
+    let chat_model = valid_model(obj_get(cs, "model"))
+    let strong_model = valid_model(obj_get(strong, "model"))
+    let (provider, id) = match chat_model {
+        .Some { value } => value,
+        .None => match strong_model {
+            .Some { value } => value,
+            .None => return .None,
+        },
+    }
+    let thinking_level: Option<str> = match sc_valid_thinking(obj_get_str(cs, "thinkingLevel")) {
+        .Some { value } => Option<str>.Some(value),
+        .None => sc_valid_thinking(obj_get_str(strong, "thinkingLevel")),
+    }
+    .Some(EffectiveModelSpec { provider, id, thinking_level })
+}
+
+// Exact port of old-ts resolveSideQuestionSpec (schema/src/settings-resolution.ts).
+pub fn resolve_side_question_spec(chat_settings: Option<std.json.Value>, user_settings: Option<std.json.Value>) -> Option<EffectiveModelSpec> {
+    let cs: std.json.Value = chat_settings ?? std.json.Value.Null
+    let us: std.json.Value = user_settings ?? std.json.Value.Null
+    let models = obj_get_obj(us, "models") ?? std.json.Value.Null
+    let strong = obj_get_obj(models, "strong") ?? std.json.Value.Null
+    let agent = obj_get_obj(us, "agent") ?? std.json.Value.Null
+    let agent_models = obj_get_obj(agent, "models") ?? std.json.Value.Null
+    let override_obj = obj_get_obj(agent_models, "sideQuestion") ?? std.json.Value.Null
+
+    let chat_model = valid_model(obj_get(cs, "model"))
+    let strong_model = valid_model(obj_get(strong, "model"))
+    let conv_model: Option<(str, str)> = match chat_model {
+        .Some { value } => Option<(str, str)>.Some(value),
+        .None => strong_model,
+    }
+    let override_model = valid_model(obj_get(override_obj, "model"))
+    let model: Option<(str, str)> = match override_model {
+        .Some { value } => Option<(str, str)>.Some(value),
+        .None => conv_model,
+    }
+    let (provider, id) = match model {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let conv_level: Option<str> = match sc_valid_thinking(obj_get_str(cs, "thinkingLevel")) {
+        .Some { value } => Option<str>.Some(value),
+        .None => sc_valid_thinking(obj_get_str(strong, "thinkingLevel")),
+    }
+    let level: Option<str> = match sc_valid_thinking(obj_get_str(override_obj, "thinkingLevel")) {
+        .Some { value } => Option<str>.Some(value),
+        .None => conv_level,
+    }
+    .Some(EffectiveModelSpec { provider, id, thinking_level: level })
+}
+
+priv fn sc_valid_thinking(v: Option<str>) -> Option<str> {
+    match v {
+        .Some { value } => if is_thinking_level(value) { .Some(value.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// pi-ai's clampThinkingLevel over a model's supported level names.
+pub fn clamp_level(supported: Vec<str>, level: str) -> str {
+    if supported.contains(level.clone()) { return level.clone() }
+    let ladder: [str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    let requested: Option<u64> = .None
+    for i in 0..7u64 {
+        if ladder[i] == level {
+            requested = .Some(i)
+            break
+        }
+    }
+    let idx = match requested {
+        .Some { value } => value,
+        .None => return supported.get_cloned(0u64) ?? "off",
+    }
+    for i in idx..7u64 {
+        if supported.contains(ladder[i].clone()) {
+            return ladder[i].clone()
+        }
+    }
+    let j = idx
+    while j > 0u64 {
+        j -= 1u64
+        if supported.contains(ladder[j].clone()) {
+            return ladder[j].clone()
+        }
+    }
+    supported.get_cloned(0u64) ?? "off"
+}

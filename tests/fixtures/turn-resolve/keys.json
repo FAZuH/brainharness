@@ -1,0 +1,7 @@
+{
+	"__learnharness_custom_provider_binding": "{\"version\":1,\"id\":\"0123456789abcdef0123456789abcdef\",\"authMode\":\"apiKey\",\"baseUrl\":\"http://127.0.0.1:9/v1\",\"fileKeyBaseUrl\":\"http://127.0.0.1:9/v1\"}",
+	"CUSTOM_OPENAI_API_KEY": "custom-fake",
+	"ANTHROPIC_API_KEY": "anthropic-fake",
+	"OPENAI_API_KEY": "openai-fake",
+	"GEMINI_API_KEY": "gemini-fake"
+}

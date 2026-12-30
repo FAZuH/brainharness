@@ -205,7 +205,7 @@ priv fn cr_error_code(status: u16, message: str, code: str) -> http.Response {
     json_response(status, o.finish())
 }
 
-// ─── Model catalog helpers (over core.models + settings_routes ss_clamp_level) ─
+// ─── Model catalog helpers (over core.models + core.clamp_level) ─
 
 pub fn validate_chat_settings(levels: core.ModelLevels, settings: std.json.Value) -> Result<(), str> {
     let providers = ss_connection_provider_ids(levels)
@@ -250,7 +250,7 @@ pub fn clamp_chat_level(levels: core.ModelLevels, settings: std.json.Value, stro
     match pair {
         .Some { value: (provider, id) } => match core.supported_levels(levels, provider, id) {
             .Some { value: sup } => {
-                let clamped = ss_clamp_level(sup, level)
+                let clamped = core.clamp_level(sup, level)
                 core.object_set(settings, "thinkingLevel", std.json.Value.Str { value: clamped })
             },
             .None => settings.clone(),

@@ -460,65 +460,6 @@ pub fn side_thread_awaits_answer(thread: std.json.Value) -> bool {
     core.obj_get_str(msgs[msgs.len() - 1u64], "role") == .Some("user")
 }
 
-// Exact port of old-ts resolveSideQuestionSpec (schema/src/settings-resolution.ts).
-pub fn resolve_side_question_spec(chat_settings: Option<std.json.Value>, user_settings: Option<std.json.Value>) -> Option<core.EffectiveModelSpec> {
-    let cs: std.json.Value = chat_settings ?? std.json.Value.Null
-    let us: std.json.Value = user_settings ?? std.json.Value.Null
-    let models = core.obj_get_obj(us, "models") ?? std.json.Value.Null
-    let strong = core.obj_get_obj(models, "strong") ?? std.json.Value.Null
-    let agent = core.obj_get_obj(us, "agent") ?? std.json.Value.Null
-    let agent_models = core.obj_get_obj(agent, "models") ?? std.json.Value.Null
-    let override_obj = core.obj_get_obj(agent_models, "sideQuestion") ?? std.json.Value.Null
-
-    let chat_model = sc_valid_model_pair(core.obj_get(cs, "model"))
-    let strong_model = sc_valid_model_pair(core.obj_get(strong, "model"))
-    let conv_model: Option<(str, str)> = match chat_model {
-        .Some { value } => Option<(str, str)>.Some(value),
-        .None => strong_model,
-    }
-    let override_model = sc_valid_model_pair(core.obj_get(override_obj, "model"))
-    let model: Option<(str, str)> = match override_model {
-        .Some { value } => Option<(str, str)>.Some(value),
-        .None => conv_model,
-    }
-    let (provider, id) = match model {
-        .Some { value } => value,
-        .None => return .None,
-    }
-    let conv_level: Option<str> = match sc_valid_thinking(core.obj_get_str(cs, "thinkingLevel")) {
-        .Some { value } => Option<str>.Some(value),
-        .None => sc_valid_thinking(core.obj_get_str(strong, "thinkingLevel")),
-    }
-    let level: Option<str> = match sc_valid_thinking(core.obj_get_str(override_obj, "thinkingLevel")) {
-        .Some { value } => Option<str>.Some(value),
-        .None => conv_level,
-    }
-    .Some(core.EffectiveModelSpec { provider, id, thinking_level: level })
-}
-
-priv fn sc_valid_model_pair(v: Option<std.json.Value>) -> Option<(str, str)> {
-    let m = match v {
-        .Some { value } => if value.is_object() { value } else { return .None },
-        .None => return .None,
-    }
-    let provider = match core.obj_get_str(m, "provider") {
-        .Some { value } => value,
-        .None => return .None,
-    }
-    let id = match core.obj_get_str(m, "id") {
-        .Some { value } => value,
-        .None => return .None,
-    }
-    .Some((provider, id))
-}
-
-priv fn sc_valid_thinking(v: Option<str>) -> Option<str> {
-    match v {
-        .Some { value } => if core.is_thinking_level(value) { .Some(value.clone()) } else { .None },
-        .None => .None,
-    }
-}
-
 // ─── Seams for unported subsystems ───────────────────────────────────────────
 
 pub fn seam_side_chat_await_compaction(_chat_id: str) {}
@@ -856,7 +797,7 @@ priv fn side_chat_ask_core(
     }
     let dictation = load_dictation_or_empty(paths.shared_data_dir)
     let user_settings = core.read_settings(paths, dictation)
-    let spec = match resolve_side_question_spec(record.settings(), user_settings) {
+    let spec = match core.resolve_side_question_spec(record.settings(), user_settings) {
         .Some { value } => value,
         .None => return models_not_configured_strong_response(),
     }

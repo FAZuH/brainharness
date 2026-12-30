@@ -1,0 +1,24 @@
+chat:none anthropic claude-sonnet-5 anthropic-messages https://api.anthropic.com xhigh text+image 1000000 128000 anthropic-fake - long
+side:none claude-code opus claude-code-cli - xhigh text+image 1000000 128000 - - long
+chat:level anthropic claude-sonnet-5 anthropic-messages https://api.anthropic.com low text+image 1000000 128000 anthropic-fake - long
+side:level claude-code opus claude-code-cli - low text+image 1000000 128000 - - long
+chat:custom custom m1 openai-completions http://127.0.0.1:9/v1 high text+image 1000 7 custom-fake - long
+side:custom claude-code opus claude-code-cli - max text+image 1000000 128000 - - long
+chat:plain custom m2 openai-completions http://127.0.0.1:9/v1 off text+image 8192 4096 custom-fake - long
+side:plain claude-code opus claude-code-cli - xhigh text+image 1000000 128000 - - long
+chat:google google gemini-3.1-pro-preview google-generative-ai https://generativelanguage.googleapis.com/v1beta low text+image 1048576 65536 gemini-fake - long
+side:google claude-code opus claude-code-cli - low text+image 1000000 128000 - - long
+chat:openai openai gpt-5-pro openai-responses https://api.openai.com/v1 high text+image 400000 128000 openai-fake - long
+side:openai claude-code opus claude-code-cli - low text+image 1000000 128000 - - long
+chat:claude claude-code sonnet claude-code-cli - xhigh text+image 1000000 128000 - - long
+side:claude claude-code opus claude-code-cli - xhigh text+image 1000000 128000 - - long
+chat:missing error anthropic catalog has no model nope
+side:missing claude-code opus claude-code-cli - xhigh text+image 1000000 128000 - - long
+role:prober anthropic claude-sonnet-5 anthropic-messages https://api.anthropic.com xhigh text+image 1000000 128000 anthropic-fake - long
+role:teacher anthropic claude-sonnet-5 anthropic-messages https://api.anthropic.com xhigh text+image 1000000 128000 anthropic-fake - long
+role:researcher openai gpt-5 openai-responses https://api.openai.com/v1 high text+image 400000 128000 openai-fake - none
+role:demoBuilder custom m1 openai-completions http://127.0.0.1:9/v1 medium text+image 1000 7 custom-fake - none
+role:extractor custom m2 openai-completions http://127.0.0.1:9/v1 off text+image 8192 4096 custom-fake - none
+role:auditor claude-code haiku claude-code-cli - low text+image 1000000 128000 - - none
+role:visualMaker google gemini-2.5-flash google-generative-ai https://generativelanguage.googleapis.com/v1beta off text+image 1048576 65536 gemini-fake - -
+role:pdfReader google gemini-2.5-flash google-generative-ai https://generativelanguage.googleapis.com/v1beta off text+image 1048576 65536 gemini-fake - -

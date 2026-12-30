@@ -1,0 +1,190 @@
+namespace core
+
+// tests/fixtures/turn-resolve/*.txt is the old server's output for the two
+// JSON files beside it (piEngineForSpec, getAuth and the settings chains).
+
+const TURN_FIXTURES: str = "tests/fixtures/turn-resolve"
+
+fn turn_paths() -> Paths {
+    let paths = test_paths("${TURN_FIXTURES}/settings.json")
+    paths.auth_file = "${TURN_FIXTURES}/keys.json"
+    paths.shared_data_dir = "packages/schema/data"
+    paths
+}
+
+fn turn_model_json(provider: str, id: str) -> str {
+    "{\"provider\":\"${provider}\",\"id\":\"${id}\"}"
+}
+
+fn turn_chat_request() -> TurnRequest {
+    TurnRequest.Conversation { chat_settings: .None }
+}
+
+fn turn_record(text: str) -> Option<std.json.Value> {
+    parse_json(text)
+}
+
+fn turn_line(name: str, result: Result<TurnTarget, TurnResolveError>) -> str {
+    match result {
+        .Err { error } => match error {
+            .NotConfigured { slot } => "${name} not-configured ${slot}",
+            .UnknownModel { provider, id } => "${name} error ${provider} catalog has no model ${id}",
+            .UnsupportedProvider { provider } => "${name} unsupported ${provider}",
+        },
+        .Ok { value } => {
+            let m = value.model
+            let api: str = match m.api {
+                .Some { value: a } => a.as_str(),
+                .None => "-",
+            }
+            let url: str = if m.base_url.len() > 0u64 { m.base_url.clone() } else { "-" }
+            let input = std.text.join(m.input.clone().unwrap_or(Vec.new<str>()), "+")
+            let headers: Vec<str> = Vec.new()
+            for h in value.auth.headers {
+                headers.push("${h.0}=${h.1 ?? "null"}")
+            }
+            let header_text: str = if headers.len() > 0u64 { std.text.join(headers, ",") } else { "-" }
+            let retention: str = match value.cache_retention {
+                .Some { value: r } => r.as_str(),
+                .None => "-",
+            }
+            "${name} ${m.provider} ${m.id} ${api} ${url} ${value.level.as_str()} ${input} ${m.context_window.to_u64()} ${m.max_tokens.to_u64()} ${value.auth.api_key ?? "-"} ${header_text} ${retention}"
+        },
+    }
+}
+
+fn turn_run(record: Option<std.json.Value>, request: TurnRequest) -> Result<TurnTarget, TurnResolveError> needs { std.sys.Fs, std.sys.Env } fails { std.os.Errno } {
+    provide { std.sys.Random.Fixed } {
+        let defaults = load_settings_defaults("packages/schema/data").unwrap_or(turn_no_defaults())
+        let dictation = turn_dictation()
+        let store = key_store_new()?
+        let result = resolve_turn(turn_paths(), store, record, defaults, dictation, Vec.new<Model>(), request)
+        key_store_close(move store)
+        move result
+    }
+}
+
+test "turns resolve as the old server resolves them" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dictation = turn_dictation()
+        let record = read_settings(turn_paths(), dictation)
+        let chats: Vec<(str, str)> = [
+            ("none", ""),
+            ("level", "{\"thinkingLevel\":\"low\"}"),
+            ("custom", "{\"model\":${turn_model_json("custom", "m1")},\"thinkingLevel\":\"max\"}"),
+            ("plain", "{\"model\":${turn_model_json("custom", "m2")}}"),
+            ("google", "{\"model\":${turn_model_json("google", "gemini-3.1-pro-preview")},\"thinkingLevel\":\"minimal\"}"),
+            ("openai", "{\"model\":${turn_model_json("openai", "gpt-5-pro")},\"thinkingLevel\":\"off\"}"),
+            ("claude", "{\"model\":${turn_model_json("claude-code", "sonnet")}}"),
+            ("missing", "{\"model\":${turn_model_json("anthropic", "nope")}}"),
+        ]
+        let got = ""
+        for chat in chats {
+            let settings: Option<std.json.Value> = turn_record(chat.1)
+            let conversation = turn_run(record.clone(), TurnRequest.Conversation { chat_settings: settings.clone() })?
+            got.push("${turn_line("chat:${chat.0}", conversation)}\n")
+            let side = turn_run(record.clone(), TurnRequest.SideQuestion { chat_settings: settings.clone() })?
+            got.push("${turn_line("side:${chat.0}", side)}\n")
+        }
+        for role in ["prober", "teacher", "researcher", "demoBuilder", "extractor", "auditor", "visualMaker", "pdfReader"] {
+            let result = turn_run(record.clone(), TurnRequest.Role { role: role.clone() })?
+            got.push("${turn_line("role:${role}", result)}\n")
+        }
+        std.test.assert_eq_str("turns", got, std.sys.Fs.read_text("${TURN_FIXTURES}/turns.txt")?)
+    }
+}
+
+test "every catalog model defaults and clamps as pi-ai does" {
+    provide { std.sys.SystemFs } {
+        let defaults = load_settings_defaults("packages/schema/data").unwrap_or(turn_no_defaults())
+        let want = std.sys.Fs.read_text("${TURN_FIXTURES}/levels.txt")?
+        let got = ""
+        for row in want.trim().split("\n") {
+            let fields = row.split(" ")
+            let provider: str = fields[0u64].clone()
+            let id: str = fields[1u64].clone()
+            let found = if provider == "claude-code" {
+                claude_code_model(id)
+            } else {
+                catalog_model("packages/schema/data", provider, id)
+            }
+            // A missing model leaves its row out, which fails the comparison.
+            let model = match found {
+                .Some { value } => value,
+                .None => continue,
+            }
+            got.push("${provider} ${id} ${turn_thinking_level(model, .None, defaults.default_thinking_order).as_str()}")
+            for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+                got.push(" ${turn_thinking_level(model, .Some(level.clone()), defaults.default_thinking_order).as_str()}")
+            }
+            got.push("\n")
+        }
+        std.test.assert_eq_str("levels", got, want)
+    }
+}
+
+test "anthropic credentials follow the old environment order" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let record = read_settings(turn_paths(), turn_dictation())
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "   ")
+        let blank = turn_run(record.clone(), turn_chat_request())?
+        assert turn_line("a", blank).contains(" xhigh text+image 1000000 128000 - - long")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "from-env")
+        std.sys.Env.Test.set("ANTHROPIC_OAUTH_TOKEN", "oauth-fake")
+        let oauth = turn_run(record.clone(), turn_chat_request())?
+        assert turn_line("a", oauth).contains(" oauth-fake - long")
+        std.sys.Env.Test.set("ANTHROPIC_AUTH_TOKEN", "token-fake")
+        let token = turn_run(record.clone(), turn_chat_request())?
+        assert turn_line("a", token).contains(" - Authorization=Bearer token-fake long")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        std.sys.Env.Test.unset("ANTHROPIC_AUTH_TOKEN")
+        std.sys.Env.Test.unset("ANTHROPIC_OAUTH_TOKEN")
+        let ignored = turn_run(record.clone(), turn_chat_request())?
+        assert turn_line("a", ignored).contains(" anthropic-fake - long")
+    }
+}
+
+test "turns refuse what they cannot run" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let none = turn_run(.None, turn_chat_request())?
+        std.test.assert_eq_str("empty", turn_line("t", none), "t not-configured strong")
+        let role = turn_run(.None, TurnRequest.Role { role: "pdfReader" })?
+        std.test.assert_eq_str("role slot", turn_line("t", role), "t not-configured vision")
+        let other = turn_run(turn_record("{\"models\":{\"strong\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"a/b\"}}}}"), turn_chat_request())?
+        std.test.assert_eq_str("other", turn_line("t", other), "t unsupported openrouter")
+        let offline = turn_run(turn_record("{\"models\":{\"strong\":{\"model\":{\"provider\":\"antigravity\",\"id\":\"x\"}}}}"), turn_chat_request())?
+        std.test.assert_eq_str("undiscovered", turn_line("t", offline), "t error antigravity catalog has no model x")
+        // Without the binding's id the endpoint is not ready, so it has no models.
+        let unbound = turn_run(turn_record("{\"models\":{\"strong\":{\"model\":{\"provider\":\"custom\",\"id\":\"m1\"}}},\"customProvider\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"authMode\":\"apiKey\",\"models\":[{\"id\":\"m1\"}]}}"), turn_chat_request())?
+        std.test.assert_eq_str("unbound", turn_line("t", unbound), "t error custom catalog has no model m1")
+    }
+}
+
+fn turn_dictation() -> DictationData needs { std.sys.Fs } {
+    load_dictation_data("packages/schema/data").unwrap_or(turn_no_dictation())
+}
+
+fn turn_no_defaults() -> SettingsDefaults {
+    SettingsDefaults {
+        version: 0u64,
+        factory: std.json.Value.Null,
+        model_slots: Vec.new<str>(),
+        background_model_roles: Vec.new<str>(),
+        role_slot: std.Map.new<str, str>(),
+        disclosures: std.Map.new<str, Disclosure>(),
+        default_thinking_order: Vec.new<str>(),
+        cache_retentions: Vec.new<str>(),
+        transcript_width: TranscriptWidth { min_rem: 0u64, max_rem: 0u64, step_rem: 1u64 },
+        extraction_chunk_tokens_floor: 0u64,
+        compaction_threshold_floor: 0u64,
+    }
+}
+
+fn turn_no_dictation() -> DictationData {
+    DictationData {
+        engines: Vec.new<DictationEngine>(),
+        groq_models: Vec.new<str>(),
+        languages: Vec.new<DictationLanguage>(),
+        batch_languages: Vec.new<DictationLanguage>(),
+    }
+}

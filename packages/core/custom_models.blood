@@ -1,0 +1,146 @@
+namespace core
+
+// The custom OpenAI-compatible provider's readiness and model rows.
+
+const CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW: u64 = 8192u64
+const CUSTOM_MODEL_DEFAULT_MAX_TOKENS: u64 = 4096u64
+priv fn models_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+// Approximate JS en-US localeCompare rank for ASCII model-ID characters:
+// whitespace < punctuation (_ - : . @ / + ~) < digits < letters (case-insensitive).
+priv fn locale_char_rank(b: u8) -> u32 {
+    if b == 32u8 { return 10u32 }
+    if b == 95u8 { return 20u32 }
+    if b == 45u8 { return 21u32 }
+    if b == 58u8 { return 22u32 }
+    if b == 46u8 { return 23u32 }
+    if b == 64u8 { return 24u32 }
+    if b == 47u8 { return 25u32 }
+    if b == 43u8 { return 26u32 }
+    if b == 126u8 { return 27u32 }
+    if b >= 48u8 && b <= 57u8 { return 100u32 + b.to_u32() }
+    if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+        return 200u32 + models_ascii_lower(b).to_u32()
+    }
+    if b < 128u8 { return 50u32 + b.to_u32() }
+    300u32 + b.to_u32()
+}
+
+priv fn locale_compare_str(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    let case_tie: Option<Ordering> = .None
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab == bb { continue }
+        let ar = locale_char_rank(ab)
+        let br = locale_char_rank(bb)
+        if ar < br { return .Less }
+        if ar > br { return .Greater }
+        if case_tie.is_none() {
+            // In JS en-US localeCompare, lowercase sorts before uppercase on tie.
+            let a_lower = ab >= 97u8 && ab <= 122u8
+            let b_lower = bb >= 97u8 && bb <= 122u8
+            if a_lower && !b_lower { case_tie = .Some(.Less) }
+            else if !a_lower && b_lower { case_tie = .Some(.Greater) }
+            else if ab < bb { case_tie = .Some(.Less) }
+            else { case_tie = .Some(.Greater) }
+        }
+    }
+    if al < bl { return .Less }
+    if al > bl { return .Greater }
+    case_tie ?? .Equal
+}
+
+/// Whether the old server would have registered the `custom` provider.
+pub fn custom_provider_ready(paths: Paths, key_store: KeyStore, record: Option<std.json.Value>, cp_usable: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !cp_usable { return false }
+    let cp_opt: Option<std.json.Value> = match record {
+        .Some { value } => obj_get_obj(value, "customProvider"),
+        .None => .None,
+    }
+    let cp_auth_mode = match cp_opt {
+        .Some { value } => obj_get_str(value, "authMode") ?? "",
+        .None => "",
+    }
+    if cp_auth_mode != "keyless" && cp_auth_mode != "apiKey" { return false }
+    let auth_state = key_store_custom_auth_state(key_store, paths, cp_auth_mode == "apiKey", cp_opt.clone())
+    if !auth_state.readable { return false }
+    if !custom_binding_matches(cp_opt.clone(), auth_state.binding.clone()) { return false }
+    cp_auth_mode == "keyless" || custom_key_authorized(cp_opt, auth_state)
+}
+
+pub fn custom_model_entries(cp: EffectiveCustomProvider) -> Vec<CatalogModelEntry> {
+    let out: Vec<CatalogModelEntry> = Vec.new()
+    for model in cp.models {
+        let id = match obj_get_str(model, "id") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let pin = obj_get_obj(cp.overrides, id)
+        let reasoning = match pin {
+            .Some { value: p } => match obj_get_bool(p, "reasoning") {
+                .Some { value } => value,
+                .None => obj_get_bool(model, "reasoning") == .Some(true),
+            },
+            .None => obj_get_bool(model, "reasoning") == .Some(true),
+        }
+        let image = obj_get_bool(model, "image") == .Some(true)
+        let input: Vec<str> = Vec.new()
+        input.push("text")
+        if image { input.push("image") }
+        let supported_levels: Vec<str> = Vec.new()
+        if reasoning {
+            supported_levels.push("off")
+            supported_levels.push("minimal")
+            supported_levels.push("low")
+            supported_levels.push("medium")
+            supported_levels.push("high")
+        } else {
+            supported_levels.push("off")
+        }
+        let context_window: std.json.Value = match pin {
+            .Some { value: p } => match obj_get(p, "context") {
+                .Some { value } => value,
+                .None => match obj_get(model, "context") {
+                    .Some { value } => value,
+                    .None => json_u64(CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW),
+                },
+            },
+            .None => match obj_get(model, "context") {
+                .Some { value } => value,
+                .None => json_u64(CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW),
+            },
+        }
+        let max_tokens: std.json.Value = match pin {
+            .Some { value: p } => match obj_get(p, "maxTokens") {
+                .Some { value } => value,
+                .None => match obj_get(model, "maxTokens") {
+                    .Some { value } => value,
+                    .None => json_u64(CUSTOM_MODEL_DEFAULT_MAX_TOKENS),
+                },
+            },
+            .None => match obj_get(model, "maxTokens") {
+                .Some { value } => value,
+                .None => json_u64(CUSTOM_MODEL_DEFAULT_MAX_TOKENS),
+            },
+        }
+        out.push(CatalogModelEntry {
+            id: id.clone(),
+            name: id,
+            provider: CUSTOM_PROVIDER_ID,
+            reasoning,
+            input,
+            supported_levels,
+            cost: .None,
+            context_window,
+            max_tokens,
+        })
+    }
+    out.sort_by { a, b => locale_compare_str(a.id, b.id) }
+    out
+}

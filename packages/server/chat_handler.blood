@@ -284,32 +284,6 @@ pub fn parse_chat_input(input: std.json.Value) -> Result<ChatInput, str> {
     .Err("unknown input type: ${t}")
 }
 
-// ─── Conversation model resolution (settings-resolution.ts) ──────────────────
-
-pub fn resolve_conversation_spec(
-    chat_settings: Option<std.json.Value>,
-    user_settings: Option<std.json.Value>,
-) -> Option<core.EffectiveModelSpec> {
-    let cs: std.json.Value = chat_settings ?? std.json.Value.Null
-    let us: std.json.Value = user_settings ?? std.json.Value.Null
-    let models = core.obj_get_obj(us, "models") ?? std.json.Value.Null
-    let strong = core.obj_get_obj(models, "strong") ?? std.json.Value.Null
-    let chat_model = sc_valid_model_pair(core.obj_get(cs, "model"))
-    let strong_model = sc_valid_model_pair(core.obj_get(strong, "model"))
-    let (provider, id) = match chat_model {
-        .Some { value } => value,
-        .None => match strong_model {
-            .Some { value } => value,
-            .None => return .None,
-        },
-    }
-    let thinking_level: Option<str> = match sc_valid_thinking(core.obj_get_str(cs, "thinkingLevel")) {
-        .Some { value } => Option<str>.Some(value),
-        .None => sc_valid_thinking(core.obj_get_str(strong, "thinkingLevel")),
-    }
-    .Some(core.EffectiveModelSpec { provider, id, thinking_level })
-}
-
 // ─── Transcript guards (util/input-events.ts & native-messages.ts) ──────────
 
 priv fn ch_is_side_question_marker(m: std.json.Value) -> bool {
@@ -1024,7 +998,7 @@ pub fn post_chat_response(
     // 4. Universal turn gate (BYOK): chat.model over strong slot.
     let dictation = load_dictation_or_empty(paths.shared_data_dir)
     let user_settings = core.read_settings(paths, dictation)
-    let conversation = match resolve_conversation_spec(record.settings(), user_settings) {
+    let conversation = match core.resolve_conversation_spec(record.settings(), user_settings) {
         .Some { value } => value,
         .None => return models_not_configured_strong_response(),
     }
@@ -1060,7 +1034,7 @@ pub fn post_chat_response(
     // 7. Submission staleness check (412).
     if ch_is_fresh_submission(input) {
         let fresh_settings = core.read_settings(paths, dictation)
-        let current_spec = match resolve_conversation_spec(post_compaction.settings(), fresh_settings) {
+        let current_spec = match core.resolve_conversation_spec(post_compaction.settings(), fresh_settings) {
             .Some { value } => value,
             .None => return ch_stale_submission_response(),
         }

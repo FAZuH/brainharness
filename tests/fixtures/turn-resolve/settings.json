@@ -1,0 +1,79 @@
+{
+	"models": {
+		"strong": {
+			"model": {
+				"provider": "anthropic",
+				"id": "claude-sonnet-5"
+			},
+			"thinkingLevel": "xhigh",
+			"cacheRetention": "long"
+		},
+		"cheap": {
+			"model": {
+				"provider": "openai",
+				"id": "gpt-5"
+			},
+			"cacheRetention": "none"
+		},
+		"vision": {
+			"model": {
+				"provider": "google",
+				"id": "gemini-2.5-flash"
+			},
+			"thinkingLevel": "off"
+		}
+	},
+	"agent": {
+		"models": {
+			"researcher": {
+				"thinkingLevel": "max"
+			},
+			"extractor": {
+				"model": {
+					"provider": "custom",
+					"id": "m2"
+				},
+				"thinkingLevel": "high"
+			},
+			"demoBuilder": {
+				"model": {
+					"provider": "custom",
+					"id": "m1"
+				}
+			},
+			"auditor": {
+				"model": {
+					"provider": "claude-code",
+					"id": "haiku"
+				},
+				"thinkingLevel": "minimal"
+			},
+			"sideQuestion": {
+				"model": {
+					"provider": "claude-code",
+					"id": "opus"
+				}
+			}
+		}
+	},
+	"customProvider": {
+		"baseUrl": "http://127.0.0.1:9/v1",
+		"authMode": "apiKey",
+		"credentialBindingId": "0123456789abcdef0123456789abcdef",
+		"models": [
+			{
+				"id": "m1",
+				"reasoning": true,
+				"context": 1000
+			},
+			{
+				"id": "m2"
+			}
+		],
+		"overrides": {
+			"m1": {
+				"maxTokens": 7
+			}
+		}
+	}
+}
