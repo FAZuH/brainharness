@@ -193,14 +193,14 @@ test "hooks block a call, rewrite a result and rewrite a prompt" {
         let denied = Hooks.new()
         denied.permission_evaluate.push(te_deny)
         denied.tool_execute_before.push(te_silent_block)
-        let first = te_run(denied, te_call("echo", "{}"), 5000u64) { _ => ToolReturn.Conclude }
+        let first = te_run(denied, te_call("echo", "{\"q\":\"a\"}"), 5000u64) { _ => ToolReturn.Conclude }
         assert first.terminate
         assert te_wire(first.message) == te_error("not allowed")
 
         let silent = Hooks.new()
         silent.tool_execute_before.push(te_silent_block)
         silent.tool_execute_after.push(te_mark)
-        let second = te_run(silent, te_call("echo", "{}"), 5000u64) { _ => ToolReturn.Conclude }
+        let second = te_run(silent, te_call("echo", "{\"q\":\"a\"}"), 5000u64) { _ => ToolReturn.Conclude }
         assert te_wire(second.message) == te_error("Tool execution was blocked")
 
         let after = Hooks.new()
@@ -210,6 +210,66 @@ test "hooks block a call, rewrite a result and rewrite a prompt" {
         let third = te_run(after, te_call("echo", "{\"q\":\"a\"}"), 5000u64) { _ => ToolReturn.Conclude }
         assert te_wire(third.message) == te_error("rewritten")
         assert after.run_session_prompt("hi") == "hi!!"
+    }
+}
+
+fn te_show_args(call: ToolCall) -> ToolVerdict {
+    ToolVerdict.Block { reason: write_json_compact(call.arguments), terminate: false }
+}
+
+fn te_show_args_after(call: ToolCall, outcome: ToolOutcome) -> Option<ToolOutcome> {
+    .Some(error_outcome(write_json_compact(call.arguments)))
+}
+
+test "every tool hook sees the checked arguments" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let permission = Hooks.new()
+        permission.permission_evaluate.push(te_show_args)
+        let before = Hooks.new()
+        before.tool_execute_before.push(te_show_args)
+        let after = Hooks.new()
+        after.tool_execute_after.push(te_show_args_after)
+
+        let first = te_run(permission, te_call("echo", "{\"q\":5}"), 5000u64) { _ => ToolReturn.Conclude }
+        let second = te_run(before, te_call("echo", "{\"q\":5}"), 5000u64) { _ => ToolReturn.Conclude }
+        let third = te_run(after, te_call("echo", "{\"q\":5}"), 5000u64) { _ => ToolReturn.Conclude }
+
+        std.test.assert_eq_str("permission.evaluate", te_wire(first.message), te_error("{\"q\":\"5\"}"))
+        std.test.assert_eq_str("tool.execute.before", te_wire(second.message), te_error("{\"q\":\"5\"}"))
+        std.test.assert_eq_str("tool.execute.after", te_wire(third.message), te_error("{\"q\":\"5\"}"))
+    }
+}
+
+test "arguments that fail validation never reach a hook" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let hooks = Hooks.new()
+        hooks.permission_evaluate.push(te_deny)
+        let done = te_run(hooks, te_call("echo", "{}"), 5000u64) { _ => ToolReturn.Conclude }
+        assert te_wire(done.message) == te_error("Validation failed for tool \"echo\":\n  - q: missing\n\nReceived arguments:\n{}")
+    }
+}
+
+// Hooks have no effects, so a slow one is busy work for the abort to land in.
+fn te_slow_block(call: ToolCall) -> ToolVerdict {
+    let sum: u64 = 0u64
+    for i in 0u64..300_000_000u64 { sum = (sum + i) % 1_000_003u64 }
+    ToolVerdict.Block { reason: "blocked $sum", terminate: false }
+}
+
+test "an abort while the hooks run wins over their verdict" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let hooks = Hooks.new()
+        hooks.tool_execute_before.push(te_slow_block)
+        scope {
+            let token = std.tasks.scope_token()
+            let killer = fork {
+                std.tasks.sleep(std.time.millis(20)) ?? ()
+                token.cancel()
+            }
+            let done = te_run(hooks, te_call("echo", "{\"q\":\"a\"}"), 5000u64) { _ => ToolReturn.Conclude }
+            assert te_wire(done.message) == te_error("Operation aborted")
+            killer.join_ok()
+        }
     }
 }
 

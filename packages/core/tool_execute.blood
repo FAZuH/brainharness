@@ -107,12 +107,6 @@ pub fn execute_tool_call(registry: ToolRegistry, hooks: Hooks, call: ToolCall, t
         let detail: str = decode_internal_str(problem)
         return finish(call, error_outcome("Invalid arguments for tool \"$name\": $detail"), .None)
     }
-    if blocked_outcome(hooks.run_permission_evaluate(call)) is .Some(outcome) {
-        return finish(call, outcome.clone(), .None)
-    }
-    if blocked_outcome(hooks.run_tool_execute_before(call)) is .Some(outcome) {
-        return finish(call, outcome.clone(), .None)
-    }
     let checked: std.Result<std.json.Value, str> = match registry.tools.get_view(at) {
         .Some { value: def } => validate_tool_arguments(call.name, def.spec.parameters, prepared_arguments(def, call)),
         .None => .Err("Tool $name not found"),
@@ -121,6 +115,15 @@ pub fn execute_tool_call(registry: ToolRegistry, hooks: Hooks, call: ToolCall, t
         .Ok { value } => value.clone(),
         .Err { error } => return finish(call, error_outcome(error.clone()), .None),
     }
+    // What the hooks see: the call with the arguments that will actually run.
+    let checked_call: ToolCall = call.clone()
+    checked_call.arguments = arguments.clone()
+    let verdict: ToolVerdict = match hooks.run_permission_evaluate(checked_call) {
+        .Allow => hooks.run_tool_execute_before(checked_call),
+        .Block { reason, terminate } => ToolVerdict.Block { reason: reason.clone(), terminate },
+    }
+    if std.tasks.scope_cancelled() { return finish(call, error_outcome("Operation aborted"), .None) }
+    if blocked_outcome(verdict) is .Some(outcome) { return finish(call, outcome.clone(), .None) }
     let invocation = ToolInvocation { tool_call_id: call.id.clone(), tool_name: call.name.clone(), arguments }
 
     let (elapsed_ms, produced) = run_timed(name, invocation, timeout_ms, run)
@@ -128,6 +131,6 @@ pub fn execute_tool_call(registry: ToolRegistry, hooks: Hooks, call: ToolCall, t
         .Some { value } => value.clone(),
         .None => discarded_outcome(name, timeout_ms),
     }
-    let finished = hooks.run_tool_execute_after(call, outcome)
+    let finished = hooks.run_tool_execute_after(checked_call, outcome)
     finish(call, finished, .Some(elapsed_ms.to_f64()))
 }
