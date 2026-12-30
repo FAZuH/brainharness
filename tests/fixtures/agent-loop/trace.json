@@ -1,0 +1,9270 @@
+{
+ "answer_after_tool": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "Let me ",
+       "look."
+      ]
+     },
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "echo",
+      "args": "{\"q\":\"a\"}"
+     }
+    ],
+    "stop": "toolUse"
+   },
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "Done."
+      ]
+     }
+    ],
+    "stop": "stop"
+   }
+  ],
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Let me "
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Let me look."
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Let me look."
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Let me look."
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Let me look."
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Let me look."
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Let me look."
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c1",
+    "toolName": "echo",
+    "args": {
+     "q": "a"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c1",
+    "toolName": "echo",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "echo a"
+      }
+     ],
+     "details": "echo a"
+    },
+    "isError": false
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo a"
+      }
+     ],
+     "details": "echo a",
+     "isError": false
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo a"
+      }
+     ],
+     "details": "echo a",
+     "isError": false
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Let me look."
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    },
+    "toolResults": [
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "echo a"
+       }
+      ],
+      "details": "echo a",
+      "isError": false
+     }
+    ]
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Done."
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Done."
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Done."
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Done."
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "Let me look."
+       },
+       {
+        "type": "toolCall",
+        "id": "c1",
+        "name": "echo",
+        "arguments": {
+         "q": "a"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "toolUse",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "echo a"
+       }
+      ],
+      "details": "echo a",
+      "isError": false
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "Done."
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Let me look."
+     },
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "echo",
+      "arguments": {
+       "q": "a"
+      }
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "toolUse",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c1",
+    "toolName": "echo",
+    "content": [
+     {
+      "type": "text",
+      "text": "echo a"
+     }
+    ],
+    "details": "echo a",
+    "isError": false
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "Done."
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   }
+  ]
+ },
+ "parallel": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "slow",
+      "args": "{\"q\":\"a\"}"
+     },
+     {
+      "type": "toolCall",
+      "id": "c2",
+      "name": "echo",
+      "args": "{\"q\":\"b\"}"
+     }
+    ],
+    "stop": "toolUse"
+   },
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "ok"
+      ]
+     }
+    ],
+    "stop": "stop"
+   }
+  ],
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "slow",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "slow",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "slow",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "slow",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "slow",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "slow",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "slow",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c1",
+    "toolName": "slow",
+    "args": {
+     "q": "a"
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "args": {
+     "q": "b"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "echo b"
+      }
+     ],
+     "details": "echo b"
+    },
+    "isError": false
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c1",
+    "toolName": "slow",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "slow a"
+      }
+     ],
+     "details": "slow a"
+    },
+    "isError": false
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "slow",
+     "content": [
+      {
+       "type": "text",
+       "text": "slow a"
+      }
+     ],
+     "details": "slow a",
+     "isError": false
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "slow",
+     "content": [
+      {
+       "type": "text",
+       "text": "slow a"
+      }
+     ],
+     "details": "slow a",
+     "isError": false
+    }
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c2",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo b"
+      }
+     ],
+     "details": "echo b",
+     "isError": false
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c2",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo b"
+      }
+     ],
+     "details": "echo b",
+     "isError": false
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "slow",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    },
+    "toolResults": [
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "slow",
+      "content": [
+       {
+        "type": "text",
+        "text": "slow a"
+       }
+      ],
+      "details": "slow a",
+      "isError": false
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c2",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "echo b"
+       }
+      ],
+      "details": "echo b",
+      "isError": false
+     }
+    ]
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "c1",
+        "name": "slow",
+        "arguments": {
+         "q": "a"
+        }
+       },
+       {
+        "type": "toolCall",
+        "id": "c2",
+        "name": "echo",
+        "arguments": {
+         "q": "b"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "toolUse",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "slow",
+      "content": [
+       {
+        "type": "text",
+        "text": "slow a"
+       }
+      ],
+      "details": "slow a",
+      "isError": false
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c2",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "echo b"
+       }
+      ],
+      "details": "echo b",
+      "isError": false
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "ok"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "slow",
+      "arguments": {
+       "q": "a"
+      }
+     },
+     {
+      "type": "toolCall",
+      "id": "c2",
+      "name": "echo",
+      "arguments": {
+       "q": "b"
+      }
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "toolUse",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c1",
+    "toolName": "slow",
+    "content": [
+     {
+      "type": "text",
+      "text": "slow a"
+     }
+    ],
+    "details": "slow a",
+    "isError": false
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "content": [
+     {
+      "type": "text",
+      "text": "echo b"
+     }
+    ],
+    "details": "echo b",
+    "isError": false
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "ok"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   }
+  ]
+ },
+ "refused_in_parallel": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "nope",
+      "args": "{}"
+     },
+     {
+      "type": "toolCall",
+      "id": "c2",
+      "name": "echo",
+      "args": "{}"
+     },
+     {
+      "type": "toolCall",
+      "id": "c3",
+      "name": "echo",
+      "args": "{\"q\":\"c\"}"
+     }
+    ],
+    "stop": "toolUse"
+   },
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "ok"
+      ]
+     }
+    ],
+    "stop": "stop"
+   }
+  ],
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "nope",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "nope",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "nope",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "nope",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "nope",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "nope",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "nope",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c3",
+       "name": "echo",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "nope",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c3",
+       "name": "echo",
+       "arguments": {
+        "q": "c"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "nope",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c3",
+       "name": "echo",
+       "arguments": {
+        "q": "c"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "nope",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c3",
+       "name": "echo",
+       "arguments": {
+        "q": "c"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c1",
+    "toolName": "nope",
+    "args": {}
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c1",
+    "toolName": "nope",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "Tool nope not found"
+      }
+     ],
+     "details": {}
+    },
+    "isError": true
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "args": {}
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "Validation failed for tool \"echo\":\n  - q: missing\n\nReceived arguments:\n{}"
+      }
+     ],
+     "details": {}
+    },
+    "isError": true
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c3",
+    "toolName": "echo",
+    "args": {
+     "q": "c"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c3",
+    "toolName": "echo",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "echo c"
+      }
+     ],
+     "details": "echo c"
+    },
+    "isError": false
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "nope",
+     "content": [
+      {
+       "type": "text",
+       "text": "Tool nope not found"
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "nope",
+     "content": [
+      {
+       "type": "text",
+       "text": "Tool nope not found"
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c2",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "Validation failed for tool \"echo\":\n  - q: missing\n\nReceived arguments:\n{}"
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c2",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "Validation failed for tool \"echo\":\n  - q: missing\n\nReceived arguments:\n{}"
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c3",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo c"
+      }
+     ],
+     "details": "echo c",
+     "isError": false
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c3",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo c"
+      }
+     ],
+     "details": "echo c",
+     "isError": false
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "nope",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {}
+      },
+      {
+       "type": "toolCall",
+       "id": "c3",
+       "name": "echo",
+       "arguments": {
+        "q": "c"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    },
+    "toolResults": [
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "nope",
+      "content": [
+       {
+        "type": "text",
+        "text": "Tool nope not found"
+       }
+      ],
+      "details": {},
+      "isError": true
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c2",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "Validation failed for tool \"echo\":\n  - q: missing\n\nReceived arguments:\n{}"
+       }
+      ],
+      "details": {},
+      "isError": true
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c3",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "echo c"
+       }
+      ],
+      "details": "echo c",
+      "isError": false
+     }
+    ]
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "c1",
+        "name": "nope",
+        "arguments": {}
+       },
+       {
+        "type": "toolCall",
+        "id": "c2",
+        "name": "echo",
+        "arguments": {}
+       },
+       {
+        "type": "toolCall",
+        "id": "c3",
+        "name": "echo",
+        "arguments": {
+         "q": "c"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "toolUse",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "nope",
+      "content": [
+       {
+        "type": "text",
+        "text": "Tool nope not found"
+       }
+      ],
+      "details": {},
+      "isError": true
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c2",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "Validation failed for tool \"echo\":\n  - q: missing\n\nReceived arguments:\n{}"
+       }
+      ],
+      "details": {},
+      "isError": true
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c3",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "echo c"
+       }
+      ],
+      "details": "echo c",
+      "isError": false
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "ok"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "nope",
+      "arguments": {}
+     },
+     {
+      "type": "toolCall",
+      "id": "c2",
+      "name": "echo",
+      "arguments": {}
+     },
+     {
+      "type": "toolCall",
+      "id": "c3",
+      "name": "echo",
+      "arguments": {
+       "q": "c"
+      }
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "toolUse",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c1",
+    "toolName": "nope",
+    "content": [
+     {
+      "type": "text",
+      "text": "Tool nope not found"
+     }
+    ],
+    "details": {},
+    "isError": true
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "content": [
+     {
+      "type": "text",
+      "text": "Validation failed for tool \"echo\":\n  - q: missing\n\nReceived arguments:\n{}"
+     }
+    ],
+    "details": {},
+    "isError": true
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c3",
+    "toolName": "echo",
+    "content": [
+     {
+      "type": "text",
+      "text": "echo c"
+     }
+    ],
+    "details": "echo c",
+    "isError": false
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "ok"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   }
+  ]
+ },
+ "sequential": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "seq",
+      "args": "{\"q\":\"a\"}"
+     },
+     {
+      "type": "toolCall",
+      "id": "c2",
+      "name": "echo",
+      "args": "{\"q\":\"b\"}"
+     }
+    ],
+    "stop": "toolUse"
+   },
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "ok"
+      ]
+     }
+    ],
+    "stop": "stop"
+   }
+  ],
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "seq",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "seq",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "seq",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "seq",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "seq",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "seq",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "seq",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c1",
+    "toolName": "seq",
+    "args": {
+     "q": "a"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c1",
+    "toolName": "seq",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "seq a"
+      }
+     ],
+     "details": "seq a"
+    },
+    "isError": false
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "seq",
+     "content": [
+      {
+       "type": "text",
+       "text": "seq a"
+      }
+     ],
+     "details": "seq a",
+     "isError": false
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "seq",
+     "content": [
+      {
+       "type": "text",
+       "text": "seq a"
+      }
+     ],
+     "details": "seq a",
+     "isError": false
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "args": {
+     "q": "b"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "echo b"
+      }
+     ],
+     "details": "echo b"
+    },
+    "isError": false
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c2",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo b"
+      }
+     ],
+     "details": "echo b",
+     "isError": false
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c2",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo b"
+      }
+     ],
+     "details": "echo b",
+     "isError": false
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "seq",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    },
+    "toolResults": [
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "seq",
+      "content": [
+       {
+        "type": "text",
+        "text": "seq a"
+       }
+      ],
+      "details": "seq a",
+      "isError": false
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c2",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "echo b"
+       }
+      ],
+      "details": "echo b",
+      "isError": false
+     }
+    ]
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "c1",
+        "name": "seq",
+        "arguments": {
+         "q": "a"
+        }
+       },
+       {
+        "type": "toolCall",
+        "id": "c2",
+        "name": "echo",
+        "arguments": {
+         "q": "b"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "toolUse",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "seq",
+      "content": [
+       {
+        "type": "text",
+        "text": "seq a"
+       }
+      ],
+      "details": "seq a",
+      "isError": false
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c2",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "echo b"
+       }
+      ],
+      "details": "echo b",
+      "isError": false
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "ok"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "seq",
+      "arguments": {
+       "q": "a"
+      }
+     },
+     {
+      "type": "toolCall",
+      "id": "c2",
+      "name": "echo",
+      "arguments": {
+       "q": "b"
+      }
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "toolUse",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c1",
+    "toolName": "seq",
+    "content": [
+     {
+      "type": "text",
+      "text": "seq a"
+     }
+    ],
+    "details": "seq a",
+    "isError": false
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "content": [
+     {
+      "type": "text",
+      "text": "echo b"
+     }
+    ],
+    "details": "echo b",
+    "isError": false
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "ok"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   }
+  ]
+ },
+ "tool_failure": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "fail",
+      "args": "{\"q\":\"a\"}"
+     }
+    ],
+    "stop": "toolUse"
+   },
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "sorry"
+      ]
+     }
+    ],
+    "stop": "stop"
+   }
+  ],
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "fail",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "fail",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "fail",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "fail",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c1",
+    "toolName": "fail",
+    "args": {
+     "q": "a"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c1",
+    "toolName": "fail",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "boom"
+      }
+     ],
+     "details": {}
+    },
+    "isError": true
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "fail",
+     "content": [
+      {
+       "type": "text",
+       "text": "boom"
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "fail",
+     "content": [
+      {
+       "type": "text",
+       "text": "boom"
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "fail",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    },
+    "toolResults": [
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "fail",
+      "content": [
+       {
+        "type": "text",
+        "text": "boom"
+       }
+      ],
+      "details": {},
+      "isError": true
+     }
+    ]
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "sorry"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "sorry"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "sorry"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "sorry"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "c1",
+        "name": "fail",
+        "arguments": {
+         "q": "a"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "toolUse",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "fail",
+      "content": [
+       {
+        "type": "text",
+        "text": "boom"
+       }
+      ],
+      "details": {},
+      "isError": true
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "sorry"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "fail",
+      "arguments": {
+       "q": "a"
+      }
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "toolUse",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c1",
+    "toolName": "fail",
+    "content": [
+     {
+      "type": "text",
+      "text": "boom"
+     }
+    ],
+    "details": {},
+    "isError": true
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "sorry"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   }
+  ]
+ },
+ "terminate": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "pose",
+      "args": "{\"q\":\"a\"}"
+     }
+    ],
+    "stop": "toolUse"
+   }
+  ],
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "pose",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "pose",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "pose",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "pose",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c1",
+    "toolName": "pose",
+    "args": {
+     "q": "a"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c1",
+    "toolName": "pose",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "Question posed — the turn ends here; the learner's graded answer arrives as this call's result."
+      }
+     ],
+     "details": null,
+     "terminate": true
+    },
+    "isError": false
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "pose",
+     "content": [
+      {
+       "type": "text",
+       "text": "Question posed — the turn ends here; the learner's graded answer arrives as this call's result."
+      }
+     ],
+     "details": null,
+     "isError": false
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "pose",
+     "content": [
+      {
+       "type": "text",
+       "text": "Question posed — the turn ends here; the learner's graded answer arrives as this call's result."
+      }
+     ],
+     "details": null,
+     "isError": false
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "pose",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    },
+    "toolResults": [
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "pose",
+      "content": [
+       {
+        "type": "text",
+        "text": "Question posed — the turn ends here; the learner's graded answer arrives as this call's result."
+       }
+      ],
+      "details": null,
+      "isError": false
+     }
+    ]
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "c1",
+        "name": "pose",
+        "arguments": {
+         "q": "a"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "toolUse",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "pose",
+      "content": [
+       {
+        "type": "text",
+        "text": "Question posed — the turn ends here; the learner's graded answer arrives as this call's result."
+       }
+      ],
+      "details": null,
+      "isError": false
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "pose",
+      "arguments": {
+       "q": "a"
+      }
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "toolUse",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c1",
+    "toolName": "pose",
+    "content": [
+     {
+      "type": "text",
+      "text": "Question posed — the turn ends here; the learner's graded answer arrives as this call's result."
+     }
+    ],
+    "details": null,
+    "isError": false
+   }
+  ]
+ },
+ "abort_mid_text": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "one ",
+       "two ",
+       "three"
+      ]
+     }
+    ],
+    "stop": "stop"
+   }
+  ],
+  "abortOn": {
+   "type": "message_update",
+   "nth": 2
+  },
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "one "
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "one "
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "aborted",
+     "errorMessage": "Request was aborted",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "one "
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "aborted",
+     "errorMessage": "Request was aborted",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "one "
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "aborted",
+      "errorMessage": "Request was aborted",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "one "
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "aborted",
+    "errorMessage": "Request was aborted",
+    "thinkingLevel": "off"
+   }
+  ]
+ },
+ "abort_mid_tool": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "stop",
+      "args": "{\"q\":\"a\"}"
+     },
+     {
+      "type": "toolCall",
+      "id": "c2",
+      "name": "seq",
+      "args": "{\"q\":\"b\"}"
+     }
+    ],
+    "stop": "toolUse"
+   }
+  ],
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "stop",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "stop",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "stop",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "stop",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "seq",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "stop",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "seq",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "stop",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "seq",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "stop",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "seq",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c1",
+    "toolName": "stop",
+    "args": {
+     "q": "a"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c1",
+    "toolName": "stop",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "stopped"
+      }
+     ],
+     "details": {}
+    },
+    "isError": true
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "stop",
+     "content": [
+      {
+       "type": "text",
+       "text": "stopped"
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "stop",
+     "content": [
+      {
+       "type": "text",
+       "text": "stopped"
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c2",
+    "toolName": "seq",
+    "args": {
+     "q": "b"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c2",
+    "toolName": "seq",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "Operation aborted"
+      }
+     ],
+     "details": {}
+    },
+    "isError": true
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c2",
+     "toolName": "seq",
+     "content": [
+      {
+       "type": "text",
+       "text": "Operation aborted"
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c2",
+     "toolName": "seq",
+     "content": [
+      {
+       "type": "text",
+       "text": "Operation aborted"
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "stop",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "seq",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    },
+    "toolResults": [
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "stop",
+      "content": [
+       {
+        "type": "text",
+        "text": "stopped"
+       }
+      ],
+      "details": {},
+      "isError": true
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c2",
+      "toolName": "seq",
+      "content": [
+       {
+        "type": "text",
+        "text": "Operation aborted"
+       }
+      ],
+      "details": {},
+      "isError": true
+     }
+    ]
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "aborted",
+     "errorMessage": "Request was aborted",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "aborted",
+     "errorMessage": "Request was aborted",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "aborted",
+     "errorMessage": "Request was aborted",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "c1",
+        "name": "stop",
+        "arguments": {
+         "q": "a"
+        }
+       },
+       {
+        "type": "toolCall",
+        "id": "c2",
+        "name": "seq",
+        "arguments": {
+         "q": "b"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "toolUse",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "stop",
+      "content": [
+       {
+        "type": "text",
+        "text": "stopped"
+       }
+      ],
+      "details": {},
+      "isError": true
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c2",
+      "toolName": "seq",
+      "content": [
+       {
+        "type": "text",
+        "text": "Operation aborted"
+       }
+      ],
+      "details": {},
+      "isError": true
+     },
+     {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "aborted",
+      "errorMessage": "Request was aborted",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "stop",
+      "arguments": {
+       "q": "a"
+      }
+     },
+     {
+      "type": "toolCall",
+      "id": "c2",
+      "name": "seq",
+      "arguments": {
+       "q": "b"
+      }
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "toolUse",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c1",
+    "toolName": "stop",
+    "content": [
+     {
+      "type": "text",
+      "text": "stopped"
+     }
+    ],
+    "details": {},
+    "isError": true
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c2",
+    "toolName": "seq",
+    "content": [
+     {
+      "type": "text",
+      "text": "Operation aborted"
+     }
+    ],
+    "details": {},
+    "isError": true
+   },
+   {
+    "role": "assistant",
+    "content": [],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "aborted",
+    "errorMessage": "Request was aborted",
+    "thinkingLevel": "off"
+   }
+  ]
+ },
+ "steer": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "echo",
+      "args": "{\"q\":\"a\"}"
+     }
+    ],
+    "stop": "toolUse"
+   },
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "ok"
+      ]
+     }
+    ],
+    "stop": "stop"
+   }
+  ],
+  "steerOn": {
+   "type": "tool_execution_end",
+   "texts": [
+    "also this",
+    "and this"
+   ]
+  },
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c1",
+    "toolName": "echo",
+    "args": {
+     "q": "a"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c1",
+    "toolName": "echo",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "echo a"
+      }
+     ],
+     "details": "echo a"
+    },
+    "isError": false
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo a"
+      }
+     ],
+     "details": "echo a",
+     "isError": false
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo a"
+      }
+     ],
+     "details": "echo a",
+     "isError": false
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "toolUse",
+     "thinkingLevel": "off"
+    },
+    "toolResults": [
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "echo a"
+       }
+      ],
+      "details": "echo a",
+      "isError": false
+     }
+    ]
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "also this"
+      }
+     ]
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "also this"
+      }
+     ]
+    }
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "and this"
+      }
+     ]
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "and this"
+      }
+     ]
+    }
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "c1",
+        "name": "echo",
+        "arguments": {
+         "q": "a"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "toolUse",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "echo a"
+       }
+      ],
+      "details": "echo a",
+      "isError": false
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "also this"
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "and this"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "ok"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "echo",
+      "arguments": {
+       "q": "a"
+      }
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "toolUse",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c1",
+    "toolName": "echo",
+    "content": [
+     {
+      "type": "text",
+      "text": "echo a"
+     }
+    ],
+    "details": "echo a",
+    "isError": false
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "also this"
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "and this"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "ok"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   }
+  ]
+ },
+ "steer_after_answer": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "first"
+      ]
+     }
+    ],
+    "stop": "stop"
+   },
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "second"
+      ]
+     }
+    ],
+    "stop": "stop"
+   }
+  ],
+  "steerOn": {
+   "type": "message_update",
+   "texts": [
+    "wait"
+   ]
+  },
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "wait"
+      }
+     ]
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "wait"
+      }
+     ]
+    }
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "second"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "second"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "second"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "second"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "first"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "wait"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "second"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "first"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "wait"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "second"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   }
+  ]
+ },
+ "follow_up": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "first"
+      ]
+     }
+    ],
+    "stop": "stop"
+   },
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "second"
+      ]
+     }
+    ],
+    "stop": "stop"
+   },
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "third"
+      ]
+     }
+    ],
+    "stop": "stop"
+   }
+  ],
+  "followUps": [
+   "next",
+   "last"
+  ],
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "next"
+      }
+     ]
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "next"
+      }
+     ]
+    }
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "second"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "second"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "second"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "second"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "last"
+      }
+     ]
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "last"
+      }
+     ]
+    }
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "third"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "third"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "third"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "third"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "first"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "next"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "second"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "last"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "third"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "first"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "next"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "second"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "last"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "third"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   }
+  ]
+ },
+ "truncated": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "cut"
+      ]
+     },
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "echo",
+      "args": "{\"q\":\"a\"}"
+     },
+     {
+      "type": "toolCall",
+      "id": "c2",
+      "name": "echo",
+      "args": "{\"q\":\"b\"}"
+     }
+    ],
+    "stop": "length"
+   },
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "again"
+      ]
+     }
+    ],
+    "stop": "stop"
+   }
+  ],
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "cut"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "cut"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "cut"
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "cut"
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "cut"
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "cut"
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {}
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "cut"
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "cut"
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "cut"
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "length",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c1",
+    "toolName": "echo",
+    "args": {
+     "q": "a"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c1",
+    "toolName": "echo",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+      }
+     ],
+     "details": {}
+    },
+    "isError": true
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c1",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "args": {
+     "q": "b"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "result": {
+     "content": [
+      {
+       "type": "text",
+       "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+      }
+     ],
+     "details": {}
+    },
+    "isError": true
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c2",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c2",
+     "toolName": "echo",
+     "content": [
+      {
+       "type": "text",
+       "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+      }
+     ],
+     "details": {},
+     "isError": true
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "cut"
+      },
+      {
+       "type": "toolCall",
+       "id": "c1",
+       "name": "echo",
+       "arguments": {
+        "q": "a"
+       }
+      },
+      {
+       "type": "toolCall",
+       "id": "c2",
+       "name": "echo",
+       "arguments": {
+        "q": "b"
+       }
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "length",
+     "thinkingLevel": "off"
+    },
+    "toolResults": [
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+       }
+      ],
+      "details": {},
+      "isError": true
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c2",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+       }
+      ],
+      "details": {},
+      "isError": true
+     }
+    ]
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "again"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "again"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "again"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "again"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "stop",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "cut"
+       },
+       {
+        "type": "toolCall",
+        "id": "c1",
+        "name": "echo",
+        "arguments": {
+         "q": "a"
+        }
+       },
+       {
+        "type": "toolCall",
+        "id": "c2",
+        "name": "echo",
+        "arguments": {
+         "q": "b"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "length",
+      "thinkingLevel": "off"
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c1",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+       }
+      ],
+      "details": {},
+      "isError": true
+     },
+     {
+      "role": "toolResult",
+      "toolCallId": "c2",
+      "toolName": "echo",
+      "content": [
+       {
+        "type": "text",
+        "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+       }
+      ],
+      "details": {},
+      "isError": true
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "again"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "stop",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "cut"
+     },
+     {
+      "type": "toolCall",
+      "id": "c1",
+      "name": "echo",
+      "arguments": {
+       "q": "a"
+      }
+     },
+     {
+      "type": "toolCall",
+      "id": "c2",
+      "name": "echo",
+      "arguments": {
+       "q": "b"
+      }
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "length",
+    "thinkingLevel": "off"
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c1",
+    "toolName": "echo",
+    "content": [
+     {
+      "type": "text",
+      "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+     }
+    ],
+    "details": {},
+    "isError": true
+   },
+   {
+    "role": "toolResult",
+    "toolCallId": "c2",
+    "toolName": "echo",
+    "content": [
+     {
+      "type": "text",
+      "text": "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+     }
+    ],
+    "details": {},
+    "isError": true
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "again"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "stop",
+    "thinkingLevel": "off"
+   }
+  ]
+ },
+ "provider_error": {
+  "replies": [
+   {
+    "content": [
+     {
+      "type": "text",
+      "chunks": [
+       "par"
+      ]
+     }
+    ],
+    "stop": "error"
+   }
+  ],
+  "events": [
+   {
+    "type": "agent_start"
+   },
+   {
+    "type": "turn_start"
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "par"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_update",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "par"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "pending"
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "par"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "error",
+     "errorMessage": "upstream broke",
+     "thinkingLevel": "off"
+    }
+   },
+   {
+    "type": "turn_end",
+    "message": {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "par"
+      }
+     ],
+     "api": "openai-completions",
+     "provider": "custom",
+     "model": "m1",
+     "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 0,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "total": 0
+      }
+     },
+     "stopReason": "error",
+     "errorMessage": "upstream broke",
+     "thinkingLevel": "off"
+    },
+    "toolResults": []
+   },
+   {
+    "type": "agent_end",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "par"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "custom",
+      "model": "m1",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 0
+       }
+      },
+      "stopReason": "error",
+      "errorMessage": "upstream broke",
+      "thinkingLevel": "off"
+     }
+    ]
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "par"
+     }
+    ],
+    "api": "openai-completions",
+    "provider": "custom",
+    "model": "m1",
+    "usage": {
+     "input": 0,
+     "output": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 0,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    },
+    "stopReason": "error",
+    "errorMessage": "upstream broke",
+    "thinkingLevel": "off"
+   }
+  ]
+ }
+}

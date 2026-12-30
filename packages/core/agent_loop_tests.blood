@@ -1,0 +1,325 @@
+namespace core
+
+// Each scenario of tests/fixtures/agent-loop/trace.json holds scripted model
+// replies and what pi-agent-core 1.10.0 reported and saved for them.
+
+priv fn al_field(value: std.json.Value, key: str) -> std.json.Value {
+    obj_get(value, key) ?? std.json.Value.Null
+}
+
+priv fn al_str(value: std.json.Value, key: str) -> str {
+    obj_get_str(value, key) ?? ""
+}
+
+priv fn al_list(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match obj_get(value, key) {
+        .Some { value: list } => json_items(list),
+        .None => [],
+    }
+}
+
+// Keys sorted and clock readings dropped.
+priv fn al_canon(value: std.json.Value) -> std.json.Value {
+    if value.is_array() {
+        let out: Vec<std.json.Value> = []
+        for item in json_items(value) { out.push(al_canon(item)) }
+        return json_list(out)
+    }
+    if !value.is_object() { return value.clone() }
+    let entries: Vec<(str, std.json.Value)> = object_entries(value)
+    let keys: Vec<str> = []
+    for entry in entries {
+        if entry.0 != "timestamp" && entry.0 != "durationMs" { keys.push(entry.0.clone()) }
+    }
+    keys.sort()
+    let o = std.json.object()
+    for key in keys { o.push(key.clone(), al_canon(al_field(value, key))) }
+    o.finish()
+}
+
+priv fn al_wire(value: std.json.Value) -> str {
+    write_json_compact(al_canon(value))
+}
+
+priv fn al_user(text: str) -> Message {
+    parse_message(parse_json("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${write_json_string(text)}}],\"timestamp\":1}") ?? std.json.Value.Null)
+}
+
+// The events one scripted reply produces.
+priv fn al_reply(model: Model, script: std.json.Value) -> Reply {
+    let reply: Reply = reply_new(model, 1.0)
+    reply_start(mut reply)
+    for block in al_list(script, "content") {
+        if al_str(block, "type") == "text" {
+            let at: u64 = reply_open(mut reply, ReplyBlock { kind: ReplyKind.Text })
+            for chunk in al_list(block, "chunks") { reply_delta(mut reply, at, value_as_str(chunk) ?? "") }
+            reply_finish_block(mut reply, at)
+        } else {
+            let at: u64 = reply_open(mut reply, ReplyBlock { kind: ReplyKind.ToolCall, id: al_str(block, "id"), name: al_str(block, "name") })
+            reply_delta(mut reply, at, al_str(block, "args"))
+            reply_finish_block(mut reply, at)
+        }
+    }
+    if al_str(script, "stop") == "error" {
+        reply_fail(mut reply, StopReason.Error, "upstream broke", .None)
+    } else {
+        reply.stop_reason = parse_stop_reason(al_str(script, "stop")) ?? StopReason.Stop
+        reply_done(mut reply)
+    }
+    reply
+}
+
+// A provider that, like the live one, ends as aborted once cancelled, keeping
+// the text it had handed out.
+priv layer Llm.Replay(move replies: Vec<std.json.Value>): Llm needs { http.Client, std.tasks.Tasks } {
+    let opened: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn open(request: LlmRequest) -> LlmStream {
+        let at: u64 = opened.fetch_add(1, std.sync.Ordering.SeqCst)
+        let reply: Reply = if at < replies.len() { al_reply(request.model, replies[at]) } else { reply_new(request.model, 1.0) }
+        if request.options.cancel is .Some(token) {
+            if token.is_cancelled() {
+                let gone: Reply = reply_new(request.model, 1.0)
+                reply_fail(mut gone, StopReason.Aborted, "Request was aborted", .None)
+                return LlmStream { reply: gone, wire: LlmWire.Closed, cancel: .Some(token.clone()) }
+            }
+        }
+        let cancel: Option<std.tasks.CancelToken> = match request.options.cancel {
+            .Some(token) => .Some(token.clone()),
+            .None => .None,
+        }
+        LlmStream { reply, wire: LlmWire.Closed, cancel }
+    }
+    fn next(mut stream: LlmStream) -> Option<StreamEvent> {
+        if stream.at >= stream.reply.events.len() { return .None }
+        if stream.cancel is .Some(token) {
+            let first: bool = stream.at == 0
+            if token.is_cancelled() && !first {
+                let partial: Reply = reply_new(Model { id: stream.reply.model.clone(), ..al_model() }, 1.0)
+                for i in 0..stream.at {
+                    match stream.reply.events[i] {
+                        .TextStart { .. } => { let _ = reply_open(mut partial, ReplyBlock { kind: ReplyKind.Text }) },
+                        .TextDelta { content_index, delta } => reply_delta(mut partial, content_index, delta),
+                        _ => {},
+                    }
+                }
+                reply_fail(mut partial, StopReason.Aborted, "Request was aborted", .None)
+                stream.at = stream.reply.events.len()
+                return .Some(partial.events[partial.events.len() - 1].clone())
+            }
+        }
+        let event: StreamEvent = stream.reply.events[stream.at].clone()
+        stream.at += 1
+        .Some(event)
+    }
+    fn close(move stream: LlmStream) { llm_close(move stream) }
+}
+
+priv layer AgentHost.Replay(
+    scenario: view std.json.Value,
+    control: view AgentControl,
+    events: view std.sync.Mutex<Vec<str>>,
+    decisions: view std.sync.Mutex<Vec<TurnDecision>>,
+): AgentHost {
+    fn emit(event: AgentEvent) {
+        let wire: std.json.Value = event.to_json()
+        let kind: str = al_str(wire, "type")
+        events.with { mut out => out.push(al_wire(wire)) }
+        let abort: std.json.Value = al_field(scenario, "abortOn")
+        if al_str(abort, "type") == kind {
+            let seen: u64 = 0
+            events.with { mut out =>
+                for line in out {
+                    if al_str(parse_json(line) ?? std.json.Value.Null, "type") == kind { seen += 1 }
+                }
+            }
+            if seen == (obj_get_u64(abort, "nth") ?? 0) { control.abort() }
+        }
+        let steer: std.json.Value = al_field(scenario, "steerOn")
+        if al_str(steer, "type") == kind {
+            let seen: u64 = 0
+            events.with { mut out =>
+                for line in out {
+                    if al_str(parse_json(line) ?? std.json.Value.Null, "type") == kind { seen += 1 }
+                }
+            }
+            if seen == 1 {
+                for text in al_list(steer, "texts") { control.steer(al_user(value_as_str(text) ?? "")) }
+            }
+        }
+    }
+    fn finish_turn(turn: FinishedTurn) -> TurnDecision {
+        decisions.with { mut queue => queue.pop() ?? TurnDecision.Default }
+    }
+    fn prepare_next_turn(messages: Vec<Message>) -> Vec<Message> { [] }
+    fn prepare_request(messages: Vec<Message>) -> Result<(), str> {
+        if al_str(scenario, "refuse") == "" { .Ok(()) } else { .Err(al_str(scenario, "refuse")) }
+    }
+    fn convert_to_llm(messages: Vec<Message>) -> Vec<Message> { agent_llm_messages(messages) }
+}
+
+priv layer AgentTools.Replay(move abort: std.tasks.CancelSource): AgentTools needs { std.tasks.Tasks } {
+    defer std.tasks.CancelSource.close(move abort)
+    fn run(invocation: ToolInvocation) -> ToolReturn {
+        let name: str = invocation.tool_name.clone()
+        let q: str = al_str(invocation.arguments, "q")
+        if name == "slow" { try { std.tasks.sleep(std.time.millis(100))? } catch { std.tasks.Cancelled { .. } => {} } }
+        if name == "stop" {
+            abort.cancel()
+            while !std.tasks.scope_cancelled() {
+                try { std.tasks.sleep(std.time.millis(2))? } catch { std.tasks.Cancelled { .. } => break }
+            }
+            return ToolReturn.Failed { message: "stopped" }
+        }
+        if name == "fail" { return ToolReturn.Failed { message: "boom" } }
+        if name == "pose" { return ToolReturn.Question }
+        ToolReturn.Text { text: "$name $q" }
+    }
+}
+
+priv fn al_model() -> Model {
+    let model: Model = blank_model(CUSTOM_PROVIDER_ID, "m1")
+    model.api = .Some(Api.OpenAICompletions)
+    model
+}
+
+priv fn al_config() -> AgentConfig {
+    let schema = parse_json("{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}") ?? std.json.Value.Null
+    let registry: ToolRegistry = ToolRegistry.new()
+    for name in ["echo", "seq", "slow", "fail", "pose", "stop"] {
+        let mode: ExecutionMode = if name == "seq" || name == "stop" { ExecutionMode.Sequential } else { ExecutionMode.Parallel }
+        let def = ToolDef { spec: ToolSpec { name: name.clone(), description: name.clone(), parameters: schema.clone() }, mode, prepare: .None }
+        assert registry.register(move def) is .Ok(_)
+    }
+    AgentConfig {
+        target: TurnTarget {
+            provider: Provider { id: CUSTOM_PROVIDER_ID, name: "Custom endpoint", base_url: .None },
+            model: al_model(),
+            auth: Auth { api_key: .None, headers: [], base_url: .None },
+            level: ThinkingLevel.Off,
+            cache_retention: .None,
+        },
+        system_prompt: .None,
+        session_id: "chat-1",
+        registry,
+        hooks: Hooks.new(),
+    }
+}
+
+priv struct AlRun {
+    events: Vec<str>,
+    messages: Vec<str>,
+    requests: u64,
+}
+
+// `decisions` answers `finish_turn`, last first.
+priv fn al_run(scenario: std.json.Value, move start: Vec<Message>, move decisions: Vec<TurnDecision>) -> AlRun needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let config: AgentConfig = al_config()
+    let control: AgentControl = AgentControl.new()
+    let replies: Vec<std.json.Value> = al_list(scenario, "replies")
+    let log: Vec<str> = []
+    let events: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(move log)
+    let answers: std.sync.Mutex<Vec<TurnDecision>> = std.sync.Mutex.new(move decisions)
+    for text in al_list(scenario, "followUps") { control.follow_up(al_user(value_as_str(text) ?? "")) }
+    let transcript: Vec<Message> = start
+    provide { Llm.Replay(move replies), AgentHost.Replay(scenario, control, events, answers), AgentTools.Replay(control.cancel.share()) } {
+        run_agent(config, control, mut transcript, [])
+    }
+    AgentControl.close(move control)
+    let messages: Vec<str> = []
+    for m in transcript { messages.push(al_wire(m.to_json())) }
+    let _ = std.sync.Mutex.into_inner(move answers)
+    let seen: Vec<str> = std.sync.Mutex.into_inner(move events)
+    // Every request ends in one assistant `message_end`.
+    let requests: u64 = 0
+    for line in seen {
+        let wire: std.json.Value = al_script(line)
+        if al_str(wire, "type") == "message_end" && al_str(al_field(wire, "message"), "role") == "assistant" { requests += 1 }
+    }
+    AlRun { events: seen, messages, requests }
+}
+
+priv fn al_script(text: str) -> std.json.Value {
+    parse_json(text) ?? std.json.Value.Null
+}
+
+priv fn al_kinds(events: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for line in events { out.push(al_str(al_script(line), "type")) }
+    std.text.join(out, " ")
+}
+
+test "events and saved messages match the old library on the same replies" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let fixture = al_script(std.sys.Fs.read_text("tests/fixtures/agent-loop/trace.json")?)
+            let count: u64 = 0
+            for entry in object_entries(fixture) {
+                let got: AlRun = al_run(entry.1, [al_user("hi")], [])
+                let want: Vec<std.json.Value> = al_list(entry.1, "events")
+                for i in 0..std.num.min<u64>(want.len(), got.events.len()) {
+                    std.test.assert_eq_str("${entry.0} event $i", got.events[i], al_wire(want[i]))
+                }
+                std.test.assert_eq_str("${entry.0} events", "${got.events.len()}", "${want.len()}")
+                let saved: Vec<std.json.Value> = al_list(entry.1, "messages")
+                std.test.assert_eq_str("${entry.0} messages", "${got.messages.len()}", "${saved.len()}")
+                for i in 0..saved.len() {
+                    std.test.assert_eq_str("${entry.0} message $i", got.messages[i], al_wire(saved[i]))
+                }
+                count += 1
+            }
+            assert count == 13
+        }
+    }
+}
+
+test "an empty reply cut off by the output limit is a failed one" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let got: AlRun = al_run(al_script("{\"replies\":[{\"content\":[{\"type\":\"text\",\"chunks\":[\" \"]}],\"stop\":\"length\"}]}"), [al_user("hi")], [])
+            let saved = al_script(got.messages[1])
+            assert al_str(saved, "stopReason") == "error"
+            assert al_str(saved, "errorMessage").starts_with("The model hit an output limit")
+        }
+    }
+}
+
+test "finish_turn can end the turn or ask for one more request" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let scenario = al_script("{\"replies\":[{\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"echo\",\"args\":\"{\\\"q\\\":\\\"a\\\"}\"}],\"stop\":\"toolUse\"},{\"content\":[],\"stop\":\"stop\"}]}")
+            let ended: AlRun = al_run(scenario, [al_user("hi")], [TurnDecision.End])
+            assert ended.requests == 1
+            let plain = al_script("{\"replies\":[{\"content\":[],\"stop\":\"stop\"},{\"content\":[],\"stop\":\"stop\"}]}")
+            let again: AlRun = al_run(plain, [al_user("hi")], [TurnDecision.Continue])
+            assert again.requests == 2
+        }
+    }
+}
+
+test "a refused request and a transcript with nothing to answer are reported" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let refused: AlRun = al_run(al_script("{\"refuse\":\"too big\"}"), [al_user("hi")], [])
+            std.test.assert_eq_str("kinds", al_kinds(refused.events), "agent_start turn_start message_start message_end turn_end agent_end")
+            assert al_str(al_script(refused.messages[1]), "errorMessage") == "too big"
+            let empty: AlRun = al_run(al_script("{}"), [], [])
+            std.test.assert_eq_str("error", std.text.join(empty.events, ""), "{\"errorText\":\"No messages to continue from\",\"type\":\"error\"}")
+        }
+    }
+}
+
+test "argument text that is too deep or broken is refused, never run empty" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let deep: str = "{\"q\":"
+            for _ in 0..100000 { deep.push("[") }
+            for raw in [deep, "{\"q\" 1}"] {
+                let script: str = "{\"replies\":[{\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"echo\",\"args\":${write_json_string(raw)}}],\"stop\":\"toolUse\"},{\"content\":[],\"stop\":\"stop\"}]}"
+                let got: AlRun = al_run(al_script(script), [al_user("hi")], [])
+                let result = al_script(got.messages[2])
+                assert al_field(result, "isError") is .Bool { value: true }
+                assert write_json_compact(result).contains("Invalid arguments for tool")
+            }
+        }
+    }
+}

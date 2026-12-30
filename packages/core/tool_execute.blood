@@ -19,6 +19,8 @@ pub struct ToolExecution {
     pub message: ToolResultMessage,
     /// The turn ends if every result of the batch says so.
     pub terminate: bool,
+    /// The result itself says it is an error (only invalid input does).
+    pub result_is_error: bool,
 }
 
 /// True when the batch is not empty and every result ends the turn.
@@ -38,7 +40,7 @@ fn epoch_ms() -> f64 needs { std.sys.Clock } {
 
 fn finish(call: ToolCall, outcome: ToolOutcome, duration_ms: Option<f64>) -> ToolExecution needs { std.sys.Clock } {
     let message = tool_result_message(call, outcome, duration_ms, epoch_ms())
-    ToolExecution { message, terminate: outcome.terminate }
+    ToolExecution { message, terminate: outcome.terminate, result_is_error: outcome.result_is_error }
 }
 
 fn blocked_outcome(verdict: ToolVerdict) -> Option<ToolOutcome> {
@@ -93,19 +95,36 @@ fn run_timed(name: str, invocation: ToolInvocation, timeout_ms: u64, run: (ToolI
     (elapsed_ms, produced)
 }
 
-/// `run` is the tool's body; it reports failure as `ToolReturn.Failed` or
-/// `ToolReturn.Invalid` and is expected to notice scope cancellation. A body
-/// that ignores it holds the call until it returns.
-pub fn execute_tool_call(registry: ToolRegistry, hooks: Hooks, call: ToolCall, timeout_ms: u64, run: (ToolInvocation) -> ToolReturn) -> ToolExecution needs { std.tasks.Tasks, std.sys.Clock } {
-    if std.tasks.scope_cancelled() { return finish(call, error_outcome("Operation aborted"), .None) }
+/// A call that passed lookup, validation and the hooks, ready to run.
+pub struct ReadyToolCall {
+    pub name: str,
+    pub invocation: ToolInvocation,
+    /// The call with the arguments that will actually run, for the after hook.
+    pub checked: ToolCall,
+}
+
+pub enum PreparedToolCall {
+    Ready { call: ReadyToolCall },
+    /// Settled without running the tool.
+    Refused { execution: ToolExecution },
+}
+
+fn refused(call: ToolCall, outcome: ToolOutcome) -> PreparedToolCall needs { std.sys.Clock } {
+    PreparedToolCall.Refused { execution: finish(call, outcome, .None) }
+}
+
+/// Everything before the tool's body: lookup, argument checks and the two
+/// hooks that can block.
+pub fn prepare_tool_call(registry: ToolRegistry, hooks: Hooks, call: ToolCall) -> PreparedToolCall needs { std.tasks.Tasks, std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return refused(call, error_outcome("Operation aborted")) }
     let name: str = decode_internal_str(call.name)
     let at: u64 = match tool_position(registry, call.name) {
         .Some { value } => value,
-        .None => return finish(call, error_outcome("Tool $name not found"), .None),
+        .None => return refused(call, error_outcome("Tool $name not found")),
     }
     if call.arguments_error is .Some(problem) {
         let detail: str = decode_internal_str(problem)
-        return finish(call, error_outcome("Invalid arguments for tool \"$name\": $detail"), .None)
+        return refused(call, error_outcome("Invalid arguments for tool \"$name\": $detail"))
     }
     let checked: std.Result<std.json.Value, str> = match registry.tools.get_view(at) {
         .Some { value: def } => validate_tool_arguments(call.name, def.spec.parameters, prepared_arguments(def, call)),
@@ -113,7 +132,7 @@ pub fn execute_tool_call(registry: ToolRegistry, hooks: Hooks, call: ToolCall, t
     }
     let arguments: std.json.Value = match checked {
         .Ok { value } => value.clone(),
-        .Err { error } => return finish(call, error_outcome(error.clone()), .None),
+        .Err { error } => return refused(call, error_outcome(error.clone())),
     }
     // What the hooks see: the call with the arguments that will actually run.
     let checked_call: ToolCall = call.clone()
@@ -122,15 +141,37 @@ pub fn execute_tool_call(registry: ToolRegistry, hooks: Hooks, call: ToolCall, t
         .Allow => hooks.run_tool_execute_before(checked_call),
         .Block { reason, terminate } => ToolVerdict.Block { reason: reason.clone(), terminate },
     }
-    if std.tasks.scope_cancelled() { return finish(call, error_outcome("Operation aborted"), .None) }
-    if blocked_outcome(verdict) is .Some(outcome) { return finish(call, outcome.clone(), .None) }
+    if std.tasks.scope_cancelled() { return refused(call, error_outcome("Operation aborted")) }
+    if blocked_outcome(verdict) is .Some(outcome) { return refused(call, outcome.clone()) }
     let invocation = ToolInvocation { tool_call_id: call.id.clone(), tool_name: call.name.clone(), arguments }
+    PreparedToolCall.Ready { call: ReadyToolCall { name, invocation, checked: checked_call } }
+}
 
+/// The body alone, safe on a worker thread. `run` reports failure as
+/// `ToolReturn.Failed` or `ToolReturn.Invalid` and is expected to notice scope
+/// cancellation. A body that ignores it holds the call until it returns.
+pub fn run_tool_body(name: str, invocation: ToolInvocation, timeout_ms: u64, run: (ToolInvocation) -> ToolReturn) -> (u64, ToolOutcome) needs { std.tasks.Tasks, std.sys.Clock } {
     let (elapsed_ms, produced) = run_timed(name, invocation, timeout_ms, run)
     let outcome: ToolOutcome = match produced {
         .Some { value } => value.clone(),
         .None => discarded_outcome(name, timeout_ms),
     }
-    let finished = hooks.run_tool_execute_after(checked_call, outcome)
-    finish(call, finished, .Some(elapsed_ms.to_f64()))
+    (elapsed_ms, outcome)
+}
+
+/// The after hook and the result message of a call whose body ran.
+pub fn finish_tool_call(hooks: Hooks, checked: ToolCall, elapsed_ms: u64, outcome: ToolOutcome) -> ToolExecution needs { std.sys.Clock } {
+    let finished = hooks.run_tool_execute_after(checked, outcome)
+    finish(checked, finished, .Some(elapsed_ms.to_f64()))
+}
+
+/// One call from start to result; `run` as in `run_tool_call`.
+pub fn execute_tool_call(registry: ToolRegistry, hooks: Hooks, call: ToolCall, timeout_ms: u64, run: (ToolInvocation) -> ToolReturn) -> ToolExecution needs { std.tasks.Tasks, std.sys.Clock } {
+    match prepare_tool_call(registry, hooks, call) {
+        .Ready { call: ready } => {
+            let (elapsed_ms, outcome) = run_tool_body(ready.name, ready.invocation, timeout_ms, run)
+            finish_tool_call(hooks, ready.checked, elapsed_ms, outcome)
+        },
+        .Refused { execution } => execution.clone(),
+    }
 }

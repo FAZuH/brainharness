@@ -1,0 +1,142 @@
+namespace core
+
+// One model request, from the transcript to the finished assistant message.
+
+priv fn agent_context(config: AgentConfig, transcript: Vec<Message>) -> Context needs { AgentHost } {
+    let shaped: Vec<Message> = config.hooks.run_session_context(transcript.clone())
+    let system: Option<str> = match config.system_prompt {
+        .Some(prompt) => .Some(config.hooks.run_session_prompt(prompt)),
+        .None => .None,
+    }
+    config.hooks.run_model_request(Context {
+        system_prompt: system,
+        messages: AgentHost.convert_to_llm(shaped),
+        tools: config.registry.specs(),
+    })
+}
+
+// The reply so far, rebuilt from the events, for `message_update`.
+priv fn agent_partial(template: Reply, blocks: Vec<ReplyBlock>) -> AssistantMessage {
+    let reply: Reply = Reply {
+        blocks: blocks.clone(),
+        api: template.api.clone(),
+        provider: template.provider.clone(),
+        model: template.model.clone(),
+        timestamp: template.timestamp,
+        usage: template.usage.clone(),
+        response_id: template.response_id.clone(),
+        response_model: template.response_model.clone(),
+        provider_thinking_level: template.provider_thinking_level.clone(),
+        order: template.order.clone(),
+    }
+    reply_message(reply)
+}
+
+// Applies one event to the partial blocks. An event that does not fit the
+// blocks so far changes nothing; the closing message is what counts.
+priv fn agent_apply(event: StreamEvent, mut blocks: Vec<ReplyBlock>) -> bool {
+    match event {
+        .TextStart { content_index } => agent_open(mut blocks, content_index, ReplyBlock { kind: ReplyKind.Text }),
+        .ThinkingStart { content_index } => agent_open(mut blocks, content_index, ReplyBlock { kind: ReplyKind.Thinking }),
+        .ToolCallStart { content_index, id, name } => agent_open(mut blocks, content_index, ReplyBlock { kind: ReplyKind.ToolCall, id: id.clone(), name: name.clone() }),
+        .TextDelta { content_index, delta } => agent_grow(mut blocks, content_index, delta),
+        .ThinkingDelta { content_index, delta } => agent_grow(mut blocks, content_index, delta),
+        .ToolCallDelta { content_index, delta } => agent_grow(mut blocks, content_index, delta),
+        .TextEnd { content_index, .. } => content_index < blocks.len(),
+        .ThinkingEnd { content_index, .. } => content_index < blocks.len(),
+        .ToolCallEnd { content_index, tool_call } => {
+            if content_index >= blocks.len() { return false }
+            blocks[content_index].id = tool_call.id.clone()
+            blocks[content_index].name = tool_call.name.clone()
+            blocks[content_index].arguments = .Some(tool_call.arguments.clone())
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn agent_open(mut blocks: Vec<ReplyBlock>, at: u64, move block: ReplyBlock) -> bool {
+    if at != blocks.len() { return false }
+    blocks.push(block)
+    true
+}
+
+priv fn agent_grow(mut blocks: Vec<ReplyBlock>, at: u64, delta: str) -> bool {
+    if at >= blocks.len() { return false }
+    blocks[at].body.push(delta)
+    true
+}
+
+// A reply that spent its whole output on nothing the learner can see is a
+// failed one, so that it can be retried (old server, issue 642).
+priv fn agent_guard_length(config: AgentConfig, mut message: AssistantMessage) {
+    if (message.stop_reason ?? StopReason.Stop) != StopReason.Length { return }
+    for block in message.content {
+        if block is .ToolCall { .. } { return }
+        if block is .Text { block: text } {
+            if !std.text.trim(decode_internal_str(text.text)).is_empty() { return }
+        }
+    }
+    let custom: str = if config.target.model.provider == CUSTOM_PROVIDER_ID {
+        " Check the model's maximum output in Settings → Providers → Custom endpoint."
+    } else {
+        ""
+    }
+    message.stop_reason = .Some(StopReason.Error)
+    if !message.rest.order.contains("errorMessage") { message.rest.order.push("errorMessage") }
+    message.error_message = .Some(encode_plain_str("The model hit an output limit before this response produced a reply. Lower the thinking level if supported.$custom If Retry isn't available, send a new message to continue."))
+}
+
+// Streams one reply, emitting its message events.
+priv fn agent_reply(config: AgentConfig, control: AgentControl, transcript: Vec<Message>) -> AssistantMessage
+    needs { Llm, AgentHost, std.sys.Clock } {
+    let options: RequestOptions = RequestOptions { session_id: .Some(encode_plain_str(config.session_id)) }
+    let request: LlmRequest = turn_request(config.target, agent_context(config, transcript), options)
+    request.transport = config.transport.clone()
+    request.options.cancel = .Some(control.cancel.token())
+    let level: ThinkingLevel = request.options.thinking_level ?? config.target.level
+    let stream: LlmStream = Llm.open(request)
+    let blocks: Vec<ReplyBlock> = []
+    let started = false
+    let ended: Option<AssistantMessage> = .None
+    while ended.is_none() {
+        let event: StreamEvent = match Llm.next(mut stream) {
+            .Some(e) => e.clone(),
+            .None => break,
+        }
+        match event {
+            .Start => {
+                if !started {
+                    started = true
+                    AgentHost.emit(AgentEvent.MessageStart { message: Message.Assistant { message: agent_partial(stream.reply, blocks) } })
+                }
+            },
+            .Done { message, .. } => ended = .Some(message.clone()),
+            .Error { message, .. } => ended = .Some(message.clone()),
+            _ => {
+                if started && agent_apply(event, mut blocks) {
+                    AgentHost.emit(AgentEvent.MessageUpdate { message: agent_partial(stream.reply, blocks) })
+                }
+            },
+        }
+    }
+    let message: AssistantMessage = match ended {
+        .Some(found) => found.clone(),
+        .None => {
+            let broken: AssistantMessage = agent_partial(stream.reply, blocks)
+            broken.stop_reason = .Some(StopReason.Error)
+            broken.rest.order.push("errorMessage")
+            broken.error_message = .Some("The model reply ended without a result")
+            broken
+        },
+    }
+    Llm.close(move stream)
+    agent_guard_length(config, mut message)
+    message.thinking_level = .Some(level.as_str())
+    message.rest.order.push("thinkingLevel")
+    if !started {
+        AgentHost.emit(AgentEvent.MessageStart { message: Message.Assistant { message: message.clone() } })
+    }
+    AgentHost.emit(AgentEvent.MessageEnd { message: Message.Assistant { message: message.clone() } })
+    message
+}

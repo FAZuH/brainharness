@@ -28,6 +28,7 @@ pub struct ToolOutcome {
     pub details: std.json.Value,
     pub is_error: bool,
     pub terminate: bool,
+    pub result_is_error: bool = false,
 }
 
 pub const QUESTION_POSED_TEXT: str = "Question posed — the turn ends here; the learner's graded answer arrives as this call's result."
@@ -73,7 +74,9 @@ pub fn invalid_input_outcome(tool_name: str, problems: Vec<str>) -> ToolOutcome 
     let details = std.json.object()
     details.push("tool", json_istr(encode_plain_str(tool_name)))
     details.push("problems", json_list(listed))
-    text_outcome(text, details.finish(), true, false)
+    let outcome = text_outcome(text, details.finish(), true, false)
+    outcome.result_is_error = true
+    outcome
 }
 
 fn json_return(value: std.json.Value) -> ToolOutcome {

@@ -1,0 +1,232 @@
+namespace core
+
+// The tool calls of one reply.
+
+// Runs one checked call in a scope that an abort cancels.
+priv fn agent_run_body(
+    name: str,
+    invocation: ToolInvocation,
+    timeout_ms: u64,
+    signal: std.tasks.CancelToken,
+) -> (u64, ToolOutcome) needs { AgentTools, std.tasks.Tasks, std.sys.Clock } {
+    let finished: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let out = scope {
+        let token: std.tasks.CancelToken = std.tasks.scope_token()
+        if signal.is_cancelled() { token.cancel() }
+        let watcher = fork {
+            while !finished.token().wait_timeout(AGENT_ABORT_POLL_NS) {
+                if signal.is_cancelled() {
+                    token.cancel()
+                    break
+                }
+            }
+        }
+        let ran = run_tool_body(name, invocation, timeout_ms) { call => AgentTools.run(call) }
+        finished.cancel()
+        std.tasks.Task.join_ok<()>(move watcher)
+        ran
+    }
+    std.tasks.CancelSource.close(move finished)
+    out
+}
+
+priv fn agent_prepare(config: AgentConfig, signal: std.tasks.CancelToken, call: ToolCall) -> PreparedToolCall
+    needs { std.tasks.Tasks, std.sys.Clock } {
+    if signal.is_cancelled() {
+        return PreparedToolCall.Refused { execution: agent_error_execution(call, "Operation aborted") }
+    }
+    prepare_tool_call(config.registry, config.hooks, call)
+}
+
+priv fn agent_emit_start(call: ToolCall) needs { AgentHost } {
+    AgentHost.emit(AgentEvent.ToolExecutionStart {
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        args: call.arguments.clone(),
+    })
+}
+
+// The tool's result as the event carries it.
+priv fn agent_result_json(execution: ToolExecution) -> std.json.Value {
+    let o = std.json.object()
+    o.push("content", blocks_to_json(execution.message.content))
+    if execution.message.details is .Some(details) { o.push("details", details.clone()) }
+    if execution.result_is_error { o.push("isError", json_bool(true)) }
+    if execution.terminate { o.push("terminate", json_bool(true)) }
+    o.finish()
+}
+
+priv fn agent_emit_end(execution: ToolExecution) needs { AgentHost } {
+    let duration: Option<f64> = obj_get_f64(execution.message.to_json(), "durationMs")
+    AgentHost.emit(AgentEvent.ToolExecutionEnd {
+        tool_call_id: execution.message.tool_call_id.clone(),
+        tool_name: execution.message.tool_name.clone(),
+        result: agent_result_json(execution),
+        is_error: execution.message.is_error ?? false,
+        duration_ms: duration,
+    })
+}
+
+priv fn agent_emit_result(message: ToolResultMessage) needs { AgentHost } {
+    AgentHost.emit(AgentEvent.MessageStart { message: Message.ToolResult { message: message.clone() } })
+    AgentHost.emit(AgentEvent.MessageEnd { message: Message.ToolResult { message: message.clone() } })
+}
+
+priv fn agent_error_execution(call: ToolCall, text: str) -> ToolExecution needs { std.sys.Clock } {
+    let now: f64 = (std.sys.Clock.wall().ns / 1000000).to_f64()
+    ToolExecution { message: tool_result_message(call, error_outcome(text), .None, now), terminate: false, result_is_error: false }
+}
+
+// The output limit cut the reply off, so any call's arguments may be
+// incomplete even though they parse. None of them run.
+priv fn agent_fail_truncated(calls: Vec<ToolCall>) -> AgentBatch needs { AgentHost, std.sys.Clock } {
+    let results: Vec<ToolResultMessage> = []
+    for call in calls {
+        agent_emit_start(call)
+        let name: str = decode_internal_str(call.name)
+        let execution: ToolExecution = agent_error_execution(call, "Tool call \"$name\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.")
+        agent_emit_end(execution)
+        agent_emit_result(execution.message)
+        results.push(execution.message.clone())
+    }
+    AgentBatch { results, terminate: false }
+}
+
+priv fn agent_sequential(config: AgentConfig, control: AgentControl, calls: Vec<ToolCall>) -> AgentBatch
+    needs { AgentHost, AgentTools, std.tasks.Tasks, std.sys.Clock } {
+    let executions: Vec<ToolExecution> = []
+    let results: Vec<ToolResultMessage> = []
+    for call in calls {
+        agent_emit_start(call)
+        let execution: ToolExecution = match agent_prepare(config, control.cancel.token(), call) {
+            .Refused { execution: refusal } => refusal.clone(),
+            .Ready { call: ready } => {
+                let (elapsed_ms, outcome) = agent_run_body(ready.name, ready.invocation, config.tool_timeout_ms, control.cancel.token())
+                finish_tool_call(config.hooks, ready.checked, elapsed_ms, outcome)
+            },
+        }
+        agent_emit_end(execution)
+        agent_emit_result(execution.message)
+        results.push(execution.message.clone())
+        executions.push(execution)
+    }
+    AgentBatch { results, terminate: batch_terminates(executions) }
+}
+
+priv struct AgentDone {
+    at: u64,
+    elapsed_ms: u64,
+    // `.None` for a call an abort kept from starting.
+    outcome: Option<ToolOutcome>,
+}
+
+// One worker per call, each sending what its body returned. The workers have a
+// function of their own because Blood 0.0.25 cannot lower a use of a function
+// value (`Hooks`) after `push_linear(fork ..)` in the same function.
+priv fn agent_run_workers(
+    names: Vec<str>,
+    invocations: Vec<ToolInvocation>,
+    timeout_ms: u64,
+    signal: std.tasks.CancelToken,
+    done: std.sync.Channel<AgentDone>,
+) needs { AgentTools, std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..invocations.len() {
+            workers.push_linear(fork {
+                let done_one: AgentDone = if signal.is_cancelled() {
+                    AgentDone { at: i, elapsed_ms: 0, outcome: .None }
+                } else {
+                    let (elapsed_ms, outcome) = agent_run_body(names[i], invocations[i], timeout_ms, signal)
+                    AgentDone { at: i, elapsed_ms, outcome: .Some(outcome) }
+                }
+                let _ = done.try_send(move done_one)
+            })
+        }
+        workers.drain_with { move worker => std.tasks.Task.join_ok<()>(move worker) }
+    }
+}
+
+// Ends each call as its body finishes. `places` and `checks` hold one entry per
+// running call.
+priv fn agent_collect(
+    hooks: Hooks,
+    done: std.sync.Channel<AgentDone>,
+    places: Vec<u64>,
+    checks: Vec<ToolCall>,
+    mut slots: Vec<Option<ToolExecution>>,
+) needs { AgentHost, std.tasks.Tasks, std.sys.Clock } {
+    let left: u64 = places.len()
+    while left > 0 {
+        left -= 1
+        // Closed only when the caller itself is being cancelled.
+        let received = try done.recv()
+        match move received {
+            .Ok(next) => {
+                let execution: ToolExecution = agent_finish(hooks, checks[next.at], next)
+                agent_emit_end(execution)
+                slots[places[next.at]] = .Some(execution.clone())
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn agent_finish(hooks: Hooks, checked: ToolCall, done: AgentDone) -> ToolExecution needs { std.sys.Clock } {
+    let outcome: Option<ToolOutcome> = done.outcome.clone()
+    match outcome {
+        .Some(ran) => finish_tool_call(hooks, checked, done.elapsed_ms, ran),
+        .None => agent_error_execution(checked, "Operation aborted"),
+    }
+}
+
+// Calls are checked one by one, then run together. `tool_execution_end` comes
+// in completion order, the result messages in call order.
+priv fn agent_parallel(config: AgentConfig, control: AgentControl, calls: Vec<ToolCall>) -> AgentBatch
+    needs { AgentHost, AgentTools, std.tasks.Tasks, std.sys.Clock } {
+    let signal: std.tasks.CancelToken = control.cancel.token()
+    let slots: Vec<Option<ToolExecution>> = []
+    // One entry per call that will run.
+    let places: Vec<u64> = []
+    let checks: Vec<ToolCall> = []
+    let names: Vec<str> = []
+    let invocations: Vec<ToolInvocation> = []
+    for i in 0..calls.len() {
+        let call: ToolCall = calls[i].clone()
+        agent_emit_start(call)
+        let prepared: PreparedToolCall = agent_prepare(config, signal, call)
+        match prepared {
+            .Refused { execution } => {
+                agent_emit_end(execution)
+                slots.push(.Some(execution.clone()))
+            },
+            .Ready { call: checked } => {
+                places.push(i)
+                checks.push(checked.checked.clone())
+                names.push(checked.name.clone())
+                invocations.push(checked.invocation.clone())
+                slots.push(.None)
+            },
+        }
+    }
+    let done: std.sync.Channel<AgentDone> = std.sync.Channel.new(0)
+    let timeout_ms: u64 = config.tool_timeout_ms
+    scope {
+        let runner = fork { agent_run_workers(names, invocations, timeout_ms, signal, done) }
+        agent_collect(config.hooks, done, places, checks, mut slots)
+        std.tasks.Task.join_ok<()>(move runner)
+    }
+    std.sync.Channel.release(move done)
+    let executions: Vec<ToolExecution> = []
+    let results: Vec<ToolResultMessage> = []
+    for i in 0..slots.len() {
+        let execution: ToolExecution = match slots[i] {
+            .Some(found) => found.clone(),
+            .None => agent_error_execution(calls[i], "Operation aborted"),
+        }
+        agent_emit_result(execution.message)
+        results.push(execution.message.clone())
+        executions.push(execution)
+    }
+    AgentBatch { results, terminate: batch_terminates(executions) }
+}

@@ -1,0 +1,357 @@
+namespace core
+
+// The turn loop: model reply, tool calls, next reply, until nothing is left.
+// Behaviour follows pi-agent-core 1.10.0 `agent-loop` and `agent` as the old
+// server configured them.
+//
+// The caller provides:
+// - `Llm`, built over one `http.Client` for the target's trust level
+//   (`transport_client_config(agent_trust(config.target))`). Trust comes from
+//   the configured provider, never from a request or from the model.
+// - `AgentHost`: the event sink and the turn hooks, only ever called from the
+//   thread that called `run_agent`.
+// - `AgentTools`: the tool bodies, called from worker threads too.
+
+/// What the server can tell a running turn from another thread. One per turn:
+/// an abort cannot be undone.
+pub linear struct AgentControl {
+    pub cancel: std.tasks.CancelSource,
+    priv steering: std.sync.Mutex<Vec<Message>>,
+    priv follow_ups: std.sync.Mutex<Vec<Message>>,
+}
+
+pub fn AgentControl.new() -> AgentControl {
+    let steering: Vec<Message> = []
+    let follow_ups: Vec<Message> = []
+    AgentControl {
+        cancel: std.tasks.CancelSource.new(),
+        steering: std.sync.Mutex.new(move steering),
+        follow_ups: std.sync.Mutex.new(move follow_ups),
+    }
+}
+
+/// Stops the turn, keeping what the reply had produced.
+pub fn AgentControl.abort(control: AgentControl) {
+    control.cancel.cancel()
+}
+
+/// Joins the running turn before its next model request.
+pub fn AgentControl.steer(control: AgentControl, move message: Message) {
+    control.steering.with { mut queue => queue.push(message.clone()) }
+}
+
+/// Runs once the turn would otherwise stop.
+pub fn AgentControl.follow_up(control: AgentControl, move message: Message) {
+    control.follow_ups.with { mut queue => queue.push(message.clone()) }
+}
+
+pub fn AgentControl.close(move control: AgentControl) {
+    let AgentControl { cancel, steering, follow_ups } = move control
+    std.tasks.CancelSource.close(move cancel)
+    let _ = std.sync.Mutex.into_inner(move steering)
+    let _ = std.sync.Mutex.into_inner(move follow_ups)
+}
+
+// Steering takes everything at once; follow-ups go one per turn.
+priv fn agent_take_steering(control: AgentControl) -> Vec<Message> {
+    control.steering.with { mut queue =>
+        let out: Vec<Message> = queue.clone()
+        queue.clear()
+        out
+    }
+}
+
+priv fn agent_take_follow_up(control: AgentControl) -> Vec<Message> {
+    control.follow_ups.with { mut queue =>
+        let out: Vec<Message> = []
+        if queue.len() > 0 {
+            let rest: Vec<Message> = []
+            for i in 0..queue.len() {
+                let message: Message = queue[i].clone()
+                if i == 0 { out.push(message) } else { rest.push(message) }
+            }
+            queue = rest
+        }
+        out
+    }
+}
+
+/// What the loop reports, in the old server's event shapes (`to_json`).
+pub enum AgentEvent {
+    AgentStart,
+    TurnStart,
+    MessageStart { message: Message },
+    /// The whole reply so far.
+    MessageUpdate { message: AssistantMessage },
+    MessageEnd { message: Message },
+    ToolExecutionStart { tool_call_id: str, tool_name: str, args: std.json.Value },
+    ToolExecutionEnd { tool_call_id: str, tool_name: str, result: std.json.Value, is_error: bool, duration_ms: Option<f64> },
+    TurnEnd { message: AssistantMessage, tool_results: Vec<ToolResultMessage> },
+    /// `messages` are the ones this run added.
+    AgentEnd { messages: Vec<Message> },
+    /// The run could not start. `error_text` is plain and not yet masked.
+    Error { error_text: str },
+}
+
+priv fn agent_object(kind: str, entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", json_pstr(kind))
+    for entry in entries { o.push(entry.0, entry.1.clone()) }
+    o.finish()
+}
+
+priv fn agent_message_list(messages: Vec<Message>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for m in messages { out.push(m.to_json()) }
+    json_list(out)
+}
+
+pub fn AgentEvent.to_json(event: AgentEvent) -> std.json.Value {
+    match event {
+        .AgentStart => agent_object("agent_start", []),
+        .TurnStart => agent_object("turn_start", []),
+        .MessageStart { message } => agent_object("message_start", [("message", message.to_json())]),
+        .MessageUpdate { message } => agent_object("message_update", [("message", message.to_json())]),
+        .MessageEnd { message } => agent_object("message_end", [("message", message.to_json())]),
+        .ToolExecutionStart { tool_call_id, tool_name, args } => agent_object("tool_execution_start", [
+            ("toolCallId", json_istr(tool_call_id)),
+            ("toolName", json_istr(tool_name)),
+            ("args", args.clone()),
+        ]),
+        .ToolExecutionEnd { tool_call_id, tool_name, result, is_error, duration_ms } => {
+            let entries: Vec<(str, std.json.Value)> = [
+                ("toolCallId", json_istr(tool_call_id)),
+                ("toolName", json_istr(tool_name)),
+                ("result", result.clone()),
+                ("isError", json_bool(is_error)),
+            ]
+            if duration_ms is .Some(ms) { entries.push(("durationMs", json_f64(ms))) }
+            agent_object("tool_execution_end", entries)
+        },
+        .TurnEnd { message, tool_results } => {
+            let results: Vec<std.json.Value> = []
+            for r in tool_results { results.push(r.to_json()) }
+            agent_object("turn_end", [("message", message.to_json()), ("toolResults", json_list(results))])
+        },
+        .AgentEnd { messages } => agent_object("agent_end", [("messages", agent_message_list(messages))]),
+        .Error { error_text } => agent_object("error", [("errorText", json_istr(encode_plain_str(error_text)))]),
+    }
+}
+
+/// A turn that just finished: one reply and the results of its calls.
+pub struct FinishedTurn {
+    pub message: AssistantMessage,
+    pub tool_results: Vec<ToolResultMessage>,
+    /// The whole transcript, this turn included.
+    pub messages: Vec<Message>,
+}
+
+@derive(Copy, std.Eq)
+pub enum TurnDecision {
+    /// Go on as the tool results and queues ask.
+    Default,
+    /// Stop here; queued messages stay queued.
+    End,
+    /// Ask the model once more even if nothing calls for it.
+    Continue,
+}
+
+/// The server's side of a turn. `agent_llm_messages` is the old server's
+/// `convertToLlm`; the other hooks answer "nothing to do" by default.
+pub service AgentHost {
+    fn emit(event: AgentEvent)
+    /// "finishTurn". Ignored after a failed or aborted reply.
+    fn finish_turn(turn: FinishedTurn) -> TurnDecision
+    /// "prepareNextTurnWithContext": messages to add before the next request.
+    fn prepare_next_turn(messages: Vec<Message>) -> Vec<Message>
+    /// "prepareRequest": an error ends the run as a failed reply.
+    fn prepare_request(messages: Vec<Message>) -> Result<(), str>
+    /// "convertToLlm": the transcript as the provider must see it.
+    fn convert_to_llm(messages: Vec<Message>) -> Vec<Message>
+}
+
+/// The tool bodies. Parallel calls reach it from worker threads, several at
+/// once, so any state its layer changes must be locked. A body reports failure
+/// as `ToolReturn.Failed` or `Invalid` and returns when its scope is
+/// cancelled; one that ignores that holds the turn.
+pub shareable service AgentTools {
+    fn run(invocation: ToolInvocation) -> ToolReturn
+}
+
+pub fn agent_llm_messages(messages: Vec<Message>) -> Vec<Message> {
+    let raw: Vec<std.json.Value> = []
+    for m in messages { raw.push(m.to_json()) }
+    to_llm_messages(raw)
+}
+
+pub struct AgentConfig {
+    pub target: TurnTarget,
+    /// Internal string form, like every message string.
+    pub system_prompt: Option<str>,
+    /// The chat's id, plain. It keys the provider's prompt cache.
+    pub session_id: str,
+    pub registry: ToolRegistry,
+    pub hooks: Hooks,
+    pub tool_timeout_ms: u64 = TOOL_TIMEOUT_MS,
+    pub transport: TransportOptions = TransportOptions {},
+}
+
+/// The trust level of the `http.Client` the `Llm` for `target` must use.
+pub fn agent_trust(target: TurnTarget) -> EndpointTrust {
+    if target.provider.id == CUSTOM_PROVIDER_ID { EndpointTrust.Configured } else { EndpointTrust.Public }
+}
+
+// How often a running tool batch looks at the abort signal.
+priv const AGENT_ABORT_POLL_NS: u64 = 20000000
+
+priv struct AgentBatch {
+    results: Vec<ToolResultMessage>,
+    terminate: bool,
+}
+
+/// Runs one turn over `transcript`, appending everything the turn adds. With no
+/// `prompts` it continues from the transcript, which must then end in a user
+/// message or tool result unless something is queued.
+pub fn run_agent(
+    config: AgentConfig,
+    control: AgentControl,
+    mut transcript: Vec<Message>,
+    move prompts: Vec<Message>,
+) needs { Llm, AgentHost, AgentTools, std.tasks.Tasks, std.sys.Clock } {
+    let pending: Vec<Message> = []
+    let poll_first = true
+    let starting: Vec<Message> = prompts
+    if starting.is_empty() {
+        if transcript.is_empty() {
+            AgentHost.emit(AgentEvent.Error { error_text: "No messages to continue from" })
+            return
+        }
+        if transcript[transcript.len() - 1] is .Assistant { .. } {
+            starting = agent_take_steering(control)
+            if !starting.is_empty() {
+                poll_first = false
+            } else {
+                starting = agent_take_follow_up(control)
+                if starting.is_empty() {
+                    AgentHost.emit(AgentEvent.Error { error_text: "Cannot continue from message role: assistant" })
+                    return
+                }
+            }
+        }
+    }
+    let added: Vec<Message> = []
+    AgentHost.emit(AgentEvent.AgentStart)
+    AgentHost.emit(AgentEvent.TurnStart)
+    for message in starting { agent_append(message, mut transcript, mut added) }
+    if poll_first { pending = agent_take_steering(control) }
+
+    let turned = false
+    let go_on = false
+    while true {
+        let more = true
+        while more || !pending.is_empty() {
+            let prepared: Vec<Message> = []
+            if turned {
+                prepared = AgentHost.prepare_next_turn(transcript.clone())
+                // Preparing can take long; pick up what was queued meanwhile.
+                if pending.is_empty() { pending = agent_take_steering(control) }
+                AgentHost.emit(AgentEvent.TurnStart)
+            }
+            for message in prepared { agent_append(message, mut transcript, mut added) }
+            for message in pending { agent_append(message, mut transcript, mut added) }
+            pending = []
+
+            if AgentHost.prepare_request(transcript.clone()) is .Err(problem) {
+                agent_fail(config, control, problem, mut transcript, mut added)
+                return agent_end(config, transcript, added)
+            }
+            let reply: AssistantMessage = agent_reply(config, control, transcript)
+            transcript.push(Message.Assistant { message: reply.clone() })
+            added.push(Message.Assistant { message: reply.clone() })
+            let stop: StopReason = reply.stop_reason ?? StopReason.Error
+            if stop == StopReason.Error || stop == StopReason.Aborted {
+                let _ = AgentHost.finish_turn(FinishedTurn { message: reply.clone(), tool_results: [], messages: transcript.clone() })
+                AgentHost.emit(AgentEvent.TurnEnd { message: reply.clone(), tool_results: [] })
+                return agent_end(config, transcript, added)
+            }
+
+            let calls: Vec<ToolCall> = []
+            for block in reply.content {
+                if block is .ToolCall { call } { calls.push(call.clone()) }
+            }
+            let results: Vec<ToolResultMessage> = []
+            more = false
+            if !calls.is_empty() {
+                let batch: AgentBatch = if stop == StopReason.Length {
+                    agent_fail_truncated(calls)
+                } else if config.registry.batch_is_sequential(calls) {
+                    agent_sequential(config, control, calls)
+                } else {
+                    agent_parallel(config, control, calls)
+                }
+                results = batch.results.clone()
+                more = !batch.terminate
+                for result in results {
+                    transcript.push(Message.ToolResult { message: result.clone() })
+                    added.push(Message.ToolResult { message: result.clone() })
+                }
+            }
+            turned = true
+            let decision: TurnDecision = AgentHost.finish_turn(FinishedTurn {
+                message: reply.clone(),
+                tool_results: results.clone(),
+                messages: transcript.clone(),
+            })
+            AgentHost.emit(AgentEvent.TurnEnd { message: reply.clone(), tool_results: results.clone() })
+            if decision == TurnDecision.End { return agent_end(config, transcript, added) }
+            go_on = decision == TurnDecision.Continue
+            pending = agent_take_steering(control)
+            if more || !pending.is_empty() { go_on = false }
+        }
+        pending = agent_take_follow_up(control)
+        if !pending.is_empty() {
+            go_on = false
+            continue
+        }
+        // Nothing asks for a request, so `Continue` buys one of its own.
+        if go_on {
+            go_on = false
+            // Only the inner loop's condition is false here; run it once.
+            if AgentHost.prepare_request(transcript.clone()) is .Err(problem) {
+                agent_fail(config, control, problem, mut transcript, mut added)
+                return agent_end(config, transcript, added)
+            }
+            continue
+        }
+        break
+    }
+    agent_end(config, transcript, added)
+}
+
+priv fn agent_end(config: AgentConfig, transcript: Vec<Message>, added: Vec<Message>) needs { AgentHost } {
+    AgentHost.emit(AgentEvent.AgentEnd { messages: added.clone() })
+    config.hooks.run_session_idle(transcript)
+}
+
+priv fn agent_append(message: Message, mut transcript: Vec<Message>, mut added: Vec<Message>) needs { AgentHost } {
+    AgentHost.emit(AgentEvent.MessageStart { message: message.clone() })
+    AgentHost.emit(AgentEvent.MessageEnd { message: message.clone() })
+    transcript.push(message.clone())
+    added.push(message.clone())
+}
+
+// A failure of the loop's own, reported as a failed reply.
+priv fn agent_fail(config: AgentConfig, control: AgentControl, problem: str, mut transcript: Vec<Message>, mut added: Vec<Message>)
+    needs { AgentHost, std.sys.Clock, std.tasks.Tasks } {
+    let reply: Reply = reply_new(config.target.model, (std.sys.Clock.wall().ns / 1000000).to_f64())
+    reply.blocks.push(ReplyBlock { kind: ReplyKind.Text })
+    reply.stop_reason = if control.cancel.token().is_cancelled() { StopReason.Aborted } else { StopReason.Error }
+    reply_note(mut reply, "errorMessage")
+    reply.error_message = .Some(encode_plain_str(problem))
+    let message: AssistantMessage = reply_message(reply)
+    AgentHost.emit(AgentEvent.MessageStart { message: Message.Assistant { message: message.clone() } })
+    AgentHost.emit(AgentEvent.MessageEnd { message: Message.Assistant { message: message.clone() } })
+    AgentHost.emit(AgentEvent.TurnEnd { message: message.clone(), tool_results: [] })
+    transcript.push(Message.Assistant { message: message.clone() })
+    added.push(Message.Assistant { message: message.clone() })
+}
