@@ -1,0 +1,174 @@
+#!/usr/bin/env node
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { alive, build, connectFake, CURRENT, EVIDENCE_ROOT, launch, load, serverKind, stop } from "./lib.mjs";
+
+const USAGE = `Usage: control-brainharness <command> [--run <dir>]
+
+  build   [--server blood|ts]              build the screen (and the Blood binary)
+  launch  [--server blood|ts] [--seed golden] [--no-build]
+  doctor                                   is this run worth driving?
+  connect-fake                             point all model slots at the fake provider (API shortcut)
+  drive   [--label name] <steps...>        drive the screen in a headless browser
+  api     <METHOD> <path> [json]           one HTTP request, for checking side effects
+  cleanup                                  stop this run and remove its temp data (alias: stop)
+
+drive steps, run in order in one page (selectors are Playwright selectors):
+  --goto <path>   --click <sel>   --rclick <sel>   --fill <sel> <text>   --press <key>
+  --wait <sel>    --gone <sel>    --reload              --shot <name>
+
+The server defaults to BH_SERVER or blood; "ts" needs BH_OLD_SERVER_DIR.
+Evidence is written under test-results/verify/ and survives cleanup.`;
+
+const argv = process.argv.slice(2);
+const command = argv.shift();
+const option = (name) => {
+	const i = argv.indexOf(name);
+	if (i === -1) return undefined;
+	const value = argv[i + 1];
+	if (value === undefined) throw new Error(`${name} needs a value`);
+	argv.splice(i, 2);
+	return value;
+};
+const flag = (name) => {
+	const i = argv.indexOf(name);
+	if (i === -1) return false;
+	argv.splice(i, 1);
+	return true;
+};
+
+function evidenceDir(state) {
+	const dir = path.join(EVIDENCE_ROOT, path.basename(state.runDir));
+	fs.mkdirSync(dir, { recursive: true });
+	return dir;
+}
+
+async function doctor(state) {
+	const checks = [];
+	const check = async (name, fn) => {
+		try {
+			checks.push({ name, ok: true, detail: await fn() });
+		} catch (error) {
+			checks.push({ name, ok: false, detail: error.message });
+		}
+	};
+	for (const [name, proc] of Object.entries(state.processes)) {
+		await check(`${name} process is ours and running`, () => {
+			if (!alive(proc)) throw new Error(`pid ${proc.pid} is gone or was reused`);
+			return `pid ${proc.pid}`;
+		});
+	}
+	await check("server answers /api/boot", async () => {
+		const res = await fetch(`${state.url}/api/boot`);
+		if (!res.ok) throw new Error(`status ${res.status}`);
+		return state.url;
+	});
+	await check("server serves the built screen", async () => {
+		const html = await (await fetch(`${state.url}/`)).text();
+		if (!html.includes('id="root"')) throw new Error("no root element in /");
+		return "index.html";
+	});
+	await check("fake provider lists its model", async () => {
+		const body = await (await fetch(`${state.fakeUrl}/models`)).json();
+		return body.data.map((m) => m.id).join(", ");
+	});
+	for (const c of checks) console.log(`${c.ok ? "ok  " : "FAIL"} ${c.name}: ${c.detail}`);
+	console.log(`server kind: ${state.server}; data: ${state.dataDir}; log: ${state.log}`);
+	if (checks.some((c) => !c.ok)) process.exitCode = 1;
+}
+
+async function drive(state) {
+	const label = option("--label") ?? "drive";
+	const dir = evidenceDir(state);
+	const steps = [];
+	const arity = { "--goto": 1, "--click": 1, "--rclick": 1, "--fill": 2, "--press": 1, "--wait": 1, "--gone": 1, "--reload": 0, "--shot": 1 };
+	while (argv.length > 0) {
+		const name = argv.shift();
+		if (!(name in arity) || argv.length < arity[name]) throw new Error(`bad drive step: ${name}`);
+		steps.push([name, ...argv.splice(0, arity[name])]);
+	}
+	const { chromium } = await import("@playwright/test");
+	const browser = await chromium.launch();
+	const log = [];
+	try {
+		const page = await browser.newPage();
+		page.setDefaultTimeout(10_000);
+		page.on("response", (res) => {
+			const url = new URL(res.url());
+			if (url.pathname.startsWith("/api/")) log.push(`${res.request().method()} ${res.status()} ${url.pathname}`);
+		});
+		page.on("pageerror", (error) => log.push(`PAGE ERROR ${error.message}`));
+		await page.goto(state.url);
+		try {
+			for (const [name, a, b] of steps) {
+				log.push(`STEP ${name} ${a ?? ""} ${b ?? ""}`.trim());
+				const target = () => page.locator(a).first();
+				if (name === "--goto") await page.goto(new URL(a, state.url).href);
+				else if (name === "--click") await target().click();
+				else if (name === "--rclick") await target().click({ button: "right" });
+				else if (name === "--fill") await target().fill(b);
+				else if (name === "--press") await page.keyboard.press(a);
+				else if (name === "--wait") await target().waitFor();
+				else if (name === "--gone") await target().waitFor({ state: "hidden" });
+				else if (name === "--reload") await page.reload();
+				else await page.screenshot({ path: path.join(dir, `${a}.png`) });
+			}
+		} catch (error) {
+			log.push(`FAILED ${error.message}`);
+			process.exitCode = 1;
+			console.error(error.message.split("\n").slice(0, 8).join("\n"));
+		}
+		await page.waitForTimeout(500);
+		await page.screenshot({ path: path.join(dir, `${label}-final.png`) });
+		const snapshot = await page.locator("body").ariaSnapshot();
+		fs.writeFileSync(path.join(dir, `${label}-final.aria.yml`), `${snapshot}\n`);
+		console.log(snapshot);
+	} finally {
+		await browser.close();
+		fs.writeFileSync(path.join(dir, `${label}.log`), `${log.join("\n")}\n`);
+		console.log(`evidence: ${path.relative(process.cwd(), dir)}/${label}*`);
+	}
+}
+
+try {
+	if (command === "build") {
+		build(serverKind(option("--server")));
+		console.log("built");
+	} else if (command === "launch") {
+		const server = serverKind(option("--server"));
+		const seed = option("--seed");
+		if (!flag("--no-build")) build(server);
+		const state = await launch({ server, seed });
+		fs.mkdirSync(EVIDENCE_ROOT, { recursive: true });
+		fs.writeFileSync(CURRENT, `${state.runDir}\n`);
+		console.log(`ready: ${state.url} (${state.server})\nrun: ${state.runDir}\nfake provider: ${state.fakeUrl}`);
+	} else if (["doctor", "connect-fake", "drive", "api", "cleanup", "stop"].includes(command)) {
+		const state = load(option("--run"));
+		if (command === "doctor") await doctor(state);
+		else if (command === "connect-fake") {
+			await connectFake(state);
+			console.log("all model slots point at the fake provider");
+		} else if (command === "drive") await drive(state);
+		else if (command === "api") {
+			const [method, route, body] = argv;
+			if (!method || !route) throw new Error("usage: api <METHOD> <path> [json]");
+			const res = await fetch(new URL(route, state.url), {
+				method,
+				headers: { origin: state.url, ...(body ? { "content-type": "application/json" } : {}) },
+				body,
+			});
+			console.log(`${res.status}\n${await res.text()}`);
+		} else {
+			if (fs.existsSync(state.log)) fs.copyFileSync(state.log, path.join(evidenceDir(state), "server.log"));
+			await stop(state.runDir);
+			if (fs.existsSync(CURRENT) && fs.readFileSync(CURRENT, "utf8").trim() === state.runDir) fs.rmSync(CURRENT);
+			console.log(`stopped and removed ${state.runDir}`);
+		}
+	} else {
+		console.log(USAGE);
+		if (command && command !== "help" && command !== "--help") process.exitCode = 2;
+	}
+} catch (error) {
+	console.error(error.message);
+	process.exitCode = 1;
+}

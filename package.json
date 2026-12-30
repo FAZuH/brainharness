@@ -36,6 +36,7 @@
 		"generate:openapi": "tsx scripts/generate-openapi.ts",
 		"test": "NODE_ENV=test tsx --test tests/*.test.ts tests/*.test.tsx",
 		"test:contract": "node tests/contract/run.mjs",
+		"test:e2e": "playwright test -c tests/e2e/playwright.config.mjs",
 		"lint": "eslint .",
 		"typecheck": "npm run typecheck:schema && npm run typecheck:util && npm run typecheck:protocol && npm run typecheck:codegen && npm run typecheck:client && npm run typecheck:app",
 		"typecheck:schema": "tsc -p packages/schema/tsconfig.json --noEmit",
@@ -121,6 +122,7 @@
 	"devDependencies": {
 		"@anomaly/tear": "^0.4.0",
 		"@anomaly/tear-browser": "^0.4.0",
+		"@playwright/test": "^1.66.1",
 		"@tailwindcss/vite": "^4.3.5",
 		"@types/node": "^24.0.0",
 		"@types/react": "^19.2.18",
