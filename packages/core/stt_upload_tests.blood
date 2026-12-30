@@ -1,0 +1,53 @@
+namespace core
+
+priv fn stt_stub_upload(status: u16, body: str) -> SttUpload needs { std.sys.Random, http.Client, http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/v1/audio/transcriptions", status, body)
+    stt_upload("http://127.0.0.1:9/v1/audio/transcriptions", "whisper-1", .Some("en"), .Some("sk-test"), b"RIFF", EndpointTrust.Configured)
+}
+
+priv fn stt_outcome(result: SttUpload) -> str {
+    match result {
+        .Text { text } => "text $text",
+        .HttpError { status } => "http $status",
+        .InvalidResponse => "invalid",
+        .Timeout => "timeout",
+        .Failed => "failed",
+    }
+}
+
+test "stt_multipart writes the file first and normalizes line breaks in fields" {
+    let got: Vec<u8> = stt_multipart("XyZ", b"\x00\xff", "a\nb", .None)
+    let want: std.bytes.Bytes = std.bytes.Bytes.new()
+    want.push_str("--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    want.push_bytes(b"\x00\xff")
+    want.push_str("\r\n--XyZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\na\r\nb\r\n")
+    want.push_str("--XyZ\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--XyZ--\r\n")
+    assert got == std.bytes.Bytes.into_vec(move want)
+}
+
+test "stt_upload maps every kind of reply" {
+    provide { std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.test.assert_eq_str("ok", stt_outcome(stt_stub_upload(200u16, "\u{FEFF}{\"text\":\"hi\"}")), "text hi")
+        std.test.assert_eq_str("error", stt_outcome(stt_stub_upload(500u16, "{}")), "http 500")
+        std.test.assert_eq_str("redirect", stt_outcome(stt_stub_upload(307u16, "")), "failed")
+        std.test.assert_eq_str("number", stt_outcome(stt_stub_upload(200u16, "{\"text\":123}")), "invalid")
+        std.test.assert_eq_str("null", stt_outcome(stt_stub_upload(200u16, "null")), "invalid")
+        std.test.assert_eq_str("not json", stt_outcome(stt_stub_upload(200u16, "not json")), "failed")
+        let long: str = "{\"text\":\""
+        for _ in 0..1048576u64 { long.push_byte('a') }
+        long.push("\"}")
+        std.test.assert_eq_str("too large", stt_outcome(stt_stub_upload(200u16, long)), "failed")
+    }
+}
+
+test "stt_upload sends the key to the configured endpoint only when there is one" {
+    provide { std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let _ = stt_stub_upload(200u16, "{\"text\":\"\"}")
+        let _ = stt_upload("http://127.0.0.1:9/v1/audio/transcriptions", "m", .None, .None, b"RIFF", EndpointTrust.Configured)
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[0].headers.get("authorization") == .Some("Bearer sk-test")
+        assert sent[1].headers.get("authorization") is .None
+    }
+}

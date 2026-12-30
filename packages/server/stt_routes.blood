@@ -11,8 +11,8 @@ namespace server
 //   - packages/server/src/runtime/batch-stt.ts
 //   - packages/server/src/handlers/routes/stt/transcribe/[engine]/route.ts
 //
-// Calls to real search or speech providers are NOT approved in this step;
-// validation and error paths stay intact in front of clearly named seams.
+// Only the custom transcription endpoint is called. Search, Deepgram, OpenAI
+// and Groq calls stay behind clearly named seams.
 // Local speech-to-text (parakeet / /api/stt/local*) is dropped.
 
 pub const CUSTOM_STT_MAX_BODY_BYTES: u64 = 32_768u64
@@ -450,7 +450,19 @@ pub enum BatchSttResult {
     Failed,
 }
 
-// Seam for OpenAI/Groq/custom POST /audio/transcriptions. Real network calls
+priv fn transcribe_custom(endpoint: str, model: str, language_hint: Option<str>, api_key: Option<str>, pcm: [u8]) -> BatchSttResult needs { std.sys.Random, http.Client } {
+    let wav = build_wav_pcm16_mono_16khz(pcm)
+    let upload = core.stt_upload(endpoint, model, language_hint, api_key, wav.view_of(), core.EndpointTrust.Configured)
+    match upload {
+        .Text { text } => BatchSttResult.Text { text },
+        .HttpError { status } => BatchSttResult.HttpError { status, body: "" },
+        .InvalidResponse => BatchSttResult.InvalidResponse,
+        .Timeout => BatchSttResult.Timeout,
+        .Failed => BatchSttResult.Failed,
+    }
+}
+
+// Seam for OpenAI/Groq POST /audio/transcriptions. Real network calls
 // to speech providers are not approved in this step.
 priv fn transcribe_batch_seam(_engine: str, _endpoint: str, _model: str, _language_hint: Option<str>, _api_key: Option<str>, _pcm: [u8]) -> BatchSttResult {
     BatchSttResult.Failed
@@ -617,7 +629,7 @@ priv fn batch_result_response(engine: str, label: str, result: BatchSttResult) -
     match result {
         .Text { text } => {
             let o = std.json.object()
-            o.push("text", core.json_str(core.encode_plain_str(text)))
+            o.push("text", core.json_str(text))
             stt_json_no_store(200u16, o.finish())
         },
         .HttpError { status, body } => {
@@ -632,39 +644,67 @@ priv fn batch_result_response(engine: str, label: str, result: BatchSttResult) -
     }
 }
 
-priv fn stt_transcribe_post(paths: core.Paths, key_store: core.KeyStore, engine: str, headers: [Header], body_bytes: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+// A checked recording still to be sent to the custom endpoint.
+pub struct SttUploadJob {
+    pub endpoint: str,
+    pub model: str,
+    pub language_hint: Option<str>,
+    pub api_key: Option<str>,
+    pub pcm: Vec<u8>,
+}
+
+pub enum SttStep {
+    Reply { response: http.Response },
+    Upload { job: SttUploadJob },
+}
+
+pub fn stt_busy_response() -> http.Response {
+    stt_message_no_store(503u16, STT_GENERIC_FAILURE_MSG)
+}
+
+priv fn stt_reply(move response: http.Response) -> SttStep {
+    SttStep.Reply { response }
+}
+
+// Blocks until the endpoint replies.
+pub fn stt_run_upload(job: SttUploadJob) -> http.Response needs { std.sys.Random, http.Client } {
+    let result = transcribe_custom(job.endpoint, job.model, job.language_hint, job.api_key, job.pcm.view_of())
+    batch_result_response("custom", batch_engine_label("custom"), result)
+}
+
+priv fn stt_transcribe_post(paths: core.Paths, key_store: core.KeyStore, engine: str, headers: [Header], body_bytes: [u8]) -> SttStep needs { std.sys.Fs, std.sys.Env } {
     let dictation = load_dictation_or_empty(paths.shared_data_dir)
     if engine == "parakeet" || engine == "deepgram" || !core.is_dictation_engine_id(dictation, engine) {
-        return stt_message_no_store(404u16, "Unknown batch dictation engine.")
+        return stt_reply(stt_message_no_store(404u16, "Unknown batch dictation engine."))
     }
     let ct_ok = match access_header_value(headers, "content-type") {
         .Some { value } => value == "application/octet-stream",
         .None => false,
     }
     if !ct_ok {
-        return stt_message_no_store(415u16, "Expected PCM audio.")
+        return stt_reply(stt_message_no_store(415u16, "Expected PCM audio."))
     }
     let config = match parse_recording_config(headers, dictation) {
         .Some { value } => value,
-        .None => return stt_message_no_store(400u16, "Invalid recording settings."),
+        .None => return stt_reply(stt_message_no_store(400u16, "Invalid recording settings.")),
     }
     if config.engine != engine {
-        return stt_message_no_store(400u16, "Invalid recording settings.")
+        return stt_reply(stt_message_no_store(400u16, "Invalid recording settings."))
     }
     if !recording_config_current(paths, dictation, config) {
-        return stt_message_no_store(409u16, STT_STALE_MSG)
+        return stt_reply(stt_message_no_store(409u16, STT_STALE_MSG))
     }
     if engine == "custom" && (config.custom_base_url.len() == 0u64 || config.custom_model.len() == 0u64) {
-        return stt_message_no_store(503u16, STT_CUSTOM_UNCONFIGURED_MSG)
+        return stt_reply(stt_message_no_store(503u16, STT_CUSTOM_UNCONFIGURED_MSG))
     }
     if stt_content_length_exceeds(headers, DICTATION_MAX_PCM_BYTES) || body_bytes.len > DICTATION_MAX_PCM_BYTES {
-        return stt_message_no_store(413u16, "Recording exceeds the ten-minute limit.")
+        return stt_reply(stt_message_no_store(413u16, "Recording exceeds the ten-minute limit."))
     }
     if body_bytes.len == 0u64 || body_bytes.len % 2u64 != 0u64 || !stt_content_length_matches(headers, body_bytes.len) {
-        return stt_message_no_store(400u16, "Invalid PCM audio.")
+        return stt_reply(stt_message_no_store(400u16, "Invalid PCM audio."))
     }
     if !recording_config_current(paths, dictation, config) {
-        return stt_message_no_store(409u16, STT_STALE_MSG)
+        return stt_reply(stt_message_no_store(409u16, STT_STALE_MSG))
     }
     let raw_key: Option<str> = if engine == "custom" {
         custom_stt_key(paths, config.custom_base_url)
@@ -682,18 +722,39 @@ priv fn stt_transcribe_post(paths: core.Paths, key_store: core.KeyStore, engine:
         .None => .None,
     }
     if engine != "custom" && api_key.is_none() {
-        return stt_message_no_store(503u16, "${label} dictation needs an API key in Settings.")
+        return stt_reply(stt_message_no_store(503u16, "${label} dictation needs an API key in Settings."))
     }
     let endpoint = batch_engine_endpoint(engine, config.custom_base_url)
     let model = batch_engine_model(engine, config)
     let language_hint = core.batch_dictation_language_hint(config.language)
+    if engine == "custom" {
+        let pcm: Vec<u8> = Vec.new()
+        pcm.push_bytes(body_bytes)
+        return SttStep.Upload { job: SttUploadJob { endpoint, model, language_hint, api_key, pcm } }
+    }
     let result = transcribe_batch_seam(engine, endpoint, model, language_hint, api_key, body_bytes)
-    batch_result_response(engine, label, result)
+    stt_reply(batch_result_response(engine, label, result))
+}
+
+// `None` when the path is not a transcription route. Sends nothing.
+pub fn stt_transcribe_step(paths: core.Paths, key_store: core.KeyStore, method: http.Method, path: str, headers: [Header], body_bytes: [u8]) -> Option<SttStep> needs { std.sys.Fs, std.sys.Env } {
+    let stripped = stt_strip_trailing_slash(path)
+    let prefix = "/api/stt/transcribe/"
+    if !stripped.starts_with(prefix) { return .None }
+    let raw_engine = stripped[prefix.len()..stripped.len()]
+    if raw_engine.len() == 0u64 || raw_engine.contains("/") || !(method is http.Method.Post) {
+        return .Some(stt_reply(http.Response.empty(404u16)))
+    }
+    let engine = match decode_strict(raw_engine) {
+        .Some { value } => value,
+        .None => return .Some(stt_reply(http.Response.empty(404u16))),
+    }
+    .Some(stt_transcribe_post(paths, key_store, engine, headers, body_bytes))
 }
 
 // ─── Route dispatch ──────────────────────────────────────────────────────────
 
-pub fn stt_route_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, method: http.Method, path: str, headers: [Header], body_bytes: [u8]) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env } {
+pub fn stt_route_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, method: http.Method, path: str, headers: [Header], body_bytes: [u8]) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env, std.sys.Random, http.Client } {
     let stripped = stt_strip_trailing_slash(path)
     if stripped == "/api/stt/custom-key" {
         if method is http.Method.Get || method is http.Method.Head {
@@ -712,20 +773,11 @@ pub fn stt_route_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>,
         }
         return .Some(http.Response.empty(404u16))
     }
-    let prefix = "/api/stt/transcribe/"
-    if stripped.starts_with(prefix) {
-        let raw_engine = stripped[prefix.len()..stripped.len()]
-        if raw_engine.len() == 0u64 || raw_engine.contains("/") {
-            return .Some(http.Response.empty(404u16))
-        }
-        if !(method is http.Method.Post) {
-            return .Some(http.Response.empty(404u16))
-        }
-        let engine = match decode_strict(raw_engine) {
-            .Some { value } => value,
-            .None => return .Some(http.Response.empty(404u16)),
-        }
-        return .Some(stt_transcribe_post(paths, key_store, engine, headers, body_bytes))
+    match stt_transcribe_step(paths, key_store, method, path, headers, body_bytes) {
+        .Some { value } => match value {
+            .Reply { response } => .Some(response),
+            .Upload { job } => .Some(stt_run_upload(job)),
+        },
+        .None => .None,
     }
-    .None
 }

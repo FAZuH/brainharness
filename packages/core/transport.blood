@@ -27,6 +27,8 @@ pub struct TransportOptions {
     pub headers_ms: u64 = 300000
     // Longest silence between two body reads.
     pub idle_ms: u64 = 300000
+    // Limit on the whole exchange; 0 removes it.
+    pub total_ms: u64 = 0
     pub max_retries: u64 = 0
     // Longest server-requested delay that is honoured; 0 removes the limit.
     pub max_retry_delay_ms: u64 = 60000
@@ -43,6 +45,8 @@ pub struct ProviderRequest {
     pub url: str
     pub headers: Vec<(str, str)> = []
     pub body: str = ""
+    // Sent instead of `body` when not empty.
+    pub body_bytes: Vec<u8> = []
     pub trust: EndpointTrust = EndpointTrust.Public
     pub options: TransportOptions = TransportOptions {}
 }
@@ -430,10 +434,10 @@ priv fn transport_build(req: ProviderRequest) -> http.ClientRequest fails { Tran
             connect_ms: req.options.connect_ms,
             headers_ms: req.options.headers_ms,
             idle_ms: req.options.idle_ms,
-            total_ms: 0,
+            total_ms: req.options.total_ms,
         })
         .with_max_response_bytes(req.options.max_stream_bytes)
-        .with_bytes_body(std.bytes.of_str(req.body))
+        .with_bytes_body(if req.body_bytes.len() > 0 { req.body_bytes.clone() } else { std.bytes.of_str(req.body) })
     for header in req.headers {
         let (name, value): (str, str) = header
         request = try { request.with_header(name, value)? } catch {
@@ -534,6 +538,44 @@ priv fn transport_header(headers: http.ClientHeaders, name: str) -> Option<str> 
         .Some(v) => .Some(v.clone()),
         .None => .None,
     }
+}
+
+// One POST whose whole reply is wanted: no retries. The body is read only for a
+// 2xx status and is at most `max_stream_bytes` long.
+pub fn provider_post_once(req: ProviderRequest) -> (u16, std.bytes.Bytes)
+    needs { http.Client }
+    fails { TransportError } {
+    transport_check_url(req.url, req.trust)?
+    let request: http.ClientRequest = transport_build(req)?
+    let opened: http.OpenedResponse = transport_send(move request)?
+    let (status, _, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    if status >= 300u16 && status < 400u16 {
+        http.Client.close_body_quiet(move body)
+        fail TransportError.Redirect { status }
+    }
+    let done: bool = status < 200u16 || status >= 300u16
+    let problem: Option<TransportError> = .None
+    while !done {
+        try {
+            let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, TRANSPORT_READ_CHUNK)?
+            if chunk.data.len() > req.options.max_stream_bytes - bytes.len() {
+                problem = .Some(TransportError.TooLarge { detail: "body" })
+                done = true
+            } else {
+                bytes.push_bytes(chunk.data.view_of())
+                done = chunk.done
+            }
+        } catch {
+            err => {
+                problem = .Some(transport_map_error(err))
+                done = true
+            },
+        }
+    }
+    http.Client.close_body_quiet(move body)
+    if problem is .Some(error) { fail error.clone() }
+    (status, move bytes)
 }
 
 // Opens the stream, retrying per `options` until a 2xx head arrives. Nothing is

@@ -1,0 +1,188 @@
+namespace server
+
+// Uploads to the custom transcription endpoint run on a fixed set of worker
+// tasks so the server loop keeps serving. `StreamApp` cannot defer a reply, so
+// the request is held as a stream: the handler writes the first bytes of the
+// status line, the loop writes the rest once a worker is done and closes the
+// connection. A client disconnect or shutdown cancels the upload.
+
+pub const STT_RUNNERS: u64 = 4u64
+// Recordings waiting for a worker; more are refused. Each is up to 19.2 MB.
+pub const STT_QUEUE_CAPACITY: u64 = 4u64
+
+const STT_HEAD_PREFIX: str = "HTTP/1.1 "
+const STT_STOP_POLL_MS: i64 = 20i64
+const STT_REPLY_MAX_BYTES: u64 = 16_777_216u64
+
+struct SttWork {
+    id: http.ConnId,
+    job: SttUploadJob,
+}
+
+struct SttDone {
+    id: http.ConnId,
+    response: http.Response,
+}
+
+struct SttHostState {
+    enabled: bool,
+    closing: bool,
+    // Queued or running requests; true once cancelled.
+    pending: std.Map<u64, bool>,
+    // Replies being written out. Only the server loop touches it.
+    flushing: Vec<http.ConnId>,
+}
+
+pub struct SttHost {
+    jobs: std.sync.Channel<SttWork>,
+    done: std.sync.Channel<SttDone>,
+    state: std.sync.Mutex<SttHostState>,
+}
+
+pub enum SttDeferred {
+    Reply { response: http.Response },
+    Queued,
+}
+
+pub fn stt_host_new() -> SttHost {
+    SttHost {
+        jobs: std.sync.Channel.new<SttWork>(STT_QUEUE_CAPACITY),
+        done: std.sync.Channel.unbounded<SttDone>(),
+        state: std.sync.Mutex.new(SttHostState {
+            enabled: false,
+            closing: false,
+            pending: std.Map.new<u64, bool>(),
+            flushing: Vec.new(),
+        }),
+    }
+}
+
+pub fn stt_host_close(move host: SttHost) {
+    let SttHost { jobs, done, state } = move host
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn stt_host_enable(host: view SttHost) {
+    host.state.with { mut st => st.enabled = true }
+}
+
+pub fn stt_host_enabled(host: view SttHost) -> bool {
+    host.state.with { mut st => st.enabled }
+}
+
+pub fn stt_host_shutdown(host: view SttHost) {
+    host.state.with { mut st => st.closing = true }
+    std.sync.Channel.close(host.jobs)
+}
+
+pub fn stt_cancel(host: view SttHost, raw_id: u64) {
+    host.state.with { mut st =>
+        if st.pending.contains(raw_id) { st.pending.insert(raw_id, true) }
+    }
+}
+
+priv fn stt_cancelled(host: view SttHost, raw_id: u64) -> bool {
+    host.state.with { mut st => st.closing || (st.pending.lookup(raw_id) ?? false) }
+}
+
+// Never blocks. False when every worker and queue place is taken.
+pub fn stt_queue(host: view SttHost, id: http.ConnId, job: SttUploadJob) -> bool {
+    host.state.with { mut st => st.pending.insert(id.raw(), false) }
+    match host.jobs.try_send(SttWork { id, job: job.clone() }) {
+        .Ok(_) => true,
+        .Err(_) => {
+            host.state.with { mut st =>
+                let _ = st.pending.remove(id.raw())
+            }
+            false
+        },
+    }
+}
+
+// The transcription routes, run up to the upload. `None` leaves the request to
+// the ordinary handlers.
+pub fn stt_defer(paths: core.Paths, key_store: core.KeyStore, host: view SttHost, id: http.ConnId, config: AccessConfig, path: str, headers: [Header], body_bytes: [u8]) -> Option<SttDeferred> needs { std.sys.Fs, std.sys.Env } {
+    if !path.starts_with("/api/stt/transcribe/") { return .None }
+    if check("POST", path, headers, config).is_some() { return .None }
+    if dropped_response_bytes("POST", path, body_bytes).is_some() { return .None }
+    match stt_transcribe_step(paths, key_store, http.Method.Post, path, headers, body_bytes) {
+        .Some { value } => match value {
+            .Reply { response } => .Some(SttDeferred.Reply { response }),
+            .Upload { job } => if stt_queue(host, id, job) {
+                .Some(SttDeferred.Queued)
+            } else {
+                .Some(SttDeferred.Reply { response: stt_busy_response() })
+            },
+        },
+        .None => .None,
+    }
+}
+
+// Holds the connection open until `stt_flush` writes the rest of the reply.
+pub fn stt_await_reply(mut tx: std.bytes.Bytes) -> http.StreamAction {
+    tx.push_str(STT_HEAD_PREFIX)
+    http.StreamAction.StartSse {
+        config: http.SseConfig { max_queue_bytes: STT_REPLY_MAX_BYTES, heartbeat_ms: 0u64, write_timeout_ms: 0u64 },
+    }
+}
+
+priv fn stt_wait_stop(host: view SttHost, raw_id: u64) needs { std.tasks.Tasks } {
+    while !stt_cancelled(host, raw_id) {
+        try { std.tasks.sleep(std.time.millis(STT_STOP_POLL_MS))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+priv fn stt_upload_arm(work: SttWork, host: view SttHost) needs { std.sys.Random, http.Client } {
+    let response = stt_run_upload(work.job)
+    let _ = host.done.send(SttDone { id: work.id, response })
+}
+
+pub fn run_stt_worker(host: view SttHost, waker: view std.sys.Waker) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(config) } {
+        while true {
+            let work = try { host.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+            let raw_id: u64 = work.id.raw()
+            if !stt_cancelled(host, raw_id) {
+                race {
+                    stt_upload_arm(work.clone(), host),
+                    stt_wait_stop(host, raw_id),
+                }
+                waker.wake()
+            }
+            host.state.with { mut st =>
+                let _ = st.pending.remove(raw_id)
+            }
+        }
+    }
+}
+
+// Called by the server loop: writes finished replies and closes each
+// connection once its reply has left.
+pub fn stt_flush(mut r: http.Reactor, t: http.SocketTransport, host: view SttHost, now: http.Now) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let done = match host.done.try_recv() {
+            .Ok(value) => value,
+            .Err(_) => break,
+        }
+        if !r.is_stream_alive(done.id) { continue }
+        let reply = std.bytes.Bytes.new()
+        http.write_response(mut reply, done.response.clone(), now.date, true, http.BodyMode.Full)
+        let rest: [u8] = reply.view_of()
+        let _ = r.push_sse_raw_sockets(t, done.id, rest[STT_HEAD_PREFIX.len()..rest.len], now.ms)
+        host.state.with { mut st => st.flushing.push(done.id) }
+    }
+    let waiting: Vec<http.ConnId> = host.state.with { mut st => std.mem.replace(mut st.flushing, Vec.new()) }
+    for id in waiting {
+        match r.stream_queued(id) {
+            .Some { value } => if value == 0u64 {
+                let _ = r.close_stream_sockets(t, id)
+            } else {
+                host.state.with { mut st => st.flushing.push(id) }
+            },
+            .None => {},
+        }
+    }
+}

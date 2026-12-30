@@ -956,6 +956,7 @@ priv struct ServerState {
     sub_store: core.SubscriptionStore,
     price_catalog: core.PriceCatalog,
     model_catalog_cache: ModelCatalogCache,
+    stt: SttHost,
 }
 
 priv fn server_state_new(move paths: core.Paths) -> ServerState needs { std.sys.Fs, std.sys.Env } {
@@ -966,11 +967,13 @@ priv fn server_state_new(move paths: core.Paths) -> ServerState needs { std.sys.
         sub_store: core.subscription_store_new(),
         price_catalog: core.load_price_catalog(),
         model_catalog_cache: model_catalog_cache_new(),
+        stt: stt_host_new(),
     }
 }
 
 priv fn server_state_close(move state: ServerState) {
-    let ServerState { paths, data_lock, job_runtime, sub_store, price_catalog, model_catalog_cache } = move state
+    let ServerState { paths, data_lock, job_runtime, sub_store, price_catalog, model_catalog_cache, stt } = move state
+    stt_host_close(move stt)
     let _ = paths
     let _ = price_catalog
     let _ = std.sync.Mutex.into_inner(move data_lock)
@@ -1038,6 +1041,21 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
             }
         }
         let body_bytes = http.Request.body_bytes(req)
+        if wire.head.method is http.Method.Post && stt_host_enabled(state.stt) {
+            let config = config_from_env()
+            config.url_host = url_host.clone()
+            config.scheme = scheme.clone()
+            match stt_defer(state.paths, key_store, state.stt, id, config, path, headers, body_bytes) {
+                .Some { value } => match value {
+                    .Queued => return stt_await_reply(mut tx),
+                    .Reply { response } => {
+                        http.write_response(mut tx, response, date, close, http.BodyMode.Full)
+                        return http.StreamAction.Respond
+                    },
+                },
+                .None => {},
+            }
+        }
         let response = respond_raw_with_runtime(state.paths, state.data_lock, key_store, state.sub_store, streams.events.bus, state.price_catalog, state.model_catalog_cache, state.job_runtime, static_config, url_host, scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
         let mode = if wire.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
         http.write_response(mut tx, response, date, close, mode)
@@ -1046,6 +1064,7 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
 
     fn on_stream_close(id: http.ConnId, _reason: http.StreamCloseReason) {
         event_streams_remove(streams, id.raw())
+        stt_cancel(state.stt, id.raw())
     }
 
     fn on_upgrade_detach(move detached: http.DetachedConn) {
@@ -1268,6 +1287,14 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
         defer workers.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
         // Runs before the scope joins the workers.
         defer turn_host_shutdown(state.job_runtime.turns)
+        let uploads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..STT_RUNNERS {
+            uploads.push_linear(fork { run_stt_worker(state.stt, waker) })
+        }
+        defer uploads.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
+        // Runs before the scope joins the workers.
+        defer stt_host_shutdown(state.stt)
+        stt_host_enable(state.stt)
         let has_more = false
         while !reactor.is_drained() && !std.tasks.scope_cancelled() {
             let before_ms: u64 = std.sys.Clock.now() / 1_000_000u64
@@ -1293,6 +1320,7 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
             for chunk in chunks {
                 seam_deliver_turn_chunk(chunk)
             }
+            stt_flush(mut reactor, transport, state.stt, now)
             has_more = flush_event_streams(mut reactor, transport, streams, now.ms) || more_chunks
         }
     }

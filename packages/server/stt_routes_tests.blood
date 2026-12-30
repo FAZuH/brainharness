@@ -1,10 +1,10 @@
 namespace server
 
-priv fn stt_test_dictation_fixture() -> str {
+fn stt_test_dictation_fixture() -> str {
     "{\"engines\":[{\"id\":\"deepgram\",\"label\":\"Deepgram\",\"keyId\":\"DEEPGRAM_API_KEY\"},{\"id\":\"custom\",\"label\":\"Custom\"},{\"id\":\"openai\",\"label\":\"OpenAI\",\"keyId\":\"OPENAI_API_KEY\"},{\"id\":\"groq\",\"label\":\"Groq\",\"keyId\":\"GROQ_API_KEY\"}],\"groqModels\":[\"whisper-large-v3-turbo\",\"whisper-large-v3\"],\"languages\":[{\"code\":\"multi\",\"label\":\"Multilingual\"},{\"code\":\"en\",\"label\":\"English\"},{\"code\":\"en-US\",\"label\":\"English (en-US)\"}],\"batchLanguages\":[{\"code\":\"multi\",\"label\":\"Automatic\"},{\"code\":\"en\",\"label\":\"English\"}]}"
 }
 
-priv fn stt_test_defaults_fixture() -> str {
+fn stt_test_defaults_fixture() -> str {
     "{\"version\":1,\"factory\":{\"dictation\":{\"engine\":\"deepgram\",\"language\":\"en\",\"customBaseUrl\":\"\",\"customModel\":\"\",\"groqModel\":\"whisper-large-v3-turbo\"},\"agent\":{\"workerRequestConcurrency\":1,\"models\":{},\"tools\":{},\"prompts\":{}},\"general\":{\"autoUpdate\":true},\"appearance\":{\"theme\":\"default\",\"colors\":{},\"proseFontSize\":16,\"codeLigatures\":false,\"sessionNameSerif\":false,\"compactSessionList\":false,\"adaptiveQuestions\":true,\"headingWeight\":600,\"expandByDefault\":{}},\"graph\":{\"enabled\":true,\"rendering\":true,\"extractionChunkTokens\":10000},\"compaction\":{\"thresholdTokens\":100000,\"includeReasoning\":false},\"models\":{}},\"modelSlots\":[],\"backgroundModelRoles\":[],\"roleSlot\":{},\"disclosures\":{},\"defaultThinkingOrder\":[],\"cacheRetentions\":[],\"transcriptWidth\":{\"minRem\":30,\"maxRem\":80,\"stepRem\":2},\"extractionChunkTokensFloor\":1000,\"compactionThresholdFloor\":1000}"
 }
 
@@ -343,7 +343,7 @@ test "custom-key enforces 32 KiB limit via content-length header" {
             let paths = stt_test_paths()
             let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
             defer { let _ = std.sync.Mutex.into_inner(move data_lock) }
-            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
                 let ks = core.key_store_new()?
                 defer core.key_store_close(move ks)
                 let headers = stt_test_header_list([
@@ -375,7 +375,7 @@ test "GET/HEAD/POST /api/stt/token and format_deepgram_token_grant_error" {
             let paths = stt_test_paths()
             let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
             defer { let _ = std.sync.Mutex.into_inner(move data_lock) }
-            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
                 let ks = core.key_store_new()?
                 defer core.key_store_close(move ks)
                 // Missing key -> 503 with no Cache-Control header.
@@ -440,7 +440,7 @@ test "POST /api/stt/transcribe/:engine validates engine, headers, settings, PCM,
             let cfg_openai = "%7B%22engine%22%3A%22openai%22%2C%22language%22%3A%22en%22%2C%22customBaseUrl%22%3A%22%22%2C%22customModel%22%3A%22%22%2C%22groqModel%22%3A%22whisper-large-v3-turbo%22%7D"
             let cfg_groq = "%7B%22engine%22%3A%22groq%22%2C%22language%22%3A%22en%22%2C%22customBaseUrl%22%3A%22%22%2C%22customModel%22%3A%22%22%2C%22groqModel%22%3A%22whisper-large-v3-turbo%22%7D"
             let pcm = b"\x01\x00\x02\x00"
-            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
                 let ks = core.key_store_new()?
                 defer core.key_store_close(move ks)
 
@@ -525,7 +525,7 @@ test "POST /api/stt/transcribe/:engine validates engine, headers, settings, PCM,
                     },
                     .None => assert false,
                 }
-                // Configured custom: 413 oversized, 400 empty/odd/cl-mismatch, 502 seam.
+                // Configured custom: 413 oversized, 400 empty/odd/cl-mismatch, 502 upstream.
                 std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"dictation\":{\"engine\":\"custom\",\"language\":\"en-US\",\"customBaseUrl\":\"http://127.0.0.1:9/v1\",\"customModel\":\"whisper-1\"}}"))?
                 let h_big = stt_test_header_list([
                     ("content-type", "application/octet-stream"),
@@ -559,11 +559,11 @@ test "POST /api/stt/transcribe/:engine validates engine, headers, settings, PCM,
                     .Some { value: r } => assert r.status == 400u16,
                     .None => assert false,
                 }
-                // Valid keyless custom request reaches seam -> 502.
+                // Valid keyless custom request, stub has no route -> 502.
                 match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/custom", h_custom.view_of(), pcm) {
                     .Some { value: r } => {
                         assert r.status == 502u16
-                        std.test.assert_eq_str("seam", stt_res_body(r), "{\"message\":\"Transcription could not be completed. Check your dictation provider settings and try again.\"}")
+                        std.test.assert_eq_str("upstream", stt_res_body(r), "{\"message\":\"Transcription could not be completed. Check your dictation provider settings and try again.\"}")
                     },
                     .None => assert false,
                 }

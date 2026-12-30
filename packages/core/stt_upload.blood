@@ -1,0 +1,94 @@
+namespace core
+
+// Upload of one WAV recording to an OpenAI-compatible
+// `POST /audio/transcriptions`. Old source: runtime/batch-stt.ts.
+
+priv const STT_RESPONSE_LIMIT: u64 = 1048576
+priv const STT_TIMEOUT_MS: u64 = 300000
+
+pub enum SttUpload {
+    // `text` is in the internal string form of jsonx.
+    Text { text: str },
+    HttpError { status: u16 },
+    InvalidResponse,
+    Timeout,
+    Failed,
+}
+
+// `FormData` turns every line break in a text value into CRLF.
+priv fn stt_form_value(s: str) -> str {
+    s.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+}
+
+priv fn stt_form_field(mut out: std.bytes.Bytes, boundary: str, name: str, value: str) {
+    out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n")
+    out.push_str(stt_form_value(value))
+    out.push_str("\r\n")
+}
+
+pub fn stt_multipart(boundary: str, wav: [u8], model: str, language_hint: Option<str>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wav.len() + 1024)
+    out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    out.push_bytes(wav)
+    out.push_str("\r\n")
+    stt_form_field(mut out, boundary, "model", model)
+    stt_form_field(mut out, boundary, "response_format", "json")
+    if language_hint is .Some(hint) {
+        if hint.len() > 0 { stt_form_field(mut out, boundary, "language", hint) }
+    }
+    out.push_str("--$boundary--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn stt_boundary() -> Option<str> needs { std.sys.Random } {
+    let random: Vec<u8> = try { std.sys.Random.bytes(12)? } catch { _ => return .None }
+    let out: str = "----formdata-brainharness-"
+    for b in random {
+        out.push_byte("0123456789abcdef".byte((b >> 4u8).to_u64()))
+        out.push_byte("0123456789abcdef".byte((b & 15u8).to_u64()))
+    }
+    .Some(out)
+}
+
+priv fn stt_parse_reply(bytes: [u8]) -> SttUpload {
+    let text: str = std.text.from_utf8_lossy(bytes)
+    if text.starts_with("\u{FEFF}") { text = text[3..text.len()].clone() }
+    match parse_json(text) {
+        .Some { value } => match obj_get_str(value, "text") {
+            .Some { value: transcript } => SttUpload.Text { text: transcript },
+            .None => SttUpload.InvalidResponse,
+        },
+        .None => SttUpload.Failed,
+    }
+}
+
+// `endpoint` and `model` are in the internal string form. The key is sent to
+// `endpoint` only; redirects are refused.
+pub fn stt_upload(endpoint: str, model: str, language_hint: Option<str>, api_key: Option<str>, wav: [u8], trust: EndpointTrust) -> SttUpload needs { std.sys.Random, http.Client } {
+    let boundary: str = match stt_boundary() {
+        .Some { value } => value,
+        .None => return SttUpload.Failed,
+    }
+    let headers: Vec<(str, str)> = [("Content-Type", "multipart/form-data; boundary=$boundary")]
+    if api_key is .Some(key) { headers.push(("Authorization", "Bearer $key")) }
+    let request: ProviderRequest = ProviderRequest {
+        url: decode_internal_str(endpoint),
+        headers,
+        body_bytes: stt_multipart(boundary, wav, decode_internal_str(model), language_hint),
+        trust,
+        options: TransportOptions {
+            headers_ms: STT_TIMEOUT_MS,
+            idle_ms: STT_TIMEOUT_MS,
+            total_ms: STT_TIMEOUT_MS,
+            max_stream_bytes: STT_RESPONSE_LIMIT,
+        },
+    }
+    try {
+        let (status, body): (u16, std.bytes.Bytes) = provider_post_once(request)?
+        if status < 200u16 || status >= 300u16 { return SttUpload.HttpError { status } }
+        stt_parse_reply(body.view_of())
+    } catch {
+        TransportError.Timeout { phase } => if phase == "connect" { SttUpload.Failed } else { SttUpload.Timeout },
+        _ => SttUpload.Failed,
+    }
+}
