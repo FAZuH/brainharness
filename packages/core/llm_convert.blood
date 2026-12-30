@@ -163,6 +163,12 @@ pub fn to_llm_messages(messages: [std.json.Value]) -> Vec<Message> {
         out.push(parse_message(messages[0u64]))
         start = std.num.max<u64>(start, 1u64)
     }
+    // Where each call id was last answered: a call is answered by a later result.
+    let answered_at: std.Map<str, u64> = std.Map.new()
+    for i in 0..messages.len {
+        if nm_role(messages[i]) != "toolResult" { continue }
+        if json_get_istr(messages[i], "toolCallId") is .Some(id) { answered_at.insert(id.clone(), i) }
+    }
     let has_head = head.is_some()
     if head is .Some(value) { out.push(parse_message(value)) }
     for i in start..messages.len {
@@ -185,11 +191,10 @@ pub fn to_llm_messages(messages: [std.json.Value]) -> Vec<Message> {
             .Some { value } => json_items(value),
             .None => [],
         }
-        let answered = nm_result_ids_from(messages, i + 1u64)
         for block in blocks {
             if json_get_plain(block, "type") != .Some("toolCall") { continue }
             if json_get_istr(block, "id") is .Some(id) {
-                if answered.contains(id) { continue }
+                if (answered_at.lookup(id) ?? 0u64) > i { continue }
             }
             out.push(parse_message(interrupted_result(block, m)))
         }

@@ -122,3 +122,15 @@ test "a freshly built assistant message encodes in the old key order" {
         "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"}],\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"claude-x\",\"stopReason\":\"stop\",\"timestamp\":5,\"responseId\":\"r1\"}",
     )
 }
+
+// Scanning the rest of the chat once per assistant message takes minutes here.
+test "converting a very long chat stays linear" {
+    let messages: Vec<std.json.Value> = Vec.new()
+    for i in 0..20000 {
+        messages.push(parse_json("{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c$i\",\"name\":\"quiz\",\"arguments\":{}}]}") ?? std.json.Value.Null)
+        messages.push(parse_json("{\"role\":\"toolResult\",\"toolCallId\":\"c$i\",\"content\":[]}") ?? std.json.Value.Null)
+    }
+    // A result saved before its call does not answer it.
+    messages.push(parse_json("{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c0\",\"name\":\"quiz\",\"arguments\":{}}]}") ?? std.json.Value.Null)
+    assert to_llm_messages(messages.view_of()).len() == 40002
+}
