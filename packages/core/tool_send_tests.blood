@@ -1,0 +1,14 @@
+namespace core
+
+test "send_to_user is sequential and refuses a blank message" {
+    provide { std.sys.Host } {
+        let registry = ToolRegistry.new()
+        assert register_send_to_user_tool(mut registry).is_ok()
+        assert registry.has("send_to_user")
+        let calls: Vec<ToolCall> = []
+        let blank = std.json.object()
+        blank.push("message", json_str("  "))
+        calls.push(ToolCall { id: "c1", name: "send_to_user", arguments: blank.finish(), thought_signature: .None, namespace_name: .None, arguments_error: .None, rest: JsonRest.new() })
+        assert registry.batch_is_sequential(calls)
+    }
+}

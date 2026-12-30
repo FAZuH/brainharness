@@ -289,6 +289,7 @@ fn turn_run_source_tool(data_dir: str, files: core.FsContext, reads_images: bool
         "find" => .Some(core.run_find_tool(files, args)),
         "grep" => .Some(core.run_grep_tool(files, args)),
         "grep_sessions" => .Some(core.run_grep_sessions_tool(data_dir, args)),
+        "send_to_user" => .Some(core.run_send_to_user_tool()),
         _ => .None,
     }
 }
@@ -314,6 +315,7 @@ fn turn_registry(names: Vec<str>, files: bool) -> std.Result<core.ToolRegistry, 
             "find" => if files { core.register_find_tool(mut registry)? },
             "grep" => if files { core.register_grep_tool(mut registry)? },
             "grep_sessions" => core.register_grep_sessions_tool(mut registry)?,
+            "send_to_user" => core.register_send_to_user_tool(mut registry)?,
             _ => {},
         }
     }
@@ -493,7 +495,7 @@ fn turn_prepare(paths: core.Paths, key_store: core.KeyStore, job: TurnJob) -> Re
     // The saved-evidence doctrine names both session tools, and only one is here.
     let described = turn.clone()
     described.tools.insert("query_sessions", false)
-    let prompt = core.without_delivery_rule(core.compose_system_prompt(kind, described, paths.prompts_dir, paths.prompts_override_dir, grammar))
+    let prompt = core.compose_system_prompt(kind, described, paths.prompts_dir, paths.prompts_override_dir, grammar)
     let files = core.FsContext.from_env(paths.clone())
     let reads_images = match target.model.input {
         .Some(input) => input.contains("image"),
@@ -518,6 +520,7 @@ fn turn_prepare(paths: core.Paths, key_store: core.KeyStore, job: TurnJob) -> Re
             session_id: chat,
             registry,
             hooks: core.Hooks.new(),
+            narration_guard: core.narration_guard_applies(kind, turn),
         },
         kind,
         transcript,

@@ -1,0 +1,20 @@
+namespace core
+
+// `send_to_user` (old agent/tools/send-to-user.ts): Claude's verbatim output
+// channel. The call stays in the record and the view renders its message.
+
+const SEND_TO_USER_DESCRIPTION: str = "## REQUIRED OUTPUT CHANNEL — ALWAYS USE THIS TOOL\n\n**ALL learner-facing messages MUST be sent using this tool.** This includes explanations, teaching, feedback, corrections, hints, introductions, progress messages, and final responses. There is no exception for short messages or the end of a turn.\n\nOrdinary response text may be converted into summarized thinking instead of reaching the learner. **Never rely on ordinary response text to communicate with the learner. Thinking is not delivery.**\n\nPut the complete message in `message`. Markdown and LaTeX are supported. Do not duplicate it in ordinary response text.\n\nQuestion content still belongs in the appropriate question tool; send any accompanying teaching or commentary through this tool before calling that tool.\n\nThis tool does not pause or end your turn. Continue with other tools when needed. After delivering your final message, end the turn without additional ordinary response text."
+
+const SEND_TO_USER_SCHEMA: str = r#"{"type":"object","required":["message"],"properties":{"message":{"type":"string","minLength":1,"pattern":"\\S","description":"The complete content to display to the learner. Markdown and LaTeX are supported."}}}"#
+
+pub fn register_send_to_user_tool(mut registry: ToolRegistry) -> std.Result<(), str> {
+    register_tool(mut registry, send_to_user_tool(), SEND_TO_USER_DESCRIPTION, SEND_TO_USER_SCHEMA, ExecutionMode.Sequential)
+}
+
+pub fn run_send_to_user_tool() -> ToolReturn {
+    let ack = "Message received for display."
+    let o = std.json.object()
+    o.push("text", json_str(ack))
+    o.push("details", json_str(ack))
+    ToolReturn.Json { value: o.finish() }
+}

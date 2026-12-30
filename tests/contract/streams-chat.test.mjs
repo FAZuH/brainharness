@@ -319,3 +319,29 @@ test("POST /api/chat validates input and rejects a second turn while one is runn
 		await fake.close();
 	}
 });
+
+test("a Claude model on the custom endpoint delivers prose through send_to_user", { skip }, async () => {
+	const model = "claude-fake-1";
+	const fake = await startFakeAiServer({ modelIds: [model] });
+	try {
+		await withCaseServer("chat-send-to-user", {}, async (server) => {
+			const base = server.url;
+			await configureFakeProvider(base, fake, { modelId: model });
+			const created = await call(base, "POST", "/api/chats", { body: { title: "Send" } });
+			const chatId = created.body.id;
+			fake.enqueue({ toolCalls: [{ name: "send_to_user", arguments: { message: "Hello learner" } }] });
+			fake.enqueue({ chunks: ["done"] });
+			const sent = await call(base, "POST", "/api/chat", {
+				body: { chatId, input: { type: "text", text: "Teach me" } },
+			});
+			assertJsonResponse(sent);
+			await waitForTurnSettled(base, chatId);
+			const detail = await getJson(base, `/api/chats/${chatId}`);
+			const result = detail.messages.find((message) => message.toolName === "send_to_user");
+			assert.equal(result?.isError, false);
+			assert.equal(result?.details, "Message received for display.");
+		});
+	} finally {
+		await fake.close();
+	}
+});
