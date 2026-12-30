@@ -1,0 +1,153 @@
+namespace core
+
+// Every expected line was produced by the old TypeScript server (commit
+// 3257b4e): the built agent's system prompt (byte length and SHA-256) and tool
+// names, and composeSideChatInstructions, over these same prompt sources and
+// the override files and switches set up below.
+
+const PROMPTS_TEST_DIR: str = "packages/core/prompts"
+
+fn prompts_write_overrides(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for sub in ["shared", "teacher", "prober", "practice", "side-chat"] {
+        std.sys.Fs.make_dir_all(std.path.join(dir, sub))?
+    }
+    let files = [
+        ("system-prompt.md", "\u{FEFF}\u{a0} BASE OVERRIDE é \u{1F600}\n\n\u{3000}"),
+        ("shared/10-voice.md", "  \n\t "),
+        ("shared/15-accuracy.md", "SWITCHED OFF"),
+        ("shared/18-saved-session-evidence.md", "EVIDENCE OVERRIDE\n"),
+        ("shared/35-side-conversations.md", "SIDE\r\nOVERRIDE\r\n"),
+        ("teacher/05-method.md", "METHOD OVERRIDE"),
+        ("prober/10-probe-doctrine.md", "PROBE OVERRIDE"),
+        ("practice/00-base.md", "PRACTICE OVERRIDE"),
+    ]
+    for file in files {
+        std.sys.Fs.write(std.path.join(dir, file.0), std.bytes.of_str(file.1))?
+    }
+}
+
+fn prompts_switches() -> std.Map<str, bool> {
+    let out: std.Map<str, bool> = std.Map.new<str, bool>()
+    for key in ["system-prompt.md", "shared/10-voice.md", "shared/18-saved-session-evidence.md", "shared/35-side-conversations.md", "teacher/05-method.md", "prober/10-probe-doctrine.md", "practice/00-base.md", "shared/40-formatting.md"] {
+        out.insert(key.clone(), true)
+    }
+    out.insert("shared/15-accuracy.md", false)
+    out
+}
+
+fn prompts_toggles_off() -> std.Map<str, bool> {
+    let out: std.Map<str, bool> = std.Map.new<str, bool>()
+    for key in ["research", "query_sessions", "probe_done", "read", "quiz", "plan_init"] {
+        out.insert(key.clone(), false)
+    }
+    out.insert("explain", true)
+    out.insert("pdf", true)
+    out
+}
+
+priv fn prompts_turn(provider: str, model: str, overridden: bool, off: bool) -> SessionTurn {
+    SessionTurn {
+        model_provider: provider.clone(),
+        model_id: model.clone(),
+        switches: if overridden { prompts_switches() } else { std.Map.new<str, bool>() },
+        tools: if off { prompts_toggles_off() } else { std.Map.new<str, bool>() },
+        graph_tools: !off,
+    }
+}
+
+fn prompts_observed(kind: SessionKind, turn: SessionTurn) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("prompt-overrides-")?
+    let written = try prompts_write_overrides(tmp.path())
+    let grammar = load_prompt_grammar("packages/schema/data") ?? PromptGrammar {
+        base_segment_path: "",
+        practice_shared_fragments: [],
+        saved_session_evidence_file: "",
+        agents: [],
+    }
+    let prompt = decode_internal_str(compose_system_prompt(kind, turn, PROMPTS_TEST_DIR, tmp.path(), grammar))
+    let names = std.text.join(session_tool_names(kind, turn), ",")
+    tmp.close()?
+    assert written.is_ok()
+    "${prompt.len()} ${sha256_hex_str(prompt)} ${names}"
+}
+
+test "prompts and tools match the old server with source prompts and default tools" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let turn = prompts_turn("openai", "gpt-5", false, false)
+        std.test.assert_eq_str("prober", prompts_observed(SessionKind.Prober, turn)?, "17206 20055b7ac110bbea06a4156bdf775130c3cb5fe695a790f8bd856eb8385cf92c probe,ask_user_question,read,ls,find,grep,research,pdf,list_sessions,list_propositions,probe_done,query_sessions,grep_sessions")
+        std.test.assert_eq_str("teacher", prompts_observed(SessionKind.Teacher, turn)?, "42175 0d97348233f9a167678bc14ef022a21ed600eb7440d8e47eee196a60a599518a quiz,ask_user_question,read,ls,find,grep,show_image,plan_init,research,demo,visual,pdf,query_sessions,grep_sessions")
+        std.test.assert_eq_str("practice", prompts_observed(SessionKind.Practice, turn)?, "27362 613898226ef4a6aa4989772b6d1e0c9bfa510b32fd93da480e59ed107e33c289 problem,conclude,read,ls,find,grep,research,pdf,list_sessions,list_propositions,show_image,query_sessions,grep_sessions")
+        std.test.assert_eq_str("free", prompts_observed(SessionKind.Free, turn)?, "1190 390926cdbc9808434abb23b0a0cb50954618540fadc9ab7cd0e9e8532bda0f31 ask_user_question,read,ls,find,grep,show_image,research,demo,visual,pdf,query_sessions,grep_sessions")
+    }
+}
+
+test "prompts and tools match the old server with tools switched off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let turn = prompts_turn("openai", "gpt-5", false, true)
+        std.test.assert_eq_str("prober", prompts_observed(SessionKind.Prober, turn)?, "16536 9b63b6285189a0bfc5e5e85996f53997545ee4f9e57776f1c52683d0890e295c recall,ask_user_question,ls,find,grep,pdf,probe_done")
+        std.test.assert_eq_str("teacher", prompts_observed(SessionKind.Teacher, turn)?, "41505 421eaeaecc01d918107df3b8cd165b0d7ae93f5a727c36c114cba9ca8a96a6ed explain,ask_user_question,ls,find,grep,show_image,demo,visual,pdf")
+        std.test.assert_eq_str("practice", prompts_observed(SessionKind.Practice, turn)?, "26692 6b6b1926861b482a724e1b8474553c1fafcb8fd183acdf55c1401336afa2f6e7 problem,conclude,read,ls,find,grep,research,pdf,show_image")
+        std.test.assert_eq_str("free", prompts_observed(SessionKind.Free, turn)?, "1190 390926cdbc9808434abb23b0a0cb50954618540fadc9ab7cd0e9e8532bda0f31 ask_user_question,ls,find,grep,show_image,demo,visual,pdf")
+    }
+}
+
+test "prompts and tools match the old server with overrides" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let turn = prompts_turn("openai", "gpt-5", true, false)
+        std.test.assert_eq_str("prober", prompts_observed(SessionKind.Prober, turn)?, "9145 e6c5909fc6dd99462cae403122ef94261ebec91eeeab26f505e3870c63420050 probe,ask_user_question,read,ls,find,grep,research,pdf,list_sessions,list_propositions,probe_done,query_sessions,grep_sessions")
+        std.test.assert_eq_str("teacher", prompts_observed(SessionKind.Teacher, turn)?, "32105 b03b1e0f471466ea91ba9a876459cc3f50fa94a15e271283b88cdc10b817db66 quiz,ask_user_question,read,ls,find,grep,show_image,plan_init,research,demo,visual,pdf,query_sessions,grep_sessions")
+        std.test.assert_eq_str("practice", prompts_observed(SessionKind.Practice, turn)?, "19229 3e7ca6bde1c6fb8004940078ce4783b338b3c5e8c47bcb624d60587d7c79ac54 problem,conclude,read,ls,find,grep,research,pdf,list_sessions,list_propositions,show_image,query_sessions,grep_sessions")
+        std.test.assert_eq_str("free", prompts_observed(SessionKind.Free, turn)?, "21 f6d613a9452723b9c6b5d46fe53a941e4db1b2a0ed7bb6e01cb04bc0b0f4f2be ask_user_question,read,ls,find,grep,show_image,research,demo,visual,pdf,query_sessions,grep_sessions")
+    }
+}
+
+test "prompts and tools match the old server with overrides and tools switched off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let turn = prompts_turn("openai", "gpt-5", true, true)
+        std.test.assert_eq_str("prober", prompts_observed(SessionKind.Prober, turn)?, "9121 1c06384135fedaa22dc1dd8952c99a0b585ac40f0c2ffee94b80e546cb6cccd2 recall,ask_user_question,ls,find,grep,pdf,probe_done")
+        std.test.assert_eq_str("teacher", prompts_observed(SessionKind.Teacher, turn)?, "32081 40075087738e4c54e2986aecd3b1c0d849ca8558406b92ac83ac49b37bfba59d explain,ask_user_question,ls,find,grep,show_image,demo,visual,pdf")
+        std.test.assert_eq_str("practice", prompts_observed(SessionKind.Practice, turn)?, "19205 400e1b875c1acb7f372750998f1b8b610017f0cacf0e86ec47fa321688eb5e0c problem,conclude,read,ls,find,grep,research,pdf,show_image")
+        std.test.assert_eq_str("free", prompts_observed(SessionKind.Free, turn)?, "21 f6d613a9452723b9c6b5d46fe53a941e4db1b2a0ed7bb6e01cb04bc0b0f4f2be ask_user_question,ls,find,grep,show_image,demo,visual,pdf")
+    }
+}
+
+test "a Claude model gets send_to_user, and the teacher gets its delivery rule" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let turn = prompts_turn("openrouter", "anthropic/CLAUDE-x", false, false)
+        std.test.assert_eq_str("prober", prompts_observed(SessionKind.Prober, turn)?, "17206 20055b7ac110bbea06a4156bdf775130c3cb5fe695a790f8bd856eb8385cf92c probe,ask_user_question,read,ls,find,grep,research,pdf,list_sessions,list_propositions,probe_done,send_to_user,query_sessions,grep_sessions")
+        std.test.assert_eq_str("teacher", prompts_observed(SessionKind.Teacher, turn)?, "42650 9ba220a25eec235fd49e27b8c716a7f0800e0a1034d89cfda9a7616c578c7b0f quiz,ask_user_question,read,ls,find,grep,show_image,plan_init,research,demo,visual,pdf,send_to_user,query_sessions,grep_sessions")
+        std.test.assert_eq_str("practice", prompts_observed(SessionKind.Practice, turn)?, "27362 613898226ef4a6aa4989772b6d1e0c9bfa510b32fd93da480e59ed107e33c289 problem,conclude,read,ls,find,grep,research,pdf,list_sessions,list_propositions,show_image,query_sessions,grep_sessions")
+        std.test.assert_eq_str("free", prompts_observed(SessionKind.Free, turn)?, "1190 390926cdbc9808434abb23b0a0cb50954618540fadc9ab7cd0e9e8532bda0f31 ask_user_question,read,ls,find,grep,show_image,research,demo,visual,pdf,query_sessions,grep_sessions")
+    }
+}
+
+test "the claude-code provider counts as Claude, with overrides and tools off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let turn = prompts_turn("claude-code", "opus", true, true)
+        std.test.assert_eq_str("prober", prompts_observed(SessionKind.Prober, turn)?, "9121 1c06384135fedaa22dc1dd8952c99a0b585ac40f0c2ffee94b80e546cb6cccd2 recall,ask_user_question,ls,find,grep,pdf,probe_done,send_to_user")
+        std.test.assert_eq_str("teacher", prompts_observed(SessionKind.Teacher, turn)?, "32556 07c7a580a5851c2594e1f36dbc7c02e6a2b3119dbdd050b96bcc9f4f4bf7a556 explain,ask_user_question,ls,find,grep,show_image,demo,visual,pdf,send_to_user")
+    }
+}
+
+test "side chat prompt matches the old server and has no tools" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let source = prompts_turn("claude-code", "opus", false, false)
+        std.test.assert_eq_str("source", prompts_observed(SessionKind.SideChat, source)?, "5875 bba3bd2c951a49cbd54f405bb433885a8776248db61f2a1cc77bfa27a8a19fdb ")
+        let overridden = prompts_turn("openai", "gpt-5", true, false)
+        std.test.assert_eq_str("overrides", prompts_observed(SessionKind.SideChat, overridden)?, "4549 4585e93efb0fff5479e00d1927bcd581f40033169c42a9ab1a8a2dd2da8c0492 ")
+    }
+}
+
+fn prompts_graph_gate(record: str) -> bool needs { std.sys.Fs } {
+    let defaults = resolve_must_defaults(load_settings_defaults("packages/schema/data"))
+    let dictation = resolve_must_dictation(load_dictation_data("packages/schema/data"))
+    graph_tools_enabled(resolve_settings(parse_json(record), defaults, dictation))
+}
+
+test "graph tools need the graph switch and are on unless turned off" {
+    provide { std.sys.SystemFs } {
+        assert prompts_graph_gate("{\"graph\":{\"enabled\":true}}")
+        assert !prompts_graph_gate("{\"graph\":{\"enabled\":true},\"agent\":{\"graphTools\":{\"enabled\":false}}}")
+        assert !prompts_graph_gate("{\"graph\":{\"enabled\":false},\"agent\":{\"graphTools\":{\"enabled\":true}}}")
+    }
+}

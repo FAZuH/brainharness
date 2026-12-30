@@ -1,0 +1,186 @@
+namespace core
+
+// What one agent turn starts with: the composed system prompt and the names of
+// its builtin tools, in registration order (the order the model sees).
+
+@derive(Copy)
+pub enum SessionKind {
+    Prober,
+    Teacher,
+    Practice,
+    Free,
+    SideChat,
+}
+
+/// The per-turn facts that change the prompt or the tool set. `switches` is
+/// `agent.prompts`, `tools` is `agent.tools` from the effective settings.
+/// The session memory tools are assumed wired whenever `tools` leaves
+/// `query_sessions` on.
+pub struct SessionTurn {
+    pub model_provider: str,
+    pub model_id: str,
+    pub switches: std.Map<str, bool>,
+    pub tools: std.Map<str, bool>,
+    pub graph_tools: bool,
+}
+
+pub fn graph_tools_enabled(effective: EffectiveSettings) -> bool {
+    effective.graph.enabled && (effective.agent.graph_tools_enabled ?? true)
+}
+
+/// Plugin seam: instructions appended after the builtin prompt. Always empty,
+/// plugin support is not wired.
+pub fn session_prompt_contributions(_kind: SessionKind) -> Vec<str> {
+    []
+}
+
+const SEND_TO_USER_DELIVERY_RULE: str = "## Delivering your prose\n\nDeliver learner-facing prose through `send_to_user`; ordinary response text may be converted into summarized thinking instead of reaching the learner. Send the complete explanation, example, or commentary before calling the accompanying question tool. Question-only turns do not require an extra message. A question whose response contains narration but no delivered prose may be rejected so you can deliver the missing explanation and retry."
+
+fn agent_name(kind: SessionKind) -> str {
+    match kind {
+        .Prober => "prober",
+        .Teacher => "teacher",
+        .Practice => "practice",
+        .Free => "free",
+        .SideChat => "side-chat",
+    }
+}
+
+fn tool_on(turn: SessionTurn, name: str) -> bool {
+    turn.tools.lookup(name) ?? true
+}
+
+// Only ASCII case can lowercase into these letters.
+fn contains_claude(model_id: str) -> bool {
+    let lower = std.bytes.Bytes.new()
+    for i in 0..model_id.len() {
+        let b = model_id.byte(i)
+        lower.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    let text = std.text.from_utf8_lossy(lower.view_of())
+    text.contains("claude")
+}
+
+fn has_send_to_user(kind: SessionKind, turn: SessionTurn) -> bool {
+    let teaching = match kind {
+        .Prober | .Teacher => true,
+        _ => false,
+    }
+    teaching && (turn.model_provider == "claude-code" || contains_claude(turn.model_id))
+}
+
+fn has_session_memory(kind: SessionKind, turn: SessionTurn) -> bool {
+    match kind {
+        .SideChat => false,
+        _ => tool_on(turn, "query_sessions"),
+    }
+}
+
+fn join_prompt(texts: Vec<str>) -> str {
+    let out: str = ""
+    for text in texts {
+        let trimmed = js_trim(text)
+        if trimmed.len() == 0u64 { continue }
+        if out.len() > 0u64 { out.push("\n\n---\n\n") }
+        out.push(trimmed)
+    }
+    out
+}
+
+fn side_chat_texts(turn: SessionTurn, prompts_dir: str, override_dir: str, grammar: PromptGrammar) -> Vec<str> needs { std.sys.Fs } {
+    let texts: Vec<str> = []
+    let dir = std.path.join(prompts_dir, "side-chat")
+    texts.push(read_text_file(std.path.join(dir, "00-base.md")) ?? "")
+    for key in ["shared/10-voice.md", "shared/15-accuracy.md", "shared/40-formatting.md"] {
+        let override_text = if turn.switches.lookup(key) ?? false { read_prompt_override(override_dir, key, grammar) } else { Option<str>.None }
+        match override_text {
+            .Some { value } => texts.push(value.clone()),
+            .None => texts.push(read_text_file(join_segment_path(prompts_dir, key)) ?? ""),
+        }
+    }
+    texts.push(read_text_file(std.path.join(dir, "90-style.md")) ?? "")
+    texts
+}
+
+fn segment_texts(kind: SessionKind, turn: SessionTurn, prompts_dir: str, override_dir: str, grammar: PromptGrammar) -> Vec<str> needs { std.sys.Fs } {
+    let texts: Vec<str> = []
+    let evidence = "shared/${grammar.saved_session_evidence_file}"
+    for segment in effective_prompt_segments(agent_name(kind), turn.switches, prompts_dir, override_dir, grammar) {
+        if segment.path == evidence && !has_session_memory(kind, turn) { continue }
+        match segment.override_text {
+            .Some { value } if segment.enabled => texts.push(value.clone()),
+            _ => texts.push(segment.source_text.clone()),
+        }
+    }
+    texts
+}
+
+/// The system prompt for one turn, read fresh from the sources and the enabled
+/// overrides, in the internal string form (see jsonx.blood).
+pub fn compose_system_prompt(kind: SessionKind, turn: SessionTurn, prompts_dir: str, override_dir: str, grammar: PromptGrammar) -> str needs { std.sys.Fs } {
+    let texts = match kind {
+        .SideChat => side_chat_texts(turn, prompts_dir, override_dir, grammar),
+        _ => segment_texts(kind, turn, prompts_dir, override_dir, grammar),
+    }
+    let prompt = join_prompt(texts)
+    // Appended untrimmed and unconditionally, separator included.
+    if kind is SessionKind.Teacher && has_send_to_user(kind, turn) {
+        prompt.push("\n\n---\n\n")
+        prompt.push(SEND_TO_USER_DELIVERY_RULE)
+    }
+    for extra in session_prompt_contributions(kind) {
+        prompt.push("\n\n---\n\n")
+        prompt.push(extra)
+    }
+    encode_plain_str(prompt)
+}
+
+/// The builtin tool names for one turn. A tool switched off in `turn.tools` is
+/// dropped, except where the session cannot work without it.
+pub fn session_tool_names(kind: SessionKind, turn: SessionTurn) -> Vec<str> {
+    let free_recall = turn.tools.lookup("explain") ?? false
+    let names: Vec<str> = []
+    match kind {
+        .Prober => {
+            names.push(if free_recall { "recall" } else { "probe" })
+            for name in ["ask_user_question", "read", "ls", "find", "grep", "research", "pdf"] { names.push(name.clone()) }
+            if turn.graph_tools {
+                names.push("list_sessions")
+                names.push("list_propositions")
+            }
+        },
+        .Teacher => {
+            names.push(if free_recall { "explain" } else { "quiz" })
+            for name in ["ask_user_question", "read", "ls", "find", "grep", "show_image", "plan_init", "research", "demo", "visual", "pdf"] { names.push(name.clone()) }
+        },
+        .Practice => {
+            // The practice set ignores the tool switches.
+            for name in ["problem", "conclude", "read", "ls", "find", "grep", "research", "pdf"] { names.push(name.clone()) }
+            if turn.graph_tools {
+                names.push("list_sessions")
+                names.push("list_propositions")
+            }
+            names.push("show_image")
+        },
+        .Free => {
+            for name in ["ask_user_question", "read", "ls", "find", "grep", "show_image", "research", "demo", "visual", "pdf"] { names.push(name.clone()) }
+        },
+        .SideChat => return names,
+    }
+    let out: Vec<str> = []
+    for name in names {
+        // `quiz` and `explain` choose the mechanics and never remove a tool.
+        let keep = match name {
+            "quiz" | "explain" => true,
+            _ => kind is SessionKind.Practice || tool_on(turn, name),
+        }
+        if keep { out.push(name.clone()) }
+    }
+    if kind is SessionKind.Prober { out.push("probe_done") }
+    if has_send_to_user(kind, turn) { out.push("send_to_user") }
+    if has_session_memory(kind, turn) {
+        out.push("query_sessions")
+        out.push("grep_sessions")
+    }
+    out
+}
