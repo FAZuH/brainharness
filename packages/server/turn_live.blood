@@ -444,8 +444,9 @@ fn turn_log_compaction(chat: str, outcome: core.CompactionOutcome) needs { std.s
 }
 
 // The turn-start gate's wait: false when cancelled first.
-fn turn_claim_compaction(rt: view JobRuntime, chat_id: str, cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
-    while !compaction_begin(rt.compaction, chat_id) {
+fn turn_claim_compaction(rt: view JobRuntime, data_lock: view std.sync.Mutex<()>, chat_id: str, cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    // Claimed under data_lock, as the settle kick claims it.
+    while !std.sync.Mutex.with<(), bool>(data_lock, |mut _u: ()| -> bool { compaction_begin(rt.compaction, chat_id) }) {
         if cancel.wait_timeout(TURN_COMPACTION_POLL_NS) { return false }
     }
     true
@@ -708,7 +709,7 @@ pub layer LiveTurnRunner(
         let _ = turn_publish(rt.turns, waker, TurnChunk { chat_id: job.chat_id.clone(), turn_id: job.turn_id, data: "", kind: ChunkKind.Begin })
         let chat: str = core.decode_internal_str(job.chat_id)
         // A wake passes the turn-start gate here; a POST passed it already.
-        if job.work is .Wake { .. } && turn_claim_compaction(rt, job.chat_id, cancel.clone()) {
+        if job.work is .Wake { .. } && turn_claim_compaction(rt, data_lock, job.chat_id, cancel.clone()) {
             turn_compact_claimed(paths, key_store, data_lock, bus, waker, job.chat_id, cancel.clone())
             compaction_end(rt.compaction, job.chat_id)
         }
@@ -749,7 +750,7 @@ pub layer LiveTurnRunner(
             })
             if !claimed { return }
         } else {
-            if !turn_claim_compaction(rt, chat_id, cancel.clone()) { return }
+            if !turn_claim_compaction(rt, data_lock, chat_id, cancel.clone()) { return }
         }
         let chat: str = core.decode_internal_str(chat_id)
         if !chat_deletion_reserved(rt.reservations, chat) && (kick || !runtime_is_turn_running(rt, chat_id)) {
