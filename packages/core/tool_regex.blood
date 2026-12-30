@@ -295,6 +295,13 @@ fn re_optional(frag: Vec<ReInstr>, lazy: bool) -> Vec<ReInstr> fails { ReError }
     out
 }
 
+fn re_consumes(frag: Vec<ReInstr>) -> bool {
+    for i in 0..frag.len() {
+        if frag[i] is .Unit { .. } || frag[i] is .Any || frag[i] is .Class { .. } { return true }
+    }
+    false
+}
+
 // Applies the quantifier at `p.at`, if any, to `atom`.
 fn re_quantified(mut p: ReParser, move atom: Vec<ReInstr>) -> Vec<ReInstr> fails { ReError } {
     let c = re_peek(p, 0u64)
@@ -322,6 +329,14 @@ fn re_quantified(mut p: ReParser, move atom: Vec<ReInstr>) -> Vec<ReInstr> fails
     if lazy { p.at += 1u64 }
     let out: Vec<ReInstr> = Vec.new()
     if atom.is_empty() { return out }
+    // An atom that only matches the empty string is the same repeated once, so
+    // it is not copied out: `(?:\b){100000}` stays small.
+    if !re_consumes(atom) {
+        if min > 1u64 { min = 1u64 }
+        if max is .Some(m) {
+            if m > 1u64 { max = .Some(1u64) }
+        }
+    }
     if min > REGEX_MAX_PROGRAM { fail ReError { reason: "Regular expression too large" } }
     for _ in 0..min { re_append(mut out, atom)? }
     match max {
@@ -378,6 +393,8 @@ fn re_term(mut p: ReParser) -> Vec<ReInstr> fails { ReError } {
                 if p.at >= p.units.len() { fail ReError { reason: "Invalid capture group name" } }
                 p.at += 1u64
                 p.named_groups = true
+            } else if kind == 'i' || kind == 'm' || kind == 's' || kind == '-' {
+                fail ReError { reason: "Group modifiers are not supported" }
             } else {
                 fail ReError { reason: "Invalid group" }
             }
@@ -423,13 +440,15 @@ fn re_sequence(mut p: ReParser) -> Vec<ReInstr> fails { ReError } {
 fn re_alternation(mut p: ReParser) -> Vec<ReInstr> fails { ReError } {
     let branches: Vec<Vec<ReInstr>> = Vec.new()
     branches.push(re_sequence(mut p)?)
-    let total: u64 = 0u64
+    let total: u64 = branches[0u64].len() + 2u64
     while re_peek(p, 0u64) == '|' {
         p.at += 1u64
-        branches.push(re_sequence(mut p)?)
+        let branch = re_sequence(mut p)?
+        // Checked per branch, so the branches held stay within the cap.
+        total += branch.len() + 2u64
+        if total > REGEX_MAX_PROGRAM + 2u64 { fail ReError { reason: "Regular expression too large" } }
+        branches.push(branch)
     }
-    for i in 0..branches.len() { total += branches[i].len() + 2u64 }
-    if total > REGEX_MAX_PROGRAM + 2u64 { fail ReError { reason: "Regular expression too large" } }
     // Each branch jumps to the end of the whole alternation.
     let end = total - 2u64
     let out: Vec<ReInstr> = Vec.new()
@@ -548,13 +567,16 @@ fn ReThreads.new(size: u64) -> ReThreads {
     ReThreads { pcs: Vec.new(), starts: Vec.new(), seen: Vec.filled(size, 0u64), stack: Vec.new() }
 }
 
-// Follows the empty moves from `pc`, preferred branch first.
-fn re_add(re: Regex, mut threads: ReThreads, pc: u64, start: u64, text: Vec<u32>, at: u64) {
+// Follows the empty moves from `pc`, preferred branch first. Answers the
+// number of moves followed.
+fn re_add(re: Regex, mut threads: ReThreads, pc: u64, start: u64, text: Vec<u32>, at: u64) -> u64 {
+    let steps: u64 = 0u64
     let generation = at + 1u64
     threads.stack.clear()
     threads.stack.push(pc)
     while !threads.stack.is_empty() {
         let here: u64 = threads.stack.pop() catch { NotFound => break }
+        steps += 1u64
         if threads.seen[here] == generation { continue }
         threads.seen[here] = generation
         match re.program[here] {
@@ -579,31 +601,61 @@ fn re_add(re: Regex, mut threads: ReThreads, pc: u64, start: u64, text: Vec<u32>
             },
         }
     }
+    steps
+}
+
+/// The time budget of one search over many texts. The work is counted across
+/// calls, and the clock and cancellation are looked at as it adds up.
+pub struct RegexMeter {
+    deadline_ns: u64,
+    work: u64,
+    /// Set once the deadline has passed or the scope was cancelled.
+    stopped: bool,
+}
+
+/// `deadline_ns` is a time of `std.sys.Clock.now`.
+pub fn RegexMeter.new(deadline_ns: u64) -> RegexMeter {
+    RegexMeter { deadline_ns, work: 0u64, stopped: false }
+}
+
+// `false` once the search has to stop.
+fn RegexMeter.spend(mut meter: RegexMeter, steps: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    if meter.stopped { return false }
+    meter.work += steps
+    if meter.work >= 20_000u64 {
+        meter.work = 0u64
+        meter.stopped = std.sys.Clock.now() > meter.deadline_ns || std.tasks.scope_cancelled()
+    }
+    !meter.stopped
 }
 
 struct ReFound {
     /// UTF-16 units, as `RegExp.exec` counts them.
     span: Option<(u64, u64)>,
-    timed_out: bool,
+    stopped: bool,
 }
 
 // The leftmost match of the preferred path; with `any`, the first one reached.
-fn re_search(re: Regex, text: Vec<u32>, any: bool, deadline_ns: u64) -> ReFound needs { std.sys.Clock } {
+fn re_search(re: Regex, text: Vec<u32>, any: bool, mut meter: RegexMeter) -> ReFound needs { std.sys.Clock, std.tasks.Tasks } {
     let size = re.program.len()
+    // The thread sets are as large as the program.
+    if !meter.spend(size + text.len()) { return ReFound { span: .None, stopped: true } }
     let current = ReThreads.new(size)
     let next = ReThreads.new(size)
     let anchored = re.program[0u64] is .Bol
     let span: Option<(u64, u64)> = .None
-    let work: u64 = 0u64
     for at in 0..(text.len() + 1u64) {
         // A new match may start at every position until one is found.
-        if span is .None && (at == 0u64 || !anchored) { re_add(re, mut current, 0u64, at, text, at) }
+        let steps: u64 = 1u64
+        if span is .None && (at == 0u64 || !anchored) { steps += re_add(re, mut current, 0u64, at, text, at) }
+        if !meter.spend(steps) { return ReFound { span: .None, stopped: true } }
         if current.pcs.is_empty() && (span is .Some(_) || anchored) { break }
         let inside = at < text.len()
         let c: u32 = if inside { text[at] } else { 0u32 }
         let canon: u32 = if re.ignore_case { re_canonical(c) } else { c }
         for i in 0..current.pcs.len() {
             let pc = current.pcs[i]
+            let cost: u64 = 1u64
             let takes: bool = match re.program[pc] {
                 .Match => {
                     // Threads after this one are less preferred.
@@ -612,17 +664,16 @@ fn re_search(re: Regex, text: Vec<u32>, any: bool, deadline_ns: u64) -> ReFound 
                 },
                 .Unit { c: want } => inside && (c == want || (re.ignore_case && re_canonical(want) == canon)),
                 .Any => inside && c != 10u32 && c != 13u32 && c != 8232u32 && c != 8233u32,
-                .Class { at: index } => inside && re_in_class(re.classes[index], c, re.ignore_case),
+                .Class { at: index } => {
+                    cost += re.classes[index].ranges.len()
+                    inside && re_in_class(re.classes[index], c, re.ignore_case)
+                },
                 _ => false,
             }
-            if takes { re_add(re, mut next, pc + 1u64, current.starts[i], text, at + 1u64) }
+            if takes { cost += re_add(re, mut next, pc + 1u64, current.starts[i], text, at + 1u64) }
+            if !meter.spend(cost) { return ReFound { span: .None, stopped: true } }
         }
         if any && span is .Some(_) { break }
-        work += current.pcs.len() + 1u64
-        if work >= 20_000u64 {
-            work = 0u64
-            if std.sys.Clock.now() > deadline_ns { return ReFound { span: .None, timed_out: true } }
-        }
         current.pcs.clear()
         current.starts.clear()
         let spare: Vec<u64> = std.mem.take(mut current.pcs)
@@ -632,24 +683,28 @@ fn re_search(re: Regex, text: Vec<u32>, any: bool, deadline_ns: u64) -> ReFound 
         let seen: Vec<u64> = std.mem.take(mut current.seen)
         current.seen = std.mem.replace(mut next.seen, move seen)
     }
-    ReFound { span, timed_out: false }
+    ReFound { span, stopped: false }
 }
 
-/// `RegExp.test`; `None` when `deadline_ns` (of `std.sys.Clock.now`) passed first.
-pub fn Regex.test(re: Regex, line: str, deadline_ns: u64) -> Option<bool> needs { std.sys.Clock } {
-    if re.literal is .Some(literal) { return .Some(line.contains(literal)) }
-    let found = re_search(re, utf16_code_units(line), true, deadline_ns)
-    if found.timed_out { return .None }
+/// `RegExp.test`; `None` when `meter` stopped the search.
+pub fn Regex.test(re: Regex, line: str, mut meter: RegexMeter) -> Option<bool> needs { std.sys.Clock, std.tasks.Tasks } {
+    if re.literal is .Some(literal) {
+        if !meter.spend(line.len() + 1u64) { return .None }
+        return .Some(line.contains(literal))
+    }
+    let found = re_search(re, utf16_code_units(line), true, mut meter)
+    if found.stopped { return .None }
     .Some(found.span is .Some(_))
 }
 
 /// `RegExp.exec` without captures: the matched range of `units` (from
-/// `utf16_code_units`). The outer `None` is a passed deadline.
-pub fn Regex.exec(re: Regex, line: str, units: Vec<u32>, deadline_ns: u64) -> Option<Option<(u64, u64)>> needs { std.sys.Clock } {
+/// `utf16_code_units`). The outer `None` is a search `meter` stopped.
+pub fn Regex.exec(re: Regex, line: str, units: Vec<u32>, mut meter: RegexMeter) -> Option<Option<(u64, u64)>> needs { std.sys.Clock, std.tasks.Tasks } {
     if re.literal is .Some(literal) {
+        if !meter.spend(line.len() + 1u64) { return .None }
         if !line.contains(literal) { return .Some(.None) }
     }
-    let found = re_search(re, units, false, deadline_ns)
-    if found.timed_out { return .None }
+    let found = re_search(re, units, false, mut meter)
+    if found.stopped { return .None }
     .Some(found.span)
 }

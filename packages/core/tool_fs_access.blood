@@ -518,12 +518,12 @@ fn FsGlob.compile(pattern: str) -> std.Result<FsGlob, str> {
     .Ok(FsGlob { alternatives })
 }
 
-fn FsGlob.matches(glob: FsGlob, relative: str, deadline_ns: u64) -> bool needs { std.sys.Clock } {
+fn FsGlob.matches(glob: FsGlob, relative: str, mut meter: RegexMeter) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
     let base = fs_basename(relative)
     for i in 0..glob.alternatives.len() {
         if glob.alternatives.get_view(i) is .Some(alternative) {
             let text: str = if alternative.on_basename { base.clone() } else { relative.clone() }
-            if alternative.regex.test(text, deadline_ns) is .Some(true) { return true }
+            if alternative.regex.test(text, mut meter) is .Some(true) { return true }
         }
     }
     false

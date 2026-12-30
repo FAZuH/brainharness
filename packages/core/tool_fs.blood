@@ -9,6 +9,8 @@ const FS_READ_MAX_FILE_BYTES: u64 = 33_554_432u64
 const FS_READ_MAX_LINES: u64 = 2000u64
 const FS_GREP_MAX_FILE_BYTES: u64 = 2_097_152u64
 const FS_GREP_MAX_FILES: u64 = 200_000u64
+// The same bound as `grep_sessions`.
+const FS_GREP_MAX_PATTERN_BYTES: u64 = 2048u64
 const FS_GREP_MAX_LINE_UNITS: u64 = 500u64
 const FS_IMAGE_MAX_BASE64: u64 = 4_718_592u64
 const FS_IMAGE_MAX_SIDE: u32 = 2000u32
@@ -460,6 +462,7 @@ pub fn run_find_tool(context: FsContext, args: std.json.Value) -> ToolReturn nee
     let limit: u64 = arg_count(args, "limit") ?? 1000u64
     let matches: Vec<str> = Vec.new()
     let deadline = fs_walk_deadline()
+    let meter = RegexMeter.new(deadline)
     let limit_reached = false
     let timed_out = false
     let aborted = false
@@ -475,15 +478,16 @@ pub fn run_find_tool(context: FsContext, args: std.json.Value) -> ToolReturn nee
                 .None => break,
             }
             let relative = fs_relative(file, root)
-            if !glob.matches(relative, deadline) { continue }
+            // A stopped glob matches nothing; the walk then ends and says why.
+            if !glob.matches(relative, mut meter) { continue }
             if matches.len() >= limit {
                 limit_reached = true
                 break
             }
             matches.push(if found.multi_root { file.clone() } else { relative })
         }
-        timed_out = timed_out || walk.timed_out
-        aborted = aborted || walk.aborted
+        aborted = aborted || walk.aborted || std.tasks.scope_cancelled()
+        timed_out = timed_out || walk.timed_out || (meter.stopped && !aborted)
         if timed_out || aborted || limit_reached { break }
     }
     let notices: Vec<str> = found.notices.clone()
@@ -565,6 +569,7 @@ pub fn run_grep_tool(context: FsContext, args: std.json.Value) -> ToolReturn nee
         .Err { error } => return fs_failed(error),
     }
     let pattern = arg_str(args, "pattern")
+    if pattern.len() > FS_GREP_MAX_PATTERN_BYTES { return fs_failed("Pattern is too large: at most 2048 bytes") }
     let source: str = if arg_bool(args, "literal") { grep_literal_source(pattern) } else { pattern.clone() }
     let regex: Regex = match Regex.compile(source, arg_bool(args, "ignoreCase")) {
         .Ok { value } => value.clone(),
@@ -585,6 +590,7 @@ pub fn run_grep_tool(context: FsContext, args: std.json.Value) -> ToolReturn nee
 
     let files: Vec<GrepFile> = Vec.new()
     let deadline = fs_walk_deadline()
+    let meter = RegexMeter.new(deadline)
     let timed_out = false
     let aborted = false
     for i in 0..found.roots.len() {
@@ -608,7 +614,7 @@ pub fn run_grep_tool(context: FsContext, args: std.json.Value) -> ToolReturn nee
                 }
                 let relative = fs_relative(file, root)
                 if glob is .Some(rule) {
-                    if !rule.matches(relative, deadline) { continue }
+                    if !rule.matches(relative, mut meter) { continue }
                 }
                 if files.len() >= FS_GREP_MAX_FILES {
                     walk.timed_out = true
@@ -616,8 +622,8 @@ pub fn run_grep_tool(context: FsContext, args: std.json.Value) -> ToolReturn nee
                 }
                 files.push(GrepFile { path: file.clone(), shown: if found.multi_root { file.clone() } else { relative } })
             }
-            timed_out = timed_out || walk.timed_out
-            aborted = aborted || walk.aborted
+            aborted = aborted || walk.aborted || std.tasks.scope_cancelled()
+            timed_out = timed_out || walk.timed_out || (meter.stopped && !aborted)
         }
         if timed_out || aborted { break }
     }
@@ -630,6 +636,7 @@ pub fn run_grep_tool(context: FsContext, args: std.json.Value) -> ToolReturn nee
     // Reading the collected files has its own budget.
     let scan_deadline = fs_walk_deadline()
     let scan_timed_out = false
+    let scan_meter = RegexMeter.new(scan_deadline)
     for f in 0..files.len() {
         if std.tasks.scope_cancelled() {
             aborted = true
@@ -649,10 +656,10 @@ pub fn run_grep_tool(context: FsContext, args: std.json.Value) -> ToolReturn nee
         }
         let lines: Vec<str> = content.split("\n")
         for i in 0..lines.len() {
-            let hit: bool = match regex.test(lines[i], scan_deadline) {
+            let hit: bool = match regex.test(lines[i], mut scan_meter) {
                 .Some { value } => value,
                 .None => {
-                    scan_timed_out = true
+                    if std.tasks.scope_cancelled() { aborted = true } else { scan_timed_out = true }
                     break
                 },
             }
@@ -676,7 +683,7 @@ pub fn run_grep_tool(context: FsContext, args: std.json.Value) -> ToolReturn nee
                 lines_out.push(entry)
             }
         }
-        if limit_reached || scan_timed_out { break }
+        if limit_reached || scan_timed_out || aborted { break }
     }
 
     let notices: Vec<str> = found.notices.clone()

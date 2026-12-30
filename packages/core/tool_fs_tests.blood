@@ -153,3 +153,70 @@ test "protected, special and hostile inputs are refused or bounded" {
 fn tf_args(key: str, value: str) -> std.json.Value {
     json_object(tf_one(key, json_str(value)))
 }
+
+fn tf_repeat(part: str, times: u64) -> str {
+    let out: str = ""
+    for _ in 0..times { out.push(part) }
+    out
+}
+
+fn tf_compile_error(pattern: str) -> str {
+    match Regex.compile(pattern, false) {
+        .Ok(_) => "",
+        .Err { error } => error.clone(),
+    }
+}
+
+test "many large branches fail before they are all built" {
+    provide { std.sys.Clock.Live } {
+        // 140 KB; built in full this is 160 million instructions.
+        let pattern = tf_repeat("x{7999}|", 20_000u64)
+        let start = std.sys.Clock.now()
+        assert tf_compile_error(pattern).ends_with("Regular expression too large")
+        assert std.sys.Clock.now() - start < 3_000_000_000u64
+    }
+}
+
+test "empty moves and many short lines run into the time limit" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemEnv } {
+        // A thousand empty moves at each position and next to no live threads.
+        let pattern = "${tf_repeat("\\B", 1000u64)}qqq"
+        assert tf_compile_error(pattern) == ""
+        let regex: Regex = match Regex.compile(pattern, false) {
+            .Ok { value } => value.clone(),
+            .Err(_) => return,
+        }
+        let long = tf_repeat("a", 1_000_000u64)
+        let start = std.sys.Clock.now()
+        let meter = RegexMeter.new(start + 100_000_000u64)
+        assert regex.test(long, mut meter) is .None
+        assert std.sys.Clock.now() - start < 3_000_000_000u64
+
+        // The work of earlier lines counts towards the next look at the clock.
+        let expired = RegexMeter.new(0u64)
+        let searched: u64 = 0u64
+        while searched < 1000u64 && regex.test("aaaa", mut expired) is .Some(_) { searched += 1u64 }
+        assert searched < 20u64
+
+        let dir = std.r#test.TempDir.with_prefix("toolfs-slow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let context = tf_context(base)
+        std.sys.Fs.make_dir_all(context.home)?
+        std.sys.write_text(std.path.join(context.home, "big.txt"), tf_repeat("a", 2_000_000u64))?
+        tf_set_policy(context, "{\"restricted\":false,\"folders\":[]}")?
+        let grep_start = std.sys.Clock.now()
+        let repeated = tf_record(run_grep_tool(context, tf_args("pattern", "(?:\\B){7900}qqq")), base)
+        assert repeated.contains("No matches found")
+        assert std.sys.Clock.now() - grep_start < 5_000_000_000u64
+        let oversized = tf_record(run_grep_tool(context, tf_args("pattern", tf_repeat("a", 2049u64))), base)
+        assert oversized.contains("Pattern is too large")
+    }
+}
+
+test "repeats of an atom that matches nothing are accepted" {
+    for pattern in ["(?:\\b){100000}a", "(?:(?:)|^){9001,}?", "(?:(?:\\B){100}){100}"] {
+        std.test.assert_eq_str(pattern, tf_compile_error(pattern), "")
+    }
+    assert tf_compile_error("(?i:a)").ends_with("Group modifiers are not supported")
+}

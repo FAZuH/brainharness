@@ -624,6 +624,7 @@ struct SessionSearch {
     limit: u64,
     context: u64,
     deadline_ns: u64,
+    meter: RegexMeter,
     hits: Vec<std.json.Value>,
     bytes: u64,
     more_hits: bool,
@@ -651,7 +652,7 @@ fn session_result(search: SessionSearch, sessions: u64, skipped: u64, finished: 
 }
 
 // Whether to go on; an error is the deadline.
-fn scan_rows(mut search: SessionSearch, id: str, title: Excerpt, rows: Vec<EvidenceRow>, side: bool) -> std.Result<bool, str> needs { std.sys.Clock } {
+fn scan_rows(mut search: SessionSearch, id: str, title: Excerpt, rows: Vec<EvidenceRow>, side: bool) -> std.Result<bool, str> needs { std.sys.Clock, std.tasks.Tasks } {
     for index in 0..rows.len() {
         if std.sys.Clock.now() > search.deadline_ns { return .Err(SESSION_TIMED_OUT) }
         let matched_field: str = ""
@@ -659,9 +660,9 @@ fn scan_rows(mut search: SessionSearch, id: str, title: Excerpt, rows: Vec<Evide
             let field: str = rows[index].texts[t].field.clone()
             if field == matched_field { continue }
             let units = utf16_code_units(rows[index].texts[t].text)
-            let found: Option<(u64, u64)> = match search.regex.exec(rows[index].texts[t].text, units, search.deadline_ns) {
+            let found: Option<(u64, u64)> = match search.regex.exec(rows[index].texts[t].text, units, mut search.meter) {
                 .Some { value } => value,
-                .None => return .Err(SESSION_TIMED_OUT),
+                .None => return .Err(if std.tasks.scope_cancelled() { "Session search cancelled" } else { SESSION_TIMED_OUT }),
             }
             let span: (u64, u64) = match found {
                 .Some { value } => value,
@@ -810,11 +811,13 @@ pub fn run_grep_sessions_tool(data_dir: str, args: std.json.Value) -> ToolReturn
     let limit: u64 = arg_count(args, "limit") ?? 20u64
     let context: u64 = arg_count(args, "context") ?? 0u64
     if limit < 1u64 || limit > 100u64 || context > 2u64 { return fs_failed("$SESSION_BAD_INPUT limit must be 1–100 and context must be 0–2") }
+    let deadline_ns = std.sys.Clock.now() + SESSION_DEADLINE_MS * 1_000_000u64
     let search = SessionSearch {
         regex,
         limit,
         context,
-        deadline_ns: std.sys.Clock.now() + SESSION_DEADLINE_MS * 1_000_000u64,
+        deadline_ns,
+        meter: RegexMeter.new(deadline_ns),
         hits: Vec.new(),
         bytes: 0u64,
         more_hits: false,
