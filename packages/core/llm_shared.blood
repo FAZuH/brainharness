@@ -443,6 +443,15 @@ priv fn llm_replay_id(id: str, model: Model, foreign: bool) -> str {
         .None => false,
     }
     if responses { return responses_replay_id(id, model, foreign) }
+    let google: bool = match model.api {
+        .Some(api) => api.as_str() == "google-generative-ai",
+        .None => false,
+    }
+    if google {
+        if !google_requires_call_id(model.id) { return id.clone() }
+        let safe: str = llm_id_chars(id)
+        return safe[0..std.num.min<u64>(safe.len(), 64)].clone()
+    }
     let anthropic: bool = match model.api {
         .Some(api) => api.as_str() == "anthropic-messages",
         .None => false,

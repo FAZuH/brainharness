@@ -1,0 +1,495 @@
+// Behaviour follows pi-ai 1.10.0 `google-generative-ai` (MIT, Copyright (c)
+// 2026 Earendil Inc.); see LICENSE-THIRD-PARTY.
+namespace core
+
+// The Google Generative AI request, API keys only. The stream is in
+// llm_google_stream.blood.
+
+priv const GOOGLE_HOST: str = "https://generativelanguage.googleapis.com/v1beta"
+// Stands in for a signature Gemini 3 requires and the history does not have.
+priv const GOOGLE_SKIP_SIGNATURE: str = "skip_thought_signature_validator"
+
+// ---- model ids ----
+
+priv fn google_digits(s: str, from: u64) -> u64 {
+    let end: u64 = from
+    while end < s.len() && s.byte(end) >= '0' && s.byte(end) <= '9' { end += 1 }
+    end
+}
+
+// The version in `digits` compared with `major`, without overflowing.
+priv fn google_at_least(digits: str, major: u8) -> bool {
+    let at: u64 = 0
+    while at + 1 < digits.len() && digits.byte(at) == '0' { at += 1 }
+    digits.len() - at > 1 || digits.byte(at) >= '0' + major
+}
+
+// The digits of the first `gemini-N` or `gemini-live-N` in a lower-case id.
+priv fn google_major(id: str) -> Option<str> {
+    let parts: Vec<str> = id.split("gemini")
+    for i in 1..parts.len() {
+        let part: str = parts[i].clone()
+        if part.starts_with("-live") { part = part[5..part.len()].clone() }
+        if !part.starts_with("-") { continue }
+        let end: u64 = google_digits(part, 1)
+        if end > 1 { return .Some(part[1..end].clone()) }
+    }
+    .None
+}
+
+pub fn google_requires_call_id(model_id: str) -> bool {
+    if model_id.starts_with("claude-") || model_id.starts_with("gpt-oss-") { return true }
+    match google_major(completions_lower(model_id)) {
+        .Some(major) => google_at_least(major, 3u8),
+        .None => false,
+    }
+}
+
+priv fn google_nests_images(model_id: str) -> bool {
+    match google_major(completions_lower(model_id)) {
+        .Some(major) => google_at_least(major, 3u8),
+        .None => true,
+    }
+}
+
+// `gemini-3(.N)?-(pro|flash)` anywhere in the id.
+priv fn google_is_gemini3(id: str) -> bool {
+    let parts: Vec<str> = id.split("gemini-3")
+    for i in 1..parts.len() {
+        let part: str = parts[i].clone()
+        if part.starts_with(".") {
+            let end: u64 = google_digits(part, 1)
+            if end > 1 { part = part[end..part.len()].clone() }
+        }
+        if part.starts_with("-pro") || part.starts_with("-flash") { return true }
+    }
+    false
+}
+
+// Whether thinking is set as a level rather than a token budget.
+priv fn google_uses_level(model_id: str) -> bool {
+    let id: str = completions_lower(model_id)
+    if google_is_gemini3(id) || id == "gemini-flash-latest" || id == "gemini-flash-lite-latest" { return true }
+    if google_major(id) is .Some(major) {
+        if google_at_least(major, 4u8) { return true }
+    }
+    id.contains("gemma-4") || id.contains("gemma4")
+}
+
+// Gemini 3 and later reject a model step whose first call has no signature.
+priv fn google_needs_signature(model_id: str) -> bool {
+    let id: str = completions_lower(model_id)
+    if id == "gemini-flash-latest" || id == "gemini-flash-lite-latest" || id == "gemini-pro-latest" { return true }
+    if !id.starts_with("gemini-") { return false }
+    let end: u64 = google_digits(id, 7)
+    end > 7 && google_at_least(id[7..end].clone(), 3u8)
+}
+
+// ---- contents ----
+
+priv fn google_text(text: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("text", json_istr(llm_sanitize(text)))
+    o.finish()
+}
+
+priv fn google_image(image: ImageContent) -> std.json.Value {
+    let data = std.json.object()
+    data.push("mimeType", json_istr(image.mime_type))
+    data.push("data", json_istr(image.data))
+    let o = std.json.object()
+    o.push("inlineData", data.finish())
+    o.finish()
+}
+
+priv fn google_signed(mut o: std.json.ObjectBuilder, signature: str) {
+    if !signature.is_empty() { o.push("thoughtSignature", json_istr(signature)) }
+}
+
+// The signature if it is this model's own and is base64.
+priv fn google_signature(same: bool, signature: str) -> str {
+    let n: u64 = signature.len()
+    if !same || n == 0 || n % 4 != 0 { return "" }
+    let end: u64 = n
+    while end > 0 && n - end < 2 && signature.byte(end - 1) == '=' { end -= 1 }
+    if end == 0 { return "" }
+    for i in 0..end {
+        let c: u8 = signature.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '+' || c == '/' || c == '_' || c == '-'
+        if !ok { return "" }
+    }
+    signature.clone()
+}
+
+priv fn google_blank(text: str) -> bool {
+    settings_js_trim(text).is_empty()
+}
+
+priv fn google_assistant(message: AssistantMessage, model: Model) -> Vec<std.json.Value> {
+    let same: bool = message.provider == model.provider && message.model == model.id
+    let ids: bool = google_requires_call_id(model.id)
+    let repair: bool = google_needs_signature(model.id)
+    let called: bool = false
+    let out: Vec<std.json.Value> = []
+    for b in message.content {
+        match b {
+            .Text { block } => {
+                let signature: str = google_signature(same, block.text_signature ?? "")
+                if google_blank(block.text) && signature.is_empty() { continue }
+                let o = std.json.object()
+                o.push("text", json_istr(llm_sanitize(block.text)))
+                google_signed(mut o, signature)
+                out.push(o.finish())
+            },
+            .Thinking { block } => {
+                let signature: str = google_signature(same, block.thinking_signature ?? "")
+                if google_blank(block.thinking) && signature.is_empty() { continue }
+                if !same {
+                    out.push(google_text(block.thinking))
+                    continue
+                }
+                let o = std.json.object()
+                o.push("text", json_istr(llm_sanitize(block.thinking)))
+                o.push("thought", json_bool(true))
+                google_signed(mut o, signature)
+                out.push(o.finish())
+            },
+            .ToolCall { call } => {
+                let signature: str = google_signature(same, call.thought_signature ?? "")
+                if repair && !called && signature.is_empty() { signature = GOOGLE_SKIP_SIGNATURE.clone() }
+                called = true
+                let f = std.json.object()
+                f.push("args", call.arguments)
+                if ids { f.push("id", json_istr(call.id)) }
+                f.push("name", json_istr(call.name))
+                let o = std.json.object()
+                o.push("functionCall", f.finish())
+                google_signed(mut o, signature)
+                out.push(o.finish())
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv struct GoogleHistory {
+    out: Vec<std.json.Value> = []
+    // Function responses of the user turn still being built.
+    responses: Vec<std.json.Value> = []
+}
+
+priv fn google_content(role: str, move parts: Vec<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("parts", json_list(parts))
+    o.push("role", json_istr(role))
+    o.finish()
+}
+
+priv fn google_flush(mut h: GoogleHistory) {
+    if h.responses.is_empty() { return }
+    h.out.push(google_content("user", std.mem.take(mut h.responses)))
+}
+
+priv fn google_add(mut h: GoogleHistory, role: str, move parts: Vec<std.json.Value>) {
+    if parts.is_empty() { return }
+    google_flush(mut h)
+    h.out.push(google_content(role, move parts))
+}
+
+priv fn google_result(mut h: GoogleHistory, message: ToolResultMessage, model: Model) {
+    let texts: Vec<str> = []
+    let images: Vec<std.json.Value> = []
+    for b in message.content {
+        match b {
+            .Text { block } => texts.push(block.text.clone()),
+            .Image { block } => {
+                if llm_accepts_images(model) { images.push(google_image(block)) }
+            },
+            _ => {},
+        }
+    }
+    let text: str = std.text.join(texts, "\n")
+    let value: str = if !google_blank(text) {
+        llm_sanitize(text)
+    } else if !images.is_empty() {
+        "(see attached image)"
+    } else {
+        ""
+    }
+    let nested: bool = google_nests_images(model.id)
+    let response = std.json.object()
+    response.push(if message.is_error ?? false { "error" } else { "output" }, json_istr(value))
+    let f = std.json.object()
+    f.push("name", json_istr(message.tool_name))
+    f.push("response", response.finish())
+    if nested && !images.is_empty() { f.push("parts", json_list(images)) }
+    if google_requires_call_id(model.id) { f.push("id", json_istr(message.tool_call_id)) }
+    let o = std.json.object()
+    o.push("functionResponse", f.finish())
+    h.responses.push(o.finish())
+    if !nested && !images.is_empty() {
+        let parts: Vec<std.json.Value> = [google_text("Tool result image:")]
+        for image in images { parts.push(image.clone()) }
+        google_add(mut h, "user", move parts)
+    }
+}
+
+priv fn google_contents(context: Context, model: Model) -> Vec<std.json.Value> {
+    let h: GoogleHistory = GoogleHistory {}
+    for m in llm_history(context.messages, model) {
+        match m {
+            .User { message } => {
+                if message.content is .Some(content) {
+                    match content {
+                        .Text { text } => google_add(mut h, "user", [google_text(text)]),
+                        .Blocks { blocks } => {
+                            let parts: Vec<std.json.Value> = []
+                            for b in blocks {
+                                match b {
+                                    .Text { block } => parts.push(google_text(block.text)),
+                                    .Image { block } => parts.push(google_image(block)),
+                                    _ => {},
+                                }
+                            }
+                            google_add(mut h, "user", move parts)
+                        },
+                    }
+                }
+            },
+            .Assistant { message } => google_add(mut h, "model", google_assistant(message, model)),
+            .ToolResult { message } => google_result(mut h, message, model),
+            .Other { .. } => {},
+        }
+    }
+    google_flush(mut h)
+    h.out.clone()
+}
+
+// ---- tools ----
+
+// Keywords whose value maps names to subschemas.
+priv fn google_name_map(key: str) -> bool {
+    key == "properties" || key == "patternProperties" || key == r"$defs" || key == "definitions"
+        || key == "dependentSchemas" || key == "dependencies"
+}
+
+priv fn google_subschema(key: str) -> bool {
+    key == "additionalProperties" || key == "unevaluatedProperties" || key == "propertyNames" || key == "items"
+        || key == "prefixItems" || key == "additionalItems" || key == "unevaluatedItems" || key == "contains"
+        || key == "allOf" || key == "anyOf" || key == "oneOf" || key == "not" || key == "if" || key == "then"
+        || key == "else" || key == "contentSchema"
+}
+
+// Gemini ignores `const`, so a string or number one is sent as a one-value `enum`.
+priv fn google_const_as_enum(schema: std.json.Value, names: bool) -> std.json.Value {
+    if schema.is_array() {
+        let out: Vec<std.json.Value> = []
+        for item in json_items(schema) { out.push(google_const_as_enum(item, false)) }
+        return json_list(out)
+    }
+    if !schema.is_object() { return schema.clone() }
+    let constant: Option<std.json.Value> = .None
+    if !names && obj_get(schema, "enum") is .None {
+        if obj_get(schema, "const") is .Some(value) {
+            if value is .Str { .. } || value_number_f64(value) is .Some(_) { constant = .Some(value) }
+        }
+    }
+    let o = std.json.object()
+    for (key, value) in object_entries(schema) {
+        if key == "const" && constant is .Some(_) { continue }
+        let next: std.json.Value = if names || google_subschema(key) {
+            google_const_as_enum(value, false)
+        } else if google_name_map(key) {
+            google_const_as_enum(value, true)
+        } else {
+            value.clone()
+        }
+        o.push(key, next)
+    }
+    if constant is .Some(value) { o.push("enum", json_list([value.clone()])) }
+    o.finish()
+}
+
+priv fn google_tools(tools: Vec<ToolSpec>) -> std.json.Value {
+    let declarations: Vec<std.json.Value> = []
+    for tool in tools {
+        let o = std.json.object()
+        o.push("name", json_istr(tool.name))
+        o.push("description", json_istr(tool.description))
+        o.push("parametersJsonSchema", google_const_as_enum(tool.parameters, false))
+        declarations.push(o.finish())
+    }
+    let o = std.json.object()
+    o.push("functionDeclarations", json_list(declarations))
+    json_list([o.finish()])
+}
+
+priv fn google_tool_choice(choice: ToolChoice) -> std.json.Value {
+    let config = std.json.object()
+    match choice {
+        .Auto => config.push("mode", json_istr("AUTO")),
+        .Disabled => config.push("mode", json_istr("NONE")),
+        .Required => config.push("mode", json_istr("ANY")),
+        .Function { name } => {
+            config.push("mode", json_istr("ANY"))
+            config.push("allowedFunctionNames", json_list([json_istr(name)]))
+        },
+    }
+    let o = std.json.object()
+    o.push("functionCallingConfig", config.finish())
+    o.finish()
+}
+
+// ---- thinking ----
+
+priv fn google_budget(model_id: str, level: str) -> f64 {
+    let budgets: [f64; 4] = if model_id.contains("2.5-pro") {
+        [128.0, 2048.0, 8192.0, 32768.0]
+    } else if model_id.contains("2.5-flash-lite") {
+        [512.0, 2048.0, 8192.0, 24576.0]
+    } else if model_id.contains("2.5-flash") {
+        [128.0, 2048.0, 8192.0, 24576.0]
+    } else {
+        return -1.0
+    }
+    if level == "minimal" {
+        budgets[0]
+    } else if level == "low" {
+        budgets[1]
+    } else if level == "medium" {
+        budgets[2]
+    } else {
+        budgets[3]
+    }
+}
+
+// The level's name at Google, lower-case.
+priv fn google_level(model: Model, level: ThinkingLevel) -> Result<str, str> {
+    let mapped: Option<str> = llm_mapped_level(model, level)
+    let name: str = match mapped {
+        .Some(value) => completions_lower(value),
+        .None => level.as_str().clone(),
+    }
+    if name == "minimal" || name == "low" || name == "medium" || name == "high" || name == "xhigh" { return .Ok(name) }
+    let shown: str = mapped ?? "undefined"
+    .Err("Unsupported Google thinking level mapping for ${model.provider}/${model.id}: ${level.as_str()} -> $shown")
+}
+
+priv fn google_upper(level: str) -> str {
+    if level == "minimal" {
+        "MINIMAL"
+    } else if level == "low" {
+        "LOW"
+    } else if level == "medium" {
+        "MEDIUM"
+    } else if level == "high" {
+        "HIGH"
+    } else {
+        "XHIGH"
+    }
+}
+
+// `thinkingConfig`, only for reasoning models.
+priv fn google_thinking(request: LlmRequest) -> Result<Option<std.json.Value>, str> {
+    let model: Model = request.model.clone()
+    if !(model.reasoning ?? false) { return .Ok(.None) }
+    let level: ThinkingLevel = match request.options.thinking_level {
+        .Some(wanted) => llm_clamp_thinking(model, wanted),
+        .None => ThinkingLevel.Off,
+    }
+    let o = std.json.object()
+    let uses: bool = google_uses_level(model.id)
+    if level == ThinkingLevel.Off {
+        let fallback: ThinkingLevel = llm_clamp_thinking(model, ThinkingLevel.Off)
+        if !uses || fallback == ThinkingLevel.Off {
+            o.push("thinkingBudget", json_f64(0.0))
+        } else {
+            match google_level(model, fallback) {
+                .Ok(name) => o.push("thinkingLevel", json_istr(google_upper(name))),
+                .Err(problem) => return .Err(problem.clone()),
+            }
+        }
+    } else {
+        o.push("includeThoughts", json_bool(true))
+        match google_level(model, level) {
+            .Ok(name) => if uses {
+                o.push("thinkingLevel", json_istr(google_upper(name)))
+            } else {
+                o.push("thinkingBudget", json_f64(google_budget(model.id, name)))
+            },
+            .Err(problem) => return .Err(problem.clone()),
+        }
+    }
+    .Ok(.Some(o.finish()))
+}
+
+// ---- request ----
+
+priv fn google_body(request: LlmRequest) -> Result<str, str> {
+    let model: Model = request.model.clone()
+    let context: Context = request.context.clone()
+    let thinking: Option<std.json.Value> = match google_thinking(request) {
+        .Ok(value) => value.clone(),
+        .Err(problem) => return .Err(problem.clone()),
+    }
+    let o = std.json.object()
+    o.push("contents", json_list(google_contents(context, model)))
+    let system: str = llm_system_text(context)
+    if !system.is_empty() {
+        let instruction = std.json.object()
+        instruction.push("parts", json_list([google_text(system)]))
+        instruction.push("role", json_istr("user"))
+        o.push("systemInstruction", instruction.finish())
+    }
+    if !context.tools.is_empty() {
+        o.push("tools", google_tools(context.tools))
+        if request.options.tool_choice is .Some(choice) { o.push("toolConfig", google_tool_choice(choice)) }
+    }
+    let config = std.json.object()
+    if request.options.temperature is .Some(t) { config.push("temperature", json_f64(t)) }
+    let max: f64 = llm_clamp_max_tokens(model, context, request.options.max_tokens ?? model.max_tokens)
+    config.push("maxOutputTokens", json_f64(max))
+    if thinking is .Some(value) { config.push("thinkingConfig", value) }
+    o.push("generationConfig", config.finish())
+    .Ok(write_json_compact(o.finish()))
+}
+
+// The HTTP request for `request`, or why none can be made.
+pub fn google_request(request: LlmRequest) -> Result<ProviderRequest, str> {
+    let model: Model = request.model.clone()
+    let key: str = request.auth.api_key ?? ""
+    if key.is_empty() { return .Err("No API key for provider: ${model.provider}") }
+    let base: str = match request.auth.base_url {
+        .Some(url) => url.clone(),
+        .None => decode_internal_str(model.base_url),
+    }
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    // A public-trust request carries the key to Google and nowhere else.
+    if request.trust is .Public && base != GOOGLE_HOST {
+        return .Err("Refusing to send the Google key to another endpoint")
+    }
+    let id: str = decode_internal_str(model.id)
+    if id.is_empty() || id.contains("..") || id.contains("?") || id.contains("&") || id.contains("#") {
+        return .Err("invalid model parameter")
+    }
+    let path: str = if id.starts_with("models/") || id.starts_with("tunedModels/") { id.clone() } else { "models/$id" }
+    let headers: Vec<(str, str)> = [("User-Agent", "learnharness/0.9.3"), ("Accept", "*/*")]
+    completions_set_header(mut headers, "x-goog-api-key", .Some(key.clone()))
+    if model.headers is .Some(extra) {
+        for h in extra { completions_set_header(mut headers, decode_internal_str(h.0), .Some(decode_internal_str(h.1))) }
+    }
+    for h in request.auth.headers { completions_set_header(mut headers, h.0, h.1) }
+    completions_set_header(mut headers, "content-type", .Some("application/json"))
+    match google_body(request) {
+        .Ok(body) => .Ok(ProviderRequest {
+            url: "$base/$path:streamGenerateContent?alt=sse",
+            headers,
+            body: body.clone(),
+            trust: request.trust,
+            options: request.transport.clone(),
+        }),
+        .Err(problem) => .Err(problem.clone()),
+    }
+}

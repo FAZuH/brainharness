@@ -18,6 +18,8 @@ pub struct ReplyBlock {
     pub signature: str = ""
     // The signature is an opaque redacted payload.
     pub redacted: bool = false
+    // An empty signature is left out rather than recorded as "".
+    pub signature_optional: bool = false
     pub id: str = ""
     pub name: str = ""
     pub namespace_name: Option<str> = .None
@@ -101,7 +103,7 @@ priv fn reply_block(b: ReplyBlock) -> ContentBlock {
         } },
         .Thinking => ContentBlock.Thinking { block: ThinkingContent {
             thinking: b.body.clone(),
-            thinking_signature: .Some(b.signature.clone()),
+            thinking_signature: if b.signature_optional && b.signature.is_empty() { .None } else { .Some(b.signature.clone()) },
             redacted: if b.redacted { .Some(true) } else { .None },
             rest: JsonRest.new(),
         } },
@@ -119,7 +121,7 @@ priv fn reply_tool_call(b: ReplyBlock) -> ToolCall {
         id: b.id.clone(),
         name: b.name.clone(),
         arguments,
-        thought_signature: .None,
+        thought_signature: if b.signature.is_empty() { .None } else { .Some(b.signature.clone()) },
         namespace_name: b.namespace_name.clone(),
         arguments_error: b.arguments_error.clone(),
         rest: JsonRest.new(),

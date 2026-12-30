@@ -1,0 +1,267 @@
+// Behaviour follows pi-ai 1.10.0 `google-generative-ai` (MIT, Copyright (c)
+// 2026 Earendil Inc.); see LICENSE-THIRD-PARTY.
+namespace core
+
+// Turns Google Generative AI SSE events into reply events. Every field may be
+// missing or have any type.
+
+pub struct GoogleState {
+    pub model: Model
+    // Removed from error text in case a provider echoes it.
+    pub secrets: Vec<str> = []
+    pub chunks: u64 = 0
+    // The text or thinking block being written.
+    pub current: Option<u64> = .None
+    pub call_ids: std.Map<str, bool> = std.Map.new<str, bool>()
+    pub made_ids: u64 = 0
+    pub blocked: Option<str> = .None
+}
+
+pub fn google_state(model: Model, move secrets: Vec<str>) -> GoogleState {
+    GoogleState { model: model.clone(), secrets }
+}
+
+priv fn google_field(v: std.json.Value, key: str) -> std.json.Value {
+    obj_get(v, key) ?? std.json.Value.Null
+}
+
+priv fn google_string(v: std.json.Value, key: str) -> str {
+    obj_get_str(v, key) ?? ""
+}
+
+priv fn google_count(v: std.json.Value, key: str) -> f64 {
+    match obj_get(v, key) {
+        .Some(found) => value_number_f64(found) ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+priv fn google_fail(mut s: GoogleState, mut reply: Reply, move message: str) {
+    let shown: str = encode_plain_str(transport_redact(move message, s.secrets))
+    reply_fail(mut reply, StopReason.Error, shown, .None)
+}
+
+priv fn google_end_block(mut s: GoogleState, mut reply: Reply) {
+    if s.current is .Some(at) { reply_finish_block(mut reply, at) }
+    s.current = .None
+}
+
+priv fn google_text_part(mut s: GoogleState, mut reply: Reply, part: std.json.Value, text: str) {
+    let thinking: bool = obj_get_bool(part, "thought") ?? false
+    let kind: ReplyKind = if thinking { ReplyKind.Thinking } else { ReplyKind.Text }
+    let open: bool = false
+    if s.current is .Some(at) { open = (reply.blocks[at].kind is .Thinking) == thinking }
+    if !open {
+        google_end_block(mut s, mut reply)
+        s.current = .Some(reply_open(mut reply, ReplyBlock { kind, signature_optional: true }))
+    }
+    if s.current is .Some(at) {
+        let signature: str = google_string(part, "thoughtSignature")
+        if !signature.is_empty() { reply.blocks[at].signature = signature }
+        reply_delta(mut reply, at, text)
+    }
+}
+
+priv fn google_call_part(mut s: GoogleState, mut reply: Reply, part: std.json.Value, call: std.json.Value) {
+    google_end_block(mut s, mut reply)
+    let name: str = google_string(call, "name")
+    let id: str = google_string(call, "id")
+    if id.is_empty() || s.call_ids.lookup(id) is .Some(_) {
+        s.made_ids += 1
+        id = "${name}_${reply.timestamp.to_u64()}_${s.made_ids}"
+    }
+    s.call_ids.insert(id.clone(), true)
+    let args: std.json.Value = google_field(call, "args")
+    let arguments: std.json.Value = if args is .Null { std.json.object().finish() } else { args }
+    let at: u64 = reply_open(mut reply, ReplyBlock {
+        kind: ReplyKind.ToolCall,
+        id: id.clone(),
+        name: name.clone(),
+        signature: google_string(part, "thoughtSignature"),
+    })
+    reply_delta(mut reply, at, encode_plain_str(write_json_compact(arguments)))
+    reply_finish_block(mut reply, at)
+}
+
+priv fn google_prompt_blocked(feedback: std.json.Value, reason: str) -> str {
+    let details: Vec<str> = ["Google prompt blocked: ${decode_internal_str(reason)}"]
+    let message: str = google_string(feedback, "blockReasonMessage")
+    if !message.is_empty() { details.push(decode_internal_str(message)) }
+    let ratings: Vec<str> = []
+    let list: std.json.Value = google_field(feedback, "safetyRatings")
+    if list.is_array() {
+        for rating in json_items(list) {
+            let category: str = google_string(rating, "category")
+            if category.is_empty() { continue }
+            let probability: str = google_string(rating, "probability")
+            ratings.push(decode_internal_str(if probability.is_empty() { category.clone() } else { "$category ($probability)" }))
+        }
+    }
+    if !ratings.is_empty() {
+        let plural: str = if ratings.len() == 1 { "" } else { "s" }
+        details.push("Safety rating$plural: ${std.text.join(ratings, ", ")}")
+    }
+    std.text.join(details, ". ")
+}
+
+priv fn google_is_error_reason(reason: str) -> bool {
+    for known in ["BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "SAFETY", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT",
+        "IMAGE_RECITATION", "IMAGE_OTHER", "RECITATION", "FINISH_REASON_UNSPECIFIED", "OTHER", "LANGUAGE",
+        "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS", "NO_IMAGE",
+        "MISSING_THOUGHT_SIGNATURE", "MALFORMED_RESPONSE", "ESCALATION", "PUP_LIMITED_DISABLED", "MODEL_ARMOR"] {
+        if reason == known { return true }
+    }
+    false
+}
+
+// True when the reason ends the reply with a failure at once.
+priv fn google_finish(mut s: GoogleState, mut reply: Reply, reason: str) -> bool {
+    reply_note(mut reply, "rawStopReason")
+    reply.raw_stop_reason = .Some(reason.clone())
+    if reason == "STOP" {
+        reply.stop_reason = if s.call_ids.is_empty() { StopReason.Stop } else { StopReason.ToolUse }
+    } else if reason == "MAX_TOKENS" || reason == "CONTINUATION" {
+        reply.stop_reason = StopReason.Length
+    } else if google_is_error_reason(reason) {
+        reply.stop_reason = StopReason.Error
+    } else {
+        google_fail(mut s, mut reply, "Unhandled stop reason: ${decode_internal_str(reason)}")
+        return true
+    }
+    false
+}
+
+priv fn google_usage(mut s: GoogleState, mut reply: Reply, usage: std.json.Value) {
+    let cached: f64 = google_count(usage, "cachedContentTokenCount")
+    let thoughts: f64 = google_count(usage, "thoughtsTokenCount")
+    let out: Usage = reply.usage.clone()
+    out.rest.order = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens", "cost"]
+    out.input = google_count(usage, "promptTokenCount") - cached
+    out.output = google_count(usage, "candidatesTokenCount") + thoughts
+    out.cache_read = cached
+    out.cache_write = 0.0
+    out.reasoning = .Some(thoughts)
+    out.total_tokens = google_count(usage, "totalTokenCount")
+    llm_price(s.model, mut out)
+    reply.usage = out
+}
+
+// Handles one SSE event. True once the reply has ended.
+pub fn google_feed(mut s: GoogleState, mut reply: Reply, event: SseEvent) -> bool {
+    let data: std.json.Value = match parse_json(event.data) {
+        .Some(v) => v,
+        .None => {
+            google_fail(mut s, mut reply, "Could not parse Google SSE data")
+            return true
+        },
+    }
+    let error: std.json.Value = google_field(data, "error")
+    if error.is_object() {
+        let code: f64 = google_count(error, "code")
+        if code >= 400.0 && code < 600.0 {
+            let status: str = decode_internal_str(obj_get_str(error, "status") ?? "undefined")
+            google_fail(mut s, mut reply, "got status: $status. ${write_json_compact(data)}")
+            return true
+        }
+    }
+    s.chunks += 1
+
+    let feedback: std.json.Value = google_field(data, "promptFeedback")
+    let blocked: str = google_string(feedback, "blockReason")
+    if !blocked.is_empty() && s.blocked is .None { s.blocked = .Some(google_prompt_blocked(feedback, blocked)) }
+
+    let response_id: str = google_string(data, "responseId")
+    if !response_id.is_empty() && reply.response_id is .None {
+        reply_note(mut reply, "responseId")
+        reply.response_id = .Some(response_id)
+    }
+
+    let candidates: std.json.Value = google_field(data, "candidates")
+    let candidate: std.json.Value = std.json.Value.Null
+    if candidates.is_array() {
+        let list: Vec<std.json.Value> = json_items(candidates)
+        if !list.is_empty() { candidate = list[0].clone() }
+    }
+    let parts: std.json.Value = google_field(google_field(candidate, "content"), "parts")
+    if parts.is_array() {
+        for part in json_items(parts) {
+            if obj_get_str(part, "text") is .Some(text) { google_text_part(mut s, mut reply, part, text) }
+            let call: std.json.Value = google_field(part, "functionCall")
+            if call.is_object() { google_call_part(mut s, mut reply, part, call) }
+        }
+    }
+    let reason: str = google_string(candidate, "finishReason")
+    if !reason.is_empty() {
+        if google_finish(mut s, mut reply, reason) { return true }
+    }
+    let usage: std.json.Value = google_field(data, "usageMetadata")
+    if usage.is_object() { google_usage(mut s, mut reply, usage) }
+    false
+}
+
+// The upstream stream ended.
+pub fn google_end(mut s: GoogleState, mut reply: Reply) {
+    google_end_block(mut s, mut reply)
+    if reply.stop_reason == StopReason.Pending {
+        let message: str = match s.blocked {
+            .Some(text) => text.clone(),
+            .None => {
+                let label: str = if s.chunks == 1 { "chunk" } else { "chunks" }
+                "Google stream ended without a finish reason after receiving ${s.chunks} $label"
+            },
+        }
+        google_fail(mut s, mut reply, message)
+    } else if reply.stop_reason == StopReason.Error {
+        let raw: str = decode_internal_str(reply.raw_stop_reason ?? "")
+        google_fail(mut s, mut reply, "Provider stopped with: $raw")
+    } else {
+        reply_done(mut reply)
+    }
+}
+
+priv fn google_status_text(status: u16) -> str {
+    match status {
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        408u16 => "Request Timeout",
+        409u16 => "Conflict",
+        413u16 => "Payload Too Large",
+        429u16 => "Too Many Requests",
+        500u16 => "Internal Server Error",
+        501u16 => "Not Implemented",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        504u16 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+// What a failed request reports. A status is worded as the Google SDK does.
+pub fn google_http_error(problem: TransportError) -> ProviderError {
+    let error: ProviderError = completions_http_error(problem)
+    if problem is .Status { status, body, .. } {
+        let said: str = match parse_json(body) {
+            .Some(v) => write_json_compact(v),
+            .None => {
+                let inner = std.json.object()
+                inner.push("message", json_istr(encode_plain_str(body)))
+                inner.push("code", json_f64(status.to_f64()))
+                inner.push("status", json_istr(google_status_text(status)))
+                let outer = std.json.object()
+                outer.push("error", inner.finish())
+                write_json_compact(outer.finish())
+            },
+        }
+        error.message = encode_plain_str(said)
+    }
+    error
+}
+
+// The connection failed; open blocks are left unended.
+pub fn google_broken(mut reply: Reply, problem: TransportError) {
+    let error: ProviderError = google_http_error(problem)
+    let message: str = error.message.clone()
+    reply_fail(mut reply, StopReason.Error, message, .Some(error))
+}
