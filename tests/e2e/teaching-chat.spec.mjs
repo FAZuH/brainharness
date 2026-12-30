@@ -1,7 +1,6 @@
-import { BLOOD, connectFake, expect, test } from "./fixtures.mjs";
+import { connectFake, expect, test } from "./fixtures.mjs";
 
 const PROMPT = "Teach me how tides work";
-const NO_TURN_RUNNER = "Blood: no model turn runner is wired, POST /api/chat answers 501";
 
 async function startSession(page) {
 	await page.goto("/");
@@ -21,7 +20,6 @@ test("starting a session saves it and lists it in the sidebar", async ({ app, pa
 test("the tutor's reply appears and is still there after a reload", async ({ app, page }) => {
 	await connectFake(app);
 	await startSession(page);
-	test.fail(BLOOD, NO_TURN_RUNNER);
 	await expect(page.getByRole("log")).toContainText("Hello from the fake tutor!");
 
 	await page.reload();
