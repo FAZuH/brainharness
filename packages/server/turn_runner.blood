@@ -307,7 +307,7 @@ pub fn run_turn_worker(
     rt: view JobRuntime,
     waker: view std.sys.Waker,
     key_store: view core.KeyStore,
-) needs { TurnRunner, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+) needs { TurnRunner, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     while true {
         let job = try { rt.turns.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         if turn_host_closing(rt.turns) { continue }

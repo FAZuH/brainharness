@@ -176,15 +176,25 @@ priv fn ce_extract_body_input(body: str) -> std.json.Value {
     core.obj_get(parsed, "input") ?? std.json.Value.Null
 }
 
-priv fn ce_dismiss_locked(paths: core.Paths, id: str, body: str) -> (http.Response, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn ce_dismiss_locked(paths: core.Paths, rt: JobRuntime, id: str, body: str) -> (http.Response, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let chat = match core.get_chat(paths.data, id) {
         .Some { value } => value,
         .None => return (error_response(404u16, "Unknown chat"), false),
     }
+    if chat_deletion_reserved(rt.reservations, id) { return (ch_deletion_pending_response(), false) }
     let input_val = ce_extract_body_input(body)
     let input = match core.parse_dismiss_input(input_val) {
         .Ok { value } => value,
         .Err { error } => return (error_response_raw(400u16, error), false),
+    }
+    let chat_id: str = core.encode_plain_str(id)
+    if runtime_is_turn_running(rt, chat_id) {
+        // The running turn owns the record.
+        runtime_park_dismissal(rt, chat_id, input_val)
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: true })
+        o.push("parked", std.json.Value.Bool { value: true })
+        return (json_response(202u16, o.finish()), false)
     }
     let msg_id = try { core.new_message_id()? } catch {
         std.os.Errno { code } => return (error_response(500u16, std.sys.io_of(code, "").kind.message()), false),
@@ -208,9 +218,9 @@ priv fn ce_dismiss_locked(paths: core.Paths, id: str, body: str) -> (http.Respon
     }
 }
 
-priv fn dismiss_chat_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, id: str, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn dismiss_chat_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, rt: JobRuntime, id: str, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let (res, changed): (http.Response, bool) = std.sync.Mutex.with<(), (http.Response, bool)>(data_lock, |mut _u: ()| -> (http.Response, bool) {
-        ce_dismiss_locked(paths, id, body)
+        ce_dismiss_locked(paths, rt, id, body)
     })
     if changed {
         let ev = std.json.object()
@@ -433,7 +443,7 @@ priv fn chat_extra_route_response(
     match target {
         ChatExtraTarget.Dismiss { id } => {
             if method is http.Method.Post {
-                .Some(dismiss_chat_response(paths, data_lock, bus, id, body))
+                .Some(dismiss_chat_response(paths, data_lock, bus, job_runtime, id, body))
             } else {
                 .None
             }
@@ -552,30 +562,40 @@ test "POST /api/chats/:id/dismiss validates, persists, and emits record-changed"
             let bus = core.new(8u64)
             defer core.close(move bus)
             let sub = core.subscribe(bus)
+            let rt: JobRuntime = job_runtime_new()
+            defer job_runtime_close(move rt)
 
-            let missing = dismiss_chat_response(paths, data_lock, bus, "missing", "{}")
+            let missing = dismiss_chat_response(paths, data_lock, bus, rt, "missing", "{}")
             assert missing.status == 404u16
             std.test.assert_eq_str("missing", ce_resp_text(missing), "{\"error\":\"Unknown chat\"}")
 
-            let bad_type = dismiss_chat_response(paths, data_lock, bus, "chat_d1", "{\"input\":{\"type\":\"x\\ud800y\"}}")
+            let bad_type = dismiss_chat_response(paths, data_lock, bus, rt, "chat_d1", "{\"input\":{\"type\":\"x\\ud800y\"}}")
             assert bad_type.status == 400u16
             std.test.assert_eq_str("bad type", ce_resp_text(bad_type), "{\"error\":\"unknown input type: x\\ud800y\"}")
 
-            let bad_kind = dismiss_chat_response(paths, data_lock, bus, "chat_d1", "{\"input\":{\"type\":\"dismiss\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"text\",\"dismissed\":true}}}")
+            let bad_kind = dismiss_chat_response(paths, data_lock, bus, rt, "chat_d1", "{\"input\":{\"type\":\"dismiss\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"text\",\"dismissed\":true}}}")
             assert bad_kind.status == 400u16
             std.test.assert_eq_str("bad kind", ce_resp_text(bad_kind), "{\"error\":\"dismiss input's answer kind does not match the question\"}")
 
-            let bad_plugin = dismiss_chat_response(paths, data_lock, bus, "chat_d1", "{\"input\":{\"type\":\"dismiss-plugin-question\",\"occurrence\":{}}}")
+            let bad_plugin = dismiss_chat_response(paths, data_lock, bus, rt, "chat_d1", "{\"input\":{\"type\":\"dismiss-plugin-question\",\"occurrence\":{}}}")
             assert bad_plugin.status == 400u16
             std.test.assert_eq_str("plugin dropped", ce_resp_text(bad_plugin), "{\"error\":\"unknown input type: dismiss-plugin-question\"}")
 
-            let bad_sel = dismiss_chat_response(paths, data_lock, bus, "chat_p1", "{\"input\":{\"type\":\"dismiss-problem\",\"problemCallId\":\"p1\",\"selected\":{}}}")
+            let bad_sel = dismiss_chat_response(paths, data_lock, bus, rt, "chat_p1", "{\"input\":{\"type\":\"dismiss-problem\",\"problemCallId\":\"p1\",\"selected\":{}}}")
             assert bad_sel.status == 400u16
             std.test.assert_eq_str("selected dropped", ce_resp_text(bad_sel), "{\"error\":\"Selected practice dismissal is not supported\"}")
 
             assert core.poll(bus, sub).len() == 0u64
 
-            let ok = dismiss_chat_response(paths, data_lock, bus, "chat_d1", "{\"input\":{\"type\":\"dismiss\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"ask\",\"dismissed\":true}}}")
+            let dismiss_q1 = "{\"input\":{\"type\":\"dismiss\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"ask\",\"dismissed\":true}}}"
+            runtime_register_turn(rt, "chat_d1")
+            let parked = dismiss_chat_response(paths, data_lock, bus, rt, "chat_d1", dismiss_q1)
+            assert parked.status == 202u16
+            std.test.assert_eq_str("parked", ce_resp_text(parked), "{\"ok\":true,\"parked\":true}")
+            assert core.poll(bus, sub).len() == 0u64
+            runtime_unregister_turn(rt, "chat_d1")
+
+            let ok = dismiss_chat_response(paths, data_lock, bus, rt, "chat_d1", "{\"input\":{\"type\":\"dismiss\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"ask\",\"dismissed\":true}}}")
             assert ok.status == 200u16
             std.test.assert_eq_str("ok", ce_resp_text(ok), "{\"ok\":true}")
 
@@ -590,13 +610,14 @@ test "POST /api/chats/:id/dismiss validates, persists, and emits record-changed"
             std.test.assert_eq_str("toolResult", core.json_get_plain(msgs[1], "role") ?? "", "toolResult")
             std.test.assert_eq_str("toolCallId", core.json_get_plain(msgs[1], "toolCallId") ?? "", "q1")
 
-            let repeat = dismiss_chat_response(paths, data_lock, bus, "chat_d1", "{\"input\":{\"type\":\"dismiss\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"ask\",\"dismissed\":true}}}")
+            let repeat = dismiss_chat_response(paths, data_lock, bus, rt, "chat_d1", "{\"input\":{\"type\":\"dismiss\",\"toolCallId\":\"q1\",\"answer\":{\"kind\":\"ask\",\"dismissed\":true}}}")
             assert repeat.status == 400u16
             std.test.assert_eq_str("repeat", ce_resp_text(repeat), "{\"error\":\"dismiss input targets no pending question call\"}")
 
-            let ok_prob = dismiss_chat_response(paths, data_lock, bus, "chat_p1", "{\"input\":{\"type\":\"dismiss-problem\",\"problemCallId\":\"p1\"}}")
-            assert ok_prob.status == 200u16
-            std.test.assert_eq_str("ok prob", ce_resp_text(ok_prob), "{\"ok\":true}")
+            runtime_register_turn(rt, "chat_p1")
+            let parked_prob = dismiss_chat_response(paths, data_lock, bus, rt, "chat_p1", "{\"input\":{\"type\":\"dismiss-problem\",\"problemCallId\":\"p1\"}}")
+            assert parked_prob.status == 202u16
+            runtime_finish_turn(paths.data, data_lock, bus, rt, TurnJob { turn_id: 1u64, chat_id: "chat_p1", work: TurnWork.Chat { retry: false } }, TurnEnd.Failed { message: "boom" })
             let evs_p = core.poll(bus, sub)
             assert evs_p.len() == 1u64
             std.test.assert_eq_str("ev prob data", evs_p[0].data, "{\"chatId\":\"chat_p1\"}")

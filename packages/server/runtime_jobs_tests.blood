@@ -228,7 +228,7 @@ test "recover_stale_jobs normalizes orphans, skips live and plugin jobs, respect
 }
 
 test "deliver_job_result delivers only after canonical persistence" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
         rjt_write_chat("chat_d", "teach", "[]")?
         rjt_write_job("job_d", "{\"id\":\"job_d\",\"kind\":\"research\",\"chatId\":\"chat_d\",\"toolCallId\":\"tc_d\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"brief\":\"Found it\",\"sources\":[]}}")?
 

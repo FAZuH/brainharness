@@ -840,7 +840,7 @@ priv fn ch_start_turn_locked(
 
 // ─── Wire helpers ────────────────────────────────────────────────────────────
 
-priv fn ch_deletion_pending_response() -> http.Response {
+fn ch_deletion_pending_response() -> http.Response {
     let o = std.json.object()
     o.push("error", core.json_str(core.encode_plain_str(DELETION_PENDING_ERROR)))
     o.push("code", core.json_str(core.encode_plain_str(DELETION_PENDING_CODE)))
