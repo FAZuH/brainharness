@@ -5,7 +5,7 @@ namespace core
 // The OpenAI Chat Completions request. The stream is in
 // llm_completions_stream.blood.
 
-priv const LLM_USER_AGENT: str = "learnharness/0.9.3"
+const LLM_USER_AGENT: str = "learnharness/0.9.3"
 priv const LLM_APP_NAME: str = "brainharness"
 priv const LLM_APP_URL: str = "https://github.com/amosblomqvist/learnharness"
 
@@ -448,7 +448,7 @@ priv fn completions_body(request: LlmRequest, compat: CompletionsCompat, base_ur
     write_json_compact(o.finish())
 }
 
-priv fn completions_first_chars(s: str, max: u64) -> str {
+fn completions_first_chars(s: str, max: u64) -> str {
     let out: str = ""
     let n: u64 = 0
     for c in std.text.chars(s) {

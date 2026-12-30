@@ -32,7 +32,7 @@ pub fn completions_state(model: Model, move secrets: Vec<str>) -> CompletionsSta
 
 // ---- errors ----
 
-priv fn completions_truthy(v: std.json.Value) -> bool {
+fn completions_truthy(v: std.json.Value) -> bool {
     match v {
         .Null => false,
         .Bool { value } => value,
@@ -42,7 +42,7 @@ priv fn completions_truthy(v: std.json.Value) -> bool {
 }
 
 // The text of a provider's `error` value, as the OpenAI SDK words it.
-priv fn completions_error_text(error: std.json.Value) -> str {
+fn completions_error_text(error: std.json.Value) -> str {
     if obj_get(error, "message") is .Some(message) {
         if completions_truthy(message) {
             if value_as_str(message) is .Some(text) { return decode_internal_str(text) }
@@ -68,7 +68,7 @@ priv fn completions_add_raw(mut message: str, error: std.json.Value) {
     if !message.contains(text) { message.push("\n$text") }
 }
 
-priv fn completions_truncate(text: str) -> str {
+fn completions_truncate(text: str) -> str {
     let total: u64 = llm_utf16_len(text)
     if total <= COMPLETIONS_ERROR_BODY_CHARS { return text.clone() }
     let cut: u64 = text.floor_char_boundary(std.num.min<u64>(text.len(), COMPLETIONS_ERROR_BODY_CHARS))

@@ -1,0 +1,425 @@
+// Behaviour follows pi-ai 1.10.0 `openai-responses` (MIT, Copyright (c) 2026
+// Earendil Inc.); see LICENSE-THIRD-PARTY.
+namespace core
+
+// The OpenAI Responses request, API keys only. The stream is in
+// llm_responses_stream.blood.
+
+priv const RESPONSES_BASE: str = "https://api.openai.com/v1"
+priv const RESPONSES_MIN_OUTPUT_TOKENS: f64 = 16.0
+
+priv fn responses_flag(model: Model, key: str, fallback: bool) -> bool {
+    match model.compat {
+        .Some(compat) => obj_get_bool(compat, key) ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn responses_typed(kind: str) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("type", json_istr(kind))
+    o
+}
+
+priv fn responses_done(move o: std.json.ObjectBuilder) -> std.json.Value { o.finish() }
+
+priv fn responses_text(kind: str, text: str) -> std.json.Value {
+    let o = responses_typed(kind)
+    o.push("text", json_istr(llm_sanitize(text)))
+    o.finish()
+}
+
+priv fn responses_image(image: ImageContent) -> std.json.Value {
+    let o = responses_typed("input_image")
+    o.push("detail", json_istr("auto"))
+    o.push("image_url", json_istr("data:${image.mime_type};base64,${image.data}"))
+    o.finish()
+}
+
+priv fn responses_role(role: str, content: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("role", json_istr(role))
+    o.push("content", content)
+    o.finish()
+}
+
+priv fn responses_tools(tools: Vec<ToolSpec>, model: Model) -> std.json.Value {
+    let strict: bool = responses_flag(model, "supportsStrictMode", false)
+    let out: Vec<std.json.Value> = []
+    for tool in tools {
+        let o = responses_typed("function")
+        o.push("name", json_istr(tool.name))
+        o.push("description", json_istr(tool.description))
+        o.push("parameters", tool.parameters.clone())
+        if strict { o.push("strict", json_bool(false)) }
+        out.push(responses_done(move o))
+    }
+    json_list(out)
+}
+
+// Tools are declared inside `input` rather than in the `tools` field.
+priv fn responses_inline_tools(model: Model) -> bool {
+    responses_flag(model, "supportsMidConvoSystemMessages", false) && responses_flag(model, "supportsAdditionalTools", false)
+}
+
+priv fn responses_call_part(id: str) -> str {
+    let at: u64 = try { id.find("|")? } catch { NotFound {} => return id.clone() }
+    id[0..at].clone()
+}
+
+priv fn responses_item_part(id: str) -> Option<str> {
+    let at: u64 = try { id.find("|")? } catch { NotFound {} => return .None }
+    .Some(responses_call_part(id[at + 1..id.len()].clone()))
+}
+
+priv fn responses_id_part(part: str) -> str {
+    let safe: str = llm_id_chars(part)
+    let end: u64 = std.num.min<u64>(safe.len(), 64)
+    while end > 0 && safe.byte(end - 1) == '_' { end -= 1 }
+    safe[0..end].clone()
+}
+
+// The id another model's tool call is replayed under. `foreign` is another
+// provider or protocol, whose item ids OpenAI cannot verify.
+pub fn responses_replay_id(id: str, model: Model, foreign: bool) -> str {
+    let paired: bool = model.provider == "openai" || model.provider == "openai-codex" || model.provider == "opencode"
+    if !paired { return responses_id_part(id) }
+    let item: str = match responses_item_part(id) {
+        .Some(part) => part.clone(),
+        .None => return responses_id_part(id),
+    }
+    let call: str = responses_id_part(responses_call_part(id))
+    let next: str = if foreign { "fc_${llm_short_hash(item)}" } else { responses_id_part(item) }
+    if !next.starts_with("fc_") { next = responses_id_part("fc_$next") }
+    "$call|$next"
+}
+
+// A text block's signature: the message item's id and phase.
+priv fn responses_text_signature(signature: str) -> (str, Option<str>) {
+    if signature.starts_with("{") {
+        if parse_json(decode_internal_str(signature)) is .Some(parsed) {
+            let version: Option<f64> = match obj_get(parsed, "v") {
+                .Some(v) => value_number_f64(v),
+                .None => .None,
+            }
+            if version == .Some(1.0) {
+                if obj_get_str(parsed, "id") is .Some(id) {
+                    let phase: str = obj_get_str(parsed, "phase") ?? ""
+                    if phase == "commentary" || phase == "final_answer" { return (id.clone(), .Some(phase)) }
+                    return (id.clone(), .None)
+                }
+            }
+        }
+    }
+    (signature.clone(), .None)
+}
+
+priv fn responses_effort_item(effort: str) -> std.json.Value {
+    let reasoning = std.json.object()
+    reasoning.push("effort", json_istr(effort))
+    let o = responses_typed("configuration_update")
+    o.push("reasoning", reasoning.finish())
+    o.finish()
+}
+
+priv fn responses_assistant(message: AssistantMessage, model: Model, index: u64) -> Result<Vec<std.json.Value>, str> {
+    let out: Vec<std.json.Value> = []
+    let same_api: bool = match message.api {
+        .Some(a) => a.as_str() == "openai-responses" && message.provider == model.provider,
+        .None => false,
+    }
+    let same_model: bool = same_api && message.model == model.id
+    let texts: u64 = 0
+    for b in message.content {
+        match b {
+            .Thinking { block } => {
+                let signature: str = block.thinking_signature ?? ""
+                if signature.is_empty() { continue }
+                match parse_json(decode_internal_str(signature)) {
+                    .Some(item) => out.push(item),
+                    .None => return .Err("Stored reasoning is not valid JSON"),
+                }
+            },
+            .Text { block } => {
+                let (id, phase): (str, Option<str>) = responses_text_signature(block.text_signature ?? "")
+                if id.is_empty() {
+                    id = if texts == 0 { "msg_pi_$index" } else { "msg_pi_${index}_$texts" }
+                } else if llm_utf16_len(id) > 64 {
+                    id = "msg_${llm_short_hash(id)}"
+                }
+                texts += 1
+                let part = responses_typed("output_text")
+                part.push("text", json_istr(llm_sanitize(block.text)))
+                part.push("annotations", json_list([]))
+                let o = responses_typed("message")
+                o.push("role", json_istr("assistant"))
+                o.push("content", json_list([responses_done(move part)]))
+                o.push("status", json_istr("completed"))
+                o.push("id", json_istr(id))
+                if phase is .Some(value) { o.push("phase", json_istr(value)) }
+                out.push(responses_done(move o))
+            },
+            .ToolCall { call } => {
+                let item: str = responses_item_part(call.id) ?? ""
+                // A sibling model's item ids would be checked against its own reasoning.
+                let other_model: bool = same_api && message.model != model.id
+                let o = responses_typed("function_call")
+                if !other_model && item.starts_with("fc_") { o.push("id", json_istr(item)) }
+                o.push("call_id", json_istr(responses_call_part(call.id)))
+                o.push("name", json_istr(call.name))
+                o.push("status", json_istr("completed"))
+                if same_model {
+                    if call.namespace_name is .Some(space) { o.push("namespace", json_istr(space)) }
+                }
+                o.push("arguments", json_istr(encode_plain_str(write_json_compact(call.arguments))))
+                out.push(responses_done(move o))
+            },
+            _ => {},
+        }
+    }
+    .Ok(out)
+}
+
+priv fn responses_output(content: Vec<ContentBlock>, model: Model) -> std.json.Value {
+    let texts: Vec<str> = []
+    let images: Vec<ImageContent> = []
+    for b in content {
+        match b {
+            .Text { block } => texts.push(block.text.clone()),
+            .Image { block } => images.push(block.clone()),
+            _ => {},
+        }
+    }
+    let joined: str = std.text.join(texts, "\n")
+    let has_text: bool = !std.text.trim(joined).is_empty()
+    if images.is_empty() || !llm_accepts_images(model) {
+        let shown: str = if has_text { joined.clone() } else if !images.is_empty() { "(see attached image)" } else { "(no tool output)" }
+        return json_istr(llm_sanitize(shown))
+    }
+    let out: Vec<std.json.Value> = []
+    if has_text { out.push(responses_text("input_text", joined)) }
+    for image in images { out.push(responses_image(image)) }
+    json_list(out)
+}
+
+priv fn responses_input(context: Context, model: Model, update: Option<str>) -> Result<Vec<std.json.Value>, str> {
+    let out: Vec<std.json.Value> = []
+    let role: str = if (model.reasoning ?? false) && responses_flag(model, "supportsDeveloperRole", true) { "developer" } else { "system" }
+    let system: str = llm_system_text(context)
+    if !context.tools.is_empty() && responses_inline_tools(model) {
+        let o = responses_typed("additional_tools")
+        o.push("role", json_istr("developer"))
+        o.push("tools", responses_tools(context.tools, model))
+        out.push(responses_done(move o))
+    }
+    if !system.is_empty() { out.push(responses_role(role, json_istr(llm_sanitize(system)))) }
+    // Counts the entries that produced input, as the fallback message ids do.
+    let index: u64 = 0
+    for m in llm_history(context.messages, model) {
+        match m {
+            .User { message } => {
+                let parts: Vec<std.json.Value> = []
+                if message.content is .Some(content) {
+                    match content {
+                        .Text { text } => parts.push(responses_text("input_text", text)),
+                        .Blocks { blocks } => {
+                            for b in blocks {
+                                match b {
+                                    .Text { block } => parts.push(responses_text("input_text", block.text)),
+                                    .Image { block } => parts.push(responses_image(block)),
+                                    _ => {},
+                                }
+                            }
+                        },
+                    }
+                }
+                if parts.is_empty() { continue }
+                out.push(responses_role("user", json_list(parts)))
+            },
+            .Assistant { message } => {
+                let items: Vec<std.json.Value> = match responses_assistant(message, model, index) {
+                    .Ok(value) => value.clone(),
+                    .Err(problem) => return .Err(problem),
+                }
+                if items.is_empty() { continue }
+                if update is .Some(_) && message.model == model.id && message.provider == model.provider {
+                    let same_api: bool = match message.api {
+                        .Some(a) => a.as_str() == "openai-responses",
+                        .None => false,
+                    }
+                    if same_api {
+                        if message.provider_thinking_level is .Some(level) { out.push(responses_effort_item(level)) }
+                    }
+                }
+                for item in items { out.push(item.clone()) }
+            },
+            .ToolResult { message } => {
+                let o = responses_typed("function_call_output")
+                o.push("call_id", json_istr(responses_call_part(message.tool_call_id)))
+                o.push("output", responses_output(message.content, model))
+                out.push(responses_done(move o))
+            },
+            .Other { .. } => continue,
+        }
+        index += 1
+    }
+    if update is .Some(effort) { out.push(responses_effort_item(effort)) }
+    .Ok(out)
+}
+
+priv fn responses_level(request: LlmRequest) -> Option<ThinkingLevel> {
+    let wanted: ThinkingLevel = request.options.thinking_level ?? ThinkingLevel.Off
+    if wanted == ThinkingLevel.Off { return .None }
+    let level: ThinkingLevel = llm_clamp_thinking(request.model, wanted)
+    if level == ThinkingLevel.Off { .None } else { .Some(level) }
+}
+
+// A key that is not `sk-` is a ChatGPT token, which rejects some fields.
+priv fn responses_chatgpt_token(request: LlmRequest) -> bool {
+    let key: str = request.auth.api_key ?? ""
+    request.model.provider == "openai" && responses_base(request) == RESPONSES_BASE && !key.is_empty() && !key.starts_with("sk-")
+}
+
+// The effort sent as `configuration_update` items and recorded on the reply,
+// for models that change it mid-conversation.
+pub fn responses_reply_effort(request: LlmRequest) -> Option<str> {
+    if !responses_flag(request.model, "supportsMidConvoEffort", false) || responses_chatgpt_token(request) { return .None }
+    match responses_level(request) {
+        .Some(level) => .Some(llm_mapped_level(request.model, level) ?? level.as_str().clone()),
+        .None => .None,
+    }
+}
+
+priv fn responses_tool_choice(choice: ToolChoice) -> std.json.Value {
+    match choice {
+        .Auto => json_istr("auto"),
+        .Disabled => json_istr("none"),
+        .Required => json_istr("required"),
+        .Function { name } => {
+            let o = responses_typed("function")
+            o.push("name", json_istr(name))
+            o.finish()
+        },
+    }
+}
+
+priv fn responses_body(request: LlmRequest) -> Result<str, str> {
+    let model: Model = request.model.clone()
+    let context: Context = request.context.clone()
+    let retention: CacheRetention = request.options.cache_retention ?? CacheRetention.Short
+    let update: Option<str> = responses_reply_effort(request)
+    let input: Vec<std.json.Value> = match responses_input(context, model, update) {
+        .Ok(value) => value.clone(),
+        .Err(problem) => return .Err(problem),
+    }
+    let chatgpt: bool = responses_chatgpt_token(request)
+    let long_supported: bool = responses_flag(model, "supportsLongCacheRetention", true)
+    let explicit: bool = responses_flag(model, "supportsExplicitPromptCacheMode", false)
+
+    let o = std.json.object()
+    o.push("model", json_istr(model.id))
+    o.push("input", json_list(input))
+    o.push("stream", json_bool(true))
+    if retention != CacheRetention.Disabled {
+        if request.options.session_id is .Some(session) { o.push("prompt_cache_key", json_istr(completions_first_chars(session, 64))) }
+    }
+    if !chatgpt {
+        if retention == CacheRetention.Long && long_supported && !explicit { o.push("prompt_cache_retention", json_istr("24h")) }
+        if explicit && retention == CacheRetention.Disabled {
+            let cache = std.json.object()
+            cache.push("mode", json_istr("explicit"))
+            o.push("prompt_cache_options", cache.finish())
+        } else if explicit && retention == CacheRetention.Long && long_supported {
+            let cache = std.json.object()
+            cache.push("ttl", json_istr("30m"))
+            o.push("prompt_cache_options", cache.finish())
+        }
+    }
+    o.push("store", json_bool(false))
+    if !chatgpt {
+        let max: f64 = llm_clamp_max_tokens(model, context, request.options.max_tokens ?? model.max_tokens)
+        if max != 0.0 && responses_flag(model, "supportsMaxOutputTokens", true) {
+            o.push("max_output_tokens", json_f64(std.f64.max(max, RESPONSES_MIN_OUTPUT_TOKENS)))
+        }
+        if request.options.temperature is .Some(t) { o.push("temperature", json_f64(t)) }
+    }
+    if !context.tools.is_empty() && !responses_inline_tools(model) { o.push("tools", responses_tools(context.tools, model)) }
+    if request.options.tool_choice is .Some(choice) { o.push("tool_choice", responses_tool_choice(choice)) }
+    if model.reasoning ?? false {
+        match responses_level(request) {
+            .Some(level) => {
+                let effort: str = llm_mapped_level(model, level) ?? level.as_str().clone()
+                if update is .Some(_) { effort = "medium" }
+                let reasoning = std.json.object()
+                reasoning.push("effort", json_istr(effort))
+                reasoning.push("summary", json_istr("auto"))
+                o.push("reasoning", reasoning.finish())
+                o.push("include", json_list([json_istr("reasoning.encrypted_content")]))
+            },
+            .None => {
+                if !llm_off_unsupported(model) {
+                    let reasoning = std.json.object()
+                    reasoning.push("effort", json_istr(llm_mapped_level(model, ThinkingLevel.Off) ?? "none"))
+                    o.push("reasoning", reasoning.finish())
+                }
+            },
+        }
+    }
+    .Ok(write_json_compact(o.finish()))
+}
+
+priv fn responses_base(request: LlmRequest) -> str {
+    let base: str = match request.auth.base_url {
+        .Some(url) => url.clone(),
+        .None => decode_internal_str(request.model.base_url),
+    }
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    base
+}
+
+// The HTTP request for `request`, or why none can be made.
+pub fn responses_request(request: LlmRequest) -> Result<ProviderRequest, str> {
+    let model: Model = request.model.clone()
+    let key: str = request.auth.api_key ?? ""
+    if key.is_empty() {
+        let authorized = false
+        for h in request.auth.headers {
+            let name: str = completions_lower(h.0)
+            if name != "authorization" && name != "cf-aig-authorization" { continue }
+            if h.1 is .Some(v) {
+                if !std.text.trim(v).is_empty() { authorized = true }
+            }
+        }
+        if !authorized { return .Err("No API key for provider: ${model.provider}") }
+        key = "unused"
+    }
+    let base: str = responses_base(request)
+    // A public-trust request carries the key to OpenAI and nowhere else.
+    if request.trust is .Public && base != RESPONSES_BASE {
+        return .Err("Refusing to send the OpenAI key to another endpoint")
+    }
+    let body: str = match responses_body(request) {
+        .Ok(value) => value.clone(),
+        .Err(problem) => return .Err(problem),
+    }
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("User-Agent", LLM_USER_AGENT.clone())]
+    completions_set_header(mut headers, "Authorization", .Some("Bearer $key"))
+    if model.headers is .Some(extra) {
+        for h in extra { completions_set_header(mut headers, decode_internal_str(h.0), .Some(decode_internal_str(h.1))) }
+    }
+    let session: str = decode_internal_str(request.options.session_id ?? "")
+    let retention: CacheRetention = request.options.cache_retention ?? CacheRetention.Short
+    if !session.is_empty() && retention != CacheRetention.Disabled {
+        completions_set_header(mut headers, "session-id", .Some(session.clone()))
+        completions_set_header(mut headers, "x-client-request-id", .Some(session.clone()))
+    }
+    completions_set_header(mut headers, "content-type", .Some("application/json"))
+    for h in request.auth.headers { completions_set_header(mut headers, h.0, h.1) }
+    .Ok(ProviderRequest {
+        url: "$base/responses",
+        headers,
+        body,
+        trust: request.trust,
+        options: request.transport.clone(),
+    })
+}

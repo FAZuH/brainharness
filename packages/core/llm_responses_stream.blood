@@ -1,0 +1,393 @@
+// Behaviour follows pi-ai 1.10.0 `openai-responses` (MIT, Copyright (c) 2026
+// Earendil Inc.); see LICENSE-THIRD-PARTY.
+namespace core
+
+// Turns Responses SSE events into reply events. Every field may be missing or
+// have any type.
+
+// An output index whose item is done, so later deltas for it are ignored.
+priv const RESPONSES_CLOSED: u64 = 18446744073709551615
+
+pub struct ResponsesState {
+    pub model: Model
+    // Removed from error text in case a provider echoes it.
+    pub secrets: Vec<str> = []
+    // Output index to reply block.
+    pub open: std.Map<str, u64> = std.Map.new<str, u64>()
+    // Reasoning item id to reply block, for a late `encrypted_content`.
+    pub reasoning: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub terminal: bool = false
+}
+
+pub fn responses_state(model: Model, move secrets: Vec<str>) -> ResponsesState {
+    ResponsesState { model: model.clone(), secrets }
+}
+
+priv fn responses_field(v: std.json.Value, key: str) -> std.json.Value {
+    obj_get(v, key) ?? std.json.Value.Null
+}
+
+priv fn responses_string(v: std.json.Value, key: str) -> str {
+    obj_get_str(v, key) ?? ""
+}
+
+priv fn responses_number(v: std.json.Value, key: str) -> f64 {
+    match obj_get(v, key) {
+        .Some(found) => value_number_f64(found) ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+priv fn responses_index(event: std.json.Value) -> str {
+    match obj_get(event, "output_index") {
+        .Some(v) => write_json_compact(v),
+        .None => "",
+    }
+}
+
+// `message` is plain text.
+priv fn responses_fail(mut s: ResponsesState, mut reply: Reply, move message: str) {
+    let shown: str = encode_plain_str(transport_redact(move message, s.secrets))
+    reply_fail(mut reply, StopReason.Error, shown, .None)
+}
+
+// The open block for this event, if it is of `kind`.
+priv fn responses_slot(s: ResponsesState, reply: Reply, event: std.json.Value, kind: ReplyKind) -> u64 {
+    let at: u64 = s.open.lookup(responses_index(event)) ?? RESPONSES_CLOSED
+    if at == RESPONSES_CLOSED { return at }
+    let same: bool = match reply.blocks[at].kind {
+        .Text => kind is .Text,
+        .Thinking => kind is .Thinking,
+        .ToolCall => kind is .ToolCall,
+    }
+    if same { at } else { RESPONSES_CLOSED }
+}
+
+// A missing id reads "undefined", as the old library built it.
+priv fn responses_id_field(item: std.json.Value, key: str) -> str {
+    obj_get_str(item, key) ?? "undefined"
+}
+
+priv fn responses_phase(mut reply: Reply, item: std.json.Value) {
+    if responses_string(item, "type") == "message" && responses_string(item, "phase") == "final_answer" {
+        reply.stop_reason = StopReason.Stop
+    }
+}
+
+priv fn responses_create(mut s: ResponsesState, mut reply: Reply, event: std.json.Value, item: std.json.Value) {
+    let kind: str = responses_string(item, "type")
+    let block: ReplyBlock = if kind == "reasoning" {
+        ReplyBlock { kind: ReplyKind.Thinking }
+    } else if kind == "message" {
+        responses_phase(mut reply, item)
+        ReplyBlock { kind: ReplyKind.Text }
+    } else if kind == "function_call" {
+        ReplyBlock {
+            kind: ReplyKind.ToolCall,
+            body: responses_string(item, "arguments"),
+            id: "${responses_id_field(item, "call_id")}|${responses_id_field(item, "id")}",
+            name: responses_string(item, "name"),
+            namespace_name: obj_get_str(item, "namespace"),
+        }
+    } else {
+        return
+    }
+    let at: u64 = reply_open(mut reply, block)
+    s.open.insert(responses_index(event), at)
+}
+
+// The `key` of every entry of `item[list]`, or `.None` when there is none.
+priv fn responses_parts(item: std.json.Value, list: str, separator: str) -> str {
+    let out: Vec<str> = []
+    for part in json_items(responses_field(item, list)) {
+        let key: str = if responses_string(part, "type") == "refusal" { "refusal" } else { "text" }
+        out.push(responses_string(part, key))
+    }
+    std.text.join(out, separator)
+}
+
+priv fn responses_item_done(mut s: ResponsesState, mut reply: Reply, event: std.json.Value) {
+    let item: std.json.Value = responses_field(event, "item")
+    responses_phase(mut reply, item)
+    let index: str = responses_index(event)
+    if (s.open.lookup(index) ?? RESPONSES_CLOSED) == RESPONSES_CLOSED { responses_create(mut s, mut reply, event, item) }
+    let kind: str = responses_string(item, "type")
+    let at: u64 = RESPONSES_CLOSED
+    if kind == "reasoning" {
+        at = responses_slot(s, reply, event, ReplyKind.Thinking)
+        if at == RESPONSES_CLOSED { return }
+        let text: str = responses_parts(item, "summary", "\n\n")
+        if text.is_empty() { text = responses_parts(item, "content", "\n\n") }
+        if !text.is_empty() { reply.blocks[at].body = text }
+        reply.blocks[at].signature = encode_plain_str(write_json_compact(item))
+        s.reasoning.insert(responses_string(item, "id"), at)
+    } else if kind == "message" {
+        at = responses_slot(s, reply, event, ReplyKind.Text)
+        if at == RESPONSES_CLOSED { return }
+        reply.blocks[at].body = responses_parts(item, "content", "")
+        let signature = std.json.object()
+        signature.push("v", json_f64(1.0))
+        if obj_get(item, "id") is .Some(id) { signature.push("id", id) }
+        let phase: str = responses_string(item, "phase")
+        if !phase.is_empty() { signature.push("phase", json_istr(phase)) }
+        reply.blocks[at].signature = encode_plain_str(write_json_compact(signature.finish()))
+    } else if kind == "function_call" {
+        at = responses_slot(s, reply, event, ReplyKind.ToolCall)
+        if at == RESPONSES_CLOSED { return }
+        let arguments: str = responses_string(item, "arguments")
+        if !arguments.is_empty() { reply.blocks[at].body = arguments }
+        if obj_get_str(item, "namespace") is .Some(space) { reply.blocks[at].namespace_name = .Some(space) }
+    } else {
+        return
+    }
+    s.open.insert(index, RESPONSES_CLOSED)
+    reply_finish_block(mut reply, at)
+}
+
+// Adds `encrypted_content` that only the final response carried, which a
+// `store: false` replay needs.
+priv fn responses_backfill(mut s: ResponsesState, mut reply: Reply, response: std.json.Value) {
+    for item in json_items(responses_field(response, "output")) {
+        if responses_string(item, "type") != "reasoning" { continue }
+        let sealed: std.json.Value = responses_field(item, "encrypted_content")
+        if !completions_truthy(sealed) { continue }
+        let id: str = responses_string(item, "id")
+        let at: u64 = s.reasoning.lookup(id) ?? RESPONSES_CLOSED
+        if at == RESPONSES_CLOSED { continue }
+        // Once per block, however often the response repeats the id.
+        s.reasoning.insert(id, RESPONSES_CLOSED)
+        if parse_json(decode_internal_str(reply.blocks[at].signature)) is .Some(stored) {
+            if completions_truthy(responses_field(stored, "encrypted_content")) { continue }
+            reply.blocks[at].signature = encode_plain_str(write_json_compact(object_set(stored, "encrypted_content", sealed)))
+        }
+    }
+}
+
+priv fn responses_usage(mut s: ResponsesState, mut reply: Reply, response: std.json.Value) {
+    let reported: std.json.Value = responses_field(response, "usage")
+    let usage: Usage = reply.usage.clone()
+    if reported.is_object() {
+        let details: std.json.Value = responses_field(reported, "input_tokens_details")
+        let cached: f64 = responses_number(details, "cached_tokens")
+        let written: f64 = responses_number(details, "cache_write_tokens")
+        usage.rest.order = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens", "cost"]
+        usage.input = std.f64.max(0.0, responses_number(reported, "input_tokens") - cached - written)
+        usage.output = responses_number(reported, "output_tokens")
+        usage.cache_read = cached
+        usage.cache_write = written
+        usage.reasoning = .Some(responses_number(responses_field(reported, "output_tokens_details"), "reasoning_tokens"))
+        usage.total_tokens = responses_number(reported, "total_tokens")
+    }
+    llm_price(s.model, mut usage)
+    let tier: str = responses_string(response, "service_tier")
+    let factor: f64 = if tier == "flex" {
+        0.5
+    } else if tier == "priority" || tier == "fast" {
+        if s.model.id == "gpt-5.5" { 2.5 } else { 2.0 }
+    } else {
+        1.0
+    }
+    if factor != 1.0 {
+        if usage.cost is .Some(found) {
+            let cost: UsageCost = found.clone()
+            cost.input *= factor
+            cost.output *= factor
+            cost.cache_read *= factor
+            cost.cache_write *= factor
+            cost.total = cost.input + cost.output + cost.cache_read + cost.cache_write
+            usage.cost = .Some(cost)
+        }
+    }
+    reply.usage = usage
+}
+
+// `response.completed` and `response.incomplete`. True when the reply failed.
+priv fn responses_finish(mut s: ResponsesState, mut reply: Reply, response: std.json.Value) -> bool {
+    s.terminal = true
+    responses_backfill(mut s, mut reply, response)
+    let id: str = responses_string(response, "id")
+    if !id.is_empty() {
+        reply_note(mut reply, "responseId")
+        reply.response_id = .Some(id)
+    }
+    responses_usage(mut s, mut reply, response)
+    let status: str = responses_string(response, "status")
+    let reason: str = responses_string(responses_field(response, "incomplete_details"), "reason")
+    if !status.is_empty() {
+        reply_note(mut reply, "rawStopReason")
+        reply.raw_stop_reason = .Some(if reason.is_empty() { status.clone() } else { "$status.$reason" })
+    }
+    let problem: str = ""
+    if status.is_empty() || status == "completed" || status == "in_progress" || status == "queued" {
+        reply.stop_reason = StopReason.Stop
+    } else if status == "incomplete" {
+        if reason == "max_output_tokens" {
+            reply.stop_reason = StopReason.Length
+        } else {
+            reply.stop_reason = StopReason.Error
+            problem = if reason.is_empty() { "Response incomplete without a provider reason" } else { "Response incomplete: $reason" }
+        }
+    } else if status == "failed" || status == "cancelled" {
+        reply.stop_reason = StopReason.Error
+    } else {
+        responses_fail(mut s, mut reply, "Unhandled stop reason: ${decode_internal_str(status)}")
+        return true
+    }
+    if !problem.is_empty() {
+        reply_note(mut reply, "errorMessage")
+        reply.error_message = .Some(problem)
+    }
+    if reply.stop_reason == StopReason.Stop {
+        for b in reply.blocks {
+            if b.kind is .ToolCall { reply.stop_reason = StopReason.ToolUse }
+        }
+    }
+    false
+}
+
+priv fn responses_failed(mut s: ResponsesState, mut reply: Reply, response: std.json.Value) {
+    s.terminal = true
+    let status: str = responses_string(response, "status")
+    if !status.is_empty() {
+        reply_note(mut reply, "rawStopReason")
+        reply.raw_stop_reason = .Some(status)
+    }
+    let error: std.json.Value = responses_field(response, "error")
+    let reason: str = responses_string(responses_field(response, "incomplete_details"), "reason")
+    let message: str = if completions_truthy(error) {
+        let code: str = decode_internal_str(responses_string(error, "code"))
+        let said: str = decode_internal_str(responses_string(error, "message"))
+        "${if code.is_empty() { "unknown" } else { code }}: ${if said.is_empty() { "no message" } else { said }}"
+    } else if !reason.is_empty() {
+        "incomplete: ${decode_internal_str(reason)}"
+    } else {
+        "Unknown error (no error details in response)"
+    }
+    responses_fail(mut s, mut reply, message)
+}
+
+// Handles one SSE event. True once the reply has ended.
+pub fn responses_feed(mut s: ResponsesState, mut reply: Reply, event: SseEvent) -> bool {
+    let data: std.json.Value = match parse_json(event.data) {
+        .Some(v) => v,
+        .None => {
+            responses_fail(mut s, mut reply, "Error reading response: malformed server-sent event JSON.")
+            return true
+        },
+    }
+    let error: std.json.Value = responses_field(data, "error")
+    if event.event == "error" || completions_truthy(error) {
+        responses_fail(mut s, mut reply, completions_error_text(if error is .Null { data } else { error.clone() }))
+        return true
+    }
+    let kind: str = responses_string(data, "type")
+    if kind == "response.created" {
+        let id: str = responses_string(responses_field(data, "response"), "id")
+        if !id.is_empty() {
+            reply_note(mut reply, "responseId")
+            reply.response_id = .Some(id)
+        }
+    } else if kind == "response.output_item.added" {
+        responses_create(mut s, mut reply, data, responses_field(data, "item"))
+    } else if kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta" {
+        let at: u64 = responses_slot(s, reply, data, ReplyKind.Thinking)
+        if at != RESPONSES_CLOSED { reply_delta(mut reply, at, responses_string(data, "delta")) }
+    } else if kind == "response.reasoning_summary_part.done" {
+        let at: u64 = responses_slot(s, reply, data, ReplyKind.Thinking)
+        if at != RESPONSES_CLOSED { reply_delta(mut reply, at, "\n\n") }
+    } else if kind == "response.output_text.delta" || kind == "response.refusal.delta" {
+        let at: u64 = responses_slot(s, reply, data, ReplyKind.Text)
+        if at != RESPONSES_CLOSED { reply_delta(mut reply, at, responses_string(data, "delta")) }
+    } else if kind == "response.function_call_arguments.delta" {
+        let at: u64 = responses_slot(s, reply, data, ReplyKind.ToolCall)
+        if at != RESPONSES_CLOSED { reply_delta(mut reply, at, responses_string(data, "delta")) }
+    } else if kind == "response.function_call_arguments.done" {
+        let at: u64 = responses_slot(s, reply, data, ReplyKind.ToolCall)
+        if at != RESPONSES_CLOSED {
+            if obj_get_str(data, "arguments") is .Some(full) {
+                let have: u64 = reply.blocks[at].body.len()
+                if full.starts_with(reply.blocks[at].body) {
+                    if full.len() > have { reply_delta(mut reply, at, full[have..full.len()].clone()) }
+                } else {
+                    reply.blocks[at].body = full
+                }
+            }
+        }
+    } else if kind == "response.output_item.done" {
+        responses_item_done(mut s, mut reply, data)
+    } else if kind == "response.completed" || kind == "response.incomplete" {
+        return responses_finish(mut s, mut reply, responses_field(data, "response"))
+    } else if kind == "error" {
+        let code: str = decode_internal_str(responses_string(data, "code"))
+        let said: str = decode_internal_str(responses_string(data, "message"))
+        responses_fail(mut s, mut reply, "Error Code $code: $said")
+        return true
+    } else if kind == "response.failed" {
+        responses_failed(mut s, mut reply, responses_field(data, "response"))
+        return true
+    }
+    false
+}
+
+// The upstream stream ended.
+pub fn responses_end(mut s: ResponsesState, mut reply: Reply) {
+    if !s.terminal {
+        responses_fail(mut s, mut reply, "OpenAI Responses stream ended before a terminal response event")
+        return
+    }
+    if reply.stop_reason == StopReason.ToolUse {
+        // A call whose item never finished may have cut-off arguments.
+        let unfinished: str = ""
+        for b in reply.blocks {
+            if b.kind is .ToolCall && b.arguments is .None {
+                unfinished = "${decode_internal_str(b.name)} (${decode_internal_str(b.id)})"
+                break
+            }
+        }
+        if !unfinished.is_empty() {
+            responses_fail(mut s, mut reply, "OpenAI Responses stream completed with an unfinished tool call: $unfinished")
+            return
+        }
+    }
+    if reply.stop_reason == StopReason.Pending {
+        responses_fail(mut s, mut reply, "OpenAI Responses stream ended without a stop reason")
+    } else if reply.stop_reason == StopReason.Error {
+        let message: str = reply.error_message.clone() ?? "An unknown error occurred"
+        reply_fail(mut reply, StopReason.Error, message, .None)
+    } else {
+        reply_done(mut reply)
+    }
+}
+
+// What a failed request reports.
+pub fn responses_http_error(problem: TransportError) -> ProviderError {
+    let error: ProviderError = completions_http_error(problem)
+    if problem is .Status { status, body, .. } {
+        let parsed: Option<std.json.Value> = parse_json(body)
+        let inner: std.json.Value = match parsed {
+            .Some(v) => responses_field(v, "error"),
+            .None => std.json.Value.Null,
+        }
+        let said: str = if completions_truthy(inner) {
+            completions_error_text(inner)
+        } else if parsed is .None {
+            body.clone()
+        } else {
+            ""
+        }
+        let message: str = if said.is_empty() { "$status status code (no body)" } else { "$status $said" }
+        if inner.is_object() && !object_entries(inner).is_empty() {
+            let shown: str = completions_truncate(write_json_compact(inner))
+            if !message.contains(shown) { message = shown }
+        }
+        error.message = encode_plain_str("OpenAI API error ($status): $message")
+    }
+    error
+}
+
+// The connection failed; open blocks are left unended.
+pub fn responses_broken(mut reply: Reply, problem: TransportError) {
+    let error: ProviderError = responses_http_error(problem)
+    let message: str = error.message.clone()
+    reply_fail(mut reply, StopReason.Error, message, .Some(error))
+}

@@ -1,0 +1,305 @@
+namespace core
+
+// Generated from pi-ai 1.10.0 `openai-responses` run against a fake fetch: what
+// it sent and emitted for the same input. `durationMs` and `timestamp` are
+// written as 0 on both sides.
+
+test "responses: reasoning, replayed history and a full reply matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000,"compat":{"supportsStrictMode":true,"supportsMidConvoSystemMessages":true}}"##,
+        system: .Some(r##"Be brief."##),
+        messages: r##"[{"role":"user","content":"read a.txt","timestamp":1},{"role":"assistant","content":[{"type":"thinking","thinking":"old","thinkingSignature":"{\"type\":\"reasoning\",\"id\":\"rs_0\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"old\"}],\"encrypted_content\":\"ENC\"}"},{"type":"thinking","thinking":"unsigned"},{"type":"text","text":"Reading.","textSignature":"{\"v\":1,\"id\":\"msg_a\",\"phase\":\"commentary\"}"},{"type":"text","text":"plain"},{"type":"text","text":"long","textSignature":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},{"type":"toolCall","id":"call_a|fc_a","name":"read","arguments":{"path":"a.txt"}},{"type":"toolCall","id":"call_b|other","name":"read","arguments":{}}],"api":"openai-responses","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2,"providerThinkingLevel":"low"},{"role":"toolResult","toolCallId":"call_a|fc_a","toolName":"read","content":[{"type":"text","text":"hello é 😀"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"isError":false,"timestamp":3},{"role":"toolResult","toolCallId":"call_b|other","toolName":"read","content":[],"isError":false,"timestamp":3},{"role":"assistant","content":[{"type":"toolCall","id":"call_s|fc_s","name":"read","arguments":{}}],"api":"openai-responses","provider":"openai","model":"sibling","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2},{"role":"toolResult","toolCallId":"call_s|fc_s","toolName":"read","content":[{"type":"image","data":"aGk=","mimeType":"image/png"}],"isError":false,"timestamp":3},{"role":"assistant","content":[{"type":"thinking","thinking":"foreign","thinkingSignature":"s"},{"type":"text","text":"f","textSignature":"zz"},{"type":"toolCall","id":"c+/=😀|it+em==","name":"read","arguments":{"a":1}},{"type":"toolCall","id":"toolu_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy__","name":"read","arguments":{}}],"api":"anthropic-messages","provider":"anthropic","model":"other","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2},{"role":"toolResult","toolCallId":"c+/=😀|it+em==","toolName":"read","content":[{"type":"text","text":"ok"}],"isError":false,"timestamp":3},{"role":"assistant","content":[{"type":"text","text":"broken"}],"api":"openai-responses","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":2},{"role":"user","content":[{"type":"text","text":"and this"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"timestamp":4}]"##,
+        tools: r##"[{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]"##,
+        status: "200 OK",
+        reply: r##"event: response.created
+data: {"type":"response.created","response":{"id":"resp_1"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"Th"}
+
+event: response.reasoning_summary_part.done
+data: {"type":"response.reasoning_summary_part.done","output_index":0}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"ink"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Th"},{"type":"summary_text","text":"ink"}]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_1","role":"assistant","content":[],"phase":"commentary"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","output_index":1,"delta":"He"}
+
+event: response.refusal.delta
+data: {"type":"response.refusal.delta","output_index":1,"delta":"no"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_1","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"He"},{"type":"refusal","refusal":"no!"}]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"pa"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","output_index":2,"arguments":"{\"path\":\"b\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"b\"}","namespace":"ns"}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"read","arguments":"{}"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","service_tier":"priority","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"SEALED"}],"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120,"input_tokens_details":{"cached_tokens":30,"cache_write_tokens":10},"output_tokens_details":{"reasoning_tokens":4}}}}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { thinking_level: .Some(ThinkingLevel.Medium), session_id: .Some("ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"), cache_retention: .Some(CacheRetention.Long), temperature: .Some(0.5) })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/responses HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","input":[{"role":"developer","content":"Be brief."},{"role":"user","content":[{"type":"input_text","text":"read a.txt"}]},{"type":"reasoning","id":"rs_0","summary":[{"type":"summary_text","text":"old"}],"encrypted_content":"ENC"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Reading.","annotations":[]}],"status":"completed","id":"msg_a","phase":"commentary"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"plain","annotations":[]}],"status":"completed","id":"msg_pi_1_1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"long","annotations":[]}],"status":"completed","id":"msg_tmmpzgchk7t0"},{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","status":"completed","arguments":"{\"path\":\"a.txt\"}"},{"type":"function_call","call_id":"call_b","name":"read","status":"completed","arguments":"{}"},{"type":"function_call_output","call_id":"call_a","output":[{"type":"input_text","text":"hello é 😀"},{"type":"input_image","detail":"auto","image_url":"data:image/png;base64,aGk="}]},{"type":"function_call_output","call_id":"call_b","output":"(no tool output)"},{"type":"function_call","call_id":"call_s","name":"read","status":"completed","arguments":"{}"},{"type":"function_call_output","call_id":"call_s","output":[{"type":"input_image","detail":"auto","image_url":"data:image/png;base64,aGk="}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"f","annotations":[]}],"status":"completed","id":"msg_pi_6"},{"type":"function_call","id":"fc_4fr5y9n6p4e8","call_id":"c","name":"read","status":"completed","arguments":"{\"a\":1}"},{"type":"function_call","call_id":"toolu_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy","name":"read","status":"completed","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":"ok"},{"type":"function_call_output","call_id":"toolu_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy","output":"No result provided"},{"role":"user","content":[{"type":"input_text","text":"and this"},{"type":"input_image","detail":"auto","image_url":"data:image/png;base64,aGk="}]}],"stream":true,"prompt_cache_key":"ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss","prompt_cache_retention":"24h","store":false,"max_output_tokens":32000,"temperature":0.5,"tools":[{"type":"function","name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},"strict":false}],"reasoning":{"effort":"medium","summary":"auto"},"include":["reasoning.encrypted_content"]}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+thinking_start 0
+thinking_delta 0 Th
+thinking_delta 0 
+
+
+thinking_delta 0 ink
+thinking_end 0 Th
+
+ink
+text_start 1
+text_delta 1 He
+text_delta 1 no
+text_end 1 Heno!
+toolcall_start 2 call_1|fc_1 read
+toolcall_delta 2 {"pa
+toolcall_delta 2 th":"b"}
+toolcall_end 2 {"type":"toolCall","id":"call_1|fc_1","name":"read","arguments":{"path":"b"},"namespace":"ns"}
+toolcall_start 3 call_2|fc_2 read
+toolcall_end 3 {"type":"toolCall","id":"call_2|fc_2","name":"read","arguments":{}}
+done toolUse {"role":"assistant","content":[{"type":"thinking","thinking":"Th\n\nink","thinkingSignature":"{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Th\"},{\"type\":\"summary_text\",\"text\":\"ink\"}],\"encrypted_content\":\"SEALED\"}"},{"type":"text","text":"Heno!","textSignature":"{\"v\":1,\"id\":\"msg_1\",\"phase\":\"commentary\"}"},{"type":"toolCall","id":"call_1|fc_1","name":"read","arguments":{"path":"b"},"namespace":"ns"},{"type":"toolCall","id":"call_2|fc_2","name":"read","arguments":{}}],"api":"openai-responses","provider":"openai","model":"m1","usage":{"input":60,"output":20,"cacheRead":30,"cacheWrite":10,"reasoning":4,"totalTokens":120,"cost":{"input":0.00023999999999999998,"output":0.00032,"cacheRead":0.000059999999999999995,"cacheWrite":0.00008,"total":0.0006999999999999999,"totalFromProvider":false}},"stopReason":"toolUse","timestamp":0,"responseId":"resp_1","rawStopReason":"completed","durationMs":0}
+"##)
+    let head: str = golden_lower(got.head)
+    assert head.contains("\r\nsession-id: ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\r\n")
+    assert head.contains("\r\nx-client-request-id: ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\r\n")
+    assert head.contains("\r\nauthorization: bearer sk-fake\r\n")
+        }
+    }
+}
+
+test "responses: inline tools, mid-conversation effort and a length stop matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000,"compat":{"supportsStrictMode":true,"supportsMidConvoSystemMessages":true,"supportsAdditionalTools":true,"supportsExplicitPromptCacheMode":true,"supportsMidConvoEffort":true},"thinkingLevelMap":{"xhigh":"xhigh"}}"##,
+        system: .Some(r##"S"##),
+        messages: r##"[{"role":"user","content":"read a.txt","timestamp":1},{"role":"assistant","content":[{"type":"thinking","thinking":"old","thinkingSignature":"{\"type\":\"reasoning\",\"id\":\"rs_0\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"old\"}],\"encrypted_content\":\"ENC\"}"},{"type":"thinking","thinking":"unsigned"},{"type":"text","text":"Reading.","textSignature":"{\"v\":1,\"id\":\"msg_a\",\"phase\":\"commentary\"}"},{"type":"text","text":"plain"},{"type":"text","text":"long","textSignature":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},{"type":"toolCall","id":"call_a|fc_a","name":"read","arguments":{"path":"a.txt"}},{"type":"toolCall","id":"call_b|other","name":"read","arguments":{}}],"api":"openai-responses","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2,"providerThinkingLevel":"low"},{"role":"toolResult","toolCallId":"call_a|fc_a","toolName":"read","content":[{"type":"text","text":"hello é 😀"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"isError":false,"timestamp":3},{"role":"toolResult","toolCallId":"call_b|other","toolName":"read","content":[],"isError":false,"timestamp":3}]"##,
+        tools: r##"[{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]"##,
+        status: "200 OK",
+        reply: r##"event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","output_index":0,"delta":"cut"}
+
+event: response.incomplete
+data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { thinking_level: .Some(ThinkingLevel.Xhigh), cache_retention: .Some(CacheRetention.Long), max_tokens: .Some(5.0) })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/responses HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},"strict":false}]},{"role":"developer","content":"S"},{"role":"user","content":[{"type":"input_text","text":"read a.txt"}]},{"type":"configuration_update","reasoning":{"effort":"low"}},{"type":"reasoning","id":"rs_0","summary":[{"type":"summary_text","text":"old"}],"encrypted_content":"ENC"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Reading.","annotations":[]}],"status":"completed","id":"msg_a","phase":"commentary"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"plain","annotations":[]}],"status":"completed","id":"msg_pi_1_1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"long","annotations":[]}],"status":"completed","id":"msg_tmmpzgchk7t0"},{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","status":"completed","arguments":"{\"path\":\"a.txt\"}"},{"type":"function_call","call_id":"call_b","name":"read","status":"completed","arguments":"{}"},{"type":"function_call_output","call_id":"call_a","output":[{"type":"input_text","text":"hello é 😀"},{"type":"input_image","detail":"auto","image_url":"data:image/png;base64,aGk="}]},{"type":"function_call_output","call_id":"call_b","output":"(no tool output)"},{"type":"configuration_update","reasoning":{"effort":"xhigh"}}],"stream":true,"prompt_cache_options":{"ttl":"30m"},"store":false,"max_output_tokens":16,"reasoning":{"effort":"medium","summary":"auto"},"include":["reasoning.encrypted_content"]}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+text_start 0
+text_delta 0 cut
+done length {"role":"assistant","content":[{"type":"text","text":"cut"}],"api":"openai-responses","provider":"openai","model":"m1","providerThinkingLevel":"xhigh","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0,"totalFromProvider":false}},"stopReason":"length","timestamp":0,"rawStopReason":"incomplete.max_output_tokens","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "responses: no reasoning, no cache and a stream cut inside a tool call matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000,"compat":{"supportsExplicitPromptCacheMode":true}}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"read a.txt","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"event: response.created
+data: {"type":"response.created","response":{"id":"resp_2"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"ab"}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { cache_retention: .Some(CacheRetention.Disabled), session_id: .Some("s1"), tool_choice: .Some(ToolChoice.Required) })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/responses HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","input":[{"role":"user","content":[{"type":"input_text","text":"read a.txt"}]}],"stream":true,"prompt_cache_options":{"mode":"explicit"},"store":false,"max_output_tokens":32000,"tool_choice":"required","reasoning":{"effort":"none"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+toolcall_start 0 call_1|fc_1 read
+toolcall_delta 0 {"path":"ab
+error error {"role":"assistant","content":[{"type":"toolCall","id":"call_1|fc_1","name":"read","arguments":{"path":"ab"}}],"api":"openai-responses","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":0,"responseId":"resp_2","errorMessage":"OpenAI Responses stream ended before a terminal response event","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "responses: a completed reply with an unfinished tool call matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":false,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000}"##,
+        system: .Some(r##"S"##),
+        messages: r##"[{"role":"user","content":"read a.txt","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"event: response.created
+data: {"type":"response.created","response":{"id":"resp_2"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"ab"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"status":"completed"}}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/responses HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","input":[{"role":"system","content":"S"},{"role":"user","content":[{"type":"input_text","text":"read a.txt"}]}],"stream":true,"store":false,"max_output_tokens":32000}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+toolcall_start 0 call_1|fc_1 read
+toolcall_delta 0 {"path":"ab
+error error {"role":"assistant","content":[{"type":"toolCall","id":"call_1|fc_1","name":"read","arguments":{"path":"ab"}}],"api":"openai-responses","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0,"totalFromProvider":false}},"stopReason":"error","timestamp":0,"responseId":"resp_2","rawStopReason":"completed","errorMessage":"OpenAI Responses stream completed with an unfinished tool call: read (call_1|fc_1)","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "responses: a failed response matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000,"thinkingLevelMap":{"off":null}}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"read a.txt","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"event: response.failed
+data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"boom"}}}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/responses HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","input":[{"role":"user","content":[{"type":"input_text","text":"read a.txt"}]}],"stream":true,"store":false,"max_output_tokens":32000}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+error error {"role":"assistant","content":[],"api":"openai-responses","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":0,"rawStopReason":"failed","errorMessage":"server_error: boom","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "responses: a content filter stop matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"read a.txt","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"event: response.incomplete
+data: {"type":"response.incomplete","response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"content_filter"}}}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/responses HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","input":[{"role":"user","content":[{"type":"input_text","text":"read a.txt"}]}],"stream":true,"store":false,"max_output_tokens":32000,"reasoning":{"effort":"none"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+error error {"role":"assistant","content":[],"api":"openai-responses","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0,"totalFromProvider":false}},"stopReason":"error","timestamp":0,"responseId":"r","rawStopReason":"incomplete.content_filter","errorMessage":"Response incomplete: content_filter","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "responses: an error event matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"read a.txt","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"event: error
+data: {"type":"error","code":"rate_limit","message":"slow down"}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/responses HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","input":[{"role":"user","content":[{"type":"input_text","text":"read a.txt"}]}],"stream":true,"store":false,"max_output_tokens":32000,"reasoning":{"effort":"none"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+error error {"role":"assistant","content":[],"api":"openai-responses","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":0,"errorMessage":"slow down","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "responses: a refused request matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"read a.txt","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "401 Unauthorized",
+        reply: r##"{"error":{"message":"bad key","type":"invalid_request_error"}}"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/responses HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","input":[{"role":"user","content":[{"type":"input_text","text":"read a.txt"}]}],"stream":true,"store":false,"max_output_tokens":32000,"reasoning":{"effort":"none"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"error error {"role":"assistant","content":[],"api":"openai-responses","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":0,"errorMessage":"OpenAI API error (401): {\"message\":\"bad key\",\"type\":\"invalid_request_error\"}","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "responses: the built-in key goes to OpenAI only and is not echoed" {
+    let model: Model = parse_model(golden_json(r##"{"id":"m1","api":"openai-responses","provider":"openai","baseUrl":"https://example.invalid/v1"}"##))
+    let request: LlmRequest = LlmRequest {
+        model: model.clone(),
+        context: Context { system_prompt: .None, messages: [], tools: [] },
+        auth: Auth { api_key: .Some("sk-fake"), headers: [], base_url: .None },
+    }
+    match responses_request(request) {
+        .Ok(_) => { assert false },
+        .Err(problem) => std.test.assert_eq_str("refusal", problem, "Refusing to send the OpenAI key to another endpoint"),
+    }
+    let reply: Reply = reply_new(model, 0.0)
+    let state: ResponsesState = responses_state(model, ["sk-fake"])
+    assert responses_feed(mut state, mut reply, SseEvent { event: "error", data: r##"{"message":"bad sk-fake"}"## })
+    assert !(reply.error_message ?? "sk-fake").contains("sk-fake")
+}

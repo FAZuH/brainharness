@@ -382,7 +382,14 @@ pub fn llm_history(messages: Vec<Message>, model: Model) -> Vec<Message> {
                             let copy: ToolCall = call.clone()
                             if !same {
                                 copy.thought_signature = .None
-                                let id = llm_replay_id(call.id, model)
+                                let same_api: bool = match message.api {
+                                    .Some(a) => match model.api {
+                                        .Some(b) => a.as_str() == b.as_str(),
+                                        .None => false,
+                                    },
+                                    .None => false,
+                                }
+                                let id = llm_replay_id(call.id, model, !same_api || message.provider != model.provider)
                                 if id != call.id {
                                     renamed.push((call.id.clone(), id.clone()))
                                     copy.id = id
@@ -414,7 +421,7 @@ pub fn llm_history(messages: Vec<Message>, model: Model) -> Vec<Message> {
     out
 }
 
-priv fn llm_id_chars(s: str) -> str {
+fn llm_id_chars(s: str) -> str {
     let out: str = ""
     for scalar in std.text.chars(s) {
         let c: u32 = scalar
@@ -430,7 +437,12 @@ priv fn llm_id_chars(s: str) -> str {
 }
 
 // Responses ids are `call|item` and too long for Chat Completions.
-priv fn llm_replay_id(id: str, model: Model) -> str {
+priv fn llm_replay_id(id: str, model: Model, foreign: bool) -> str {
+    let responses: bool = match model.api {
+        .Some(api) => api.as_str() == "openai-responses",
+        .None => false,
+    }
+    if responses { return responses_replay_id(id, model, foreign) }
     let anthropic: bool = match model.api {
         .Some(api) => api.as_str() == "anthropic-messages",
         .None => false,

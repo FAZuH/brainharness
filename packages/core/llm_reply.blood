@@ -20,6 +20,7 @@ pub struct ReplyBlock {
     pub redacted: bool = false
     pub id: str = ""
     pub name: str = ""
+    pub namespace_name: Option<str> = .None
     // Arguments were parsed once the call ended.
     pub arguments: Option<std.json.Value> = .None
     pub arguments_error: Option<str> = .None
@@ -93,7 +94,11 @@ pub fn reply_delta(mut r: Reply, at: u64, delta: str) {
 
 priv fn reply_block(b: ReplyBlock) -> ContentBlock {
     match b.kind {
-        .Text => ContentBlock.Text { block: TextContent { text: b.body.clone(), text_signature: .None, rest: JsonRest.new() } },
+        .Text => ContentBlock.Text { block: TextContent {
+            text: b.body.clone(),
+            text_signature: if b.signature.is_empty() { .None } else { .Some(b.signature.clone()) },
+            rest: JsonRest.new(),
+        } },
         .Thinking => ContentBlock.Thinking { block: ThinkingContent {
             thinking: b.body.clone(),
             thinking_signature: .Some(b.signature.clone()),
@@ -115,7 +120,7 @@ priv fn reply_tool_call(b: ReplyBlock) -> ToolCall {
         name: b.name.clone(),
         arguments,
         thought_signature: .None,
-        namespace_name: .None,
+        namespace_name: b.namespace_name.clone(),
         arguments_error: b.arguments_error.clone(),
         rest: JsonRest.new(),
     }
@@ -146,6 +151,13 @@ pub fn reply_message(r: Reply) -> AssistantMessage {
     for b in r.blocks { content.push(reply_block(b)) }
     let order: Vec<str> = ["role", "content", "api", "provider", "model", "usage", "stopReason", "timestamp"]
     for key in r.order { order.push(key.clone()) }
+    // Responses replies are created with this already set, ahead of `usage`.
+    if r.api is .OpenAIResponses && r.provider_thinking_level is .Some(_) {
+        order = ["role", "content", "api", "provider", "model", "providerThinkingLevel", "usage", "stopReason", "timestamp"]
+        for key in r.order {
+            if key != "providerThinkingLevel" { order.push(key.clone()) }
+        }
+    }
     AssistantMessage {
         content,
         api: .Some(r.api.clone()),

@@ -36,6 +36,7 @@ pub fn turn_request(target: TurnTarget, move context: Context, move options: Req
 pub enum LlmDecoder {
     Completions { state: CompletionsState },
     Anthropic { state: AnthropicState },
+    Responses { state: ResponsesState },
 }
 
 pub enum LlmWire {
@@ -206,11 +207,24 @@ priv fn llm_open(request: LlmRequest) -> LlmStream
         .None => "",
     }
     let anthropic: bool = api == "anthropic-messages"
-    if api != "openai-completions" && !anthropic {
+    let responses: bool = api == "openai-responses"
+    if responses {
+        if responses_reply_effort(request) is .Some(effort) {
+            reply_note(mut reply, "providerThinkingLevel")
+            reply.provider_thinking_level = .Some(effort)
+        }
+    }
+    if api != "openai-completions" && !anthropic && !responses {
         reply_fail(mut reply, StopReason.Error, "No adapter for API: $api", .None)
         return llm_failed(reply, cancel, started)
     }
-    let built: Result<ProviderRequest, str> = if anthropic { anthropic_request(request) } else { completions_request(request) }
+    let built: Result<ProviderRequest, str> = if anthropic {
+        anthropic_request(request)
+    } else if responses {
+        responses_request(request)
+    } else {
+        completions_request(request)
+    }
     let outgoing: ProviderRequest = match built {
         .Ok(value) => value.clone(),
         .Err(problem) => {
@@ -233,6 +247,8 @@ priv fn llm_open(request: LlmRequest) -> LlmStream
                     reply.provider_thinking_level = .Some(effort)
                 }
                 LlmDecoder.Anthropic { state: anthropic_state(request.model, move secrets) }
+            } else if responses {
+                LlmDecoder.Responses { state: responses_state(request.model, move secrets) }
             } else {
                 LlmDecoder.Completions { state: completions_state(request.model, move secrets) }
             }
@@ -243,7 +259,13 @@ priv fn llm_open(request: LlmRequest) -> LlmStream
             if cancelled {
                 reply_fail(mut reply, StopReason.Aborted, "Request was aborted", .None)
             } else {
-                let error: ProviderError = if anthropic { anthropic_http_error(problem) } else { completions_http_error(problem) }
+                let error: ProviderError = if anthropic {
+                    anthropic_http_error(problem)
+                } else if responses {
+                    responses_http_error(problem)
+                } else {
+                    completions_http_error(problem)
+                }
                 let shown: str = error.message.clone()
                 reply_fail(mut reply, StopReason.Error, shown, .Some(error))
             }
@@ -323,6 +345,22 @@ priv fn llm_step(
                 }
             }
             (ended, LlmDecoder.Anthropic { state: move inner })
+        },
+        .Responses { state } => {
+            let inner: ResponsesState = move state
+            let ended = true
+            if ambient || llm_cancelled(cancel) {
+                reply_fail(mut reply, StopReason.Aborted, "Request was aborted", .None)
+            } else {
+                match read {
+                    .Ok(found) => match found {
+                        .Some(event) => ended = responses_feed(mut inner, mut reply, event),
+                        .None => responses_end(mut inner, mut reply),
+                    },
+                    .Err(problem) => responses_broken(mut reply, problem),
+                }
+            }
+            (ended, LlmDecoder.Responses { state: move inner })
         },
     }
 }
