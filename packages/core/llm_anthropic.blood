@@ -1,0 +1,567 @@
+// Behaviour follows pi-ai 1.10.0 `anthropic-messages` (MIT, Copyright (c) 2026
+// Earendil Inc.); see LICENSE-THIRD-PARTY.
+namespace core
+
+// The Anthropic Messages request, API keys only. The stream is in
+// llm_anthropic_stream.blood.
+
+priv const ANTHROPIC_HOST: str = "https://api.anthropic.com"
+priv const ANTHROPIC_VERSION: str = "2023-06-01"
+
+priv fn anthropic_compat(model: Model, key: str, fallback: bool) -> bool {
+    match model.compat {
+        .Some(compat) => obj_get_bool(compat, key) ?? fallback,
+        .None => fallback,
+    }
+}
+
+// `compat.allowedFallbackModels`.
+pub fn anthropic_fallbacks(model: Model) -> Vec<std.json.Value> {
+    match model.compat {
+        .Some(compat) => match obj_get(compat, "allowedFallbackModels") {
+            .Some(list) => if list.is_array() { json_items(list) } else { [] },
+            .None => [],
+        },
+        .None => [],
+    }
+}
+
+priv fn anthropic_typed(kind: str) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("type", json_istr(kind))
+    o
+}
+
+priv fn anthropic_done(move o: std.json.ObjectBuilder) -> std.json.Value { o.finish() }
+
+priv fn anthropic_text(text: str) -> std.json.Value {
+    let o = anthropic_typed("text")
+    o.push("text", json_istr(llm_sanitize(text)))
+    o.finish()
+}
+
+priv fn anthropic_image(image: ImageContent) -> std.json.Value {
+    let source = anthropic_typed("base64")
+    source.push("media_type", json_istr(image.mime_type))
+    source.push("data", json_istr(image.data))
+    let o = anthropic_typed("image")
+    o.push("source", source.finish())
+    o.finish()
+}
+
+priv fn anthropic_message(role: str, content: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("role", json_istr(role))
+    o.push("content", content)
+    o.finish()
+}
+
+// A tool result's content: one string, or blocks when it carries images.
+priv fn anthropic_result_content(blocks: Vec<ContentBlock>) -> std.json.Value {
+    let images = false
+    for b in blocks {
+        if b is .Image { .. } { images = true }
+    }
+    if !images {
+        let texts: Vec<str> = []
+        for b in blocks {
+            if b is .Text { block } { texts.push(block.text.clone()) }
+        }
+        return json_istr(llm_sanitize(std.text.join(texts, "\n")))
+    }
+    let out: Vec<std.json.Value> = []
+    let text = false
+    for b in blocks {
+        match b {
+            .Text { block } => {
+                out.push(anthropic_text(block.text))
+                text = true
+            },
+            .Image { block } => out.push(anthropic_image(block)),
+            _ => {},
+        }
+    }
+    if !text {
+        let all: Vec<std.json.Value> = [anthropic_text("(see attached image)")]
+        for v in out { all.push(v.clone()) }
+        return json_list(all)
+    }
+    json_list(out)
+}
+
+priv fn anthropic_assistant(message: AssistantMessage, model: Model) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in message.content {
+        match b {
+            .Text { block } => {
+                if !std.text.trim(block.text).is_empty() { out.push(anthropic_text(block.text)) }
+            },
+            .Thinking { block } => {
+                let signature: str = block.thinking_signature ?? ""
+                if block.redacted ?? false {
+                    let o = anthropic_typed("redacted_thinking")
+                    o.push("data", json_istr(signature))
+                    out.push(anthropic_done(move o))
+                    continue
+                }
+                let signed = !std.text.trim(signature).is_empty()
+                if !signed && std.text.trim(block.thinking).is_empty() { continue }
+                // Reasoning cut off before its signature goes back as text.
+                if !signed && !anthropic_compat(model, "allowEmptySignature", false) {
+                    out.push(anthropic_text(block.thinking))
+                    continue
+                }
+                let o = anthropic_typed("thinking")
+                o.push("thinking", json_istr(llm_sanitize(block.thinking)))
+                o.push("signature", json_istr(if signed { signature } else { "" }))
+                out.push(anthropic_done(move o))
+            },
+            .ToolCall { call } => {
+                let o = anthropic_typed("tool_use")
+                o.push("id", json_istr(call.id))
+                o.push("name", json_istr(call.name))
+                o.push("input", call.arguments.clone())
+                out.push(anthropic_done(move o))
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv struct AnthropicHistory {
+    // One entry per wire message.
+    roles: Vec<str> = []
+    contents: Vec<std.json.Value> = []
+    // Effort each message was generated at, for assistant messages that record one.
+    efforts: Vec<str> = []
+}
+
+priv fn anthropic_push(mut h: AnthropicHistory, role: str, content: std.json.Value, effort: str) {
+    h.roles.push(role.clone())
+    h.contents.push(content.clone())
+    h.efforts.push(effort.clone())
+}
+
+priv fn anthropic_is_effort(value: str) -> bool {
+    value == "low" || value == "medium" || value == "high" || value == "xhigh" || value == "max"
+}
+
+priv fn anthropic_history(context: Context, model: Model) -> AnthropicHistory {
+    let history: Vec<Message> = llm_history(context.messages, model)
+    let out: AnthropicHistory = AnthropicHistory {}
+    let results: Vec<std.json.Value> = []
+    let images: Vec<std.json.Value> = []
+    let n: u64 = history.len()
+    for i in 0..n {
+        match history[i] {
+            .User { message } => {
+                if message.content is .Some(content) {
+                    match content {
+                        .Text { text } => {
+                            if !std.text.trim(text).is_empty() { anthropic_push(mut out, "user", json_istr(llm_sanitize(text)), "") }
+                        },
+                        .Blocks { blocks } => {
+                            let parts: Vec<std.json.Value> = []
+                            for b in blocks {
+                                match b {
+                                    .Text { block } => {
+                                        if !std.text.trim(llm_sanitize(block.text)).is_empty() { parts.push(anthropic_text(block.text)) }
+                                    },
+                                    .Image { block } => parts.push(anthropic_image(block)),
+                                    _ => {},
+                                }
+                            }
+                            if !parts.is_empty() { anthropic_push(mut out, "user", json_list(parts), "") }
+                        },
+                    }
+                }
+            },
+            .Assistant { message } => {
+                let blocks: Vec<std.json.Value> = anthropic_assistant(message, model)
+                if blocks.is_empty() { continue }
+                let effort: str = ""
+                let same_api: bool = match message.api {
+                    .Some(a) => a.as_str() == "anthropic-messages",
+                    .None => false,
+                }
+                if same_api && message.provider == model.provider {
+                    let level: str = message.provider_thinking_level ?? ""
+                    if anthropic_is_effort(level) { effort = level }
+                }
+                anthropic_push(mut out, "assistant", json_list(blocks), effort)
+            },
+            .ToolResult { message } => {
+                // Anthropic takes only text in an error result, so its images follow the run.
+                let split: bool = false
+                if message.is_error ?? false {
+                    for b in message.content {
+                        if b is .Image { .. } { split = true }
+                    }
+                }
+                let content: Vec<ContentBlock> = []
+                if split {
+                    images.push(anthropic_text("Images from the error result of tool call ${message.tool_call_id} (${message.tool_name}):"))
+                    let noted = false
+                    for b in message.content {
+                        if b is .Image { block } {
+                            images.push(anthropic_image(block))
+                            if !noted {
+                                content.push(ContentBlock.Text { block: TextContent { text: "(image attached after the tool results)", text_signature: .None, rest: JsonRest.new() } })
+                            }
+                            noted = true
+                            continue
+                        }
+                        noted = false
+                        if b is .Text { block } { noted = block.text == "(image attached after the tool results)" }
+                        content.push(b.clone())
+                    }
+                } else {
+                    content = message.content.clone()
+                }
+                let o = anthropic_typed("tool_result")
+                o.push("tool_use_id", json_istr(message.tool_call_id))
+                o.push("content", anthropic_result_content(content))
+                if message.is_error is .Some(flag) { o.push("is_error", json_bool(flag)) }
+                results.push(anthropic_done(move o))
+                if !(i + 1 < n && history[i + 1] is .ToolResult { .. }) {
+                    for v in images { results.push(v.clone()) }
+                    anthropic_push(mut out, "user", json_list(results), "")
+                    results = []
+                    images = []
+                }
+            },
+            .Other { .. } => {},
+        }
+    }
+    out
+}
+
+// The newest user message ends the cached prefix.
+priv fn anthropic_marked(content: std.json.Value, control: std.json.Value) -> std.json.Value {
+    if value_as_str(content) is .Some(text) {
+        let o = anthropic_typed("text")
+        o.push("text", json_istr(text))
+        o.push("cache_control", control)
+        return json_list([anthropic_done(move o)])
+    }
+    let items: Vec<std.json.Value> = json_items(content)
+    let n: u64 = items.len()
+    if n == 0 { return content.clone() }
+    let out: Vec<std.json.Value> = []
+    for i in 0..n {
+        out.push(if i + 1 == n { object_set(items[i], "cache_control", control.clone()) } else { items[i].clone() })
+    }
+    json_list(out)
+}
+
+priv fn anthropic_effort_marker(effort: str) -> std.json.Value {
+    let config = std.json.object()
+    config.push("effort", json_istr(effort))
+    let o = std.json.object()
+    o.push("role", json_istr("system"))
+    o.push("content", json_list([]))
+    o.push("output_config", config.finish())
+    o.finish()
+}
+
+priv fn anthropic_tool(tool: ToolSpec, eager: bool, control: Option<std.json.Value>) -> std.json.Value {
+    let schema = std.json.object()
+    schema.push("type", json_istr("object"))
+    for name in ["properties", "required"] {
+        let found: Option<std.json.Value> = obj_get(tool.parameters, name)
+        let value: std.json.Value = match found {
+            .Some(v) => if v is .Null { anthropic_empty(name) } else { v.clone() },
+            .None => anthropic_empty(name),
+        }
+        schema.push(name.clone(), value)
+    }
+    for name in ["additionalProperties", r"$schema", r"$defs", "definitions"] {
+        if obj_get(tool.parameters, name) is .Some(value) { schema.push(name.clone(), value) }
+    }
+    let o = std.json.object()
+    o.push("name", json_istr(tool.name))
+    o.push("description", json_istr(tool.description))
+    if eager { o.push("eager_input_streaming", json_bool(true)) }
+    o.push("input_schema", schema.finish())
+    if control is .Some(value) { o.push("cache_control", value.clone()) }
+    o.finish()
+}
+
+priv fn anthropic_empty(name: str) -> std.json.Value {
+    if name == "required" { json_list([]) } else { std.json.object().finish() }
+}
+
+// Stands in from the first request so later tool changes keep the cache.
+priv fn anthropic_placeholder() -> std.json.Value {
+    let schema = std.json.object()
+    schema.push("type", json_istr("object"))
+    schema.push("properties", std.json.object().finish())
+    schema.push("required", json_list([]))
+    let o = std.json.object()
+    o.push("name", json_istr("__pi_deferred_placeholder__"))
+    o.push("description", json_istr("Reserved placeholder. Never available. Never call this."))
+    o.push("input_schema", schema.finish())
+    o.push("defer_loading", json_bool(true))
+    o.finish()
+}
+
+priv fn anthropic_tool_choice(choice: ToolChoice) -> std.json.Value {
+    match choice {
+        .Auto => anthropic_done(anthropic_typed("auto")),
+        .Disabled => anthropic_done(anthropic_typed("none")),
+        .Required => anthropic_done(anthropic_typed("any")),
+        .Function { name } => {
+            let o = anthropic_typed("tool")
+            o.push("name", json_istr(name))
+            o.finish()
+        },
+    }
+}
+
+// Tokens a budget-thinking model reasons with.
+priv fn anthropic_budget(level: ThinkingLevel) -> f64 {
+    match level {
+        .Minimal => 1024.0,
+        .Low => 2048.0,
+        .Medium => 8192.0,
+        _ => 16384.0,
+    }
+}
+
+priv struct AnthropicPlan {
+    // `.None` when the request asks for no reasoning.
+    level: Option<ThinkingLevel>
+    adaptive: bool
+    disabled: bool
+    // The model takes effort as markers between messages.
+    markers: bool
+    effort: str = "high"
+}
+
+priv fn anthropic_plan(request: LlmRequest) -> AnthropicPlan {
+    let model: Model = request.model.clone()
+    let clamped: ThinkingLevel = llm_clamp_thinking(model, request.options.thinking_level ?? ThinkingLevel.Off)
+    let level: Option<ThinkingLevel> = if clamped == ThinkingLevel.Off { .None } else { .Some(clamped) }
+    let reasoning: bool = model.reasoning ?? false
+    let adaptive: bool = anthropic_compat(model, "forceAdaptiveThinking", false)
+    let disabled: bool = reasoning && level is .None && !llm_off_unsupported(model)
+    let markers: bool = anthropic_compat(model, "supportsMidConvoEffort", false) && !disabled
+    let effort: str = "high"
+    if adaptive {
+        if level is .Some(l) {
+            effort = llm_mapped_level(model, l) ?? match l {
+                .Minimal => "low",
+                .Low => "low",
+                .Medium => "medium",
+                _ => "high",
+            }
+        }
+    }
+    AnthropicPlan { level, adaptive, disabled, markers, effort }
+}
+
+// The reasoning effort recorded on the reply, for models that replay it.
+pub fn anthropic_reply_effort(request: LlmRequest) -> Option<str> {
+    let plan: AnthropicPlan = anthropic_plan(request)
+    if plan.markers { .Some(plan.effort.clone()) } else { .None }
+}
+
+priv fn anthropic_body(request: LlmRequest, plan: AnthropicPlan) -> str {
+    let model: Model = request.model.clone()
+    let context: Context = request.context.clone()
+    let retention: CacheRetention = request.options.cache_retention ?? CacheRetention.Short
+    let control: Option<std.json.Value> = .None
+    if retention != CacheRetention.Disabled {
+        let o = anthropic_typed("ephemeral")
+        if retention == CacheRetention.Long && anthropic_compat(model, "supportsLongCacheRetention", true) {
+            o.push("ttl", json_istr("1h"))
+        }
+        control = .Some(anthropic_done(move o))
+    }
+
+    let max: f64 = llm_clamp_max_tokens(model, context, request.options.max_tokens ?? model.max_tokens)
+    let budget: f64 = 0.0
+    if plan.level is .Some(level) {
+        if !plan.adaptive {
+            let wanted: f64 = anthropic_budget(level)
+            let total: f64 = std.f64.min(max + wanted, model.max_tokens)
+            if total <= wanted { wanted = std.f64.min(wanted, std.f64.max(0.0, total - 1024.0)) }
+            max = llm_clamp_max_tokens(model, context, total)
+            budget = std.f64.min(wanted, std.f64.max(0.0, max - 1024.0))
+        }
+    }
+
+    let history: AnthropicHistory = anthropic_history(context, model)
+    let messages: Vec<std.json.Value> = []
+    let n: u64 = history.roles.len()
+    for i in 0..n {
+        let content: std.json.Value = history.contents[i].clone()
+        if i + 1 == n && history.roles[i] == "user" {
+            if control is .Some(value) { content = anthropic_marked(content, value.clone()) }
+        }
+        if plan.markers && !history.efforts[i].is_empty() { messages.push(anthropic_effort_marker(history.efforts[i])) }
+        messages.push(anthropic_message(history.roles[i], content))
+    }
+    if plan.markers { messages.push(anthropic_effort_marker(plan.effort)) }
+
+    let o = std.json.object()
+    o.push("model", json_istr(model.id))
+    o.push("messages", json_list(messages))
+    o.push("max_tokens", json_f64(max))
+    o.push("stream", json_bool(true))
+    let system: str = llm_system_text(context)
+    if !system.is_empty() {
+        let block = anthropic_typed("text")
+        block.push("text", json_istr(llm_sanitize(system)))
+        if control is .Some(value) { block.push("cache_control", value.clone()) }
+        o.push("system", json_list([anthropic_done(move block)]))
+    }
+    if request.options.temperature is .Some(t) {
+        if plan.level is .None && !anthropic_compat(model, "supportsMidConvoEffort", false)
+            && anthropic_compat(model, "supportsTemperature", true) {
+            o.push("temperature", json_f64(t))
+        }
+    }
+    if !context.tools.is_empty() {
+        let eager: bool = anthropic_compat(model, "supportsEagerToolInputStreaming", true)
+        let cached: bool = anthropic_compat(model, "supportsCacheControlOnTools", true)
+        let tools: Vec<std.json.Value> = []
+        let count: u64 = context.tools.len()
+        for i in 0..count {
+            let mark: Option<std.json.Value> = if cached && i + 1 == count { control.clone() } else { .None }
+            tools.push(anthropic_tool(context.tools[i], eager, mark))
+        }
+        if anthropic_native_tools(model, context) { tools.push(anthropic_placeholder()) }
+        o.push("tools", json_list(tools))
+    }
+    if plan.disabled {
+        o.push("thinking", anthropic_done(anthropic_typed("disabled")))
+    } else if plan.markers {
+        let binding = std.json.object()
+        binding.push("prefix_mismatch_behavior", json_istr("drop_block"))
+        let thinking = anthropic_typed("adaptive")
+        thinking.push("display", json_istr("summarized"))
+        thinking.push("block_binding", binding.finish())
+        o.push("thinking", thinking.finish())
+        let config = std.json.object()
+        config.push("effort", json_istr("low"))
+        o.push("output_config", config.finish())
+    } else if (model.reasoning ?? false) && plan.level is .Some(_) {
+        if plan.adaptive {
+            let thinking = anthropic_typed("adaptive")
+            thinking.push("display", json_istr("summarized"))
+            o.push("thinking", thinking.finish())
+            let config = std.json.object()
+            config.push("effort", json_istr(plan.effort))
+            o.push("output_config", config.finish())
+        } else {
+            let thinking = anthropic_typed("enabled")
+            thinking.push("budget_tokens", json_f64(if budget != 0.0 { budget } else { 1024.0 }))
+            thinking.push("display", json_istr("summarized"))
+            o.push("thinking", thinking.finish())
+        }
+    }
+    if request.options.tool_choice is .Some(choice) { o.push("tool_choice", anthropic_tool_choice(choice)) }
+    let fallbacks: Vec<std.json.Value> = anthropic_fallbacks(model)
+    if !fallbacks.is_empty() {
+        let list: Vec<std.json.Value> = []
+        for f in fallbacks {
+            let entry = std.json.object()
+            entry.push("model", json_istr(json_get_istr(f, "model") ?? ""))
+            list.push(entry.finish())
+        }
+        o.push("fallbacks", json_list(list))
+    }
+    write_json_compact(o.finish())
+}
+
+priv fn anthropic_native_tools(model: Model, context: Context) -> bool {
+    anthropic_compat(model, "supportsMidConvoSystemMessages", false)
+        && anthropic_compat(model, "supportsMidConvoToolChanges", false)
+        && !context.tools.is_empty()
+}
+
+// The `anthropic-beta` features. A configured header replaces them.
+priv fn anthropic_betas(request: LlmRequest, plan: AnthropicPlan) -> Vec<str> {
+    let model: Model = request.model.clone()
+    let configured: Option<Option<str>> = .None
+    if model.headers is .Some(extra) {
+        for h in extra {
+            if completions_lower(h.0) == "anthropic-beta" { configured = .Some(.Some(decode_internal_str(h.1))) }
+        }
+    }
+    for h in request.auth.headers {
+        if completions_lower(h.0) == "anthropic-beta" { configured = .Some(h.1.clone()) }
+    }
+    let out: Vec<str> = []
+    if configured is .Some(value) {
+        if value is .Some(list) {
+            for part in list.split(",") {
+                let feature: str = std.text.trim(part).clone()
+                if !feature.is_empty() && !out.contains(feature) { out.push(feature) }
+            }
+        }
+        return out
+    }
+    if !request.context.tools.is_empty() && !anthropic_compat(model, "supportsEagerToolInputStreaming", true) {
+        out.push("fine-grained-tool-streaming-2025-05-14")
+    }
+    if (model.reasoning ?? false) && plan.level is .Some(_) && !plan.adaptive { out.push("interleaved-thinking-2025-05-14") }
+    if !anthropic_fallbacks(model).is_empty() { out.push("server-side-fallback-2026-07-01") }
+    if anthropic_compat(model, "supportsMidConvoEffort", false) {
+        out.push("mid-conversation-output-config-2026-07-01")
+        out.push("thinking-binding-controls-2026-08-01")
+    }
+    if anthropic_native_tools(model, request.context) { out.push("inline-tools-2026-09-15") }
+    out
+}
+
+// The HTTP request for `request`, or why none can be made.
+pub fn anthropic_request(request: LlmRequest) -> Result<ProviderRequest, str> {
+    let model: Model = request.model.clone()
+    let key: str = request.auth.api_key ?? ""
+    if key.contains("sk-ant-oat") { return .Err("Anthropic subscription tokens are not supported") }
+    if key.is_empty() {
+        let authorized = false
+        for h in request.auth.headers {
+            let name: str = completions_lower(h.0)
+            if name != "authorization" && name != "x-api-key" && name != "cf-aig-authorization" { continue }
+            if h.1 is .Some(v) {
+                if !std.text.trim(v).is_empty() { authorized = true }
+            }
+        }
+        if !authorized { return .Err("No API key for provider: ${model.provider}") }
+    }
+    let base: str = match request.auth.base_url {
+        .Some(url) => url.clone(),
+        .None => decode_internal_str(model.base_url),
+    }
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    // A public-trust request carries the key to Anthropic and nowhere else.
+    if request.trust is .Public && base != ANTHROPIC_HOST {
+        return .Err("Refusing to send the Anthropic key to another endpoint")
+    }
+    let plan: AnthropicPlan = anthropic_plan(request)
+    let headers: Vec<(str, str)> = [
+        ("User-Agent", "learnharness/0.9.3"),
+        ("Accept", "application/json"),
+        ("anthropic-dangerous-direct-browser-access", "true"),
+        ("anthropic-version", ANTHROPIC_VERSION.clone()),
+    ]
+    if !key.is_empty() { completions_set_header(mut headers, "x-api-key", .Some(key.clone())) }
+    if model.headers is .Some(extra) {
+        for h in extra { completions_set_header(mut headers, decode_internal_str(h.0), .Some(decode_internal_str(h.1))) }
+    }
+    for h in request.auth.headers { completions_set_header(mut headers, h.0, h.1) }
+    completions_set_header(mut headers, "content-type", .Some("application/json"))
+    let betas: Vec<str> = anthropic_betas(request, plan)
+    completions_set_header(mut headers, "anthropic-beta", if betas.is_empty() { .None } else { .Some(std.text.join(betas, ",")) })
+    .Ok(ProviderRequest {
+        url: "$base/v1/messages?beta=true",
+        headers,
+        body: anthropic_body(request, plan),
+        trust: request.trust,
+        options: request.transport.clone(),
+    })
+}

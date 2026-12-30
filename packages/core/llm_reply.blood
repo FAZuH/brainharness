@@ -16,6 +16,8 @@ pub struct ReplyBlock {
     pub body: str = ""
     // Reasoning replay data.
     pub signature: str = ""
+    // The signature is an opaque redacted payload.
+    pub redacted: bool = false
     pub id: str = ""
     pub name: str = ""
     // Arguments were parsed once the call ended.
@@ -35,6 +37,7 @@ pub struct Reply {
     pub response_id: Option<str> = .None
     pub response_model: Option<str> = .None
     pub raw_stop_reason: Option<str> = .None
+    pub provider_thinking_level: Option<str> = .None
     pub error_message: Option<str> = .None
     // The order the optional fields above were first set, kept in the JSON.
     pub order: Vec<str> = []
@@ -94,7 +97,7 @@ priv fn reply_block(b: ReplyBlock) -> ContentBlock {
         .Thinking => ContentBlock.Thinking { block: ThinkingContent {
             thinking: b.body.clone(),
             thinking_signature: .Some(b.signature.clone()),
-            redacted: .None,
+            redacted: if b.redacted { .Some(true) } else { .None },
             rest: JsonRest.new(),
         } },
         .ToolCall => ContentBlock.ToolCall { call: reply_tool_call(b) },
@@ -118,21 +121,24 @@ priv fn reply_tool_call(b: ReplyBlock) -> ToolCall {
     }
 }
 
-// Ends every block in order, parsing tool arguments.
-pub fn reply_finish_blocks(mut r: Reply) {
-    for at in 0..r.blocks.len() {
-        let event: StreamEvent = match r.blocks[at].kind {
-            .Text => StreamEvent.TextEnd { content_index: at, content: r.blocks[at].body.clone() },
-            .Thinking => StreamEvent.ThinkingEnd { content_index: at, content: r.blocks[at].body.clone() },
-            .ToolCall => {
-                let (arguments, problem): (std.json.Value, Option<str>) = llm_tool_arguments(r.blocks[at].body)
-                r.blocks[at].arguments = .Some(arguments)
-                r.blocks[at].arguments_error = problem
-                StreamEvent.ToolCallEnd { content_index: at, tool_call: reply_tool_call(r.blocks[at]) }
-            },
-        }
-        r.events.push(event)
+// Ends one block, parsing tool arguments.
+pub fn reply_finish_block(mut r: Reply, at: u64) {
+    let event: StreamEvent = match r.blocks[at].kind {
+        .Text => StreamEvent.TextEnd { content_index: at, content: r.blocks[at].body.clone() },
+        .Thinking => StreamEvent.ThinkingEnd { content_index: at, content: r.blocks[at].body.clone() },
+        .ToolCall => {
+            let (arguments, problem): (std.json.Value, Option<str>) = llm_tool_arguments(r.blocks[at].body)
+            r.blocks[at].arguments = .Some(arguments)
+            r.blocks[at].arguments_error = problem
+            StreamEvent.ToolCallEnd { content_index: at, tool_call: reply_tool_call(r.blocks[at]) }
+        },
     }
+    r.events.push(event)
+}
+
+// Ends every block in order.
+pub fn reply_finish_blocks(mut r: Reply) {
+    for at in 0..r.blocks.len() { reply_finish_block(mut r, at) }
 }
 
 pub fn reply_message(r: Reply) -> AssistantMessage {
@@ -147,7 +153,7 @@ pub fn reply_message(r: Reply) -> AssistantMessage {
         model: r.model.clone(),
         response_model: r.response_model.clone(),
         response_id: r.response_id.clone(),
-        provider_thinking_level: .None,
+        provider_thinking_level: r.provider_thinking_level.clone(),
         thinking_level: .None,
         usage: .Some(r.usage.clone()),
         stop_reason: .Some(r.stop_reason),

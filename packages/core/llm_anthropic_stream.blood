@@ -1,0 +1,282 @@
+// Behaviour follows pi-ai 1.10.0 `anthropic-messages` (MIT, Copyright (c) 2026
+// Earendil Inc.); see LICENSE-THIRD-PARTY.
+namespace core
+
+// Turns Anthropic Messages SSE events into reply events. Every field may be
+// missing or have any type.
+
+// A block index that stopped, so later deltas for it are ignored.
+priv const ANTHROPIC_CLOSED: u64 = 18446744073709551615
+
+pub struct AnthropicState {
+    pub model: Model
+    // Removed from error text in case a provider echoes it.
+    pub secrets: Vec<str> = []
+    // Provider block index to reply block.
+    pub open: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub started: bool = false
+    pub stopped: bool = false
+    // Prices of the fallback model that answered.
+    pub priced_as: Option<Model> = .None
+}
+
+pub fn anthropic_state(model: Model, move secrets: Vec<str>) -> AnthropicState {
+    AnthropicState { model: model.clone(), secrets }
+}
+
+priv fn anthropic_field(v: std.json.Value, key: str) -> std.json.Value {
+    obj_get(v, key) ?? std.json.Value.Null
+}
+
+priv fn anthropic_string(v: std.json.Value, key: str) -> str {
+    obj_get_str(v, key) ?? ""
+}
+
+priv fn anthropic_number(v: std.json.Value, key: str) -> Option<f64> {
+    match obj_get(v, key) {
+        .Some(found) => value_number_f64(found),
+        .None => .None,
+    }
+}
+
+priv fn anthropic_index(event: std.json.Value) -> str {
+    match anthropic_number(event, "index") {
+        .Some(i) => "$i",
+        .None => "",
+    }
+}
+
+priv fn anthropic_fail(mut s: AnthropicState, mut reply: Reply, move message: str) {
+    let shown: str = encode_plain_str(transport_redact(move message, s.secrets))
+    reply_fail(mut reply, StopReason.Error, shown, .None)
+}
+
+priv fn anthropic_price(mut s: AnthropicState, mut reply: Reply) {
+    let usage: Usage = reply.usage.clone()
+    usage.total_tokens = usage.input + usage.output + usage.cache_read + usage.cache_write
+    let model: Model = match s.priced_as {
+        .Some(m) => m.clone(),
+        .None => s.model.clone(),
+    }
+    llm_price(model, mut usage)
+    reply.usage = usage
+}
+
+// The model priced by the fallback's own rates, if it lists any.
+priv fn anthropic_fallback_model(model: Model, served: str) -> Option<Model> {
+    for f in anthropic_fallbacks(model) {
+        if anthropic_string(f, "provider") != model.provider || anthropic_string(f, "model") != served { continue }
+        let cost: std.json.Value = anthropic_field(f, "cost")
+        if !cost.is_object() { return .None }
+        let priced: Model = model.clone()
+        priced.cost = .Some(ModelCost {
+            input: anthropic_number(cost, "input") ?? 0.0,
+            output: anthropic_number(cost, "output") ?? 0.0,
+            cache_read: anthropic_number(cost, "cacheRead") ?? 0.0,
+            cache_write: anthropic_number(cost, "cacheWrite") ?? 0.0,
+            tiers: .None,
+            rest: JsonRest.new(),
+        })
+        return .Some(priced)
+    }
+    .None
+}
+
+priv fn anthropic_message_start(mut s: AnthropicState, mut reply: Reply, message: std.json.Value) {
+    s.started = true
+    let id: str = anthropic_string(message, "id")
+    if !id.is_empty() {
+        reply_note(mut reply, "responseId")
+        reply.response_id = .Some(id)
+    }
+    let served: str = anthropic_string(message, "model")
+    if !served.is_empty() && served != s.model.id {
+        reply_note(mut reply, "responseModel")
+        reply.response_model = .Some(served.clone())
+        s.priced_as = anthropic_fallback_model(s.model, served)
+    }
+    let usage: std.json.Value = anthropic_field(message, "usage")
+    let out: Usage = reply.usage.clone()
+    // The old library adds the last two keys after the others.
+    out.rest.order = ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost", "cacheWrite1h", "reasoning"]
+    out.input = anthropic_number(usage, "input_tokens") ?? 0.0
+    out.output = anthropic_number(usage, "output_tokens") ?? 0.0
+    out.cache_read = anthropic_number(usage, "cache_read_input_tokens") ?? 0.0
+    out.cache_write = anthropic_number(usage, "cache_creation_input_tokens") ?? 0.0
+    out.cache_write_1h = .Some(anthropic_number(anthropic_field(usage, "cache_creation"), "ephemeral_1h_input_tokens") ?? 0.0)
+    reply.usage = out
+    anthropic_price(mut s, mut reply)
+}
+
+priv fn anthropic_block_start(mut s: AnthropicState, mut reply: Reply, event: std.json.Value) -> bool {
+    let block: std.json.Value = anthropic_field(event, "content_block")
+    let kind: str = anthropic_string(block, "type")
+    let next: ReplyBlock = if kind == "text" {
+        ReplyBlock { kind: ReplyKind.Text, body: anthropic_string(block, "text") }
+    } else if kind == "thinking" {
+        ReplyBlock { kind: ReplyKind.Thinking, body: anthropic_string(block, "thinking"), signature: anthropic_string(block, "signature") }
+    } else if kind == "redacted_thinking" {
+        ReplyBlock { kind: ReplyKind.Thinking, body: "[Reasoning redacted]", signature: anthropic_string(block, "data"), redacted: true }
+    } else if kind == "tool_use" {
+        ReplyBlock { kind: ReplyKind.ToolCall, id: anthropic_string(block, "id"), name: anthropic_string(block, "name") }
+    } else {
+        if kind == "fallback" && !reply.blocks.is_empty() {
+            anthropic_fail(mut s, mut reply, "Anthropic performed an unsupported mid-output model fallback")
+            return true
+        }
+        return false
+    }
+    let at: u64 = reply_open(mut reply, next)
+    s.open.insert(anthropic_index(event), at)
+    false
+}
+
+priv fn anthropic_block_delta(mut s: AnthropicState, mut reply: Reply, event: std.json.Value) {
+    let at: u64 = s.open.lookup(anthropic_index(event)) ?? ANTHROPIC_CLOSED
+    if at == ANTHROPIC_CLOSED { return }
+    let delta: std.json.Value = anthropic_field(event, "delta")
+    let kind: str = anthropic_string(delta, "type")
+    let block: ReplyKind = reply.blocks[at].kind
+    if kind == "text_delta" {
+        if block is .Text { reply_delta(mut reply, at, anthropic_string(delta, "text")) }
+    } else if kind == "thinking_delta" {
+        if block is .Thinking { reply_delta(mut reply, at, anthropic_string(delta, "thinking")) }
+    } else if kind == "input_json_delta" {
+        if block is .ToolCall { reply_delta(mut reply, at, anthropic_string(delta, "partial_json")) }
+    } else if kind == "signature_delta" {
+        if block is .Thinking { reply.blocks[at].signature.push(anthropic_string(delta, "signature")) }
+    }
+}
+
+priv fn anthropic_message_delta(mut s: AnthropicState, mut reply: Reply, event: std.json.Value) -> bool {
+    let delta: std.json.Value = anthropic_field(event, "delta")
+    let reason: str = anthropic_string(delta, "stop_reason")
+    if !reason.is_empty() {
+        reply_note(mut reply, "rawStopReason")
+        reply.raw_stop_reason = .Some(reason.clone())
+        let problem: str = ""
+        if reason == "end_turn" || reason == "pause_turn" || reason == "stop_sequence" {
+            reply.stop_reason = StopReason.Stop
+        } else if reason == "max_tokens" {
+            reply.stop_reason = StopReason.Length
+        } else if reason == "tool_use" {
+            reply.stop_reason = StopReason.ToolUse
+        } else if reason == "refusal" {
+            reply.stop_reason = StopReason.Error
+            problem = anthropic_string(anthropic_field(delta, "stop_details"), "explanation")
+            if problem.is_empty() { problem = "The model refused to complete the request" }
+        } else if reason == "sensitive" {
+            reply.stop_reason = StopReason.Error
+            problem = "Provider stopped with: sensitive"
+        } else {
+            anthropic_fail(mut s, mut reply, "Unhandled stop reason: ${decode_internal_str(reason)}")
+            return true
+        }
+        if !problem.is_empty() {
+            reply_note(mut reply, "errorMessage")
+            reply.error_message = .Some(problem)
+        }
+    }
+    let usage: std.json.Value = anthropic_field(event, "usage")
+    if usage.is_object() {
+        let out: Usage = reply.usage.clone()
+        if anthropic_number(usage, "input_tokens") is .Some(n) { out.input = n }
+        if anthropic_number(usage, "output_tokens") is .Some(n) { out.output = n }
+        if anthropic_number(usage, "cache_read_input_tokens") is .Some(n) { out.cache_read = n }
+        if anthropic_number(usage, "cache_creation_input_tokens") is .Some(n) { out.cache_write = n }
+        if anthropic_number(anthropic_field(usage, "cache_creation"), "ephemeral_1h_input_tokens") is .Some(n) {
+            out.cache_write_1h = .Some(n)
+        }
+        if anthropic_number(anthropic_field(usage, "output_tokens_details"), "thinking_tokens") is .Some(n) {
+            out.reasoning = .Some(n)
+        }
+        reply.usage = out
+    }
+    anthropic_price(mut s, mut reply)
+    false
+}
+
+priv fn anthropic_is_message_event(name: str) -> bool {
+    name == "message_start" || name == "message_delta" || name == "message_stop" || name == "content_block_start"
+        || name == "content_block_delta" || name == "content_block_stop"
+}
+
+// Handles one SSE event. True once the reply has ended.
+pub fn anthropic_feed(mut s: AnthropicState, mut reply: Reply, event: SseEvent) -> bool {
+    if event.event == "error" {
+        anthropic_fail(mut s, mut reply, event.data.clone())
+        return true
+    }
+    if !anthropic_is_message_event(event.event) { return false }
+    let parsed: Option<std.json.Value> = match parse_json(event.data) {
+        .Some(v) => .Some(v),
+        .None => parse_json(llm_repair_json(event.data)),
+    }
+    let data: std.json.Value = match parsed {
+        .Some(v) => v,
+        .None => {
+            anthropic_fail(mut s, mut reply, "Could not parse Anthropic SSE event ${event.event}")
+            return true
+        },
+    }
+    let kind: str = anthropic_string(data, "type")
+    if kind == "message_start" {
+        anthropic_message_start(mut s, mut reply, anthropic_field(data, "message"))
+    } else if kind == "content_block_start" {
+        return anthropic_block_start(mut s, mut reply, data)
+    } else if kind == "content_block_delta" {
+        anthropic_block_delta(mut s, mut reply, data)
+    } else if kind == "content_block_stop" {
+        let index: str = anthropic_index(data)
+        let at: u64 = s.open.lookup(index) ?? ANTHROPIC_CLOSED
+        if at != ANTHROPIC_CLOSED {
+            s.open.insert(index, ANTHROPIC_CLOSED)
+            reply_finish_block(mut reply, at)
+        }
+    } else if kind == "message_delta" {
+        return anthropic_message_delta(mut s, mut reply, data)
+    } else if kind == "message_stop" {
+        s.stopped = true
+    }
+    false
+}
+
+// The upstream stream ended.
+pub fn anthropic_end(mut s: AnthropicState, mut reply: Reply) {
+    if s.started && !s.stopped {
+        anthropic_fail(mut s, mut reply, "Anthropic stream ended before message_stop")
+    } else if reply.stop_reason == StopReason.Pending {
+        anthropic_fail(mut s, mut reply, "Anthropic stream ended without a stop reason")
+    } else if reply.stop_reason == StopReason.Error {
+        let message: str = reply.error_message.clone() ?? "An unknown error occurred"
+        reply_fail(mut reply, StopReason.Error, message, .None)
+    } else {
+        reply_done(mut reply)
+    }
+}
+
+// What a failed request reports. A status is worded as the Anthropic SDK does.
+pub fn anthropic_http_error(problem: TransportError) -> ProviderError {
+    let error: ProviderError = completions_http_error(problem)
+    if problem is .Status { status, body, .. } {
+        let said: str = match parse_json(body) {
+            .Some(v) => match obj_get(v, "message") {
+                .Some(message) => match value_as_str(message) {
+                    .Some(text) => decode_internal_str(text),
+                    .None => write_json_compact(message),
+                },
+                .None => write_json_compact(v),
+            },
+            .None => body.clone(),
+        }
+        error.message = encode_plain_str(if said.is_empty() { "$status status code (no body)" } else { "$status $said" })
+    }
+    error
+}
+
+// The connection failed; open blocks are left unended.
+pub fn anthropic_broken(mut reply: Reply, problem: TransportError) {
+    let error: ProviderError = anthropic_http_error(problem)
+    let message: str = error.message.clone()
+    reply_fail(mut reply, StopReason.Error, message, .Some(error))
+}

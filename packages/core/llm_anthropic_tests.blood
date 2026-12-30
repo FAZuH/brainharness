@@ -1,0 +1,394 @@
+namespace core
+
+// Generated from pi-ai 1.10.0 `anthropic-messages` run against a local fake
+// server: what it sent and emitted for the same input. `durationMs` and
+// `timestamp` are written as 0 on both sides.
+
+test "anthropic: budget thinking, tools, images and replayed signatures matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"claude-haiku-4-5","name":"claude-haiku-4-5","api":"anthropic-messages","provider":"anthropic","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":64000,"baseUrl":"@BASE@","compat":{"supportsMessageThreads":false}}"##,
+        system: .Some(r##"Be brief."##),
+        messages: r##"[{"role":"user","content":"read a.txt","timestamp":1},{"role":"assistant","content":[{"type":"thinking","thinking":"plan","thinkingSignature":"sig=="},{"type":"thinking","thinking":"[Reasoning redacted]","thinkingSignature":"blob","redacted":true},{"type":"thinking","thinking":"unsigned"},{"type":"text","text":"Reading."},{"type":"toolCall","id":"toolu_a","name":"read","arguments":{"path":"a.txt"}},{"type":"toolCall","id":"toolu_b","name":"read","arguments":{}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-haiku-4-5","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2},{"role":"toolResult","toolCallId":"toolu_a","toolName":"read","content":[{"type":"text","text":"hello é 😀"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"isError":false,"timestamp":3},{"role":"toolResult","toolCallId":"toolu_b","toolName":"read","content":[{"type":"text","text":"no"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"isError":true,"timestamp":3},{"role":"assistant","content":[{"type":"thinking","thinking":"foreign","thinkingSignature":"s"},{"type":"toolCall","id":"call_1|fc+/=😀xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","name":"read","arguments":{}}],"api":"openai-responses","provider":"openai","model":"other","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2},{"role":"toolResult","toolCallId":"call_1|fc+/=😀xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","toolName":"read","content":[{"type":"image","data":"aGk=","mimeType":"image/png"}],"isError":false,"timestamp":3},{"role":"user","content":[{"type":"text","text":"and this"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"timestamp":4}]"##,
+        tools: r##"[{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"title":"x","additionalProperties":false}},{"name":"ls","description":"List","parameters":{"type":"object"}}]"##,
+        status: "200 OK",
+        reply: r##"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":5,"cache_creation_input_tokens":7,"cache_creation":{"ephemeral_1h_input_tokens":3}}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Th"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"ab"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"cd"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"zz"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"He"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"llo"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: content_block_start
+data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"th\":\"b\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":3}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20,"output_tokens_details":{"thinking_tokens":4}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { thinking_level: .Some(ThinkingLevel.Medium) })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/v1/messages?beta=true HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"read a.txt"},{"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"sig=="},{"type":"redacted_thinking","data":"blob"},{"type":"text","text":"unsigned"},{"type":"text","text":"Reading."},{"type":"tool_use","id":"toolu_a","name":"read","input":{"path":"a.txt"}},{"type":"tool_use","id":"toolu_b","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","content":[{"type":"text","text":"hello é 😀"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}],"is_error":false},{"type":"tool_result","tool_use_id":"toolu_b","content":"no\n(image attached after the tool results)","is_error":true},{"type":"text","text":"Images from the error result of tool call toolu_b (read):"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}]},{"role":"assistant","content":[{"type":"tool_use","id":"call_1_fc_____xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1_fc_____xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","content":[{"type":"text","text":"(see attached image)"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}],"is_error":false}]},{"role":"user","content":[{"type":"text","text":"and this"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="},"cache_control":{"type":"ephemeral"}}]}],"max_tokens":64000,"stream":true,"system":[{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"read","description":"Read a file","eager_input_streaming":true,"input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}},{"name":"ls","description":"List","eager_input_streaming":true,"input_schema":{"type":"object","properties":{},"required":[]},"cache_control":{"type":"ephemeral"}}],"thinking":{"type":"enabled","budget_tokens":8192,"display":"summarized"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+thinking_start 0
+thinking_delta 0 Th
+thinking_end 0 Th
+thinking_start 1
+thinking_end 1 [Reasoning redacted]
+text_start 2
+text_delta 2 He
+text_delta 2 llo
+text_end 2 Hello
+toolcall_start 3 toolu_1 read
+toolcall_delta 3 {"pa
+toolcall_delta 3 th":"b"}
+toolcall_end 3 {"type":"toolCall","id":"toolu_1","name":"read","arguments":{"path":"b"}}
+done toolUse {"role":"assistant","content":[{"type":"thinking","thinking":"Th","thinkingSignature":"abcd"},{"type":"thinking","thinking":"[Reasoning redacted]","thinkingSignature":"zz","redacted":true},{"type":"text","text":"Hello"},{"type":"toolCall","id":"toolu_1","name":"read","arguments":{"path":"b"}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-haiku-4-5","usage":{"input":10,"output":20,"cacheRead":5,"cacheWrite":7,"totalTokens":42,"cost":{"input":0.000019999999999999998,"output":0.00016,"cacheRead":0.0000049999999999999996,"cacheWrite":0.000028,"total":0.000213,"totalFromProvider":false},"cacheWrite1h":3,"reasoning":4},"stopReason":"toolUse","timestamp":0,"responseId":"msg_1","rawStopReason":"tool_use","durationMs":0}
+"##)
+    let head: str = golden_lower(got.head)
+    assert head.contains("\r\nx-api-key: sk-fake\r\n")
+    assert head.contains("\r\nanthropic-version: 2023-06-01\r\n")
+    assert head.contains("\r\nanthropic-beta: interleaved-thinking-2025-05-14\r\n")
+        }
+    }
+}
+
+test "anthropic: managed effort, native tools and a fallback model matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"claude-fable-5-2","name":"claude-fable-5-2","api":"anthropic-messages","provider":"anthropic","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":1000000,"maxTokens":128000,"baseUrl":"@BASE@","thinkingLevelMap":{"off":null,"xhigh":"xhigh","max":"max"},"compat":{"supportsMessageThreads":false,"forceAdaptiveThinking":true,"supportsMidConvoEffort":true,"supportsMidConvoSystemMessages":true,"supportsMidConvoToolChanges":true,"supportsStrictTools":true,"allowedFallbackModels":[{"provider":"anthropic","model":"claude-opus-5","cost":{"input":5,"output":25,"cacheRead":0.5,"cacheWrite":6.25}}]}}"##,
+        system: .Some(r##"S"##),
+        messages: r##"[{"role":"user","content":"hi","timestamp":1},{"role":"assistant","content":[{"type":"text","text":"a"}],"api":"anthropic-messages","provider":"anthropic","model":"claude-fable-5-2","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":2,"providerThinkingLevel":"high"},{"role":"user","content":"more","timestamp":4}]"##,
+        tools: r##"[{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"title":"x","additionalProperties":false}},{"name":"ls","description":"List","parameters":{"type":"object"}}]"##,
+        status: "200 OK",
+        reply: r##"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5","usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"fallback"}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":"ok"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":100,"output_tokens":50}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { thinking_level: .Some(ThinkingLevel.Xhigh), cache_retention: .Some(CacheRetention.Long), session_id: .Some("sess-1"), temperature: .Some(0.5) })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/v1/messages?beta=true HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"claude-fable-5-2","messages":[{"role":"user","content":"hi"},{"role":"system","content":[],"output_config":{"effort":"high"}},{"role":"assistant","content":[{"type":"text","text":"a"}]},{"role":"user","content":[{"type":"text","text":"more","cache_control":{"type":"ephemeral","ttl":"1h"}}]},{"role":"system","content":[],"output_config":{"effort":"xhigh"}}],"max_tokens":128000,"stream":true,"system":[{"type":"text","text":"S","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"read","description":"Read a file","eager_input_streaming":true,"input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}},{"name":"ls","description":"List","eager_input_streaming":true,"input_schema":{"type":"object","properties":{},"required":[]},"cache_control":{"type":"ephemeral","ttl":"1h"}},{"name":"__pi_deferred_placeholder__","description":"Reserved placeholder. Never available. Never call this.","input_schema":{"type":"object","properties":{},"required":[]},"defer_loading":true}],"thinking":{"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}},"output_config":{"effort":"low"},"fallbacks":[{"model":"claude-opus-5"}]}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+text_start 0
+text_end 0 ok
+done stop {"role":"assistant","content":[{"type":"text","text":"ok"}],"api":"anthropic-messages","provider":"anthropic","model":"claude-fable-5-2","usage":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"totalTokens":150,"cost":{"input":0.0005,"output":0.00125,"cacheRead":0,"cacheWrite":0,"total":0.00175,"totalFromProvider":false},"cacheWrite1h":0},"stopReason":"stop","timestamp":0,"providerThinkingLevel":"xhigh","responseId":"msg_1","responseModel":"claude-opus-5","rawStopReason":"end_turn","durationMs":0}
+"##)
+    let head: str = golden_lower(got.head)
+    assert head.contains("\r\nx-api-key: sk-fake\r\n")
+    assert head.contains("\r\nanthropic-version: 2023-06-01\r\n")
+    assert head.contains("\r\nanthropic-beta: server-side-fallback-2026-07-01,mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01,inline-tools-2026-09-15\r\n")
+        }
+    }
+}
+
+test "anthropic: disabled thinking and a refusal matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"claude-sonnet-4-6","name":"claude-sonnet-4-6","api":"anthropic-messages","provider":"anthropic","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":64000,"baseUrl":"@BASE@","compat":{"supportsMessageThreads":false,"forceAdaptiveThinking":true}}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"explanation":"No."}},"usage":{"output_tokens":2}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { cache_retention: .Some(CacheRetention.Disabled), temperature: .Some(0.5), max_tokens: .Some(100.0), tool_choice: .Some(ToolChoice.Disabled) })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/v1/messages?beta=true HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}],"max_tokens":100,"stream":true,"temperature":0.5,"thinking":{"type":"disabled"},"tool_choice":{"type":"none"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+error error {"role":"assistant","content":[],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":10,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":12,"cost":{"input":0.000019999999999999998,"output":0.000016,"cacheRead":0,"cacheWrite":0,"total":0.000035999999999999994,"totalFromProvider":false},"cacheWrite1h":0},"stopReason":"error","timestamp":0,"responseId":"msg_1","rawStopReason":"refusal","errorMessage":"No.","durationMs":0}
+"##)
+    let head: str = golden_lower(got.head)
+    assert head.contains("\r\nx-api-key: sk-fake\r\n")
+    assert head.contains("\r\nanthropic-version: 2023-06-01\r\n")
+    assert !head.contains("anthropic-beta")
+        }
+    }
+}
+
+test "anthropic: adaptive effort without tools matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"claude-sonnet-5","name":"claude-sonnet-5","api":"anthropic-messages","provider":"anthropic","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":64000,"baseUrl":"@BASE@","thinkingLevelMap":{"xhigh":"xhigh","max":"max"},"compat":{"supportsMessageThreads":false,"forceAdaptiveThinking":true,"supportsTemperature":false}}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-5","usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Cut"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":3}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { thinking_level: .Some(ThinkingLevel.Max), temperature: .Some(0.5) })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/v1/messages?beta=true HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"claude-sonnet-5","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"max_tokens":64000,"stream":true,"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"max"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+text_start 0
+text_end 0 Cut
+done length {"role":"assistant","content":[{"type":"text","text":"Cut"}],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-5","usage":{"input":10,"output":3,"cacheRead":0,"cacheWrite":0,"totalTokens":13,"cost":{"input":0.000019999999999999998,"output":0.000024,"cacheRead":0,"cacheWrite":0,"total":0.000044,"totalFromProvider":false},"cacheWrite1h":0},"stopReason":"length","timestamp":0,"responseId":"msg_1","rawStopReason":"max_tokens","durationMs":0}
+"##)
+    let head: str = golden_lower(got.head)
+    assert head.contains("\r\nx-api-key: sk-fake\r\n")
+    assert head.contains("\r\nanthropic-version: 2023-06-01\r\n")
+    assert !head.contains("anthropic-beta")
+        }
+    }
+}
+
+test "anthropic: a rejected request matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"claude-haiku-4-5","name":"claude-haiku-4-5","api":"anthropic-messages","provider":"anthropic","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":64000,"baseUrl":"@BASE@","compat":{"supportsMessageThreads":false}}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "401 Unauthorized",
+        reply: r##"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/v1/messages?beta=true HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"max_tokens":64000,"stream":true,"thinking":{"type":"disabled"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"error error {"role":"assistant","content":[],"api":"anthropic-messages","provider":"anthropic","model":"claude-haiku-4-5","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":0,"errorMessage":"401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}","durationMs":0}
+"##)
+    let head: str = golden_lower(got.head)
+    assert head.contains("\r\nx-api-key: sk-fake\r\n")
+    assert head.contains("\r\nanthropic-version: 2023-06-01\r\n")
+    assert !head.contains("anthropic-beta")
+        }
+    }
+}
+
+test "anthropic: an error event mid tool call matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"claude-haiku-4-5","name":"claude-haiku-4-5","api":"anthropic-messages","provider":"anthropic","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":64000,"baseUrl":"@BASE@","compat":{"supportsMessageThreads":false}}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"/a/lo"}}
+
+event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/v1/messages?beta=true HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"max_tokens":64000,"stream":true,"thinking":{"type":"disabled"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+toolcall_start 0 toolu_1 read
+toolcall_delta 0 {"path":"/a/lo
+error error {"role":"assistant","content":[{"type":"toolCall","id":"toolu_1","name":"read","arguments":{"path":"/a/lo"}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-haiku-4-5","usage":{"input":10,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":11,"cost":{"input":0.000019999999999999998,"output":0.000008,"cacheRead":0,"cacheWrite":0,"total":0.000027999999999999996,"totalFromProvider":false},"cacheWrite1h":0},"stopReason":"error","timestamp":0,"responseId":"msg_1","errorMessage":"{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}","durationMs":0}
+"##)
+    let head: str = golden_lower(got.head)
+    assert head.contains("\r\nx-api-key: sk-fake\r\n")
+    assert head.contains("\r\nanthropic-version: 2023-06-01\r\n")
+    assert !head.contains("anthropic-beta")
+        }
+    }
+}
+
+test "anthropic: a stream dropped mid tool call matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"claude-haiku-4-5","name":"claude-haiku-4-5","api":"anthropic-messages","provider":"anthropic","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":64000,"baseUrl":"@BASE@","compat":{"supportsMessageThreads":false}}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"/a/lo"}}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/v1/messages?beta=true HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"max_tokens":64000,"stream":true,"thinking":{"type":"disabled"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+toolcall_start 0 toolu_1 read
+toolcall_delta 0 {"path":"/a/lo
+error error {"role":"assistant","content":[{"type":"toolCall","id":"toolu_1","name":"read","arguments":{"path":"/a/lo"}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-haiku-4-5","usage":{"input":10,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":11,"cost":{"input":0.000019999999999999998,"output":0.000008,"cacheRead":0,"cacheWrite":0,"total":0.000027999999999999996,"totalFromProvider":false},"cacheWrite1h":0},"stopReason":"error","timestamp":0,"responseId":"msg_1","errorMessage":"Anthropic stream ended before message_stop","durationMs":0}
+"##)
+    let head: str = golden_lower(got.head)
+    assert head.contains("\r\nx-api-key: sk-fake\r\n")
+    assert head.contains("\r\nanthropic-version: 2023-06-01\r\n")
+    assert !head.contains("anthropic-beta")
+        }
+    }
+}
+
+test "anthropic: a stream without a stop reason matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"claude-haiku-4-5","name":"claude-haiku-4-5","api":"anthropic-messages","provider":"anthropic","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":64000,"baseUrl":"@BASE@","compat":{"supportsMessageThreads":false}}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/v1/messages?beta=true HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"max_tokens":64000,"stream":true,"thinking":{"type":"disabled"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+error error {"role":"assistant","content":[],"api":"anthropic-messages","provider":"anthropic","model":"claude-haiku-4-5","usage":{"input":10,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":11,"cost":{"input":0.000019999999999999998,"output":0.000008,"cacheRead":0,"cacheWrite":0,"total":0.000027999999999999996,"totalFromProvider":false},"cacheWrite1h":0},"stopReason":"error","timestamp":0,"responseId":"msg_1","errorMessage":"Anthropic stream ended without a stop reason","durationMs":0}
+"##)
+    let head: str = golden_lower(got.head)
+    assert head.contains("\r\nx-api-key: sk-fake\r\n")
+    assert head.contains("\r\nanthropic-version: 2023-06-01\r\n")
+    assert !head.contains("anthropic-beta")
+        }
+    }
+}
+
+test "anthropic: an unknown stop reason matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"claude-haiku-4-5","name":"claude-haiku-4-5","api":"anthropic-messages","provider":"anthropic","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":64000,"baseUrl":"@BASE@","compat":{"supportsMessageThreads":false}}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"new_thing"}}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/v1/messages?beta=true HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"max_tokens":64000,"stream":true,"thinking":{"type":"disabled"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+error error {"role":"assistant","content":[],"api":"anthropic-messages","provider":"anthropic","model":"claude-haiku-4-5","usage":{"input":10,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":11,"cost":{"input":0.000019999999999999998,"output":0.000008,"cacheRead":0,"cacheWrite":0,"total":0.000027999999999999996,"totalFromProvider":false},"cacheWrite1h":0},"stopReason":"error","timestamp":0,"responseId":"msg_1","rawStopReason":"new_thing","errorMessage":"Unhandled stop reason: new_thing","durationMs":0}
+"##)
+    let head: str = golden_lower(got.head)
+    assert head.contains("\r\nx-api-key: sk-fake\r\n")
+    assert head.contains("\r\nanthropic-version: 2023-06-01\r\n")
+    assert !head.contains("anthropic-beta")
+        }
+    }
+}
+
+test "anthropic: the key goes nowhere else and subscription tokens are refused" {
+    let model: Model = parse_model(golden_json(r##"{"id":"m","name":"m","api":"anthropic-messages","provider":"anthropic","baseUrl":"https://api.anthropic.com","contextWindow":8192,"maxTokens":4096}"##))
+    let request: LlmRequest = LlmRequest {
+        model,
+        context: Context { system_prompt: .None, messages: [], tools: [] },
+        auth: Auth { api_key: .Some("sk-ant-api-x"), headers: [], base_url: .None },
+    }
+    assert anthropic_request(request) is .Ok(_)
+    request.auth.base_url = .Some("https://api.anthropic.com.example.test")
+    assert anthropic_request(request) is .Err(_)
+    request.auth.base_url = .None
+    request.auth.api_key = .Some("sk-ant-oat01-x")
+    assert anthropic_request(request) is .Err(_)
+}

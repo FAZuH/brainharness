@@ -4,7 +4,7 @@ namespace core
 // emitted for the same input against a local fake server. `durationMs` and
 // `timestamp` are written as 0 on both sides.
 
-priv struct Golden {
+struct Golden {
     model: str
     system: Option<str>
     messages: str
@@ -13,18 +13,18 @@ priv struct Golden {
     reply: str
 }
 
-priv struct Ran {
+struct Ran {
     path: str
     head: str
     body: str
     events: str
 }
 
-priv fn golden_json(text: str) -> std.json.Value {
+fn golden_json(text: str) -> std.json.Value {
     parse_json(text) ?? std.json.Value.Null
 }
 
-priv fn golden_request(case: Golden, base: str, move options: RequestOptions) -> LlmRequest {
+fn golden_request(case: Golden, base: str, move options: RequestOptions) -> LlmRequest {
     let messages: Vec<Message> = []
     for m in json_items(golden_json(case.messages)) { messages.push(parse_message(m)) }
     let tools: Vec<ToolSpec> = []
@@ -45,7 +45,7 @@ priv fn golden_request(case: Golden, base: str, move options: RequestOptions) ->
 }
 
 // Reads one request, headers and `content-length` body, then answers it.
-priv fn golden_serve(listener: std.os.Fd, status: str, reply: str) -> str
+fn golden_serve(listener: std.os.Fd, status: str, reply: str) -> str
     needs { std.sys.Net } fails { std.sys.IoError } {
     let peer: std.os.Fd = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move peer)
@@ -60,12 +60,12 @@ priv fn golden_serve(listener: std.os.Fd, status: str, reply: str) -> str
     text
 }
 
-priv fn golden_split(request: str) -> Option<(str, str)> {
+fn golden_split(request: str) -> Option<(str, str)> {
     let at: u64 = try { request.find("\r\n\r\n")? } catch { NotFound {} => return .None }
     .Some((request[0..at + 2].clone(), request[at + 4..request.len()].clone()))
 }
 
-priv fn golden_lower(s: str) -> str {
+fn golden_lower(s: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
         let b: u8 = s.byte(i)
@@ -74,12 +74,12 @@ priv fn golden_lower(s: str) -> str {
     out.into_str_lossy()
 }
 
-priv fn golden_first_line(head: str) -> str {
+fn golden_first_line(head: str) -> str {
     let at: u64 = try { head.find("\r\n")? } catch { NotFound {} => return head.clone() }
     head[0..at].clone()
 }
 
-priv fn golden_complete(request: str) -> bool {
+fn golden_complete(request: str) -> bool {
     let (head, body): (str, str) = match golden_split(request) {
         .Some(parts) => (parts.0.clone(), parts.1.clone()),
         .None => return false,
@@ -87,14 +87,14 @@ priv fn golden_complete(request: str) -> bool {
     golden_lower(head).contains("content-length: ${body.len()}\r\n")
 }
 
-priv fn golden_message(message: AssistantMessage) -> str {
+fn golden_message(message: AssistantMessage) -> str {
     let shown: AssistantMessage = message.clone()
     shown.timestamp = .Some(0.0)
     if shown.duration_ms is .Some(_) { shown.duration_ms = .Some(0.0) }
     write_json_compact(AssistantMessage.to_json(shown))
 }
 
-priv fn golden_line(event: StreamEvent) -> str {
+fn golden_line(event: StreamEvent) -> str {
     match event {
         .Start => "start",
         .TextStart { content_index } => "text_start $content_index",
@@ -112,7 +112,7 @@ priv fn golden_line(event: StreamEvent) -> str {
 }
 
 // Drains one reply, one line per event.
-priv fn golden_drain(request: LlmRequest) -> str needs { Llm } {
+fn golden_drain(request: LlmRequest) -> str needs { Llm } {
     let out: str = ""
     let stream: LlmStream = Llm.open(request)
     while Llm.next(mut stream) is .Some(event) {
@@ -123,7 +123,7 @@ priv fn golden_drain(request: LlmRequest) -> str needs { Llm } {
     out
 }
 
-priv fn run_golden(case: Golden, move options: RequestOptions) -> Ran
+fn run_golden(case: Golden, move options: RequestOptions) -> Ran
     needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?

@@ -431,6 +431,14 @@ priv fn llm_id_chars(s: str) -> str {
 
 // Responses ids are `call|item` and too long for Chat Completions.
 priv fn llm_replay_id(id: str, model: Model) -> str {
+    let anthropic: bool = match model.api {
+        .Some(api) => api.as_str() == "anthropic-messages",
+        .None => false,
+    }
+    if anthropic {
+        let safe: str = llm_id_chars(id)
+        return safe[0..std.num.min<u64>(safe.len(), 64)].clone()
+    }
     let bar: Option<u64> = try { .Some(id.find("|")?) } catch { NotFound {} => .None }
     if bar is .Some(at) {
         let call = llm_id_chars(id[0..at].clone())

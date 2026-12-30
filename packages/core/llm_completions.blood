@@ -62,7 +62,7 @@ pub fn completions_compat(provider: str, base_url: str) -> CompletionsCompat {
     }
 }
 
-priv fn completions_lower(s: str) -> str {
+fn completions_lower(s: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
         let b: u8 = s.byte(i)
@@ -462,7 +462,7 @@ priv fn completions_first_chars(s: str, max: u64) -> str {
 // ---- request ----
 
 // Sets `name`, replacing any header of that name; `.None` removes it.
-priv fn completions_set_header(mut headers: Vec<(str, str)>, name: str, value: Option<str>) {
+fn completions_set_header(mut headers: Vec<(str, str)>, name: str, value: Option<str>) {
     let wanted: str = completions_lower(name)
     let kept: Vec<(str, str)> = []
     for h in headers {
