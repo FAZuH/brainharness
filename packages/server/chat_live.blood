@@ -6,6 +6,9 @@ namespace server
 
 const LIVE_FLUSH_MS: u64 = 100u64
 
+// Unsent text a view may hold before it counts as stalled and is dropped.
+const LIVE_OUT_CAP: u64 = 8388608u64
+
 const LIVE_DONE: str = "data: [DONE]\n\n"
 
 struct LiveChat {
@@ -27,6 +30,8 @@ struct LiveConn {
     chat_id: str,
     out: str,
     closing: bool,
+    // Stopped reading: closed without waiting for its socket to drain.
+    stalled: bool,
 }
 
 struct LiveState {
@@ -105,7 +110,13 @@ fn live_turn_chat(mut st: LiveState, chat_id: str, turn_id: u64) -> Option<LiveC
 fn live_send(mut st: LiveState, subs: Vec<u64>, text: str) {
     for key in subs {
         if st.conns.remove(key) is .Some(conn) {
-            conn.out.push(text)
+            // The first piece always fits, however large the replay is.
+            if !conn.stalled && !conn.out.is_empty() && conn.out.len() + text.len() > LIVE_OUT_CAP {
+                conn.out = ""
+                conn.closing = true
+                conn.stalled = true
+            }
+            if !conn.stalled { conn.out.push(text) }
             st.conns.insert(key, conn)
         }
     }
@@ -183,7 +194,7 @@ pub fn live_attach(hub: view LiveHub, id: http.ConnId, chat_id: str) {
         let replay = ""
         for frame in chat.log { replay.push(frame) }
         chat.subs.push(key)
-        st.conns.insert(key, LiveConn { id, chat_id: chat_id.clone(), out: replay, closing: false })
+        st.conns.insert(key, LiveConn { id, chat_id: chat_id.clone(), out: replay, closing: false, stalled: false })
         st.chats.insert(chat_id.clone(), chat)
     }
 }
@@ -266,7 +277,12 @@ pub fn live_write(hub: view LiveHub, mut r: http.Reactor, t: http.SocketTranspor
                 continue
             },
         }
-        if queued == 0u64 && !conn.out.is_empty() {
+        if conn.stalled {
+            let _ = r.close_stream_sockets(t, conn.id)
+            hub.state.with { mut st => st.conns.insert(key, conn.clone()) }
+            live_detach(hub, key)
+            continue
+        } else if queued == 0u64 && !conn.out.is_empty() {
             let text: str = conn.out.clone()
             conn.out = ""
             match r.push_sse_raw_sockets(t, conn.id, std.bytes.of_str(text).view_of(), now_ms) {

@@ -44,3 +44,26 @@ test "only the latest update of a window reaches the replay and the views" {
     }
     std.test.assert_eq_str("replay", out, "data: \"ab\"\n\n")
 }
+
+test "a view that stops reading is emptied and marked for closing" {
+    let hub = live_hub_new()
+    defer live_hub_close(move hub)
+    let conn = http.ConnId { slot: 1u32, gen: 1u32 }
+    live_attach(hub, conn, "chat_live")
+
+    let big: str = "x"
+    for _ in 0u64..22u64 {
+        let twice = big.clone()
+        twice.push(big)
+        big = twice
+    }
+    for _ in 0u64..3u64 {
+        live_deliver(hub, clt_chunk(1u64, big, ChunkKind.Event { frees: .None }), 0u64)
+    }
+
+    let held: (bool, u64) = hub.state.with { mut st =>
+        match st.conns.lookup(conn.raw()) { .Some { value } => (value.stalled, value.out.len()), .None => (false, 1u64) }
+    }
+    assert held.0
+    assert held.1 == 0u64
+}
