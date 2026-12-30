@@ -367,3 +367,38 @@ test "POST /api/chat accepts a ready custom provider and refuses it without its 
         }
     }
 }
+
+test "POST /api/chat saves the input, claims the chat and refuses a second turn" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ch_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat = "{\"version\":2,\"id\":\"chat_ch_run\",\"title\":\"Run\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"settings\":{\"model\":{\"provider\":\"openrouter\",\"id\":\"test/model\"}},\"messages\":[]}"
+            std.sys.Fs.write("/data/chats/chat_ch_run.json", std.bytes.of_str(chat))?
+            std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENROUTER_API_KEY\":\"sk-fake-test-key-0000\"}\n"))?
+
+            let paths = core.resolve_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner<()>(move data_lock) }
+            let key_store = core.key_store_new()?
+            defer core.key_store_close(move key_store)
+            core.key_store_init_env(key_store, paths)
+            let bus = core.new(8u64)
+            defer core.close(move bus)
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
+            turn_host_enable(rt.turns)
+
+            let body = "{\"chatId\":\"chat_ch_run\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}"
+            let started = post_chat_response(paths, data_lock, key_store, bus, rt, body)
+            assert started.status == 200u16
+            std.test.assert_eq_str("ok", ce_resp_text(started), "{\"ok\":true}")
+
+            let again = post_chat_response(paths, data_lock, key_store, bus, rt, body)
+            assert again.status == 409u16
+
+            let after = core.get_chat(paths.data, "chat_ch_run") ?? core.ChatRecord { raw: core.json_null() }
+            assert after.message_count() == 1u64
+        }
+    }
+}

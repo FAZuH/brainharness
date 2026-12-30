@@ -716,7 +716,7 @@ priv fn create_chat_response(paths: core.Paths, data_lock: view std.sync.Mutex<(
     }
 }
 
-priv fn get_chat_response(paths: core.Paths, key_store: core.KeyStore, price_catalog: core.PriceCatalog, id: str, raw_path: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+priv fn get_chat_response(paths: core.Paths, key_store: core.KeyStore, price_catalog: core.PriceCatalog, job_runtime: JobRuntime, id: str, raw_path: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let views = cr_query_values(raw_path, "view")
     if views.len() > 1u64 {
         return http.Response.empty(400u16)
@@ -743,7 +743,7 @@ priv fn get_chat_response(paths: core.Paths, key_store: core.KeyStore, price_cat
     projected = core.object_without(projected, "sessionKindBinding")
     projected = core.object_without(projected, "antigravityResume")
     projected = core.object_set(projected, "pricing", core.SessionPricing.to_json(pricing))
-    projected = core.object_set(projected, "turnInFlight", core.json_bool(false))
+    projected = core.object_set(projected, "turnInFlight", core.json_bool(runtime_is_turn_running(job_runtime, core.encode_plain_str(id))))
     projected = core.object_set(projected, "compacting", core.json_bool(false))
     projected = core.object_set(projected, "coverage", coverage)
     projected = core.object_set(projected, "hasRecord", core.json_bool(cr_has_record(chat)))
@@ -894,7 +894,7 @@ priv fn chat_route_response(
         },
         ChatRouteTarget.Item { id } => {
             if is_get {
-                .Some(get_chat_response(paths, key_store, price_catalog, id, raw_path))
+                .Some(get_chat_response(paths, key_store, price_catalog, job_runtime, id, raw_path))
             } else if method is http.Method.Put {
                 .Some(rename_chat_response(paths, data_lock, bus, id, body))
             } else if method is http.Method.Delete {

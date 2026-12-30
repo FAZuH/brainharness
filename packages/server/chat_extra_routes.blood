@@ -300,7 +300,8 @@ priv fn chat_markdown_response(paths: core.Paths, id: str) -> http.Response need
         .with_header("content-disposition", disposition)
 }
 
-priv fn steer_chat_response(paths: core.Paths, id: str, body: str) -> http.Response needs { std.sys.Fs } {
+// What the learner types while a turn runs reaches it at its next step.
+priv fn steer_chat_response(paths: core.Paths, job_runtime: JobRuntime, id: str, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if core.get_chat(paths.data, id).is_none() {
         return error_response(404u16, "unknown chat")
     }
@@ -317,7 +318,20 @@ priv fn steer_chat_response(paths: core.Paths, id: str, body: str) -> http.Respo
         .Ok { .. } => {},
         .Err { error } => return error_response_raw(400u16, error),
     }
-    error_response(409u16, "no live turn to steer")
+    let chat_id: str = core.encode_plain_str(id)
+    if !runtime_is_turn_running(job_runtime, chat_id) { return error_response(409u16, "no live turn to steer") }
+    if core.json_items(core.obj_get(input_val, "images") ?? core.json_list(Vec.new<std.json.Value>())).len() > 0u64 {
+        return error_response(400u16, "Could not prepare the submitted image. Your input has been kept.")
+    }
+    let msg_id: str = match core.obj_get_str(input_val, "id") {
+        .Some(value) => value.clone(),
+        .None => try { core.new_message_id()? } catch { std.os.Errno { .. } => return error_response(500u16, "Failed to steer the turn") },
+    }
+    let now_ms: u64 = (std.time.wall_ns() / 1_000_000i64).to_u64()
+    runtime_add_user_steer(job_runtime, chat_id, core.new_user_message_at(msg_id, now_ms, core.obj_get_str(input_val, "text") ?? ""))
+    let o = std.json.object()
+    o.push("ok", core.json_bool(true))
+    json_response(200u16, o.finish())
 }
 
 priv enum ChatExtraTarget {
@@ -447,7 +461,7 @@ priv fn chat_extra_route_response(
         },
         ChatExtraTarget.Steer { id } => {
             if method is http.Method.Post {
-                .Some(steer_chat_response(paths, id, body))
+                .Some(steer_chat_response(paths, job_runtime, id, body))
             } else {
                 .None
             }

@@ -9,7 +9,6 @@ namespace server
 // - seam_chat_await_compaction: compaction does not run in Blood yet.
 // - seam_compaction_in_flight: compaction does not run in Blood yet.
 // - seam_turn_requires_foreground: no live ACP replay refusal notices yet.
-// - seam_chat_start_turn: starting and streaming a model turn (LLM step).
 
 pub struct ChatOccurrence {
     pub message_id: str,
@@ -727,14 +726,122 @@ pub fn seam_turn_requires_foreground(_chat_id: str) -> bool {
     false
 }
 
-// Seam: starting and streaming a model turn is part of the LLM step.
-pub fn seam_chat_start_turn(
-    _paths: core.Paths,
-    _chat_id: str,
-    _spec: core.EffectiveModelSpec,
-    _input: ChatInput,
-) -> http.Response {
-    error_response(501u16, "Chat model turns are not implemented.")
+// ─── Starting a turn ─────────────────────────────────────────────────────────
+
+const CH_IMAGE_REFUSED: str = "Could not prepare the submitted image. Your input has been kept."
+const CH_SAVE_FAILED: str = "Your input could not be saved. Please try again."
+
+priv fn ch_new_id(mut ids: Vec<str>) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    let id = try { core.new_message_id()? } catch { std.os.Errno { .. } => return .None }
+    ids.push(id.clone())
+    .Some(id)
+}
+
+// The conclude pair a dismissed problem still owes, ahead of the next input.
+priv fn ch_dismissal_conclusion(messages: [std.json.Value], now_ms: u64, mut out: Vec<std.json.Value>) -> bool needs { std.sys.Clock, std.sys.Random } {
+    let call_id = match core.pending_problem_dismissal_of(messages) {
+        .Some { value } => value,
+        .None => return true,
+    }
+    let ids: Vec<str> = []
+    let assistant_id = match ch_new_id(mut ids) { .Some(value) => value, .None => return false }
+    let result_id = match ch_new_id(mut ids) { .Some(value) => value, .None => return false }
+    for m in core.concluded_by_dismissal_pair(call_id, assistant_id, result_id, now_ms) { out.push(m.clone()) }
+    true
+}
+
+// What this input adds to the record before the model sees it.
+priv fn ch_input_appends(messages: [std.json.Value], input: ChatInput, now_ms: u64) -> Result<Vec<std.json.Value>, http.Response> needs { std.sys.Clock, std.sys.Random } {
+    let out: Vec<std.json.Value> = []
+    let ids: Vec<str> = []
+    let failed = http.Response.text(500u16, CH_SAVE_FAILED.clone())
+    match input {
+        ChatInput.Text { text, has_images } => {
+            if has_images { return .Err(error_response(400u16, CH_IMAGE_REFUSED)) }
+            if !ch_dismissal_conclusion(messages, now_ms, mut out) { return .Err(failed) }
+            let id = match ch_new_id(mut ids) { .Some(value) => value, .None => return .Err(failed) }
+            out.push(core.new_user_message_at(id, now_ms, text))
+        },
+        ChatInput.Answer { tool_call_id, answer, .. } => {
+            if core.obj_get(answer, "images").is_some() { return .Err(error_response(400u16, CH_IMAGE_REFUSED)) }
+            let pending = match core.dangling_question_of(messages) {
+                .Some { value } => value,
+                .None => return .Err(error_response(400u16, "answer input targets no pending question call")),
+            }
+            let id = match ch_new_id(mut ids) { .Some(value) => value, .None => return .Err(failed) }
+            out.push(core.new_answer_result_at(id, now_ms, tool_call_id, pending.tool.clone(), answer))
+        },
+        ChatInput.Continue => {
+            if !ch_dismissal_conclusion(messages, now_ms, mut out) { return .Err(failed) }
+        },
+        ChatInput.RetryQuestion { .. } => {
+            for call in core.question_calls_of(messages) {
+                if call.status != "malformed" { continue }
+                let id = match ch_new_id(mut ids) { .Some(value) => value, .None => return .Err(failed) }
+                out.push(core.new_recovery_result_at(id, now_ms, call.tool_call_id, call.tool))
+            }
+        },
+        ChatInput.Thinking { problem_call_id, text, has_images, .. } => {
+            if has_images { return .Err(error_response(400u16, CH_IMAGE_REFUSED)) }
+            if !ch_dismissal_conclusion(messages, now_ms, mut out) { return .Err(failed) }
+            let id = match ch_new_id(mut ids) { .Some(value) => value, .None => return .Err(failed) }
+            out.push(core.new_thinking_message_at(id, now_ms, problem_call_id, text))
+        },
+        ChatInput.Next => {
+            if !ch_dismissal_conclusion(messages, now_ms, mut out) { return .Err(failed) }
+            let id = match ch_new_id(mut ids) { .Some(value) => value, .None => return .Err(failed) }
+            out.push(core.new_next_message_at(id, now_ms))
+        },
+        // A retry's input is already saved; plugin inputs are refused earlier.
+        _ => {},
+    }
+    .Ok(out)
+}
+
+// Saves the input and queues the turn. Held under data_lock, so the record
+// checked is the record written and only one turn can claim the chat.
+priv fn ch_start_turn_locked(
+    paths: core.Paths,
+    job_runtime: JobRuntime,
+    chat_id_plain: str,
+    chat_id_internal: str,
+    captured_created_at: Option<std.json.Value>,
+    captured_kind: Option<std.json.Value>,
+    input: ChatInput,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if chat_deletion_reserved(job_runtime.reservations, chat_id_plain) { return ch_deletion_pending_response() }
+    let record = match core.get_chat(paths.data, chat_id_plain) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    if !ch_same_json_opt(captured_created_at, record.created_at_raw()) ||
+       !ch_same_json_opt(captured_kind, record.kind_raw()) {
+        return error_response(409u16, "The saved session changed.")
+    }
+    if runtime_is_turn_running(job_runtime, chat_id_internal) { return ch_turn_in_flight_response() }
+    let msgs = core.json_items(record.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
+    if ch_validate_input_targets(record, msgs.view_of(), input) is .Err(problem) {
+        return error_response_raw(400u16, problem)
+    }
+    let now_ms: u64 = (std.time.wall_ns() / 1_000_000i64).to_u64()
+    let appends = match ch_input_appends(msgs.view_of(), input, now_ms) {
+        .Ok { value } => value,
+        .Err { error } => return error,
+    }
+    let merged: Vec<std.json.Value> = []
+    for m in msgs { merged.push(m.clone()) }
+    for m in appends { merged.push(m.clone()) }
+    if core.save_messages(paths.data, chat_id_plain, core.json_list(merged), false) is .Err(_) {
+        return http.Response.text(500u16, CH_SAVE_FAILED.clone())
+    }
+    runtime_register_turn(job_runtime, chat_id_internal)
+    if !turn_host_queue(job_runtime.turns, chat_id_internal, TurnWork.Chat { retry: input is ChatInput.Retry }) {
+        runtime_unregister_turn(job_runtime, chat_id_internal)
+        return error_response(500u16, "Failed to start the turn")
+    }
+    let o = std.json.object()
+    o.push("ok", core.json_bool(true))
+    json_response(200u16, o.finish())
 }
 
 // ─── Wire helpers ────────────────────────────────────────────────────────────
@@ -1092,7 +1199,24 @@ pub fn post_chat_response(
         return ch_turn_in_flight_response()
     }
 
-    // 12. Named seam where the model turn would start (no writes, no turn claim).
+    // 12. Claim the chat, save the input and queue the turn.
     let _ = refreshed
-    seam_chat_start_turn(paths, chat_id_plain, conversation, input)
+    let _ = conversation
+    if !turn_host_enabled(job_runtime.turns) {
+        return error_response(501u16, "Chat model turns are not implemented.")
+    }
+    let response = std.sync.Mutex.with<(), http.Response>(data_lock, |mut _u: ()| -> http.Response {
+        ch_start_turn_locked(paths, job_runtime, chat_id_plain, chat_id_internal, captured_created_at, captured_kind, input)
+    })
+    if response.status == 200u16 {
+        let messages = match core.get_chat(paths.data, chat_id_plain) {
+            .Some { value } => core.json_items(value.messages_json() ?? core.json_list(Vec.new<std.json.Value>())),
+            .None => Vec.new<std.json.Value>(),
+        }
+        runtime_note_steers_durable(paths.data, data_lock, bus, job_runtime, chat_id_internal, messages.view_of())
+        let ev = std.json.object()
+        ev.push("chatId", core.json_str(chat_id_internal))
+        let _ = core.emit(bus, core.EVENT_TURN_STARTED, core.write_json_compact(ev.finish()))
+    }
+    response
 }

@@ -1,0 +1,27 @@
+namespace server
+
+priv fn clt_chunk(turn_id: u64, data: str, move kind: ChunkKind) -> TurnChunk {
+    TurnChunk { chat_id: "chat_live", turn_id, data: data.clone(), kind }
+}
+
+test "updates wait for the flush window and a later event releases them" {
+    let hub = live_hub_new()
+    defer live_hub_close(move hub)
+
+    live_deliver(hub, clt_chunk(1u64, "{}", ChunkKind.Update { slot: "message" }), 1000u64)
+    assert live_wait_ms(hub, 1040u64) == .Some(60u64)
+
+    live_deliver(hub, clt_chunk(1u64, "{}", ChunkKind.Event { frees: .Some("message") }), 1050u64)
+    assert live_wait_ms(hub, 1050u64).is_none()
+}
+
+test "a settlement failure is kept until the chat's next turn begins" {
+    let hub = live_hub_new()
+    defer live_hub_close(move hub)
+
+    live_deliver(hub, clt_chunk(1u64, "no reply", ChunkKind.Failure), 0u64)
+    assert live_failure(hub, "chat_live") == .Some("no reply")
+
+    live_deliver(hub, clt_chunk(2u64, "", ChunkKind.Begin), 0u64)
+    assert live_failure(hub, "chat_live").is_none()
+}

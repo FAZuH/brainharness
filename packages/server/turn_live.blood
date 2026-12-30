@@ -1,0 +1,628 @@
+namespace server
+
+// One model turn (old chat-handler, teacher-agent and turn-service): resolve
+// the model, run the agent loop, stream its events, save what it added.
+
+struct TurnLog {
+    ids: core.CallIds,
+    // Saved form of every message the turn appended, ids not yet stamped.
+    added: Vec<std.json.Value>,
+    steps: Vec<core.CallUsage>,
+}
+
+const TURN_REPLY_FAILED: str = "An error occurred."
+const TURN_SAVE_FAILED: str = "The reply could not be saved."
+
+fn turn_frame(rt: view JobRuntime, waker: view std.sys.Waker, job: TurnJob, value: std.json.Value, kind: ChunkKind) {
+    let _ = turn_publish(rt.turns, waker, TurnChunk {
+        chat_id: job.chat_id.clone(),
+        turn_id: job.turn_id,
+        data: core.write_json_compact(value),
+        kind: kind.clone(),
+    })
+}
+
+fn turn_error_value(text: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", core.json_str("error"))
+    o.push("errorText", core.json_str(core.encode_plain_str(text)))
+    o.finish()
+}
+
+fn turn_report_error(rt: view JobRuntime, waker: view std.sys.Waker, job: TurnJob, text: str) {
+    turn_frame(rt, waker, job, turn_error_value(text), ChunkKind.Event { frees: .None })
+    let _ = turn_publish(rt.turns, waker, TurnChunk { chat_id: job.chat_id.clone(), turn_id: job.turn_id, data: core.encode_plain_str(text), kind: ChunkKind.Failure })
+}
+
+// ─── Tool-call ids ───────────────────────────────────────────────────────────
+
+fn turn_assistant(mut ids: core.CallIds, message: core.AssistantMessage) -> core.AssistantMessage {
+    let content: Vec<core.ContentBlock> = []
+    for block in message.content {
+        match block {
+            .ToolCall { call } => {
+                let mapped = call.clone()
+                mapped.id = core.call_ids_map(mut ids, call.id)
+                content.push(core.ContentBlock.ToolCall { call: mapped })
+            },
+            _ => content.push(block.clone()),
+        }
+    }
+    let out = message.clone()
+    out.content = content
+    out
+}
+
+fn turn_tool_result(mut ids: core.CallIds, message: core.ToolResultMessage) -> core.ToolResultMessage {
+    let out = message.clone()
+    out.tool_call_id = core.call_ids_map(mut ids, message.tool_call_id)
+    out
+}
+
+fn turn_message(mut ids: core.CallIds, message: core.Message) -> core.Message {
+    match message {
+        .Assistant { message } => core.Message.Assistant { message: turn_assistant(mut ids, message) },
+        .ToolResult { message } => core.Message.ToolResult { message: turn_tool_result(mut ids, message) },
+        _ => message.clone(),
+    }
+}
+
+fn turn_usage_step(usage: core.Usage) -> core.CallUsage {
+    core.CallUsage {
+        input_tokens: .Some(usage.input),
+        output_tokens: .Some(usage.output),
+        cache_read_tokens: .Some(usage.cache_read),
+        cache_write_tokens: .Some(usage.cache_write),
+        cache_write1h_tokens: .Some(usage.cache_write_1h ?? 0.0),
+        cache_write1h_present: true,
+        reasoning_tokens: .Some(usage.reasoning ?? 0.0),
+    }
+}
+
+// ─── Question stopper ────────────────────────────────────────────────────────
+
+// A posed question, a posed practice problem or a concluded probe ends the
+// turn: the learner answers in the next request.
+fn turn_should_stop(kind: core.SessionKind, turn: core.FinishedTurn) -> bool {
+    let posed: Vec<str> = []
+    let probes: Vec<str> = []
+    for block in turn.message.content {
+        if block is .ToolCall { call } {
+            if core.is_question_tool(call.name) || (kind is core.SessionKind.Practice && call.name == core.practice_problem_tool()) {
+                posed.push(call.id.clone())
+            } else if kind is core.SessionKind.Prober && call.name == "probe_done" {
+                probes.push(call.id.clone())
+            }
+        }
+    }
+    let all_clean = posed.len() > 0u64
+    for id in posed {
+        let clean = false
+        for result in turn.tool_results {
+            if result.tool_call_id == id { clean = !(result.is_error ?? false) }
+        }
+        if !clean { all_clean = false }
+    }
+    if all_clean { return true }
+    for id in probes {
+        for result in turn.tool_results {
+            if result.tool_call_id != id || (result.is_error ?? false) { continue }
+            let details: std.json.Value = result.details ?? std.json.Value.Null
+            if !(core.obj_get(details, "ok") is .Some(std.json.Value.Bool { value: false })) { return true }
+        }
+    }
+    false
+}
+
+// ─── Loop services ───────────────────────────────────────────────────────────
+
+layer LiveHost(
+    log: view std.sync.Mutex<TurnLog>,
+    rt: view JobRuntime,
+    waker: view std.sys.Waker,
+    control: view core.AgentControl,
+    job: TurnJob,
+    kind: core.SessionKind,
+): core.AgentHost {
+    fn emit(event: core.AgentEvent) {
+        if event is .MessageUpdate { message } && turn_nothing_yet(message) { return }
+        let (frame, chunk) = log.with { mut state => turn_record(mut state, event) }
+        turn_frame(rt, waker, job, frame, chunk)
+    }
+
+    fn finish_turn(turn: core.FinishedTurn) -> core.TurnDecision {
+        if turn_should_stop(kind, turn) { return core.TurnDecision.End }
+        // The loop looks at the steering queue right after this.
+        for steer in runtime_take_steers(rt, job.chat_id, job.turn_id) {
+            control.steer(core.parse_message(steer))
+        }
+        core.TurnDecision.Default
+    }
+
+    fn prepare_next_turn(_messages: Vec<core.Message>) -> Vec<core.Message> { [] }
+
+    fn prepare_request(_messages: Vec<core.Message>) -> Result<(), str> { .Ok(()) }
+
+    fn convert_to_llm(messages: Vec<core.Message>) -> Vec<core.Message> { core.agent_llm_messages(messages) }
+}
+
+// An opened but still empty block adds nothing to what `message_start` showed.
+// Sending it would let a view attach between it and the first words, where the
+// old server published both at once.
+fn turn_nothing_yet(message: core.AssistantMessage) -> bool {
+    for block in message.content {
+        match block {
+            .Text { block: text } => if !text.text.is_empty() { return false },
+            .Thinking { block: thought } => if !thought.thinking.is_empty() { return false },
+            _ => return false,
+        }
+    }
+    true
+}
+
+// The wire frame of an event, after noting what it adds to the record.
+fn turn_record(mut state: TurnLog, event: core.AgentEvent) -> (std.json.Value, ChunkKind) {
+    let boundary = ChunkKind.Event { frees: .None }
+    match event {
+        .MessageStart { message } => {
+            if message is .Assistant { .. } { state.ids.table = std.Map.new<str, str>() }
+            let mapped = turn_message(mut state.ids, message)
+            (core.AgentEvent.MessageStart { message: mapped }.to_json(), boundary)
+        },
+        .MessageUpdate { message } => {
+            let mapped = turn_assistant(mut state.ids, message)
+            (core.AgentEvent.MessageUpdate { message: mapped }.to_json(), ChunkKind.Update { slot: "message" })
+        },
+        .MessageEnd { message } => {
+            let mapped = turn_message(mut state.ids, message)
+            state.added.push(mapped.to_json())
+            if mapped is .Assistant { message: reply } {
+                if reply.stop_reason != .Some(core.StopReason.Aborted) && reply.usage is .Some(usage) {
+                    state.steps.push(turn_usage_step(usage))
+                }
+            }
+            (core.AgentEvent.MessageEnd { message: mapped }.to_json(), ChunkKind.Event { frees: .Some("message") })
+        },
+        .ToolExecutionStart { tool_call_id, tool_name, args } => (core.AgentEvent.ToolExecutionStart {
+            tool_call_id: core.call_ids_map(mut state.ids, tool_call_id),
+            tool_name: tool_name.clone(),
+            args: args.clone(),
+        }.to_json(), boundary),
+        .ToolExecutionEnd { tool_call_id, tool_name, result, is_error, duration_ms } => (core.AgentEvent.ToolExecutionEnd {
+            tool_call_id: core.call_ids_map(mut state.ids, tool_call_id),
+            tool_name: tool_name.clone(),
+            result: result.clone(),
+            is_error,
+            duration_ms,
+        }.to_json(), boundary),
+        .TurnEnd { message, tool_results } => {
+            let reply = turn_assistant(mut state.ids, message)
+            let results: Vec<core.ToolResultMessage> = []
+            for r in tool_results { results.push(turn_tool_result(mut state.ids, r)) }
+            (core.AgentEvent.TurnEnd { message: reply, tool_results: results }.to_json(), boundary)
+        },
+        .AgentEnd { .. } => {
+            let o = std.json.object()
+            o.push("type", core.json_str("agent_end"))
+            o.push("messages", core.json_list(state.added.clone()))
+            (o.finish(), boundary)
+        },
+        // The loop's own refusals are internals.
+        .Error { .. } => (turn_error_value(TURN_REPLY_FAILED), boundary),
+        .AgentStart | .TurnStart => (event.to_json(), boundary),
+    }
+}
+
+layer LiveTools(
+    data_dir: str,
+    chat_id: str,
+    move gate: core.PracticeGate,
+    move plans: std.sync.Shared<PlanLink>,
+): core.AgentTools needs { std.sys.Fs } {
+    defer turn_release_link(move plans)
+
+    fn run(invocation: core.ToolInvocation) -> core.ToolReturn {
+        // plan_init writes the chat file, so it runs where data_lock can be taken.
+        let found: Option<core.ToolReturn> = if invocation.tool_name == "plan_init" {
+            .Some(turn_ask_plan(plans, invocation))
+        } else {
+            turn_run_tool(data_dir, chat_id, gate, invocation)
+        }
+        match found {
+            .Some(value) => value,
+            .None => core.ToolReturn.Failed { message: "Tool not found" },
+        }
+    }
+}
+
+struct PlanLink {
+    requests: std.sync.Channel<core.ToolInvocation>,
+    replies: std.sync.Channel<core.ToolReturn>,
+}
+
+fn turn_link_new() -> std.sync.Shared<PlanLink> {
+    std.sync.Shared.new(PlanLink {
+        requests: std.sync.Channel.new(1u64),
+        replies: std.sync.Channel.new(1u64),
+    })
+}
+
+fn turn_release_link(move link: std.sync.Shared<PlanLink>) {
+    std.sync.Shared.release_with(move link) { move value =>
+        let PlanLink { requests, replies } = move value
+        std.sync.Channel.release(move requests)
+        std.sync.Channel.release(move replies)
+    }
+}
+
+fn turn_recv_reply(link: view PlanLink) -> Option<core.ToolReturn> {
+    try { .Some(link.replies.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+}
+
+fn turn_recv_request(link: view PlanLink) -> Option<core.ToolInvocation> {
+    try { .Some(link.requests.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+}
+
+fn turn_ask_plan(link: view std.sync.Shared<PlanLink>, invocation: core.ToolInvocation) -> core.ToolReturn {
+    let asked: core.ToolInvocation = invocation.clone()
+    let sent: bool = std.sync.Shared.with(link) { value => value.requests.send(asked.clone()).is_ok() }
+    let reply: Option<core.ToolReturn> = if sent {
+        std.sync.Shared.with(link) { value => turn_recv_reply(value) }
+    } else {
+        .None
+    }
+    reply ?? core.ToolReturn.Failed { message: "Operation aborted" }
+}
+
+fn turn_send_reply(link: view PlanLink, reply: core.ToolReturn) {
+    let _ = link.replies.send(reply.clone()).is_ok()
+}
+
+fn turn_run_tool_locked(data_lock: view std.sync.Mutex<()>, data_dir: str, chat_id: str, invocation: core.ToolInvocation) -> Option<core.ToolReturn> needs { std.sys.Fs } {
+    std.sync.Mutex.with<(), Option<core.ToolReturn>>(data_lock, |mut _u: ()| -> Option<core.ToolReturn> {
+        let gate = core.create_practice_gate(data_dir, chat_id)
+        turn_run_tool(data_dir, chat_id, gate, invocation)
+    })
+}
+
+// Answers plan_init calls until the link's requests are closed.
+fn turn_serve_plans(
+    link: view std.sync.Shared<PlanLink>,
+    data_dir: str,
+    chat_id: str,
+    data_lock: view std.sync.Mutex<()>,
+) needs { std.sys.Fs } {
+    loop {
+        let asked: Option<core.ToolInvocation> = std.sync.Shared.with(link) { value => turn_recv_request(value) }
+        let invocation: core.ToolInvocation = match asked {
+            .Some(value) => value,
+            .None => break,
+        }
+        let found: Option<core.ToolReturn> = turn_run_tool_locked(data_lock, data_dir, chat_id, invocation)
+        let reply: core.ToolReturn = found ?? core.ToolReturn.Failed { message: "Tool not found" }
+        std.sync.Shared.with(link) { value => turn_send_reply(value, reply) }
+    }
+}
+
+// The probe handoff is queued from the saved record once the turn is over.
+fn turn_run_tool(data_dir: str, chat_id: str, gate: view core.PracticeGate, invocation: core.ToolInvocation) -> Option<core.ToolReturn> needs { std.sys.Fs } {
+    let context = core.LearnContext { data_dir: data_dir.clone(), chat_id: chat_id.clone() }
+    core.run_learning_tool(context, gate, |_chat: str| {}, invocation)
+}
+
+// The tools of a turn. File, search, research and demo tools are not ported:
+// register them here when they are.
+fn turn_registry(names: Vec<str>) -> std.Result<core.ToolRegistry, str> {
+    let registry = core.ToolRegistry.new()
+    for name in names {
+        match name {
+            "probe" => core.register_prober_quiz_tool(mut registry, false)?,
+            "recall" => core.register_prober_quiz_tool(mut registry, true)?,
+            "quiz" => core.register_teacher_quiz_tool(mut registry, false)?,
+            "explain" => core.register_teacher_quiz_tool(mut registry, true)?,
+            "ask_user_question" => core.register_ask_user_question(mut registry)?,
+            "probe_done" => core.register_probe_done(mut registry)?,
+            "plan_init" => core.register_plan_tools(mut registry)?,
+            "list_sessions" => core.register_graph_tools(mut registry)?,
+            "problem" => core.register_practice_tools(mut registry)?,
+            _ => {},
+        }
+    }
+    .Ok(registry)
+}
+
+// ─── The turn ────────────────────────────────────────────────────────────────
+
+struct TurnPlan {
+    config: core.AgentConfig,
+    kind: core.SessionKind,
+    transcript: Vec<core.Message>,
+    record: Vec<std.json.Value>,
+}
+
+fn turn_session_kind(record: core.ChatRecord, messages: [std.json.Value]) -> core.SessionKind {
+    match record.kind() {
+        .Some { value: "practice" } => core.SessionKind.Practice,
+        .Some { value: "free" } => core.SessionKind.Free,
+        _ => if core.probe_done_result_ids(messages).len() > 0u64 { core.SessionKind.Teacher } else { core.SessionKind.Prober },
+    }
+}
+
+fn turn_saved_messages(record: core.ChatRecord) -> Vec<std.json.Value> {
+    core.json_items(record.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
+}
+
+// Appends the wake's markers to the record before the model sees them.
+fn turn_save_wake(paths: core.Paths, data_lock: view std.sync.Mutex<()>, chat: str, steers: Vec<std.json.Value>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Mutex.with<(), Result<(), str>>(data_lock, |mut _u: ()| -> Result<(), str> {
+        let record = match core.get_chat(paths.data, chat) {
+            .Some { value } => value,
+            .None => return .Err("Chat not found"),
+        }
+        let merged = turn_saved_messages(record)
+        for steer in steers {
+            if !steer_delivered(merged.view_of(), core.obj_get_str(steer, "id") ?? "") { merged.push(steer.clone()) }
+        }
+        core.save_messages(paths.data, chat, core.json_list(merged), false)
+    })
+}
+
+fn turn_prepare(paths: core.Paths, key_store: core.KeyStore, job: TurnJob) -> Result<TurnPlan, str> needs { std.sys.Fs, std.sys.Env } {
+    let chat: str = core.decode_internal_str(job.chat_id)
+    let record = match core.get_chat(paths.data, chat) {
+        .Some { value } => value,
+        .None => return .Err("Chat not found"),
+    }
+    let messages = turn_saved_messages(record)
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let defaults = load_defaults_or_empty(paths.shared_data_dir)
+    let user_settings = core.read_settings(paths, dictation)
+    let target = match core.resolve_turn(paths, key_store, user_settings, defaults, dictation, Vec.new<core.Model>(), core.TurnRequest.Conversation { chat_settings: record.settings() }) {
+        .Ok { value } => value,
+        .Err { .. } => return .Err("The selected model is unavailable."),
+    }
+    let effective = core.resolve_settings(user_settings, defaults, dictation)
+    let kind = turn_session_kind(record, messages.view_of())
+    let turn = core.SessionTurn {
+        model_provider: target.model.provider.clone(),
+        model_id: target.model.id.clone(),
+        switches: effective.agent.prompts.clone(),
+        tools: effective.agent.tools.clone(),
+        graph_tools: core.graph_tools_enabled(effective),
+    }
+    let grammar = match core.load_prompt_grammar(paths.shared_data_dir) {
+        .Some { value } => value,
+        .None => return .Err("The prompt grammar is missing"),
+    }
+    let prompt = core.without_delivery_rule(core.compose_system_prompt(kind, turn, paths.prompts_dir, paths.prompts_override_dir, grammar))
+    let registry = match turn_registry(core.session_tool_names(kind, turn)) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let drops: std.Set<str> = match job.work {
+        .Chat { retry: true } => core.retry_drop_ids(messages.view_of()),
+        _ => std.Set.new<str>(),
+    }
+    let transcript: Vec<core.Message> = []
+    for m in messages {
+        if !drops.contains(core.json_get_istr(m, "id") ?? "") { transcript.push(core.parse_message(m)) }
+    }
+    .Ok(TurnPlan {
+        config: core.AgentConfig {
+            target,
+            system_prompt: .Some(prompt),
+            session_id: chat,
+            registry,
+            hooks: core.Hooks.new(),
+        },
+        kind,
+        transcript,
+        record: messages,
+    })
+}
+
+// Stops the loop when the server cancels the turn.
+fn turn_relay_abort(stop: std.tasks.CancelToken, abort: view std.tasks.CancelSource, done: view std.tasks.CancelSource) needs { std.tasks.Tasks } {
+    while !done.token().is_cancelled() {
+        if stop.wait_timeout(20000000u64) {
+            abort.cancel()
+            return
+        }
+    }
+}
+
+fn turn_run_loop(
+    plan: TurnPlan,
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    job: TurnJob,
+    rt: view JobRuntime,
+    waker: view std.sys.Waker,
+    stop: std.tasks.CancelToken,
+    log: view std.sync.Mutex<TurnLog>,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client } {
+    let chat: str = core.decode_internal_str(job.chat_id)
+    let gate = core.create_practice_gate(data_dir, chat)
+    let control = core.AgentControl.new()
+    let done: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let plans: std.sync.Shared<PlanLink> = turn_link_new()
+    if stop.is_cancelled() { control.abort() }
+    let abort: std.tasks.CancelSource = control.cancel.share()
+    // Parked messages join the first request.
+    for steer in runtime_take_steers(rt, job.chat_id, job.turn_id) {
+        control.steer(core.parse_message(steer))
+    }
+    scope {
+        let relay = fork { turn_relay_abort(stop, abort, done) }
+        let planner = fork { turn_serve_plans(plans, data_dir, chat, data_lock) }
+        turn_run_agent(plan, data_dir, job, rt, waker, control, move gate, plans, log)
+        done.cancel()
+        std.tasks.Task.join_ok<()>(move relay)
+        std.sync.Shared.with(plans) { value => std.sync.Channel.close(value.requests) }
+        std.tasks.Task.join_ok<()>(move planner)
+    }
+    std.tasks.CancelSource.close(move done)
+    std.tasks.CancelSource.close(move abort)
+    turn_release_link(move plans)
+    control.close()
+}
+
+// The agent loop on a client that allows what the model's endpoint may.
+fn turn_run_agent(
+    plan: TurnPlan,
+    data_dir: str,
+    job: TurnJob,
+    rt: view JobRuntime,
+    waker: view std.sys.Waker,
+    control: view core.AgentControl,
+    move gate: core.PracticeGate,
+    plans: view std.sync.Shared<PlanLink>,
+    log: view std.sync.Mutex<TurnLog>,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client } {
+    let chat: str = core.decode_internal_str(job.chat_id)
+    let transcript: Vec<core.Message> = plan.transcript.clone()
+    provide { http.Client.Reactor(core.transport_client_config(core.agent_trust(plan.config.target))) } {
+        provide {
+            core.Llm.Live,
+            LiveHost(log, rt, waker, control, job, plan.kind),
+            LiveTools(data_dir, chat, move gate, std.sync.Shared.share(plans)),
+        } {
+            core.run_agent(plan.config, control, mut transcript, [])
+        }
+    }
+}
+
+// ─── Settlement ──────────────────────────────────────────────────────────────
+
+fn turn_with_id(message: std.json.Value, id: str) -> std.json.Value {
+    let o = std.json.object()
+    for entry in core.object_entries(message) { o.push(entry.0.clone(), entry.1.clone()) }
+    o.push("id", core.json_str(core.encode_plain_str(id)))
+    o.finish()
+}
+
+// The placeholder of a posed question is never saved: the learner's answer is
+// the call's real result. Failed calls are kept for the retry.
+fn turn_is_placeholder(message: std.json.Value) -> bool {
+    (core.json_get_plain(message, "role") ?? "") == "toolResult" &&
+        core.is_question_tool(core.json_get_plain(message, "toolName") ?? "") &&
+        !(core.obj_get(message, "isError") is .Some(std.json.Value.Bool { value: true }))
+}
+
+// Appends the turn's messages to the record. Returns them as saved.
+fn turn_persist(paths: core.Paths, chat: str, added: Vec<std.json.Value>) -> Result<Vec<std.json.Value>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let record = match core.get_chat(paths.data, chat) {
+        .Some { value } => value,
+        .None => return .Err("Chat not found"),
+    }
+    let saved = turn_saved_messages(record)
+    let stamped: Vec<std.json.Value> = []
+    for message in added {
+        if turn_is_placeholder(message) { continue }
+        if core.obj_get(message, "id") is .Some(_) {
+            stamped.push(message.clone())
+        } else {
+            let id = try { core.new_message_id()? } catch { std.os.Errno { .. } => return .Err("no random source") }
+            stamped.push(turn_with_id(message, id))
+        }
+    }
+    let now_ms: u64 = (std.time.wall_ns() / 1000000i64).to_u64()
+    let suffix = try { core.random_hex(4u64)? } catch { std.os.Errno { .. } => return .Err("no random source") }
+    let block = core.plan_block_for(saved.view_of(), stamped.view_of(), core.obj_get(record.raw, "tree"), core.encode_plain_str("pb_${core.base36_u64(now_ms)}_$suffix"), now_ms, core.iso_now())
+    let merged: Vec<std.json.Value> = []
+    for m in saved { merged.push(m.clone()) }
+    for m in stamped { merged.push(m.clone()) }
+    if block is .Some(marker) { merged.push(marker) }
+    core.save_messages(paths.data, chat, core.json_list(merged), false)?
+    .Ok(stamped)
+}
+
+fn turn_save_usage(paths: core.Paths, chat: str, model: str, stamped: Vec<std.json.Value>, steps: Vec<core.CallUsage>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if steps.len() == 0u64 { return }
+    let response: str = ""
+    for m in stamped {
+        if response.is_empty() && (core.json_get_plain(m, "role") ?? "") == "assistant" {
+            response = core.decode_internal_str(core.json_get_istr(m, "id") ?? "")
+        }
+    }
+    if response.is_empty() { return }
+    let id = try { core.uuid_v4()? } catch { std.os.Errno { .. } => return }
+    // Best effort: the reply is already saved.
+    let _ = core.append_turn_usage(paths.data, chat, core.TurnUsage { id, message_id: response, at: core.iso_now(), model: model.clone(), steps: steps.clone() }, false)
+}
+
+fn turn_settle(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    job: TurnJob,
+    rt: view JobRuntime,
+    waker: view std.sys.Waker,
+    model: str,
+    log: view std.sync.Mutex<TurnLog>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let chat: str = core.decode_internal_str(job.chat_id)
+    let added: Vec<std.json.Value> = log.with { mut state => state.added.clone() }
+    let steps: Vec<core.CallUsage> = log.with { mut state => state.steps.clone() }
+    let saved: Result<Vec<std.json.Value>, str> = std.sync.Mutex.with<(), Result<Vec<std.json.Value>, str>>(data_lock, |mut _u: ()| -> Result<Vec<std.json.Value>, str> {
+        let result = turn_persist(paths, chat, added)
+        if result is .Ok { value } {
+            turn_save_usage(paths, chat, model, value, steps)
+        }
+        result
+    })
+    let failed = saved.is_err()
+    let persisted: Vec<std.json.Value> = match core.get_chat(paths.data, chat) {
+        .Some { value } => turn_saved_messages(value),
+        .None => Vec.new<std.json.Value>(),
+    }
+    if failed {
+        turn_report_error(rt, waker, job, TURN_SAVE_FAILED)
+    } else {
+        runtime_note_steers_durable(paths.data, data_lock, bus, rt, job.chat_id, persisted.view_of())
+    }
+    runtime_reconcile_user_steers(rt, job.chat_id, persisted.view_of())
+    runtime_settle_steers(paths.data, data_lock, bus, rt, job.chat_id, persisted.view_of(), failed, .Some(job.turn_id))
+}
+
+/// Runs turns against the configured providers.
+pub layer LiveTurnRunner(
+    move paths: core.Paths,
+): TurnRunner needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client } {
+    fn ready() -> bool { true }
+
+    fn run(job: TurnJob, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken, data_lock: view std.sync.Mutex<()>, key_store: view core.KeyStore, bus: core.EventBus) -> i64 fails { TurnFailed } {
+        if job.work is .Respawn { .. } {
+            fail TurnFailed { message: "background jobs are not available" }
+        }
+        let _ = turn_publish(rt.turns, waker, TurnChunk { chat_id: job.chat_id.clone(), turn_id: job.turn_id, data: "", kind: ChunkKind.Begin })
+        let chat: str = core.decode_internal_str(job.chat_id)
+        if job.work is .Wake { steers, .. } {
+            if turn_save_wake(paths, data_lock, chat, steers) is .Err(problem) {
+                turn_report_error(rt, waker, job, TURN_REPLY_FAILED)
+                fail TurnFailed { message: problem }
+            }
+            runtime_note_steers_durable(paths.data, data_lock, bus, rt, job.chat_id, steers.view_of())
+        } else {
+            runtime_foreground_turn(rt, job.chat_id)
+        }
+        runtime_restore_pending_deliveries(paths.data, data_lock, bus, rt, job.chat_id)
+        let plan = match turn_prepare(paths, key_store, job) {
+            .Ok { value } => value,
+            .Err { error } => {
+                turn_report_error(rt, waker, job, TURN_REPLY_FAILED)
+                fail TurnFailed { message: error }
+            },
+        }
+        let model: str = "${plan.config.target.model.provider}:${plan.config.target.model.id}"
+        let log: std.sync.Mutex<TurnLog> = std.sync.Mutex.new(TurnLog {
+            ids: core.call_ids_new(plan.record.view_of()),
+            added: Vec.new<std.json.Value>(),
+            steps: Vec.new<core.CallUsage>(),
+        })
+        turn_run_loop(plan, paths.data, data_lock, job, rt, waker, cancel, log)
+        turn_settle(paths, data_lock, bus, job, rt, waker, model, log)
+        let _ = std.sync.Mutex.into_inner(move log)
+        200i64
+    }
+}

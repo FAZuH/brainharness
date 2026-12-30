@@ -700,6 +700,8 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
 }
 
 const EVENTS_MAX_QUEUE_BYTES: u64 = 262_144u64
+// A late viewer gets the whole turn so far in one write.
+const LIVE_MAX_QUEUE_BYTES: u64 = 67_108_864u64
 const EVENTS_FLUSH_STEPS: u64 = 16u64
 const NO_FD_SIGNAL_POLL_MS: u64 = 50u64
 
@@ -957,6 +959,7 @@ priv struct ServerState {
     price_catalog: core.PriceCatalog,
     model_catalog_cache: ModelCatalogCache,
     stt: SttHost,
+    live: LiveHub,
 }
 
 priv fn server_state_new(move paths: core.Paths) -> ServerState needs { std.sys.Fs, std.sys.Env } {
@@ -968,11 +971,12 @@ priv fn server_state_new(move paths: core.Paths) -> ServerState needs { std.sys.
         price_catalog: core.load_price_catalog(),
         model_catalog_cache: model_catalog_cache_new(),
         stt: stt_host_new(),
+        live: live_hub_new(),
     }
 }
 
 priv fn server_state_close(move state: ServerState) {
-    let ServerState { paths, data_lock, job_runtime, sub_store, price_catalog, model_catalog_cache, stt } = move state
+    let ServerState { paths, data_lock, job_runtime, sub_store, price_catalog, model_catalog_cache, stt, live } = move state
     stt_host_close(move stt)
     let _ = paths
     let _ = price_catalog
@@ -980,6 +984,7 @@ priv fn server_state_close(move state: ServerState) {
     job_runtime_close(move job_runtime)
     core.subscription_store_close(move sub_store)
     model_catalog_cache_close(move model_catalog_cache)
+    live_hub_close(move live)
 }
 
 priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig, streams: view EventStreams, state: view ServerState, key_store: view core.KeyStore): http.StreamApp needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, http.Client } {
@@ -1040,6 +1045,44 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
                 },
             }
         }
+        // A running turn is followed on this connection; an idle chat falls
+        // through to the one-shot answer.
+        if wire.head.method is http.Method.Get {
+            if parse_chat_extra_target(collapse_slashes(path)) is .Some(ChatExtraTarget.Stream { id: chat }) {
+                let config = config_from_env()
+                config.url_host = url_host.clone()
+                config.scheme = scheme.clone()
+                match check(method_name(wire.head.method), path, headers, config) {
+                    .Some { value } => {
+                        http.write_response(mut tx, refusal_response(value), date, close, http.BodyMode.Full)
+                        return http.StreamAction.Respond
+                    },
+                    .None => {},
+                }
+                let chat_id: str = core.encode_plain_str(chat)
+                if core.get_chat(state.paths.data, chat).is_some() {
+                    if !runtime_is_turn_running(state.job_runtime, chat_id) {
+                        http.write_response(mut tx, settled_turn_response(live_failure(state.live, chat_id)), date, close, http.BodyMode.Full)
+                        return http.StreamAction.Respond
+                    }
+                    live_attach(state.live, id, chat_id)
+                    let rw = http.begin_response_minor(mut tx, 200u16, date, wire.head.minor)
+                    http.push_header_lines(
+                        mut tx,
+                        rw,
+                        "Content-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\n",
+                    )
+                    http.finish_headers(mut tx, move rw)
+                    return http.StreamAction.StartSse {
+                        config: http.SseConfig {
+                            max_queue_bytes: LIVE_MAX_QUEUE_BYTES,
+                            heartbeat_ms: 0u64,
+                            write_timeout_ms: 0u64,
+                        },
+                    }
+                }
+            }
+        }
         let body_bytes = http.Request.body_bytes(req)
         if stt_host_enabled(state.stt) {
             let config = config_from_env()
@@ -1080,6 +1123,7 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
     fn on_stream_close(id: http.ConnId, _reason: http.StreamCloseReason) {
         event_streams_remove(streams, id.raw())
         stt_cancel(state.stt, id.raw())
+        live_detach(state.live, id.raw())
     }
 
     fn on_upgrade_detach(move detached: http.DetachedConn) {
@@ -1270,10 +1314,7 @@ priv fn bind_server() -> Result<Bound, str> needs { std.sys.Env, std.sys.Net, st
 
 const TURN_CHUNKS_PER_STEP: u64 = 256u64
 
-// The per-chat stream that will carry these does not exist yet.
-priv fn seam_deliver_turn_chunk(_chunk: TurnChunk) {}
-
-priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32, streams: EventStreams, state: view ServerState, clis: view core.CliCatalog) -> Result<u8, str>
+priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32, streams: EventStreams, state: view ServerState, key_store: view core.KeyStore, clis: view core.CliCatalog) -> Result<u8, str>
     needs { std.sys.Host, http.StreamApp, TurnRunner, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
@@ -1296,7 +1337,7 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0u64..TURN_RUNNERS {
             workers.push_linear(fork {
-                run_turn_worker(state.paths.data, state.data_lock, streams.events.bus, state.job_runtime, waker)
+                run_turn_worker(state.paths.data, state.data_lock, streams.events.bus, state.job_runtime, waker, key_store)
             })
         }
         defer workers.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
@@ -1325,7 +1366,11 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
             } else if reactor.is_draining() {
                 .None
             } else {
-                let ping_cap = next_event_wait_ms(reactor, streams, before_ms)
+                let events_cap = next_event_wait_ms(reactor, streams, before_ms)
+                let ping_cap = match live_wait_ms(state.live, before_ms) {
+                    .Some { value } => cap_wait_ms(events_cap, value),
+                    .None => events_cap,
+                }
                 if cycle.sig_fd is .None { cap_wait_ms(ping_cap, NO_FD_SIGNAL_POLL_MS) } else { ping_cap }
             }
             reactor.wait_until(before_ms, wait_cap)?
@@ -1340,9 +1385,11 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
             let chunks: Vec<TurnChunk> = Vec.new()
             let more_chunks = turn_drain_chunks(state.job_runtime.turns, mut chunks, TURN_CHUNKS_PER_STEP)
             for chunk in chunks {
-                seam_deliver_turn_chunk(chunk)
+                live_deliver(state.live, chunk, now.ms)
             }
             stt_flush(mut reactor, transport, state.stt, now)
+            live_flush_due(state.live, now.ms)
+            let _ = live_write(state.live, mut reactor, transport, now.ms)
             has_more = flush_event_streams(mut reactor, transport, streams, now.ms) || more_chunks
         }
     }
@@ -1355,7 +1402,25 @@ priv fn run_server(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
 {
     let fetch_config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.DnsLookup, http.ClientFetch(fetch_config), ServerStreamApp(move url_host, move static_config, streams, state, key_store) } {
-        serve_loop(listener, watcher, addr, streams, state, key_store.clis)?
+        serve_loop(listener, watcher, addr, streams, state, key_store, key_store.clis)?
+    }
+}
+
+// The turn runner keeps the client outside this function; handlers get their own.
+priv fn run_live_server(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32, move url_host: str, move static_config: StaticConfig, streams: view EventStreams, state: view ServerState, key_store: view core.KeyStore) -> Result<u8, str>
+    needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, http.ClientReactorCtrl, http.Client }
+    fails { std.sys.IoError }
+{
+    // Workers read the environment too, so they get an immutable copy of it.
+    provide { std.sys.Env.Snapshot, LiveTurnRunner(state.paths.clone()) } {
+        run_server(listener, watcher, addr, move url_host, move static_config, streams, state, key_store)?
+    }
+}
+
+priv fn parse_flush_ms(raw: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(raw.trim())?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
     }
 }
 
@@ -1394,9 +1459,22 @@ pub fn main() -> u8 needs { std.sys.Host } {
     core.key_store_init_env(key_store, paths)
     let state = server_state_new(move paths)
     defer server_state_close(move state)
-    let outcome: Result<u8, str> = provide { std.tasks.PoolTasks, NoTurnRunner } {
+    if std.sys.Env.var("LH_UPDATE_FLUSH_MS") is .Some(raw) {
+        match parse_flush_ms(raw) {
+            .Some { value } => live_set_flush_ms(state.live, value),
+            .None => {},
+        }
+    }
+    // Model endpoints are reached through this client; each turn narrows it to
+    // what its own endpoint may reach.
+    let turn_client = core.transport_client_config(core.EndpointTrust.Configured)
+    let outcome: Result<u8, str> = provide {
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(turn_client),
+    } {
         try {
-            run_server(bound.listener, watcher, bound.addr, move bound.url_host, move static_config, streams, state, key_store)?
+            run_live_server(bound.listener, watcher, bound.addr, move bound.url_host, move static_config, streams, state, key_store)?
         } catch {
             std.sys.IoError { kind, .. } => .Err("$kind"),
         }

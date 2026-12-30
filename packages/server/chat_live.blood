@@ -1,0 +1,283 @@
+namespace server
+
+// The live view of running turns (old runtime/pi/ui-stream.ts): a replay log
+// per chat and the SSE connections following it. Only the server loop writes
+// frames, from the chunks turn workers queue and from GET .../stream.
+
+const LIVE_FLUSH_MS: u64 = 100u64
+
+const LIVE_DONE: str = "data: [DONE]\n\n"
+
+struct LiveChat {
+    // 0 until the first frame of a turn arrives.
+    turn_id: u64,
+    log: Vec<str>,
+    // Log position of the snapshot each running slot may still replace.
+    slots: std.Map<str, u64>,
+    // Updates held back until the flush window ends, oldest slot first.
+    order: Vec<str>,
+    pending: std.Map<str, str>,
+    due_ms: u64,
+    subs: Vec<u64>,
+}
+
+struct LiveConn {
+    id: http.ConnId,
+    chat_id: str,
+    out: str,
+    closing: bool,
+}
+
+struct LiveState {
+    chats: std.Map<str, LiveChat>,
+    conns: std.Map<u64, LiveConn>,
+    // The last settlement failure of a chat, until its next turn begins.
+    failures: std.Map<str, str>,
+    flush_ms: u64,
+}
+
+pub struct LiveHub {
+    state: std.sync.Mutex<LiveState>,
+}
+
+pub fn live_hub_new() -> LiveHub {
+    LiveHub {
+        state: std.sync.Mutex.new(LiveState {
+            chats: std.Map.new<str, LiveChat>(),
+            conns: std.Map.new<u64, LiveConn>(),
+            failures: std.Map.new<str, str>(),
+            flush_ms: LIVE_FLUSH_MS,
+        }),
+    }
+}
+
+pub fn live_hub_close(move hub: LiveHub) {
+    let LiveHub { state } = move hub
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn live_set_flush_ms(hub: view LiveHub, ms: u64) {
+    hub.state.with { mut st => st.flush_ms = ms }
+}
+
+pub fn live_frame(data: str) -> str {
+    "data: $data\n\n"
+}
+
+fn live_chat_new() -> LiveChat {
+    LiveChat {
+        turn_id: 0u64,
+        log: Vec.new<str>(),
+        slots: std.Map.new<str, u64>(),
+        order: Vec.new<str>(),
+        pending: std.Map.new<str, str>(),
+        due_ms: 0u64,
+        subs: Vec.new<u64>(),
+    }
+}
+
+// Ends every view of a chat's turn.
+fn live_end_chat(mut st: LiveState, chat_id: str) {
+    if st.chats.remove(chat_id) is .Some(chat) {
+        live_flush_chat(mut st, mut chat)
+        for key in chat.subs {
+            if st.conns.remove(key) is .Some(conn) {
+                conn.out.push(LIVE_DONE)
+                conn.closing = true
+                st.conns.insert(key, conn)
+            }
+        }
+    }
+}
+
+// The entry `turn_id` writes to, or `None` for a frame of an older turn.
+fn live_turn_chat(mut st: LiveState, chat_id: str, turn_id: u64) -> Option<LiveChat> {
+    if st.chats.lookup(chat_id) is .Some { value } {
+        if value.turn_id > turn_id { return .None }
+        if value.turn_id != 0u64 && value.turn_id < turn_id { live_end_chat(mut st, chat_id) }
+    }
+    let chat: LiveChat = st.chats.remove(chat_id) ?? live_chat_new()
+    chat.turn_id = turn_id
+    .Some(chat)
+}
+
+fn live_send(mut st: LiveState, subs: Vec<u64>, text: str) {
+    for key in subs {
+        if st.conns.remove(key) is .Some(conn) {
+            conn.out.push(text)
+            st.conns.insert(key, conn)
+        }
+    }
+}
+
+fn live_flush_chat(mut st: LiveState, mut chat: LiveChat) {
+    for slot in chat.order {
+        if chat.pending.lookup(slot) is .Some { value } { live_send(mut st, chat.subs, value) }
+    }
+    chat.order = Vec.new<str>()
+    chat.pending = std.Map.new<str, str>()
+    chat.due_ms = 0u64
+}
+
+/// Takes one chunk from a turn worker.
+pub fn live_deliver(hub: view LiveHub, chunk: TurnChunk, now_ms: u64) {
+    let chat_id: str = chunk.chat_id.clone()
+    hub.state.with { mut st =>
+        match chunk.kind {
+            .Begin => { let _ = st.failures.remove(chat_id) },
+            .Failure => st.failures.insert(chat_id.clone(), chunk.data.clone()),
+            .Close => {
+                if st.chats.lookup(chat_id) is .Some { value } {
+                    if value.turn_id <= chunk.turn_id || chunk.turn_id == 0u64 { live_end_chat(mut st, chat_id) }
+                }
+            },
+            .Update { slot } => {
+                if live_turn_chat(mut st, chat_id, chunk.turn_id) is .Some(chat) {
+                    let frame = live_frame(chunk.data)
+                    match chat.slots.lookup(slot) {
+                        .Some { value } => chat.log[value] = frame.clone(),
+                        .None => {
+                            chat.slots.insert(slot.clone(), chat.log.len())
+                            chat.log.push(frame.clone())
+                        },
+                    }
+                    if !chat.pending.contains(slot) { chat.order.push(slot.clone()) }
+                    chat.pending.insert(slot.clone(), frame)
+                    if chat.due_ms == 0u64 { chat.due_ms = now_ms + st.flush_ms }
+                    st.chats.insert(chat_id.clone(), chat)
+                }
+            },
+            .Event { frees } => {
+                if live_turn_chat(mut st, chat_id, chunk.turn_id) is .Some(chat) {
+                    if frees is .Some(slot) { let _ = chat.slots.remove(slot) }
+                    // Anything held back precedes this boundary on the wire.
+                    live_flush_chat(mut st, mut chat)
+                    let frame = live_frame(chunk.data)
+                    chat.log.push(frame.clone())
+                    live_send(mut st, chat.subs, frame)
+                    st.chats.insert(chat_id.clone(), chat)
+                }
+            },
+        }
+    }
+}
+
+pub fn live_failure(hub: view LiveHub, chat_id: str) -> Option<str> {
+    hub.state.with { mut st =>
+        match st.failures.lookup(chat_id) {
+            .Some { value } => .Some(value.clone()),
+            .None => .None,
+        }
+    }
+}
+
+/// Follows a running turn: everything so far, then what comes.
+pub fn live_attach(hub: view LiveHub, id: http.ConnId, chat_id: str) {
+    let key = id.raw()
+    hub.state.with { mut st =>
+        let chat: LiveChat = st.chats.remove(chat_id) ?? live_chat_new()
+        let replay = ""
+        for frame in chat.log { replay.push(frame) }
+        chat.subs.push(key)
+        st.conns.insert(key, LiveConn { id, chat_id: chat_id.clone(), out: replay, closing: false })
+        st.chats.insert(chat_id.clone(), chat)
+    }
+}
+
+/// A view leaving never stops the turn.
+pub fn live_detach(hub: view LiveHub, key: u64) {
+    hub.state.with { mut st =>
+        if st.conns.remove(key) is .Some(conn) {
+            if st.chats.remove(conn.chat_id) is .Some(chat) {
+                let rest: Vec<u64> = Vec.new()
+                for sub in chat.subs { if sub != key { rest.push(sub) } }
+                chat.subs = rest
+                st.chats.insert(conn.chat_id.clone(), chat)
+            }
+        }
+    }
+}
+
+/// Releases updates whose flush window ended.
+pub fn live_flush_due(hub: view LiveHub, now_ms: u64) {
+    hub.state.with { mut st =>
+        let due: Vec<str> = Vec.new()
+        for chat_id in st.chats.keys_view() {
+            if st.chats.lookup(chat_id) is .Some { value } {
+                if value.due_ms != 0u64 && value.due_ms <= now_ms { due.push(chat_id.clone()) }
+            }
+        }
+        for chat_id in due {
+            if st.chats.remove(chat_id) is .Some(chat) {
+                live_flush_chat(mut st, mut chat)
+                st.chats.insert(chat_id.clone(), chat)
+            }
+        }
+    }
+}
+
+/// How long the loop may sleep before this hub needs it again.
+pub fn live_wait_ms(hub: view LiveHub, now_ms: u64) -> Option<u64> {
+    hub.state.with { mut st =>
+        let best: Option<u64> = .None
+        for chat_id in st.chats.keys_view() {
+            if st.chats.lookup(chat_id) is .Some { value } {
+                if value.due_ms != 0u64 {
+                    let rem: u64 = if value.due_ms > now_ms { value.due_ms - now_ms } else { 0u64 }
+                    best = .Some(match best { .Some(old) => std.num.min(old, rem), .None => rem })
+                }
+            }
+        }
+        for key in st.conns.keys_view() {
+            if st.conns.lookup(key) is .Some { value } {
+                // A connection still draining is looked at again shortly.
+                if value.closing || !value.out.is_empty() {
+                    best = .Some(match best { .Some(old) => std.num.min(old, 10u64), .None => 10u64 })
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Writes queued frames and closes finished streams. True when it should run
+/// again at once.
+pub fn live_write(hub: view LiveHub, mut r: http.Reactor, t: http.SocketTransport, now_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let keys: Vec<u64> = hub.state.with { mut st =>
+        let out: Vec<u64> = Vec.new()
+        for key in st.conns.keys_view() { out.push(key) }
+        out
+    }
+    for key in keys {
+        let taken: Option<LiveConn> = hub.state.with { mut st => st.conns.remove(key) }
+        let conn: LiveConn = match taken {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let queued: u64 = match r.stream_queued(conn.id) {
+            .Some { value } => value,
+            .None => {
+                hub.state.with { mut st => st.conns.insert(key, conn.clone()) }
+                live_detach(hub, key)
+                continue
+            },
+        }
+        if queued == 0u64 && !conn.out.is_empty() {
+            let text: str = conn.out.clone()
+            conn.out = ""
+            match r.push_sse_raw_sockets(t, conn.id, std.bytes.of_str(text).view_of(), now_ms) {
+                http.SsePush.Sent | http.SsePush.Queued => {},
+                http.SsePush.Overflow | http.SsePush.Stale | http.SsePush.Closed => {
+                    hub.state.with { mut st => st.conns.insert(key, conn.clone()) }
+                    live_detach(hub, key)
+                    continue
+                },
+            }
+        } else if queued == 0u64 && conn.closing {
+            let _ = r.close_stream_sockets(t, conn.id)
+            continue
+        }
+        hub.state.with { mut st => st.conns.insert(key, conn.clone()) }
+    }
+    false
+}

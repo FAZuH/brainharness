@@ -1161,6 +1161,99 @@ priv fn rj_settle_wake_locked(
     rj_pump_locked(data_dir, bus, rt, chat_id)
 }
 
+// ─── Live turns ──────────────────────────────────────────────────────────────
+
+/// A turn the learner is waiting on lifts what a failed delivery parked.
+pub fn runtime_foreground_turn(rt: JobRuntime, chat_id: str) {
+    rt.state.with { mut st =>
+        let _ = st.failed_handoffs.remove(chat_id)
+        if st.queues.remove(chat_id) is .Some(queue) {
+            let next: Vec<QueuedSteer> = Vec.new()
+            for item in queue {
+                next.push(QueuedSteer {
+                    steer: item.steer.clone(),
+                    waking: item.waking,
+                    deferred: false,
+                    handed_to: item.handed_to,
+                    wake_agent: item.wake_agent,
+                })
+            }
+            st.queues.insert(chat_id.clone(), next)
+        }
+    }
+}
+
+/// Parks what the learner typed for the running turn. It stays until a saved
+/// transcript holds it, so a turn that ends first hands it to the next one.
+pub fn runtime_add_user_steer(rt: JobRuntime, chat_id: str, message: std.json.Value) {
+    rt.state.with { mut st =>
+        let entries: Vec<UserSteerEntry> = st.user_steers.remove(chat_id) ?? Vec.new<UserSteerEntry>()
+        entries.push(UserSteerEntry { message: message.clone(), handed_to: .None })
+        st.user_steers.insert(chat_id.clone(), entries)
+    }
+}
+
+/// The messages turn `turn_id` has not been given yet, marked as handed to it.
+pub fn runtime_take_steers(rt: JobRuntime, chat_id: str, turn_id: u64) -> Vec<std.json.Value> {
+    rt.state.with { mut st =>
+        let out: Vec<std.json.Value> = Vec.new()
+        if st.queues.remove(chat_id) is .Some(queue) {
+            let next: Vec<QueuedSteer> = Vec.new()
+            for item in queue {
+                if !item.waking && !item.deferred && item.handed_to.is_none() && rj_steer_custom_type(item.steer) != "probe-handoff" {
+                    out.push(item.steer.clone())
+                    next.push(QueuedSteer {
+                        steer: item.steer.clone(),
+                        waking: false,
+                        deferred: false,
+                        handed_to: .Some(turn_id),
+                        wake_agent: item.wake_agent,
+                    })
+                } else {
+                    next.push(item.clone())
+                }
+            }
+            st.queues.insert(chat_id.clone(), next)
+        }
+        if st.user_steers.remove(chat_id) is .Some(entries) {
+            let next: Vec<UserSteerEntry> = Vec.new()
+            for entry in entries {
+                if entry.handed_to != .Some(turn_id) { out.push(entry.message.clone()) }
+                next.push(UserSteerEntry { message: entry.message.clone(), handed_to: .Some(turn_id) })
+            }
+            st.user_steers.insert(chat_id.clone(), next)
+        }
+        out
+    }
+}
+
+/// Forgets the typed messages that reached the saved transcript.
+pub fn runtime_reconcile_user_steers(rt: JobRuntime, chat_id: str, persisted: [std.json.Value]) {
+    let saved: std.Set<str> = std.Set.new<str>()
+    for m in persisted {
+        if core.obj_get_str(m, "id") is .Some(id) { saved.insert(id) }
+    }
+    rt.state.with { mut st =>
+        if st.user_steers.remove(chat_id) is .Some(entries) {
+            let next: Vec<UserSteerEntry> = Vec.new()
+            for entry in entries {
+                if !saved.contains(rj_steer_id(entry.message)) {
+                    next.push(UserSteerEntry { message: entry.message.clone(), handed_to: .None })
+                }
+            }
+            if next.len() > 0u64 { st.user_steers.insert(chat_id.clone(), next) }
+        }
+    }
+}
+
+// A prober that just concluded owes the teacher its wake.
+priv fn rj_owe_probe_handoff_locked(data_dir: str, rt: JobRuntime, chat_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    if core.get_chat(data_dir, core.decode_internal_str(chat_id)) is .Some(saved) {
+        let messages = rj_chat_messages(saved)
+        let _ = rj_restore_probe_handoff_locked(rt, chat_id, messages.view_of(), false)
+    }
+}
+
 // Takes data_lock: call it only from a turn worker, never under a lock.
 pub fn runtime_finish_turn(
     data_dir: str,
@@ -1179,7 +1272,14 @@ pub fn runtime_finish_turn(
                     .Aborted => 200i64,
                     .Failed { .. } => -1i64,
                 }
+                runtime_unregister_turn(rt, job.chat_id)
+                if status == 200i64 { rj_owe_probe_handoff_locked(data_dir, rt, job.chat_id) }
                 rj_settle_wake_locked(data_dir, bus, rt, job.chat_id, fire_ids.clone(), status)
+            },
+            .Chat { .. } => {
+                runtime_unregister_turn(rt, job.chat_id)
+                if end is .Done { .. } { rj_owe_probe_handoff_locked(data_dir, rt, job.chat_id) }
+                rj_pump_locked(data_dir, bus, rt, job.chat_id)
             },
             .Respawn { job_id } => {
                 runtime_unregister_job_live(rt, job_id)

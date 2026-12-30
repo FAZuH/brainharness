@@ -1,40 +1,16 @@
 namespace server
 
-// Chat turn SSE reattach route (idle path) matching old-ts
-// handlers/routes/chats/[id]/stream/route.ts and runtime/turn-runs.ts.
-//
-// Seams left for the agent-turn step:
-// - seam_running_turn: no background agent turns run in Blood yet.
-// - seam_turn_failure: retained settlement failure notices are not stored yet.
-// - seam_live_turn_stream_response: live piTurnResponse subscriber stream.
+// Chat turn SSE reattach route. A running turn is streamed by the server loop
+// (chat_live.blood); this is the answer for an idle chat: the settlement
+// failure notice, if any, then the end.
 
-pub fn seam_running_turn(_chat_id: str) -> bool {
-    false
-}
-
-pub fn seam_turn_failure(_chat_id: str) -> Option<str> {
-    .None
-}
-
-pub fn seam_live_turn_stream_response(chat_id: str) -> http.Response {
-    settled_turn_response(.Some(chat_id.clone()))
-}
-
-pub fn settled_turn_response(chat_id: Option<str>) -> http.Response {
+pub fn settled_turn_response(failure: Option<str>) -> http.Response {
     let body: str = ""
-    match chat_id {
-        .Some { value: id } => match seam_turn_failure(id) {
-            .Some { value: err_text } => {
-                let o = std.json.object()
-                o.push("type", core.json_str("error"))
-                o.push("errorText", core.json_str(core.encode_plain_str(err_text)))
-                body.push("data: ")
-                body.push(core.write_json_compact(o.finish()))
-                body.push("\n\n")
-            },
-            .None => {},
-        },
-        .None => {},
+    if failure is .Some(err_text) {
+        let o = std.json.object()
+        o.push("type", core.json_str("error"))
+        o.push("errorText", core.json_str(err_text))
+        body.push(live_frame(core.write_json_compact(o.finish())))
     }
     body.push("data: {\"type\":\"turn-settled\"}\n\ndata: [DONE]\n\n")
     http.Response.text(200u16, body)
@@ -47,8 +23,5 @@ pub fn chat_stream_response(paths: core.Paths, id: str) -> http.Response needs {
     if core.get_chat(paths.data, id).is_none() {
         return error_response(404u16, "Unknown chat")
     }
-    if seam_running_turn(id) {
-        return seam_live_turn_stream_response(id)
-    }
-    settled_turn_response(.Some(id.clone()))
+    settled_turn_response(.None)
 }
