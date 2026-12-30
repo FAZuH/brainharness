@@ -16,7 +16,9 @@ test("first-run setup connects a custom endpoint and saves a model for each tier
 	await expect(setup).toBeHidden();
 
 	const saved = await (await request.get("/api/settings")).json();
-	expect(JSON.stringify(saved)).toContain('"id":"fake-tutor-1"');
+	expect(saved.settings.models.strong?.model).toEqual({ provider: "custom", id: "fake-tutor-1" });
+	expect(saved.settings.models.cheap?.model).toEqual({ provider: "custom", id: "fake-tutor-1" });
+	expect(saved.settings.models.vision?.model).toEqual({ provider: "custom", id: "fake-tutor-1" });
 	await page.reload();
 	await expect(page.getByRole("button", { name: "fake-tutor-1" })).toBeVisible();
 	await expect(page.getByRole("button", { name: "Add a provider key" })).toBeHidden();

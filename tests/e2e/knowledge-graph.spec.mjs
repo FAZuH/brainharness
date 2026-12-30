@@ -13,9 +13,9 @@ test("the chains table lists the saved graph by source", async ({ page }) => {
 test("node search says when nothing matches", async ({ page }) => {
 	await page.goto("/");
 	const search = page.getByRole("textbox", { name: "Search nodes" });
-	await search.fill("Information Principle");
-	await expect(page.getByText("No matching nodes.")).toBeHidden();
-
 	await search.fill("zzqx-no-such-node");
 	await expect(page.getByText("No matching nodes.")).toBeVisible();
+
+	await search.fill("Information Principle");
+	await expect(page.getByText("No matching nodes.")).toBeHidden();
 });
