@@ -1,0 +1,607 @@
+namespace core
+
+// The pure compaction core: packages/util/src/compaction.ts, without its
+// plugin paths. A compacted chat becomes provider messages through
+// `to_llm_messages` (llm_convert.blood). Messages and trees are internal form.
+
+pub const COMPACTION_KEEP_RECENT_TOKENS: f64 = 20000.0
+pub const COMPACTION_RESERVE_TOKENS: f64 = 16384.0
+pub const COMPACTION_DEFAULT_THRESHOLD_TOKENS: f64 = 150000.0
+priv const COMPACTION_RESULT_TRUNCATE: u64 = 2000
+priv const COMPACTION_IMAGE_CHARS: u64 = 4800
+
+pub fn compaction_history_header() -> str {
+    "[SESSION HISTORY COMPACTED] The transcript before this point was summarized to fit the context window; the summary below replaces it. Everything after this message is the verbatim recent transcript."
+}
+
+/// min(setting, window - reserve); an unknown window leaves the setting alone.
+pub fn compaction_effective_threshold(setting: Option<f64>, context_window: Option<f64>) -> f64 {
+    let limit = setting ?? COMPACTION_DEFAULT_THRESHOLD_TOKENS
+    match context_window {
+        .Some { value } => {
+            let room = value - COMPACTION_RESERVE_TOKENS
+            let floor = if room > 1.0 { room } else { 1.0 }
+            if floor < limit { floor } else { limit }
+        },
+        .None => limit,
+    }
+}
+
+/// The estimate of a composed system prompt (internal form).
+pub fn compaction_prompt_tokens(system_prompt: str) -> f64 {
+    compaction_tokens_of(llm_utf16_len(system_prompt))
+}
+
+priv fn compaction_tokens_of(chars: u64) -> f64 {
+    ((chars + 3) / 4).to_f64()
+}
+
+// ---- token estimate ----
+
+priv fn compaction_length(v: Option<std.json.Value>) -> u64 {
+    match v {
+        .Some { value } => match value {
+            .Str { value: s } => llm_utf16_len(s),
+            .List { items } => items.len(),
+            _ => 0,
+        },
+        .None => 0,
+    }
+}
+
+priv fn compaction_json_length(v: std.json.Value) -> u64 {
+    utf16_len_plain(write_json_compact(v))
+}
+
+priv fn compaction_content_chars(content: Option<std.json.Value>) -> u64 {
+    let value = match content {
+        .Some { value: found } => found,
+        .None => return 0,
+    }
+    match value {
+        .Str { value: s } => llm_utf16_len(s),
+        .List { items } => {
+            let chars: u64 = 0
+            for i in 0..items.len() {
+                let block = items.get(i)
+                if block is .Str { value: s } {
+                    chars += llm_utf16_len(s)
+                    continue
+                }
+                let kind = json_get_plain(block, "type") ?? ""
+                if kind == "image" { chars += COMPACTION_IMAGE_CHARS }
+                else if kind == "text" { chars += compaction_length(obj_get(block, "text")) }
+            }
+            chars
+        },
+        _ => 0,
+    }
+}
+
+/// One message's chars/4 estimate. A model opts into the output-usage floor for
+/// its own Responses replies that carry signed reasoning.
+pub fn compaction_message_tokens(m: std.json.Value, model: Option<Model>) -> f64 {
+    let role = json_get_plain(m, "role") ?? ""
+    let content = obj_get(m, "content")
+    let chars: u64 = 0
+    if role == "assistant" {
+        let signed = false
+        if content is .Some(list) {
+            if list is .List { items } {
+                for i in 0..items.len() {
+                    let block = items.get(i)
+                    let kind = json_get_plain(block, "type") ?? ""
+                    if kind == "text" {
+                        chars += compaction_length(obj_get(block, "text"))
+                    } else if kind == "thinking" {
+                        chars += compaction_length(obj_get(block, "thinking"))
+                        if !(json_get_istr(block, "thinkingSignature") ?? "").is_empty() { signed = true }
+                    } else if kind == "toolCall" {
+                        chars += compaction_length(obj_get(block, "name"))
+                        chars += match obj_get(block, "arguments") {
+                            .Some { value } => if value is .Null { 2 } else { compaction_json_length(value) },
+                            .None => 2,
+                        }
+                    }
+                }
+            }
+        }
+        if signed && compaction_replays_reasoning(m, model) {
+            if obj_get(m, "usage") is .Some(usage) {
+                if obj_get(usage, "output") is .Some(output) {
+                    if json_safe_int(output) is .Some(count) {
+                        if count > 0 {
+                            let base = compaction_tokens_of(chars)
+                            let floor = count.to_f64()
+                            return if floor > base { floor } else { base }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        chars += compaction_content_chars(content)
+        if role == "system" {
+            if obj_get(m, "sections") is .Some(sections) {
+                for entry in object_entries(sections) { chars += compaction_length(.Some(entry.1.clone())) }
+            }
+            if obj_get(m, "toolsAdded") is .Some(tools) {
+                if nm_is_truthy(tools) { chars += compaction_json_length(tools) }
+            }
+        }
+    }
+    compaction_tokens_of(chars)
+}
+
+priv fn compaction_replays_reasoning(m: std.json.Value, model: Option<Model>) -> bool {
+    let target = match model {
+        .Some { value } => value,
+        .None => return false,
+    }
+    if !(target.api is .Some(.OpenAIResponses)) { return false }
+    let stop = json_get_plain(m, "stopReason") ?? ""
+    json_get_plain(m, "api") == .Some("openai-responses") &&
+        json_get_istr(m, "provider") == .Some(target.provider.clone()) &&
+        json_get_istr(m, "model") == .Some(target.id.clone()) &&
+        stop != "error" && stop != "aborted"
+}
+
+pub fn compaction_estimate_tokens(messages: [std.json.Value], model: Option<Model>) -> f64 {
+    let total = 0.0
+    for i in 0..messages.len { total += compaction_message_tokens(messages[i], model) }
+    total
+}
+
+priv fn compaction_is_marker(m: std.json.Value) -> bool {
+    json_get_plain(m, "role") == .Some("custom") && json_get_plain(m, "customType") == .Some("compaction")
+}
+
+priv fn compaction_usage_field(usage: std.json.Value, key: str) -> f64 {
+    match obj_get(usage, key) {
+        .Some { value } => json_number_f64(value) ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+priv fn compaction_usage_tokens(m: std.json.Value, model: Option<Model>) -> f64 {
+    let requested = match model {
+        .Some { value } => value.provider == antigravity_provider(),
+        .None => false,
+    }
+    if requested && json_get_plain(m, "provider") == .Some(antigravity_provider()) {
+        if obj_get(m, "cliContextUsed") is .Some(used) {
+            if json_safe_int(used) is .Some(count) {
+                if count > 0 { return count.to_f64() }
+            }
+        }
+        return 0.0
+    }
+    let usage = match obj_get(m, "usage") {
+        .Some { value } => value,
+        .None => return 0.0,
+    }
+    let total = compaction_usage_field(usage, "totalTokens")
+    if total != 0.0 { return total }
+    compaction_usage_field(usage, "input") + compaction_usage_field(usage, "output") +
+        compaction_usage_field(usage, "cacheRead") + compaction_usage_field(usage, "cacheWrite")
+}
+
+/// The context estimate: the newest valid provider usage plus chars/4 for what
+/// came after it. `anchor` is `.None` when nothing usable follows the newest
+/// compaction marker.
+pub struct ContextEstimate {
+    pub tokens: f64,
+    pub anchor: Option<u64>,
+}
+
+pub fn compaction_context_estimate(messages: [std.json.Value], model: Option<Model>) -> ContextEstimate {
+    let i = messages.len
+    while i > 0 {
+        i -= 1
+        let m = messages[i]
+        if compaction_is_marker(m) { break }
+        if json_get_plain(m, "role") != .Some("assistant") { continue }
+        let stop = json_get_plain(m, "stopReason") ?? ""
+        if stop == "aborted" || stop == "error" { continue }
+        let used = compaction_usage_tokens(m, model)
+        if used == 0.0 { continue }
+        let trailing = 0.0
+        for j in (i + 1)..messages.len { trailing += compaction_message_tokens(messages[j], model) }
+        return ContextEstimate { tokens: used + trailing, anchor: .Some(i) }
+    }
+    ContextEstimate { tokens: compaction_estimate_tokens(messages, model), anchor: .None }
+}
+
+/// What the next request would carry, the number the trigger compares.
+pub fn compaction_projected_tokens(messages: [std.json.Value], system_prompt_tokens: f64, model: Option<Model>) -> f64 {
+    let estimate = compaction_context_estimate(messages, model)
+    if estimate.anchor is .Some(_) { return estimate.tokens }
+    let total = system_prompt_tokens
+    for m in to_llm_messages(messages) { total += compaction_message_tokens(m.to_json(), model) }
+    total
+}
+
+// ---- the cut ----
+
+// False for entries without model-visible context.
+priv fn compaction_is_context(m: std.json.Value) -> bool {
+    if json_get_plain(m, "role") != .Some("custom") { return true }
+    let kind = json_get_plain(m, "customType") ?? ""
+    if kind == "compaction" || kind == "plan-block" || kind == "problem-dismissed" { return false }
+    if kind == "side-question" {
+        return match obj_get(m, "content") {
+            .Some { value } => nm_is_truthy(value),
+            .None => false,
+        }
+    }
+    true
+}
+
+priv fn compaction_is_failed(m: std.json.Value) -> bool {
+    if json_get_plain(m, "role") != .Some("assistant") { return false }
+    let stop = json_get_plain(m, "stopReason") ?? ""
+    stop == "error" || stop == "aborted"
+}
+
+/// Index of the first kept message; 0 or no progress drops nothing.
+pub fn compaction_cut_index(messages: [std.json.Value], keep_recent_tokens: f64, model: Option<Model>) -> u64 {
+    let start: u64 = 0
+    if active_compaction_index(messages) is .Some(at) {
+        start = compaction_kept_index(messages, messages[at]) ?? 0
+    }
+    let points: Vec<u64> = Vec.new()
+    for i in start..messages.len {
+        let m = messages[i]
+        if !compaction_is_context(m) || compaction_is_failed(m) { continue }
+        let role = json_get_plain(m, "role") ?? ""
+        if role == "user" || role == "assistant" || role == "custom" { points.push(i) }
+    }
+    if points.len() == 0 { return start }
+    let cut: u64 = points[0]
+    let accumulated = 0.0
+    let i = messages.len
+    while i > start {
+        i -= 1
+        let m = messages[i]
+        if !compaction_is_context(m) || compaction_is_failed(m) { continue }
+        let tokens = compaction_message_tokens(m, model)
+        if tokens == 0.0 { continue }
+        accumulated += tokens
+        if accumulated >= keep_recent_tokens {
+            cut = points[points.len() - 1]
+            for p in points {
+                if p >= i {
+                    cut = p
+                    break
+                }
+            }
+            break
+        }
+    }
+    while cut > start {
+        let before = messages[cut - 1]
+        if compaction_is_marker(before) || compaction_is_context(before) { break }
+        cut -= 1
+    }
+    cut
+}
+
+// ---- the summarizer input ----
+
+// JavaScript string interpolation of a saved value, internal form.
+priv fn compaction_text(v: Option<std.json.Value>) -> str {
+    match v {
+        .Some { value } => match value {
+            .Str { value: s } => s.clone(),
+            _ => encode_plain_str(json_js_string(value)),
+        },
+        .None => "undefined",
+    }
+}
+
+priv fn compaction_readable(s: str) -> str {
+    if collect_citations(s).len() == 0 { return s.clone() }
+    encode_plain_str(citations_to_readable_text(decode_internal_str(s)))
+}
+
+priv fn compaction_user_text(content: Option<std.json.Value>) -> str {
+    let value = match content {
+        .Some { value: found } => found,
+        .None => return "",
+    }
+    match value {
+        .Str { value: s } => compaction_readable(s),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                let block = items.get(i)
+                if block is .Str { value: s } {
+                    if !s.is_empty() { parts.push(compaction_readable(s)) }
+                    continue
+                }
+                let kind = json_get_plain(block, "type") ?? ""
+                if kind == "text" {
+                    if json_get_istr(block, "text") is .Some(s) {
+                        if !s.is_empty() { parts.push(compaction_readable(s)) }
+                    }
+                } else if kind == "image" {
+                    parts.push("[image]")
+                }
+            }
+            std.text.join(parts, "\n")
+        },
+        _ => "",
+    }
+}
+
+priv fn compaction_truncate(s: str) -> str {
+    if llm_utf16_len(s) <= COMPACTION_RESULT_TRUNCATE { return s.clone() }
+    let units = internal_to_utf16(s)
+    let head: Vec<u16> = []
+    for i in 0..COMPACTION_RESULT_TRUNCATE { head.push(units[i]) }
+    "${utf16_to_internal(head.view_of())}…[truncated]"
+}
+
+// `.None` where the old code threw: content that cannot be walked.
+priv fn compaction_line(m: std.json.Value) -> Option<Option<str>> {
+    let role = json_get_plain(m, "role") ?? ""
+    let content = obj_get(m, "content")
+    if role == "user" { return .Some(.Some("[LEARNER] ${compaction_user_text(content)}")) }
+    if role == "assistant" {
+        let list = match content {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        if list is .Str { .. } { return .Some(.None) }
+        if !list.is_array() { return .None }
+        let blocks: Vec<str> = []
+        for block in json_items(list) {
+            let kind = json_get_plain(block, "type") ?? ""
+            if kind == "text" {
+                let text = obj_get(block, "text")
+                blocks.push(if text is .None { "" } else { compaction_text(text) })
+            } else if kind == "toolCall" {
+                let arguments: str = match obj_get(block, "arguments") {
+                    .Some { value } => encode_plain_str(write_json_compact(value)),
+                    .None => "undefined",
+                }
+                blocks.push("(tool call ${compaction_text(obj_get(block, "name"))}: $arguments)")
+            }
+        }
+        if blocks.len() == 0 { return .Some(.None) }
+        return .Some(.Some("[TUTOR] ${std.text.join(blocks, "\n")}"))
+    }
+    if role == "toolResult" {
+        let list = match content {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        if !list.is_array() { return .None }
+        let parts: Vec<str> = []
+        for c in json_items(list) {
+            if json_get_plain(c, "type") == .Some("text") {
+                let text = obj_get(c, "text")
+                parts.push(if text is .None { "" } else { compaction_text(text) })
+            } else {
+                parts.push(encode_plain_str(write_json_compact(c)))
+            }
+        }
+        let failed = match obj_get(m, "isError") {
+            .Some { value } => nm_is_truthy(value),
+            .None => false,
+        }
+        let mark: str = if failed { " (error)" } else { "" }
+        let body = compaction_truncate(std.text.join(parts, "\n"))
+        return .Some(.Some("[RESULT for ${compaction_text(obj_get(m, "toolName"))}$mark] $body"))
+    }
+    if role == "custom" {
+        let kind = json_get_plain(m, "customType") ?? ""
+        if kind == "plan-block" { return .Some(.None) }
+        let text = compaction_text(content)
+        if kind == "side-question" {
+            let empty = match content {
+                .Some { value } => !nm_is_truthy(value),
+                .None => true,
+            }
+            if empty { return .Some(.None) }
+            return .Some(.Some("[LEARNER–HELPER CONVERSATION] ${compaction_readable(text)}"))
+        }
+        let shown: str = if kind == "practice-thinking" { compaction_readable(text) } else { text }
+        return .Some(.Some("[SYSTEM NOTE] $shown"))
+    }
+    .Some(.None)
+}
+
+/// The span as labeled text, `.None` when a saved message cannot be read.
+pub fn compaction_serialize(messages: [std.json.Value]) -> Option<str> {
+    let lines: Vec<str> = []
+    for i in 0..messages.len {
+        match compaction_line(messages[i]) {
+            .Some { value } => if value is .Some(line) { lines.push(line.clone()) },
+            .None => return .None,
+        }
+    }
+    .Some(std.text.join(lines, "\n\n"))
+}
+
+// ---- the plan tree ----
+
+/// The saved plan tree with statuses derived from the transcript, `.None` when
+/// there are no nodes.
+pub fn compaction_plan_tree_text(tree: Option<std.json.Value>, messages: [std.json.Value]) -> Option<str> {
+    let value = match tree {
+        .Some { value: found } => found,
+        .None => return .None,
+    }
+    let nodes = json_items(obj_get(value, "nodes") ?? std.json.Value.Null)
+    if nodes.len() == 0 { return .None }
+    let titles: std.Map<str, str> = std.Map.new()
+    for node in nodes {
+        titles.insert(compaction_text(obj_get(node, "id")), compaction_text(obj_get(node, "title")))
+    }
+    let current: Option<str> = .None
+    let visited: std.Set<str> = std.Set.new()
+    for i in 0..messages.len {
+        let m = messages[i]
+        if json_get_plain(m, "role") != .Some("assistant") { continue }
+        for block in json_items(obj_get(m, "content") ?? std.json.Value.Null) {
+            if json_get_plain(block, "type") != .Some("toolCall") { continue }
+            let name = json_get_plain(block, "name") ?? ""
+            if name != "quiz" && name != "explain" { continue }
+            let arguments = obj_get(block, "arguments") ?? std.json.Value.Null
+            if json_get_istr(arguments, "nodeId") is .Some(node_id) {
+                if !titles.contains(node_id) { continue }
+                if current is .Some(last) {
+                    if last == node_id { continue }
+                    visited.insert(last.clone())
+                }
+                current = .Some(node_id.clone())
+            }
+        }
+    }
+    let lines: Vec<str> = []
+    for node in nodes {
+        let id = compaction_text(obj_get(node, "id"))
+        let status: str = if current == .Some(id.clone()) { "current" }
+            else if visited.contains(id) { "visited" }
+            else { "upcoming" }
+        let summary: str = match obj_get(node, "summary") {
+            .Some { value: s } => if nm_is_truthy(s) { " — ${compaction_text(.Some(s.clone()))}" } else { "" },
+            .None => "",
+        }
+        lines.push("- [$status] ${compaction_text(obj_get(node, "title"))} ($id)$summary")
+    }
+    for edge in json_items(obj_get(value, "edges") ?? std.json.Value.Null) {
+        let from = compaction_text(obj_get(edge, "from"))
+        let to = compaction_text(obj_get(edge, "to"))
+        if titles.lookup(from) is .Some(a) {
+            if titles.lookup(to) is .Some(b) { lines.push("- $a → $b ($from → $to)") }
+        }
+    }
+    .Some(std.text.join(lines, "\n"))
+}
+
+// ---- the prompt ----
+
+pub fn compaction_system_prompt() -> str {
+    "You are the session-compaction summarizer for a tutoring agent. You receive the transcript span to summarize and write exactly the summary the instructions demand — nothing else, no preamble, no meta-commentary."
+}
+
+pub fn compaction_prompt(span_text: str, plan_tree_text: Option<str>) -> str {
+    let plan: str = plan_tree_text ?? "No plan tree exists in this session (nothing was persisted)."
+    let lines: Vec<str> = [
+        "You are compacting the earlier part of a tutoring session — writing the summary your future self will read INSTEAD of that transcript. Everything before the cut is replaced by what you write; everything after stays verbatim. The learner's transcript below labels the learner as [LEARNER], the tutoring agent as [TUTOR], tool traffic as [RESULT …]/[SYSTEM NOTE].",
+        "",
+        "Write the summary with EXACTLY these sections, in this order:",
+        "",
+        "## The learner's understanding",
+        "The most detailed picture you can give of what this learner knows and how that EVOLVED across the session: what they answered and how well (quiz outcomes, correct reasoning, mistakes), their stated or displayed confidence, misconceptions that surfaced, which were corrected and which still stand. This section carries the most weight — future teaching decisions hang on it.",
+        "",
+        "## The teaching arc",
+        "How the session progressed: what was covered and in what order, which explanations landed and which didn't, how the learner responded, where the momentum went. Include probe-phase findings if present.",
+        "",
+        "## The plan dependency tree",
+        "Reproduce the session's current plan tree verbatim from the structure below — do not drop nodes, edges, or statuses.",
+        "",
+        plan.clone(),
+        "",
+        "## The current moment",
+        "What is happening RIGHT NOW at the cut: any question or problem awaiting the learner's answer, any commitment the agent has made that a later turn must honor, and the immediate next step.",
+        "",
+        "Rules: no praise, no filler, no speculation beyond the transcript. Every claim about the learner must be traceable to what they actually said or answered. Keep every identifier (proposition ids, node ids, file paths) exact.",
+        "",
+        "TRANSCRIPT TO SUMMARIZE:",
+        "",
+        span_text.clone(),
+    ]
+    std.text.join(lines, "\n")
+}
+
+// ---- one compaction ----
+
+/// What one summary call is made from and where its marker goes.
+pub struct CompactionPlan {
+    pub prompt: str,
+    /// Id of the first kept message, `.None` when that message has none.
+    pub first_kept_id: Option<str>,
+    /// How many messages there were: the marker is inserted at this index.
+    pub end: u64,
+    pub tokens_before: f64,
+}
+
+pub enum CompactionStep {
+    /// No history can be dropped.
+    Nothing,
+    /// The kept tail alone exceeds the threshold.
+    Stuck,
+    /// A saved message cannot be serialized.
+    Unreadable,
+    Ready { plan: CompactionPlan },
+}
+
+pub fn compaction_plan(messages: [std.json.Value], tree: Option<std.json.Value>, tokens_before: f64, model: Option<Model>) -> CompactionStep {
+    let cut = compaction_cut_index(messages, COMPACTION_KEEP_RECENT_TOKENS, model)
+    if cut == 0 || cut >= messages.len { return CompactionStep.Nothing }
+    let span_start: u64 = 0
+    let prior: str = ""
+    if active_compaction_index(messages) is .Some(at) {
+        let marker = messages[at]
+        if compaction_kept_index(messages, marker) is .Some(kept) {
+            if cut <= kept { return CompactionStep.Stuck }
+            if kept > 0 {
+                span_start = kept
+                if obj_get(marker, "content") is .Some(content) {
+                    if nm_is_truthy(content) { prior = compaction_text(.Some(content.clone())) }
+                }
+            }
+        }
+    }
+    let span: Vec<std.json.Value> = Vec.new()
+    for i in span_start..cut {
+        if !prior.is_empty() && compaction_is_marker(messages[i]) { continue }
+        span.push(messages[i].clone())
+    }
+    let span_text = match compaction_serialize(span.view_of()) {
+        .Some { value } => value,
+        .None => return CompactionStep.Unreadable,
+    }
+    let full: str = if prior.is_empty() { span_text } else {
+        "[SYSTEM NOTE — prior compaction summary, still authoritative where not superseded]\n$prior\n\n$span_text"
+    }
+    CompactionStep.Ready {
+        plan: CompactionPlan {
+            prompt: compaction_prompt(full, compaction_plan_tree_text(tree, messages)),
+            first_kept_id: json_get_istr(messages[cut], "id"),
+            end: messages.len,
+            tokens_before,
+        },
+    }
+}
+
+/// The saved marker. `summary` and `model_id` are internal form.
+pub fn compaction_marker(id: str, summary: str, plan: CompactionPlan, model_id: str, at: str, timestamp_ms: i64) -> std.json.Value {
+    let details = std.json.object()
+    if plan.first_kept_id is .Some(kept) { details.push("firstKeptMessageId", json_istr(kept)) }
+    details.push("tokensBefore", json_f64(plan.tokens_before))
+    details.push("model", json_istr(model_id))
+    details.push("at", json_str(at))
+    let o = std.json.object()
+    o.push("id", json_str(id))
+    o.push("role", json_pstr("custom"))
+    o.push("customType", json_pstr("compaction"))
+    o.push("content", json_istr("${compaction_history_header()}\n\n${js_trim(summary)}"))
+    o.push("display", json_bool(true))
+    o.push("details", details.finish())
+    o.push("timestamp", std.json.Value.from_i64(timestamp_ms))
+    o.finish()
+}
+
+/// `current` with the marker where the summarized chat ended.
+pub fn compaction_insert(current: [std.json.Value], end: u64, marker: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let at = std.num.min<u64>(end, current.len)
+    for i in 0..at { out.push(current[i].clone()) }
+    out.push(marker.clone())
+    for i in at..current.len { out.push(current[i].clone()) }
+    out
+}

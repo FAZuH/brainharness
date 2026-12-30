@@ -1,0 +1,235 @@
+namespace core
+
+// Fixtures under tests/fixtures/compaction hold chats and what the old
+// TypeScript compaction computed for them. `~c*N~` stands for N times `c`.
+
+fn cmp_expand(text: str) -> str {
+    let parts = std.text.split(text, "~")
+    let out: str = ""
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let bytes: [u8] = part
+        if bytes.len > 2 && bytes[1] == 0x2au8 {
+            let count = try { std.num.parse_u64(part[2u64..])? } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            let one: str = part[0u64..1u64].clone()
+            for _ in 0..count { out.push(one) }
+        } else {
+            out.push(part)
+        }
+    }
+    out
+}
+
+struct CmpFixture {
+    messages: Vec<std.json.Value>,
+    tree: std.json.Value,
+    expected: std.json.Value,
+}
+
+fn cmp_fixture(name: str) -> CmpFixture needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let doc = parse_json(cmp_expand(std.sys.Fs.read_text("tests/fixtures/compaction/$name.json")?)) ?? std.json.Value.Null
+    CmpFixture {
+        messages: json_items(obj_get(doc, "messages") ?? std.json.Value.Null),
+        tree: obj_get(doc, "tree") ?? std.json.Value.Null,
+        expected: obj_get(doc, "expected") ?? std.json.Value.Null,
+    }
+}
+
+fn cmp_model() -> Model {
+    Model {
+        id: "m",
+        name: "m",
+        api: .Some(Api.OpenAIResponses),
+        provider: "openai",
+        base_url: "http://127.0.0.1:1/v1",
+        reasoning: .Some(true),
+        thinking_level_map: .None,
+        input: .None,
+        cost: .None,
+        context_window: 0.0,
+        max_tokens: 0.0,
+        headers: .None,
+        compat: .None,
+        rest: JsonRest.new(),
+    }
+}
+
+fn cmp_field(v: std.json.Value, key: str) -> std.json.Value {
+    obj_get(v, key) ?? std.json.Value.Null
+}
+
+fn cmp_number(v: std.json.Value) -> f64 {
+    json_number_f64(v) ?? -1.0
+}
+
+fn cmp_string(v: std.json.Value) -> str {
+    if v is .Str { value } { value.clone() } else { "<null>" }
+}
+
+fn cmp_check(name: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let f = cmp_fixture(name)?
+    let all = f.messages.view_of()
+    let expected = f.expected
+    std.test.assert_msg(!f.messages.is_empty(), "fixture $name has no messages")
+    let plain = json_items(cmp_field(expected, "perMessage"))
+    let modelled = json_items(cmp_field(expected, "perMessageModel"))
+    for i in 0..all.len {
+        std.test.assert_msg(compaction_message_tokens(all[i], .None) == cmp_number(plain[i]), "$name estimate $i")
+        std.test.assert_msg(compaction_message_tokens(all[i], .Some(cmp_model())) == cmp_number(modelled[i]), "$name model estimate $i")
+    }
+    let context = compaction_context_estimate(all, .None)
+    std.test.assert_msg(context.tokens == cmp_number(cmp_field(expected, "context")), "$name context")
+    let anchor: f64 = match context.anchor {
+        .Some { value } => value.to_f64(),
+        .None => -1.0,
+    }
+    std.test.assert_msg(anchor == cmp_number(cmp_field(expected, "anchor")), "$name anchor")
+    std.test.assert_msg(compaction_projected_tokens(all, 123.0, .None) == cmp_number(cmp_field(expected, "projected")), "$name projected")
+    std.test.assert_msg(compaction_projected_tokens(all, 123.0, .Some(cmp_model())) == cmp_number(cmp_field(expected, "projectedModel")), "$name projected model")
+    for row in json_items(cmp_field(expected, "cuts")) {
+        let cells = json_items(row)
+        let budget = cmp_number(cells[0])
+        std.test.assert_msg(compaction_cut_index(all, budget, .None).to_f64() == cmp_number(cells[1]), "$name cut ${budget.to_u64()}")
+        std.test.assert_msg(compaction_cut_index(all, budget, .Some(cmp_model())).to_f64() == cmp_number(cells[2]), "$name model cut ${budget.to_u64()}")
+    }
+    std.test.assert_eq_str(name, compaction_serialize(all) ?? "<none>", cmp_string(cmp_field(expected, "serialized")))
+    std.test.assert_eq_str(name, compaction_plan_tree_text(.Some(f.tree.clone()), all) ?? "<null>", cmp_string(cmp_field(expected, "plan")))
+
+    // The whole run at threshold 6000 and 123 prompt tokens.
+    let tokens = compaction_projected_tokens(all, 123.0, .None)
+    let wanted = cmp_string(cmp_field(expected, "prompt"))
+    let step = if tokens > 6000.0 { compaction_plan(all, .Some(f.tree.clone()), tokens, .None) } else { CompactionStep.Nothing }
+    match step {
+        .Ready { plan } => {
+            std.test.assert_eq_str(name, plan.prompt, wanted)
+            let marker = compaction_marker("id", "  THE SUMMARY \n", plan, "openai:m", "AT", 7)
+            let old = cmp_field(expected, "marker")
+            for key in ["role", "customType", "content", "display"] {
+                std.test.assert_eq_str(name, write_json_compact(cmp_field(marker, key)), write_json_compact(cmp_field(old, key)))
+            }
+            let details = object_without(cmp_field(marker, "details"), "at")
+            std.test.assert_eq_str(name, write_json_compact(details), write_json_compact(cmp_field(old, "details")))
+            let ids: Vec<std.json.Value> = Vec.new()
+            for m in compaction_insert(all, plan.end, marker) {
+                let id: str = cmp_string(cmp_field(m, "id"))
+                ids.push(json_istr(if id == "id" { "<marker>" } else { id }))
+            }
+            std.test.assert_eq_str(name, write_json_compact(json_list(ids)), write_json_compact(cmp_field(expected, "after")))
+        },
+        _ => std.test.assert_eq_str(name, "<null>", wanted),
+    }
+}
+
+test "compaction matches the old server on small chats" {
+    provide { std.sys.SystemFs } {
+        cmp_check("mixed")?
+        cmp_check("anchored")?
+        cmp_check("long")?
+    }
+}
+
+test "compaction matches the old server on long, chained and orphaned chats" {
+    provide { std.sys.SystemFs } {
+        cmp_check("tail")?
+        cmp_check("chained")?
+        cmp_check("orphan")?
+        cmp_check("spanmix")?
+        cmp_check("chain2")?
+    }
+}
+
+test "the effective threshold matches the old server" {
+    assert compaction_effective_threshold(.None, .None) == 150000.0
+    assert compaction_effective_threshold(.Some(5000.0), .None) == 5000.0
+    assert compaction_effective_threshold(.Some(150000.0), .Some(128000.0)) == 111616.0
+    assert compaction_effective_threshold(.Some(150000.0), .Some(16000.0)) == 1.0
+    assert compaction_effective_threshold(.Some(1000.0), .Some(200000.0)) == 1000.0
+    assert compaction_prompt_tokens("abcde") == 2.0
+}
+
+fn cmp_target() -> TurnTarget {
+    TurnTarget {
+        provider: Provider { id: "openai", name: "openai", base_url: .None },
+        model: cmp_model(),
+        auth: Auth { api_key: .None, headers: Vec.new<(str, Option<str>)>(), base_url: .None },
+        level: ThinkingLevel.Off,
+        cache_retention: .None,
+    }
+}
+
+fn cmp_reply(text: str, reason: StopReason) -> Vec<StreamEvent> {
+    let doc = parse_json("{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}],\"usage\":{\"input\":11,\"output\":22,\"cacheRead\":3,\"cacheWrite\":4,\"totalTokens\":40},\"stopReason\":\"${reason.as_str()}\"}") ?? std.json.Value.Null
+    let script: Vec<StreamEvent> = Vec.new()
+    match parse_message(doc) {
+        .Assistant { message } => script.push(StreamEvent.Done { reason, message: message.clone() }),
+        _ => {},
+    }
+    script
+}
+
+fn cmp_seed(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = "c1"
+    let big: str = ""
+    for _ in 0..30000 { big.push("word ") }
+    let text = "{\"id\":\"c1\",\"title\":\"t\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"u1\",\"role\":\"user\",\"content\":\"$big\"},{\"id\":\"u2\",\"role\":\"user\",\"content\":\"$big\"}]}"
+    std.sys.Fs.make_dir_all(chats_dir(dir))?
+    if chat_file(dir, id) is .Ok(path) { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+    id
+}
+
+fn cmp_stored(dir: str, id: str) -> str needs { std.sys.Fs } {
+    match chat_file(dir, id) {
+        .Ok { value } => std.sys.Fs.read_text(value) ?? "",
+        .Err { .. } => "",
+    }
+}
+
+fn cmp_run(dir: str, script: Vec<StreamEvent>) -> (CompactionOutcome, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { std.sys.IoError } {
+    let id = cmp_seed(dir)?
+    let before = cmp_stored(dir, id)
+    let bus = new(8u64)
+    let job = CompactionJob { target: cmp_target(), threshold_tokens: 1000.0, system_prompt_tokens: 1.0 }
+    let outcome = provide { Llm.Scripted(script) } {
+        compact_chat(dir, bus, id, job)
+    }
+    close(move bus)
+    let same = cmp_stored(dir, id) == before
+    (outcome, same)
+}
+
+test "a summary adds one marker and records its usage" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        let (outcome, same) = cmp_run("/data", cmp_reply("SUM", StopReason.Stop))?
+        assert outcome is .Done
+        assert !same
+        let saved = cmp_stored("/data", "c1")
+        assert saved.contains("summary below replaces it. Everything after this message is the verbatim recent transcript.\\n\\nSUM")
+        assert saved.contains("\"firstKeptMessageId\": \"u2\"")
+        assert saved.contains("\"outputTokens\": 22")
+        assert saved.contains("\"model\": \"openai:m\"")
+        }
+    }
+}
+
+test "a failed, cut off or empty summary leaves the chat unchanged" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        let (cut_off, same_a) = cmp_run("/a", cmp_reply("half", StopReason.Length))?
+        assert cut_off is .Failed
+        assert same_a
+        let (aborted, same_b) = cmp_run("/b", cmp_reply("x", StopReason.Aborted))?
+        assert aborted is .Failed
+        assert same_b
+        let (silent, same_c) = cmp_run("/c", Vec.new<StreamEvent>())?
+        assert silent is .Failed
+        assert same_c
+        let (empty, same_d) = cmp_run("/d", cmp_reply("  ", StopReason.Stop))?
+        assert empty is .Skipped
+        assert same_d
+        }
+    }
+}

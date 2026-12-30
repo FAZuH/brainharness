@@ -1,0 +1,201 @@
+namespace core
+
+// The summary call and one whole compaction over the chat store:
+// packages/server/src/runtime/compaction.ts without its registry.
+//
+// The server owns concurrency and must:
+// - keep at most one `compact_chat` per chat id in flight, and let every turn
+//   (client POST or wake) wait for it before appending or starting;
+// - call it only while no turn runs for the chat, and not for a chat being
+//   deleted or a connection that may not run background work;
+// - settle kick: after a turn is persisted, start it in the background with
+//   `pending` empty;
+// - turn-start gate: after the wait, call it on the request's own thread and
+//   pass the messages the input would append as `pending`, then re-read the
+//   chat;
+// - overflow recovery: nothing extra, the next turn's gate compacts.
+// `compact_chat` itself returns `Skipped` when the chat is under the threshold
+// and for Antigravity, which keeps its own history.
+
+pub struct CompactionSummary {
+    pub summary: str,
+    pub usage: Usage,
+}
+
+/// One summary from the chat's own model. An incomplete or failed reply is an
+/// error.
+pub fn compaction_summarize(
+    target: TurnTarget,
+    prompt: str,
+    cancel: Option<std.tasks.CancelToken>,
+    session_id: str,
+) -> Result<CompactionSummary, str> needs { Llm, std.sys.Clock } {
+    let user = std.json.object()
+    user.push("role", json_pstr("user"))
+    user.push("content", json_istr(prompt))
+    user.push("timestamp", std.json.Value.from_i64(std.time.wall_ns() / 1000000i64))
+    let messages: Vec<Message> = Vec.new()
+    messages.push(parse_message(user.finish()))
+    let context = Context {
+        system_prompt: .Some(compaction_system_prompt()),
+        messages,
+        tools: Vec.new<ToolSpec>(),
+    }
+    let options = RequestOptions { session_id: .Some(session_id.clone()), cancel }
+    let request: LlmRequest = turn_request(target, context, options)
+    let stream: LlmStream = Llm.open(request)
+    let outcome: Result<CompactionSummary, str> = .Err("Compaction summary ended without a reply")
+    while true {
+        let event = match Llm.next(mut stream) {
+            .Some { value } => value,
+            .None => break,
+        }
+        match event {
+            .Done { message, .. } => outcome = compaction_reply(message),
+            .Error { message, .. } => outcome = .Err((message.error_message ?? "Compaction summary failed").clone()),
+            _ => {},
+        }
+    }
+    Llm.close(move stream)
+    outcome
+}
+
+priv fn compaction_reply(message: AssistantMessage) -> Result<CompactionSummary, str> {
+    if message.stop_reason is .Some(.Length) { return .Err("Compaction summary hit the output limit and is incomplete") }
+    if message.stop_reason is .Some(.Error) || message.stop_reason is .Some(.Aborted) {
+        return .Err((message.error_message ?? "Compaction summary failed").clone())
+    }
+    let text: str = ""
+    for block in message.content {
+        if block is .Text { block: part } { text.push(part.text) }
+    }
+    let usage: Usage = match message.usage {
+        .Some { value } => value.clone(),
+        .None => parse_usage(std.json.Value.Null),
+    }
+    .Ok(CompactionSummary { summary: text, usage })
+}
+
+pub struct CompactionJob {
+    /// The chat's own conversation model.
+    pub target: TurnTarget
+    /// From `compaction_effective_threshold`.
+    pub threshold_tokens: f64
+    /// From `compaction_prompt_tokens` over the composed system prompt.
+    pub system_prompt_tokens: f64
+    pub include_reasoning: bool = false
+    /// Messages the coming input would append: they count toward the trigger
+    /// and are never summarized.
+    pub pending: Vec<std.json.Value> = []
+    pub cancel: Option<std.tasks.CancelToken> = .None
+}
+
+pub enum CompactionOutcome {
+    /// Nothing to do; the chat is as it was.
+    Skipped,
+    /// The kept tail alone exceeds the threshold; the chat is as it was.
+    Stuck,
+    Done { marker_id: str },
+    /// The chat is as it was. `message` holds no secrets.
+    Failed { message: str },
+}
+
+priv fn compaction_emit(bus: EventBus, kind: str, chat_id: str, running: Option<bool>) {
+    let o = std.json.object()
+    o.push("chatId", json_str(chat_id))
+    if running is .Some(value) { o.push("running", json_bool(value)) }
+    let _ = emit(bus, kind, write_json_compact(o.finish()))
+}
+
+priv fn compaction_messages(data_dir: str, chat_id: str) -> Option<(Vec<std.json.Value>, Option<std.json.Value>)> needs { std.sys.Fs } {
+    let record = match get_chat(data_dir, chat_id) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let messages = match record.messages_json() {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !messages.is_array() { return .None }
+    .Some((json_items(messages), record.tree()))
+}
+
+/// Compacts the chat if it is over the threshold. Only a complete, non-empty
+/// summary changes anything.
+pub fn compact_chat(data_dir: str, bus: EventBus, chat_id: str, job: CompactionJob) -> CompactionOutcome
+    needs { Llm, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    if job.target.model.provider == antigravity_provider() { return CompactionOutcome.Skipped }
+    let (messages, tree): (Vec<std.json.Value>, Option<std.json.Value>) = match compaction_messages(data_dir, chat_id) {
+        .Some { value } => value,
+        .None => return CompactionOutcome.Skipped,
+    }
+    let model: Option<Model> = if job.include_reasoning { .Some(job.target.model.clone()) } else { .None }
+    let projected: Vec<std.json.Value> = messages.clone()
+    for m in job.pending { projected.push(m.clone()) }
+    let tokens = compaction_projected_tokens(projected.view_of(), job.system_prompt_tokens, model)
+    if tokens <= job.threshold_tokens { return CompactionOutcome.Skipped }
+    let plan: CompactionPlan = match compaction_plan(messages.view_of(), tree, tokens, model) {
+        .Nothing => return CompactionOutcome.Skipped,
+        .Stuck => return CompactionOutcome.Stuck,
+        .Unreadable => return CompactionOutcome.Failed { message: "A saved message cannot be read" },
+        .Ready { plan } => plan.clone(),
+    }
+    compaction_emit(bus, EVENT_COMPACTION_CHANGED, chat_id, .Some(true))
+    let outcome = compaction_commit(data_dir, bus, chat_id, job, plan)
+    compaction_emit(bus, EVENT_COMPACTION_CHANGED, chat_id, .Some(false))
+    outcome
+}
+
+priv fn compaction_commit(data_dir: str, bus: EventBus, chat_id: str, job: CompactionJob, plan: CompactionPlan) -> CompactionOutcome
+    needs { Llm, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let ids: Result<(str, str, str), str> = try {
+        .Ok((new_message_id()?, uuid_v4()?, uuid_v4()?))
+    } catch { std.os.Errno { .. } => .Err("No randomness for message ids") }
+    let (marker_id, usage_id, session_id): (str, str, str) = match ids {
+        .Ok { value } => value,
+        .Err { error } => return CompactionOutcome.Failed { message: error.clone() },
+    }
+    let reply: CompactionSummary = match compaction_summarize(job.target, plan.prompt, job.cancel, session_id) {
+        .Ok { value } => value,
+        .Err { error } => return CompactionOutcome.Failed { message: error.clone() },
+    }
+    if job.cancel is .Some(token) {
+        if token.is_cancelled() { return CompactionOutcome.Failed { message: "Request was aborted" } }
+    }
+    if js_trim(reply.summary).is_empty() { return CompactionOutcome.Skipped }
+    let model_id = "${job.target.model.provider}:${job.target.model.id}"
+    let at = iso_now()
+    let marker = compaction_marker(marker_id, reply.summary, plan, model_id, at, std.time.wall_ns() / 1000000i64)
+    // Re-read: the learner may skip or toggle while the summary runs.
+    let (current, _tree): (Vec<std.json.Value>, Option<std.json.Value>) = match compaction_messages(data_dir, chat_id) {
+        .Some { value } => value,
+        .None => return CompactionOutcome.Failed { message: "Chat not found: $chat_id" },
+    }
+    let next = compaction_insert(current.view_of(), plan.end, marker)
+    if save_messages(data_dir, chat_id, json_list(next), false) is .Err(error) {
+        return CompactionOutcome.Failed { message: error.clone() }
+    }
+    let used = reply.usage
+    let steps: Vec<CallUsage> = Vec.new()
+    steps.push(CallUsage {
+        input_tokens: .Some(used.input),
+        output_tokens: .Some(used.output),
+        cache_read_tokens: .Some(used.cache_read),
+        cache_write_tokens: .Some(used.cache_write),
+        cache_write1h_tokens: .Some(used.cache_write_1h ?? 0.0),
+        cache_write1h_present: true,
+        reasoning_tokens: .Some(used.reasoning ?? 0.0),
+    })
+    let entry = TurnUsage {
+        id: usage_id,
+        message_id: marker_id.clone(),
+        at,
+        model: decode_internal_str(model_id),
+        steps,
+    }
+    if append_turn_usage(data_dir, chat_id, entry, false) is .Err(error) {
+        return CompactionOutcome.Failed { message: error.clone() }
+    }
+    compaction_emit(bus, EVENT_RECORD_CHANGED, chat_id, .None)
+    CompactionOutcome.Done { marker_id }
+}
