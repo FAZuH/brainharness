@@ -1,0 +1,189 @@
+namespace core
+
+// Every CLI here is a fake shell script in a temporary directory.
+
+priv fn clip_script(dir: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 493u32)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\n$body\n").view_of())
+    std.sys.Fs.close(move fd)?
+    assert written.is_ok()
+    path
+}
+
+priv fn clip_paths(dir: str) -> Paths {
+    Paths {
+        root: dir.clone(),
+        data: dir.clone(),
+        settings_file: "$dir/settings.json",
+        prompts_override_dir: "$dir/prompts",
+        themes_dir: "$dir/themes",
+        auth_file: "$dir/auth.json",
+        prompts_dir: "$dir/prompts",
+        shared_data_dir: "$dir/schema",
+    }
+}
+
+priv fn clip_env(dir: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", dir)
+    std.sys.Env.Test.set("TMPDIR", dir)
+    std.sys.Env.Test.set("PATH", "$dir:/usr/bin:/bin")
+}
+
+/// An ACP server offering `model-a` and `model-b` with one effort, `high`.
+priv fn clip_agy_body(version: str) -> str {
+    let options = "\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"MODEL\",\"options\":[{\"value\":\"model-a\",\"name\":\"Model A\"},{\"value\":\"model-b\",\"name\":\"Model B\"}]},{\"id\":\"effort\",\"type\":\"select\",\"currentValue\":\"high\",\"options\":[{\"value\":\"high\",\"name\":\"High\"}]}]"
+    let first = options.replace("MODEL", "model-a")
+    let second = options.replace("MODEL", "model-b")
+    let script: str = ""
+    script.push("if [ \"$$1\" = --version ]; then echo $version; exit 0; fi\n")
+    script.push("reply() { printf '%s\\n' \"$$1\"; }\n")
+    script.push("while read -r line; do case \"$$line\" in\n")
+    script.push("*'\"initialize\"'*) reply '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"$version\"}}}' ;;\n")
+    script.push("*'\"session/new\"'*) reply '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s\",$first}}' ;;\n")
+    script.push("*'\"session/set_config_option\"'*) reply '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{$second}}' ;;\n")
+    script.push("esac; done")
+    script
+}
+
+test "claude installation prefers the first version meeting the minimum" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-claude-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        clip_env(dir)
+        let old = clip_script(dir, "old", "echo '2.0.0 (Claude Code)'")?
+        let good = clip_script(dir, "good", "echo 'claude 2.1.259'")?
+        let newer = clip_script(dir, "newer", "echo '9.0.0'")?
+
+        let found = claude_installation(clip_paths(dir), [old.clone(), good.clone(), newer.clone()])
+
+        std.test.assert_eq_str("state", found.status.state, "meets-minimum")
+        assert found.binary == .Some(good)
+        assert found.status.version == .Some("2.1.259")
+    }
+}
+
+test "claude installation reports the newest outdated version" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-claude-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        clip_env(dir)
+        let older = clip_script(dir, "older", "echo 1.9.9")?
+        let newest = clip_script(dir, "newest", "echo 2.1.258")?
+
+        let found = claude_installation(clip_paths(dir), [older.clone(), newest.clone()])
+
+        std.test.assert_eq_str("state", found.status.state, "update-required")
+        assert found.status.version == .Some("2.1.258")
+    }
+}
+
+test "claude version probe treats a misbehaving CLI as unchecked" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-claude-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        clip_env(dir)
+        let failing = clip_script(dir, "failing", "echo 2.1.259; exit 1")?
+        let garbage = clip_script(dir, "garbage", "echo 'v2 maybe'")?
+        let flood = clip_script(dir, "flood", "echo 2.1.259; head -c 100000 /dev/zero")?
+
+        let found = claude_installation(clip_paths(dir), [failing.clone(), garbage.clone(), flood.clone()])
+
+        std.test.assert_eq_str("state", found.status.state, "version-unchecked")
+        assert found.binary.is_none()
+    }
+}
+
+@timeout(ms: 30000)
+test "claude version probe returns although a grandchild holds the output pipe" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-claude-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        clip_env(dir)
+        let holder = clip_script(dir, "holder", "sleep 20 &\necho 2.1.259")?
+        let start = std.sys.Clock.now()
+
+        let _ = claude_installation(clip_paths(dir), [holder.clone()])
+
+        assert std.sys.Clock.now() - start < 10_000_000_000u64
+    }
+}
+
+test "child environment drops the desktop capability and managed keys" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("LH_DESKTOP_API_SECRET", "secret")
+        std.sys.Env.Test.set("LH_DESKTOP_SERVER", "1")
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-synthetic")
+        std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", "/cfg")
+
+        let env = cli_child_env(clip_paths("/data"), true)
+
+        assert !env.contains("LH_DESKTOP_API_SECRET=secret")
+        assert !env.contains("LH_DESKTOP_SERVER=1")
+        assert !env.contains("OPENAI_API_KEY=sk-synthetic")
+        assert env.contains("CLAUDE_CONFIG_DIR=/cfg")
+        assert env.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    }
+}
+
+test "antigravity discovery lists the advertised models and forgets a removed CLI" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-agy-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        clip_env(dir)
+        let binary = clip_script(dir, "agy", clip_agy_body("1.5.28"))?
+        let catalog = cli_catalog_new()
+        defer cli_catalog_close(move catalog)
+        assert antigravity_discovery_needed(catalog)
+
+        let status = antigravity_refresh(catalog, clip_paths(dir), false)
+
+        std.test.assert_eq_str("state", status.state, "meets-minimum")
+        assert status.model_count == .Some(2u64)
+        assert antigravity_models(catalog).len() == 2u64
+        assert !antigravity_discovery_needed(catalog)
+        std.sys.Fs.remove(binary)?
+        assert antigravity_models(catalog).len() == 0u64
+    }
+}
+
+test "antigravity discovery failure is a catalog error" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-agy-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        clip_env(dir)
+        let _ = clip_script(dir, "agy", "if [ \"$$1\" = --version ]; then echo 1.5.28; exit 0; fi\necho not-json\nexit 1")?
+        let catalog = cli_catalog_new()
+        defer cli_catalog_close(move catalog)
+
+        let status = antigravity_refresh(catalog, clip_paths(dir), false)
+
+        assert status.model_count.is_none()
+        assert status.catalog_error == .Some(ANTIGRAVITY_DISCOVERY_ERROR)
+        assert antigravity_models(catalog).len() == 0u64
+    }
+}
+
+test "antigravity below the minimum is not started for discovery" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-agy-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        clip_env(dir)
+        let _ = clip_script(dir, "agy", "echo 1.5.28-rc.1")?
+        let catalog = cli_catalog_new()
+        defer cli_catalog_close(move catalog)
+
+        let status = antigravity_refresh(catalog, clip_paths(dir), false)
+
+        std.test.assert_eq_str("state", status.state, "update-required")
+        assert status.model_count.is_none() && status.catalog_error.is_none()
+    }
+}

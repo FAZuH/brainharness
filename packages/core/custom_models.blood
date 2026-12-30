@@ -28,7 +28,7 @@ priv fn locale_char_rank(b: u8) -> u32 {
     300u32 + b.to_u32()
 }
 
-priv fn locale_compare_str(a: str, b: str) -> Ordering {
+pub fn locale_compare_str(a: str, b: str) -> Ordering {
     let al = a.len()
     let bl = b.len()
     let n = if al < bl { al } else { bl }

@@ -1377,7 +1377,7 @@ test "graph routes dispatch through respond" {
         std.sys.Env.Test.set("LH_DATA_DIR", "/data")
         std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let paths = graph_test_paths()
             let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
             let bus: core.EventBus = core.new(core.SUBSCRIBER_CAPACITY)
@@ -1727,7 +1727,7 @@ test "new graph routes dispatch through respond" {
         std.sys.Env.Test.set("LH_DATA_DIR", "/data")
         std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let paths = graph_test_paths()
             std.sys.Fs.make_dir_all("/data/graph")?
             let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
@@ -1804,7 +1804,7 @@ test "graph sources checks 64 KiB limit on raw bytes and import handles invalid 
         std.sys.Env.Test.set("LH_DATA_DIR", "/data")
         std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let paths = graph_test_paths()
             std.sys.Fs.make_dir_all("/data/graph")?
             let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())

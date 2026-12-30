@@ -1,39 +1,89 @@
 namespace server
 
-pub const ANTIGRAVITY_MINIMUM_VERSION: str = "1.5.28"
-pub const CLAUDE_CODE_MINIMUM_VERSION: str = "2.1.259"
-
 pub const ANTIGRAVITY_ORIGIN_ERROR: str = "Antigravity checks require a same-origin LearnHarness request."
 pub const ANTIGRAVITY_DISABLED_ERROR: str = "Antigravity is disabled."
 pub const CLAUDE_CODE_ORIGIN_ERROR: str = "Claude Code checks require a same-origin LearnHarness request."
 pub const CLAUDE_CODE_DISABLED_ERROR: str = "Claude Code is disabled."
 
-// Seam: the old server calls initAuthEnv() before spawning a vendor CLI child so
-// key provenance is initialized before copying the child environment. Another
-// worker owns the key/auth store, and this server never spawns a vendor CLI.
-pub fn init_auth_env_for_cli_seam() {}
+const CLI_CLAUDE_CODE_ID: str = "claude-code"
+const CLI_ANTIGRAVITY_ID: str = "antigravity"
+const CLI_CLAUDE_ALIASES: [str; 4] = ["fable", "haiku", "opus", "sonnet"]
 
-// Seam: spawning `agy` / probing ACP is not approved. Returns the exact
-// absent-CLI status JSON produced by refreshAntigravityCatalog when no binary
-// is found.
-pub fn antigravity_status_seam(_force_refresh: bool) -> std.json.Value {
-    init_auth_env_for_cli_seam()
+priv fn cli_version_json(version: Option<str>) -> std.json.Value {
+    match version {
+        .Some { value } => core.json_str(core.encode_plain_str(value)),
+        .None => core.json_null(),
+    }
+}
+
+priv fn claude_code_status_json(status: core.CliStatus) -> std.json.Value {
     let o = std.json.object()
-    o.push("minimumVersion", core.json_str(ANTIGRAVITY_MINIMUM_VERSION))
-    o.push("version", core.json_null())
-    o.push("state", core.json_str("not-found"))
+    o.push("state", core.json_str(status.state))
+    o.push("version", cli_version_json(status.version))
+    o.push("minimumVersion", core.json_str(core.CLAUDE_CODE_MINIMUM_VERSION))
     o.finish()
 }
 
-// Seam: spawning `claude` is not approved. Returns the exact absent-CLI status
-// JSON produced by resolveClaudeInstallation when no binary is found.
-pub fn claude_code_status_seam() -> std.json.Value {
-    init_auth_env_for_cli_seam()
+priv fn antigravity_status_json(status: core.CliStatus) -> std.json.Value {
     let o = std.json.object()
-    o.push("state", core.json_str("not-found"))
-    o.push("version", core.json_null())
-    o.push("minimumVersion", core.json_str(CLAUDE_CODE_MINIMUM_VERSION))
+    // The old server spread these two in a different order when nothing was found.
+    if status.state == "not-found" {
+        o.push("minimumVersion", core.json_str(core.ANTIGRAVITY_MINIMUM_VERSION))
+        o.push("version", core.json_null())
+    } else {
+        o.push("version", cli_version_json(status.version))
+        o.push("minimumVersion", core.json_str(core.ANTIGRAVITY_MINIMUM_VERSION))
+    }
+    o.push("state", core.json_str(status.state))
+    match status.model_count {
+        .Some { value } => o.push("modelCount", core.json_u64(value)),
+        .None => {},
+    }
+    match status.catalog_error {
+        .Some { value } => o.push("catalogError", core.json_str(value)),
+        .None => {},
+    }
     o.finish()
+}
+
+/// Installation and opt-in only, never a sign-in verdict.
+pub fn claude_code_available(paths: core.Paths) -> bool needs { std.sys.Fs, std.sys.Env } {
+    cli_provider_enabled(paths, "claudeCode") && core.claude_binaries().len() > 0u64
+}
+
+/// The picker rows of one CLI provider, sorted by id. Empty when unavailable.
+priv fn cli_picker_models(paths: core.Paths, key_store: core.KeyStore, provider: str) -> Vec<core.CatalogModelEntry> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<core.CatalogModelEntry> = Vec.new()
+    if provider == CLI_CLAUDE_CODE_ID {
+        if !claude_code_available(paths) { return out }
+        for i in 0..4u64 {
+            match core.claude_code_model(CLI_CLAUDE_ALIASES[i]) {
+                .Some { value } => out.push(core.cli_catalog_entry(value)),
+                .None => {},
+            }
+        }
+        return out
+    }
+    if provider == CLI_ANTIGRAVITY_ID && cli_provider_enabled(paths, "antigravity") {
+        for model in core.antigravity_models(key_store.clis) {
+            out.push(core.cli_catalog_entry(model))
+        }
+        out.sort_by { a, b => core.locale_compare_str(a.id, b.id) }
+    }
+    out
+}
+
+/// Adds the available CLI models to the levels a model write is checked against.
+priv fn cli_model_levels(paths: core.Paths, key_store: core.KeyStore, mut levels: core.ModelLevels) needs { std.sys.Fs, std.sys.Env } {
+    for provider in [CLI_CLAUDE_CODE_ID, CLI_ANTIGRAVITY_ID] {
+        let entries = cli_picker_models(paths, key_store, provider)
+        if entries.len() == 0u64 { continue }
+        let models: std.Map<str, Vec<str>> = std.Map.new<str, Vec<str>>()
+        for entry in entries {
+            models.insert(entry.id.clone(), entry.supported_levels.clone())
+        }
+        levels.providers.insert(provider.clone(), models)
+    }
 }
 
 priv fn cli_json_response(status: u16, value: std.json.Value) -> http.Response {
@@ -151,7 +201,7 @@ priv fn cli_query_param(raw_path: str, name: str) -> Option<str> {
     .None
 }
 
-pub fn cli_provider_route_response(paths: core.Paths, config: AccessConfig, method: http.Method, raw_path: str, path: str, headers: [Header]) -> Option<http.Response> needs { std.sys.Fs } {
+pub fn cli_provider_route_response(paths: core.Paths, key_store: core.KeyStore, config: AccessConfig, method: http.Method, raw_path: str, path: str, headers: [Header]) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let normalized = match dr_normalize_path(path, true) {
         .Some { value } => value,
         .None => return .None,
@@ -175,7 +225,8 @@ pub fn cli_provider_route_response(paths: core.Paths, config: AccessConfig, meth
             .Some { value } => value != "cached",
             .None => true,
         }
-        return .Some(cli_json_response(200u16, antigravity_status_seam(force_refresh)))
+        let status = core.antigravity_refresh(key_store.clis, paths, force_refresh)
+        return .Some(cli_json_response(200u16, antigravity_status_json(status)))
     }
     if !cli_same_origin_ok(method, headers, config, "x-learnharness-claude-code") {
         return .Some(cli_error_response(CLAUDE_CODE_ORIGIN_ERROR))
@@ -183,5 +234,6 @@ pub fn cli_provider_route_response(paths: core.Paths, config: AccessConfig, meth
     if !cli_provider_enabled(paths, "claudeCode") {
         return .Some(cli_error_response(CLAUDE_CODE_DISABLED_ERROR))
     }
-    .Some(cli_json_response(200u16, claude_code_status_seam()))
+    let found = core.claude_installation(paths, core.claude_binaries())
+    .Some(cli_json_response(200u16, claude_code_status_json(found.status)))
 }

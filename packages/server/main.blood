@@ -487,7 +487,7 @@ priv fn refusal_response(refusal: AccessRefusal) -> http.Response {
         .with_header("Cache-Control", refusal.cache_control)
 }
 
-priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, price_catalog: core.PriceCatalog, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body: str, if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+priv fn respond(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, price_catalog: core.PriceCatalog, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body: str, if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
     respond_raw(paths, data_lock, bus, price_catalog, static_config, url_host, scheme, raw_path, method, headers, std.bytes.of_str(body), if_none_match)
 }
 
@@ -499,7 +499,7 @@ priv fn close_key_store_cell(move cell: std.sync.Mutex<Result<core.KeyStore, std
     }
 }
 
-priv fn respond_raw(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, price_catalog: core.PriceCatalog, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+priv fn respond_raw(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, price_catalog: core.PriceCatalog, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let key_store = try { core.key_store_new()? } catch {
         std.os.Errno { code } => return error_response(500u16, std.sys.io_of(code, "").kind.message()),
     }
@@ -516,7 +516,7 @@ priv fn respond_raw(paths: core.Paths, data_lock: view std.sync.Mutex<()>, bus: 
     }
 }
 
-priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, sub_store: core.SubscriptionStore, bus: core.EventBus, price_catalog: core.PriceCatalog, model_catalog_cache: ModelCatalogCache, job_runtime: JobRuntime, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, sub_store: core.SubscriptionStore, bus: core.EventBus, price_catalog: core.PriceCatalog, model_catalog_cache: ModelCatalogCache, job_runtime: JobRuntime, static_config: StaticConfig, url_host: str, scheme: str, raw_path: str, method: http.Method, headers: [Header], body_bytes: [u8], if_none_match: Option<str>) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
     let path = normalize_api_path(raw_path)
     let is_api = path == "/api" || path.starts_with("/api/") || path == "/openapi.json"
     if !is_api {
@@ -588,7 +588,7 @@ priv fn respond_raw_with_runtime(paths: core.Paths, data_lock: view std.sync.Mut
         .Some { value } => return value,
         .None => {},
     }
-    match cli_provider_route_response(paths, config, method, raw_path, path, headers) {
+    match cli_provider_route_response(paths, key_store, config, method, raw_path, path, headers) {
         .Some { value } => return value,
         .None => {},
     }
@@ -1099,7 +1099,7 @@ priv fn dispatch_exchange_key_store(
     headers: [Header],
     body_bytes: [u8],
     if_none_match: Option<str>,
-) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
     let taken = std.sync.Mutex.with<Result<core.KeyStore, std.os.Errno>, Result<core.KeyStore, std.os.Errno>>(cell, |mut slot: Result<core.KeyStore, std.os.Errno>| -> Result<core.KeyStore, std.os.Errno> {
         std.mem.replace(mut slot, .Err(std.os.Errno { code: 0i32 }))
     })

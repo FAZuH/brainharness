@@ -23,9 +23,11 @@ priv fn cli_test_config() -> AccessConfig {
     }
 }
 
-priv fn cli_test_call(paths: core.Paths, config: AccessConfig, method: http.Method, raw_path: str, headers: [Header]) -> http.Response needs { std.sys.Fs } {
+priv fn cli_test_call(paths: core.Paths, config: AccessConfig, method: http.Method, raw_path: str, headers: [Header]) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let key_store = try { core.key_store_new()? } catch { std.os.Errno { .. } => return http.Response.empty(500u16) }
+    defer core.key_store_close(move key_store)
     let path = normalize_api_path(raw_path)
-    match cli_provider_route_response(paths, config, method, raw_path, path, headers) {
+    match cli_provider_route_response(paths, key_store, config, method, raw_path, path, headers) {
         .Some { value } => value,
         .None => http.Response.empty(404u16),
     }
@@ -61,7 +63,7 @@ test "cli_query_param parses refresh parameter" {
 }
 
 test "antigravity and claude-code enforce same-origin header and disabled gates" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":2,\"claudeCode\":{\"enabled\":false},\"antigravity\":{\"enabled\":\"yes\"}}"))?
         let paths = cli_test_paths()
@@ -134,8 +136,8 @@ test "antigravity and claude-code enforce same-origin header and disabled gates"
     }
 }
 
-test "enabled antigravity and claude-code return absent-CLI seam responses and route quirks" {
-    provide { std.sys.MemFs } {
+test "enabled antigravity and claude-code return not-found without a CLI and keep route quirks" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":2,\"claudeCode\":{\"enabled\":true},\"antigravity\":{\"enabled\":true}}"))?
         let paths = cli_test_paths()

@@ -64,6 +64,8 @@ struct KeyStoreInner {
 pub struct KeyStore {
     inner: std.sync.Mutex<KeyStoreInner>,
     etag_secret: [u8; 32],
+    /// Which CLI providers can run, next to which keys are present.
+    pub clis: CliCatalog,
 }
 
 // ─── Catalog metadata (exact copy of schema/auth-keys.ts) ───────────────────
@@ -707,11 +709,13 @@ pub fn key_store_new() -> KeyStore needs { std.sys.Random } fails { std.os.Errno
             fill_gap: std.Map.new<str, str>(),
         }),
         etag_secret: generate_secret32()?,
+        clis: cli_catalog_new(),
     }
 }
 
 pub fn key_store_close(move store: KeyStore) {
-    let KeyStore { inner, .. } = move store
+    let KeyStore { inner, clis, .. } = move store
+    cli_catalog_close(move clis)
     let _ = std.sync.Mutex.into_inner(move inner)
 }
 

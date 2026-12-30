@@ -3,8 +3,6 @@ namespace server
 const MODEL_CATALOG_REFRESH_FAILED_MSG: str = "Model catalog refresh failed"
 
 const CHATGPT_PROVIDER_ID: str = "chatgpt"
-const CLAUDE_CODE_PROVIDER_ID: str = "claude-code"
-const ANTIGRAVITY_PROVIDER_ID: str = "antigravity"
 const GITHUB_COPILOT_SUBSCRIPTION_ID: str = "github-copilot-subscription"
 const XAI_SUBSCRIPTION_ID: str = "xai-subscription"
 
@@ -55,14 +53,6 @@ priv fn chatgpt_connected_seam() -> bool {
     false
 }
 
-priv fn claude_code_available_seam() -> bool {
-    false
-}
-
-priv fn antigravity_available_seam() -> bool {
-    false
-}
-
 priv fn native_subscription_connected_seam(_provider_id: str) -> bool {
     false
 }
@@ -109,6 +99,7 @@ priv fn provider_env_key_present(paths: core.Paths, key_store: core.KeyStore, in
 // The old server registers `custom` with its models only while the endpoint is ready.
 priv fn connection_model_levels(paths: core.Paths, key_store: core.KeyStore, record: Option<std.json.Value>) -> core.ModelLevels needs { std.sys.Fs, std.sys.Env } {
     let levels = core.load_model_levels(paths.shared_data_dir)
+    cli_model_levels(paths, key_store, mut levels)
     if !core.custom_provider_ready(paths, key_store, record, true) { return levels }
     let dictation = load_dictation_or_empty(paths.shared_data_dir)
     let defaults = load_defaults_or_empty(paths.shared_data_dir)
@@ -220,16 +211,19 @@ priv fn build_model_catalog_http_json(paths: core.Paths, key_store: core.KeyStor
         env_var: "",
         key_present: chatgpt_connected_seam(),
     })
+    let claude_models = cli_picker_models(paths, key_store, CLI_CLAUDE_CODE_ID)
     providers.push(CatalogProviderRow {
-        id: CLAUDE_CODE_PROVIDER_ID,
+        id: CLI_CLAUDE_CODE_ID,
         env_var: "",
-        key_present: claude_code_available_seam(),
+        key_present: claude_models.len() > 0u64,
     })
+    let agy_models = cli_picker_models(paths, key_store, CLI_ANTIGRAVITY_ID)
     providers.push(CatalogProviderRow {
-        id: ANTIGRAVITY_PROVIDER_ID,
+        id: CLI_ANTIGRAVITY_ID,
         env_var: "",
-        key_present: antigravity_available_seam(),
+        key_present: agy_models.len() > 0u64,
     })
+    let agy_enabled = cli_provider_enabled(paths, "antigravity")
     providers.push(CatalogProviderRow {
         id: GITHUB_COPILOT_SUBSCRIPTION_ID,
         env_var: "",
@@ -258,11 +252,25 @@ priv fn build_model_catalog_http_json(paths: core.Paths, key_store: core.KeyStor
         po.push("id", core.json_str(p.id))
         po.push("envVar", core.json_str(p.env_var))
         po.push("keyPresent", core.json_bool(p.key_present))
+        if p.id == CLI_ANTIGRAVITY_ID && agy_enabled {
+            match core.antigravity_catalog_error(key_store.clis) {
+                .Some { value } => po.push("catalogError", core.json_str(value)),
+                .None => {},
+            }
+        }
         provider_items.push(po.finish())
 
         if !p.key_present { continue }
         if p.id == core.CUSTOM_PROVIDER_ID {
             for entry in core.custom_model_entries(eff.custom_provider) {
+                models_items.push(core.catalog_model_entry_json(entry))
+            }
+        } else if p.id == CLI_CLAUDE_CODE_ID {
+            for entry in claude_models {
+                models_items.push(core.catalog_model_entry_json(entry))
+            }
+        } else if p.id == CLI_ANTIGRAVITY_ID {
+            for entry in agy_models {
                 models_items.push(core.catalog_model_entry_json(entry))
             }
         } else {
@@ -278,6 +286,9 @@ priv fn build_model_catalog_http_json(paths: core.Paths, key_store: core.KeyStor
     o.push("rolePins", catalog_role_pins_json(defaults, eff.agent.models))
     o.push("slots", catalog_slots_json(eff.models))
     o.push("providers", core.json_list(provider_items))
+    if agy_enabled && core.antigravity_discovery_needed(key_store.clis) {
+        o.push("antigravityDiscoveryNeeded", core.json_bool(true))
+    }
     o.finish()
 }
 

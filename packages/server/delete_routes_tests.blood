@@ -527,7 +527,7 @@ test "delete routes dispatch through respond and node delete stays untouched" {
         std.sys.Env.Test.set("LH_DATA_DIR", "/data")
         std.sys.Env.Test.set("LH_AUTH_FILE", "/auth.json")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let paths = dt_paths()
             let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
             let bus = core.new(8u64)
