@@ -201,7 +201,21 @@ priv fn cli_query_param(raw_path: str, name: str) -> Option<str> {
     .None
 }
 
-pub fn cli_provider_route_response(paths: core.Paths, key_store: core.KeyStore, config: AccessConfig, method: http.Method, raw_path: str, path: str, headers: [Header]) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+pub enum CliProbe {
+    Antigravity { system: core.CliSystem, force: bool },
+    ClaudeCode { system: core.CliSystem },
+}
+
+pub enum CliStep {
+    Reply { response: http.Response },
+    Probe { probe: CliProbe },
+}
+
+priv fn cli_reply(move response: http.Response) -> CliStep {
+    CliStep.Reply { response }
+}
+
+pub fn cli_provider_route_step(paths: core.Paths, config: AccessConfig, method: http.Method, raw_path: str, path: str, headers: [Header]) -> Option<CliStep> needs { std.sys.Fs, std.sys.Env } {
     let normalized = match dr_normalize_path(path, true) {
         .Some { value } => value,
         .None => return .None,
@@ -212,28 +226,52 @@ pub fn cli_provider_route_response(paths: core.Paths, key_store: core.KeyStore, 
     let is_cc = dr_eq_ci(segs[1], "claude-code")
     if !is_agy && !is_cc { return .None }
     if !(method is http.Method.Get) && !(method is http.Method.Head) {
-        return .Some(http.Response.empty(404u16))
+        return .Some(cli_reply(http.Response.empty(404u16)))
     }
     if is_agy {
         if !cli_same_origin_ok(method, headers, config, "x-learnharness-antigravity") {
-            return .Some(cli_error_response(ANTIGRAVITY_ORIGIN_ERROR))
+            return .Some(cli_reply(cli_error_response(ANTIGRAVITY_ORIGIN_ERROR)))
         }
         if !cli_provider_enabled(paths, "antigravity") {
-            return .Some(cli_error_response(ANTIGRAVITY_DISABLED_ERROR))
+            return .Some(cli_reply(cli_error_response(ANTIGRAVITY_DISABLED_ERROR)))
         }
         let force_refresh = match cli_query_param(raw_path, "refresh") {
             .Some { value } => value != "cached",
             .None => true,
         }
-        let status = core.antigravity_refresh(key_store.clis, paths, force_refresh)
-        return .Some(cli_json_response(200u16, antigravity_status_json(status)))
+        return .Some(CliStep.Probe { probe: CliProbe.Antigravity { system: core.cli_system(paths, true), force: force_refresh } })
     }
     if !cli_same_origin_ok(method, headers, config, "x-learnharness-claude-code") {
-        return .Some(cli_error_response(CLAUDE_CODE_ORIGIN_ERROR))
+        return .Some(cli_reply(cli_error_response(CLAUDE_CODE_ORIGIN_ERROR)))
     }
     if !cli_provider_enabled(paths, "claudeCode") {
-        return .Some(cli_error_response(CLAUDE_CODE_DISABLED_ERROR))
+        return .Some(cli_reply(cli_error_response(CLAUDE_CODE_DISABLED_ERROR)))
     }
-    let found = core.claude_installation(paths, core.claude_binaries())
-    .Some(cli_json_response(200u16, claude_code_status_json(found.status)))
+    .Some(CliStep.Probe { probe: CliProbe.ClaudeCode { system: core.cli_system(paths, false) } })
+}
+
+/// Runs the vendor CLI, so it can take as long as the CLI does. Never call it
+/// with the data lock held.
+pub fn cli_probe_run(paths: core.Paths, clis: core.CliCatalog, probe: CliProbe) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match probe {
+        .Antigravity { system, force } => {
+            let status = core.antigravity_refresh(clis, system, force)
+            if !cli_provider_enabled(paths, "antigravity") { core.antigravity_forget(clis) }
+            cli_json_response(200u16, antigravity_status_json(status))
+        },
+        .ClaudeCode { system } => {
+            let found = core.claude_installation(clis, system, core.cli_claude_candidates(system))
+            cli_json_response(200u16, claude_code_status_json(found.status))
+        },
+    }
+}
+
+pub fn cli_provider_route_response(paths: core.Paths, key_store: core.KeyStore, config: AccessConfig, method: http.Method, raw_path: str, path: str, headers: [Header]) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match cli_provider_route_step(paths, config, method, raw_path, path, headers) {
+        .Some { value } => match value {
+            .Reply { response } => .Some(response),
+            .Probe { probe } => .Some(cli_probe_run(paths, key_store.clis, probe)),
+        },
+        .None => .None,
+    }
 }

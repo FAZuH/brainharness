@@ -4,7 +4,8 @@ namespace server
 // tasks so the server loop keeps serving. `StreamApp` cannot defer a reply, so
 // the request is held as a stream: the handler writes the first bytes of the
 // status line, the loop writes the rest once a worker is done and closes the
-// connection. A client disconnect or shutdown cancels the upload.
+// connection. A client disconnect or shutdown cancels the upload. CLI probes
+// (`cli_probe_workers.blood`) hold their replies on the same host.
 
 pub const STT_RUNNERS: u64 = 4u64
 // Recordings waiting for a worker; more are refused. Each is up to 19.2 MB.
@@ -31,10 +32,14 @@ struct SttHostState {
     pending: std.Map<u64, bool>,
     // Replies being written out. Only the server loop touches it.
     flushing: Vec<http.ConnId>,
+    // Connections waiting on the one running probe of each CLI.
+    agy_waiting: Vec<http.ConnId>,
+    claude_waiting: Vec<http.ConnId>,
 }
 
 pub struct SttHost {
     jobs: std.sync.Channel<SttWork>,
+    probes: std.sync.Channel<CliProbe>,
     done: std.sync.Channel<SttDone>,
     state: std.sync.Mutex<SttHostState>,
 }
@@ -47,19 +52,23 @@ pub enum SttDeferred {
 pub fn stt_host_new() -> SttHost {
     SttHost {
         jobs: std.sync.Channel.new<SttWork>(STT_QUEUE_CAPACITY),
+        probes: std.sync.Channel.new<CliProbe>(PROBE_QUEUE_CAPACITY),
         done: std.sync.Channel.unbounded<SttDone>(),
         state: std.sync.Mutex.new(SttHostState {
             enabled: false,
             closing: false,
             pending: std.Map.new<u64, bool>(),
             flushing: Vec.new(),
+            agy_waiting: Vec.new(),
+            claude_waiting: Vec.new(),
         }),
     }
 }
 
 pub fn stt_host_close(move host: SttHost) {
-    let SttHost { jobs, done, state } = move host
+    let SttHost { jobs, probes, done, state } = move host
     std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move probes)
     std.sync.Channel.release(move done)
     let _ = std.sync.Mutex.into_inner(move state)
 }
@@ -80,6 +89,9 @@ pub fn stt_host_shutdown(host: view SttHost) {
 pub fn stt_cancel(host: view SttHost, raw_id: u64) {
     host.state.with { mut st =>
         if st.pending.contains(raw_id) { st.pending.insert(raw_id, true) }
+        // The probe itself carries on: its result is cached for the next caller.
+        st.agy_waiting.retain { id => id.raw() != raw_id }
+        st.claude_waiting.retain { id => id.raw() != raw_id }
     }
 }
 

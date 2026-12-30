@@ -1,0 +1,126 @@
+namespace server
+
+// The fake `agy` records its ACP process, then stays silent until `go` exists.
+fn cpw_setup(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("${dir}/settings.json", std.bytes.of_str("{\"version\":2,\"antigravity\":{\"enabled\":true}}"))?
+    let script: str = ""
+    script.push("#!/bin/sh\n")
+    script.push("if [ \"$$1\" = --version ]; then echo 1.5.28; exit 0; fi\n")
+    script.push("echo $$$$ >> '${dir}/started'\n")
+    script.push("while [ ! -e '${dir}/go' ]; do sleep 0.02; done\n")
+    script.push("exit 1\n")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${dir}/agy"), .Truncate, 493u32)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(script).view_of())
+    std.sys.Fs.close(move fd)?
+    assert written.is_ok()
+}
+
+fn cpw_probe(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move client)
+    let request: str = "GET /api/antigravity HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nX-LearnHarness-Antigravity: 1\r\n\r\n"
+    std.sys.Net.send(client, std.bytes.of_str(request).view_of())?
+    client
+}
+
+// The pids of the fake's ACP runs, once there are `count` of them.
+fn cpw_started(dir: str, count: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } {
+    for _ in 0u64..2000u64 {
+        let text: str = try { std.sys.Fs.read_text("${dir}/started")? } catch { _ => "" }
+        let pids: Vec<str> = Vec.new()
+        for line in text.split("\n") {
+            if line.len() > 0u64 { pids.push(line.clone()) }
+        }
+        if pids.len() >= count { return pids }
+        try { std.tasks.sleep(std.time.millis(5i64))? } catch { std.tasks.Cancelled { .. } => break }
+    }
+    std.test.fail_msg("the fake CLI never started")
+    Vec.new()
+}
+
+fn cpw_wait_joined(host: view SttHost, count: u64) needs { std.tasks.Tasks } {
+    for _ in 0u64..2000u64 {
+        let joined: u64 = host.state.with { mut st => st.agy_waiting.len() }
+        if joined == count { return }
+        try { std.tasks.sleep(std.time.millis(5i64))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+fn cpw_drive(dir: str, port: u16, host: view SttHost) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.test.Asserts, http.Client, std.sys.Signals.TestControl } fails { std.sys.IoError } {
+    for _ in 0u64..2000u64 {
+        if stt_host_enabled(host) { break }
+        try { std.tasks.sleep(std.time.millis(2i64))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+    let first = cpw_probe(port)?
+    defer std.sys.Net.close_quiet(move first)
+    let _ = cpw_started(dir, 1u64)
+    let second = cpw_probe(port)?
+    defer std.sys.Net.close_quiet(move second)
+    cpw_wait_joined(host, 2u64)
+
+    let listed: u16 = try {
+        http.Client.get("http://127.0.0.1:${port}/api/jobs?chatId=chat_a")?.status
+    } catch {
+        _ => 0u16,
+    }
+    std.test.assert_eq("answered during the probe", listed, 200u16)
+
+    std.sys.Fs.write("${dir}/go", std.bytes.of_str(""))?
+    let one: str = sttw_read_to_end(first)?
+    let two: str = sttw_read_to_end(second)?
+    assert one.starts_with("HTTP/1.1 200 ")
+    assert one.contains("\"catalogError\"")
+    assert two.ends_with("\"state\":\"meets-minimum\",\"catalogError\":\"${core.ANTIGRAVITY_DISCOVERY_ERROR}\"}")
+    std.test.assert_eq("one run served both", cpw_started(dir, 1u64).len(), 1u64)
+
+    // A stop signal kills the CLI that is still being probed.
+    std.sys.Fs.remove("${dir}/go")?
+    let waiting = cpw_probe(port)?
+    defer std.sys.Net.close_quiet(move waiting)
+    let _ = cpw_started(dir, 2u64)
+    std.sys.Signals.Test.inject(std.sys.Signal.Term)
+}
+
+@timeout(ms: 30000)
+test "a slow CLI probe leaves the server serving, is shared, and is killed on stop" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, std.sys.Signals.Test, std.sys.Env.Test, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "cli_probe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        std.sys.Env.Test.set("HOME", dir)
+        std.sys.Env.Test.set("TMPDIR", dir)
+        std.sys.Env.Test.set("PATH", "$dir:/usr/bin:/bin")
+        cpw_setup(dir)?
+        let local: u32 = std.sys.Ipv4Addr.parse("127.0.0.1")?.bits()
+        let listener = http.listen_on(local, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let watcher = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer close_watch_quiet(move watcher)
+        let key_store = core.key_store_new()?
+        defer core.key_store_close(move key_store)
+        let state = server_state_new(trt_paths(dir))
+        defer server_state_close(move state)
+        let streams = event_streams_new(core.new(64u64))
+        defer event_streams_close(move streams)
+        let fake = trt_fake_new()
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { TrtRunner(fake.share()) } {
+            scope {
+                let client = fork { cpw_drive(dir, port, state.stt)? }
+                let served: Result<u8, str> = try {
+                    run_server(listener, watcher, local, "127.0.0.1:${port}", resolve_config(dir), streams, state, key_store)?
+                } catch {
+                    std.sys.IoError { .. } => .Err("io"),
+                }
+                std.tasks.Task.join(move client)?
+                assert served is .Ok(_)
+            }
+        }
+        // The stopped server has already killed and reaped the second run.
+        let pids = cpw_started(dir, 2u64)
+        assert !(try std.sys.Fs.exists("/proc/${pids[1u64]}"))?
+    }
+    }
+}

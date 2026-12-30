@@ -14,6 +14,8 @@ const ACP_TIMEOUT_NS: u64 = 90_000_000_000u64
 const ACP_SURVEY_NS: u64 = 15_000_000_000u64
 const ACP_CLOSE_NS: u64 = 5_000_000_000u64
 const ACP_EXIT_NS: u64 = 2_000_000_000u64
+// How long a waiting read takes to notice `cli_catalog_stop`.
+const CLI_STOP_SLICE_NS: u64 = 50_000_000u64
 const ACP_OUTPUT_LIMIT: u64 = 4_194_304u64
 const SUCCESS_TTL_NS: u64 = 300_000_000_000u64
 const FAILURE_TTL_NS: u64 = 15_000_000_000u64
@@ -80,8 +82,8 @@ fn cli_is_executable(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Every executable `name` on PATH, then in the usual install folders. POSIX only.
-fn cli_binaries(name: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+/// The folders searched for `name`: PATH, then the usual install folders.
+fn cli_search_dirs(name: str) -> Vec<str> needs { std.sys.Env } {
     let dirs: Vec<str> = Vec.new()
     match std.sys.Env.var("PATH") {
         .Some { value } => for dir in value.split(":") {
@@ -90,6 +92,11 @@ fn cli_binaries(name: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
         .None => {},
     }
     for dir in cli_known_dirs(name) { dirs.push(dir.clone()) }
+    dirs
+}
+
+/// Every executable `name` in `dirs`. POSIX only.
+fn cli_binaries(dirs: Vec<str>, name: str) -> Vec<str> needs { std.sys.Fs } {
     let found: Vec<str> = Vec.new()
     for dir in dirs {
         let candidate = std.path.normalize(std.path.join(dir, name))
@@ -99,11 +106,11 @@ fn cli_binaries(name: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 pub fn claude_binaries() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    cli_binaries("claude")
+    cli_binaries(cli_search_dirs("claude"), "claude")
 }
 
 pub fn antigravity_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    cli_binaries("agy").get_cloned(0u64)
+    cli_binaries(cli_search_dirs("agy"), "agy").get_cloned(0u64)
 }
 
 // ─── The child process ───────────────────────────────────────────────────────
@@ -135,21 +142,80 @@ fn cli_temp_dir() -> str needs { std.sys.Env } {
     cli_env_nonempty("TMPDIR") ?? "/tmp"
 }
 
+/// What a probe takes from the process environment. It is read on the server
+/// loop, because `std.sys.Env` cannot be reached from a worker task.
+pub struct CliSystem {
+    dirs: Vec<str>,
+    env: Vec<str>,
+    temp_dir: str,
+}
+
+pub fn cli_system(paths: Paths, agy: bool) -> CliSystem needs { std.sys.Env, std.sys.Fs } {
+    CliSystem {
+        dirs: cli_search_dirs(if agy { "agy" } else { "claude" }),
+        env: cli_child_env(paths, agy),
+        temp_dir: cli_temp_dir(),
+    }
+}
+
+pub fn cli_claude_candidates(system: CliSystem) -> Vec<str> needs { std.sys.Fs } {
+    cli_binaries(system.dirs, "claude")
+}
+
+/// `.Some` of the bytes read, 0 at the end of output. `.None` on a stop, past
+/// the deadline or on a read error.
+fn cli_read(catalog: CliCatalog, mut child: std.sys.IoChild, mut into: std.bytes.Bytes, deadline: u64) -> Option<u64> needs { std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        if cli_stopped(catalog) || now >= deadline { return .None }
+        try {
+            return .Some(child.read_stdout_within(mut into, std.num.min(deadline - now, CLI_STOP_SLICE_NS))?)
+        } catch {
+            std.sys.IoError { kind, .. } => if !(kind is std.sys.IoKind.TimedOut) { return .None },
+        }
+    }
+}
+
+fn cli_version_read(catalog: CliCatalog, mut child: std.sys.IoChild) -> Option<str> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + VERSION_TIMEOUT_NS
+    let out = std.bytes.Bytes.new()
+    loop {
+        match cli_read(catalog, mut child, mut out, deadline) {
+            .Some { value } => {
+                if value == 0u64 { break }
+                if out.len() > VERSION_OUTPUT_LIMIT { return .None }
+            },
+            .None => return .None,
+        }
+    }
+    let now = std.sys.Clock.now()
+    let left: u64 = if now < deadline { deadline - now } else { 0u64 }
+    let exit = try { child.wait_within(left)? } catch { std.sys.IoError { .. } => .None }
+    match exit {
+        .Some { value } => match value {
+            .Code { code } => if code != 0u8 { return .None },
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
 /// Stdout of `binary --version`, or `.None` for any failure.
-fn cli_version_output(binary: str, env: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+fn cli_version_output(catalog: CliCatalog, binary: str, system: CliSystem) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    if cli_stopped(catalog) { return .None }
     let cmd = std.sys.command(binary)
     std.sys.arg(mut cmd, "--version")
-    std.sys.in_dir(mut cmd, cli_temp_dir())
-    std.sys.timeout(mut cmd, VERSION_TIMEOUT_NS)
-    cmd.env = .Some(env.clone())
+    std.sys.in_dir(mut cmd, system.temp_dir)
+    cmd.env = .Some(system.env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     try {
-        let out = std.sys.run_bytes(cmd, VERSION_OUTPUT_LIMIT)?
-        let clean = match out.status {
-            .Code { code } => code == 0u8,
-            _ => false,
-        }
-        if !clean || out.truncated || out.timed_out || out.stderr.len() > VERSION_OUTPUT_LIMIT { return .None }
-        .Some(std.text.from_utf8_lossy(out.stdout.view_of()))
+        let child = std.sys.spawn_io(cmd, options)?
+        child.close_stdin()
+        let out = cli_version_read(catalog, mut child)
+        // The whole group, so nothing the CLI started outlives the probe.
+        child.abort()
+        out
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -206,13 +272,12 @@ pub struct ClaudeInstallation {
 }
 
 /// The first candidate meeting the minimum, else the newest outdated one.
-pub fn claude_installation(paths: Paths, candidates: Vec<str>) -> ClaudeInstallation needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let env = cli_child_env(paths, false)
+pub fn claude_installation(catalog: CliCatalog, system: CliSystem, candidates: Vec<str>) -> ClaudeInstallation needs { std.sys.Process, std.sys.Clock } {
     let minimum = claude_version_parts(CLAUDE_CODE_MINIMUM_VERSION) ?? (0u64, 0u64, 0u64)
     let best: Option<(u64, u64, u64)> = .None
     let best_binary: str = ""
     for binary in candidates {
-        let output = match cli_version_output(binary, env) {
+        let output = match cli_version_output(catalog, binary, system) {
             .Some { value } => value,
             .None => continue,
         }
@@ -314,8 +379,8 @@ fn agy_meets_minimum(version: AgyVersion) -> bool {
     }
 }
 
-fn antigravity_installation(binary: str, env: Vec<str>) -> CliStatus needs { std.sys.Env, std.sys.Process } {
-    let output = match cli_version_output(binary, env) {
+fn antigravity_installation(catalog: CliCatalog, binary: str, system: CliSystem) -> CliStatus needs { std.sys.Process, std.sys.Clock } {
+    let output = match cli_version_output(catalog, binary, system) {
         .Some { value } => value,
         .None => return cli_state("version-unchecked", .None),
     }
@@ -365,7 +430,7 @@ fn acp_send(mut child: std.sys.IoChild, message: std.json.Value) -> bool {
 }
 
 /// The next line of output, or `.None` at end, on timeout or past the limit.
-fn acp_line(mut child: std.sys.IoChild, mut wire: AcpWire, deadline: u64) -> Option<str> needs { std.sys.Clock } {
+fn acp_line(catalog: CliCatalog, mut child: std.sys.IoChild, mut wire: AcpWire, deadline: u64) -> Option<str> needs { std.sys.Clock } {
     let scanned: u64 = wire.taken
     loop {
         let view = wire.buf.view_of()
@@ -377,12 +442,11 @@ fn acp_line(mut child: std.sys.IoChild, mut wire: AcpWire, deadline: u64) -> Opt
             }
         }
         scanned = view.len
-        let now = std.sys.Clock.now()
-        if now >= deadline || wire.buf.len() >= ACP_OUTPUT_LIMIT { return .None }
-        let got: u64 = try { child.read_stdout_within(mut wire.buf, deadline - now)? } catch {
-            std.sys.IoError { .. } => 0u64,
+        if wire.buf.len() >= ACP_OUTPUT_LIMIT { return .None }
+        match cli_read(catalog, mut child, mut wire.buf, deadline) {
+            .Some { value } => if value == 0u64 { return .None },
+            .None => return .None,
         }
-        if got == 0u64 { return .None }
     }
 }
 
@@ -431,7 +495,7 @@ fn acp_refuse(mut child: std.sys.IoChild, message: std.json.Value, id: std.json.
 }
 
 /// The `result` of one request. `.None` covers errors, bad replies and time outs.
-fn acp_request(mut child: std.sys.IoChild, mut wire: AcpWire, method: str, params: std.json.Value, deadline: u64) -> Option<std.json.Value> needs { std.sys.Clock } {
+fn acp_request(catalog: CliCatalog, mut child: std.sys.IoChild, mut wire: AcpWire, method: str, params: std.json.Value, deadline: u64) -> Option<std.json.Value> needs { std.sys.Clock } {
     let id = wire.next_id
     wire.next_id += 1u64
     let message = acp_envelope()
@@ -440,7 +504,7 @@ fn acp_request(mut child: std.sys.IoChild, mut wire: AcpWire, method: str, param
     message.push(("params", params.clone()))
     if !acp_send(mut child, json_object(message)) { return .None }
     loop {
-        let line = match acp_line(mut child, mut wire, deadline) {
+        let line = match acp_line(catalog, mut child, mut wire, deadline) {
             .Some { value } => value,
             .None => return .None,
         }
@@ -636,7 +700,7 @@ fn agy_model(offer_id: str, offer_name: str, effort: Option<AcpSelect>, image: b
 }
 
 /// Selects `model_id` and returns the session as it then stands.
-fn acp_set_model(mut child: std.sys.IoChild, mut wire: AcpWire, session: std.json.Value, model_id: str, deadline: u64) -> Option<std.json.Value> needs { std.sys.Clock } {
+fn acp_set_model(catalog: CliCatalog, mut child: std.sys.IoChild, mut wire: AcpWire, session: std.json.Value, model_id: str, deadline: u64) -> Option<std.json.Value> needs { std.sys.Clock } {
     let selector = match acp_model_option(session) { .Some { value } => value, .None => return .None }
     let advertised = false
     for i in 0..selector.values.len() {
@@ -655,11 +719,11 @@ fn acp_set_model(mut child: std.sys.IoChild, mut wire: AcpWire, session: std.jso
         .None => {
             // The older method reports no effort choices for the new model.
             params.push(("modelId", json_str(model_id)))
-            let _ = acp_request(mut child, mut wire, "session/set_model", json_object(params), deadline)
+            let _ = acp_request(catalog, mut child, mut wire, "session/set_model", json_object(params), deadline)
             return .None
         },
     }
-    let result = match acp_request(mut child, mut wire, "session/set_config_option", json_object(params), deadline) {
+    let result = match acp_request(catalog, mut child, mut wire, "session/set_config_option", json_object(params), deadline) {
         .Some { value } => value,
         .None => return .None,
     }
@@ -672,7 +736,7 @@ fn acp_set_model(mut child: std.sys.IoChild, mut wire: AcpWire, session: std.jso
 }
 
 /// Per-model effort choices. No request here asks for inference.
-fn acp_survey(mut child: std.sys.IoChild, mut wire: AcpWire, session: std.json.Value, image: bool, deadline: u64) -> Option<Vec<Model>> needs { std.sys.Clock } {
+fn acp_survey(catalog: CliCatalog, mut child: std.sys.IoChild, mut wire: AcpWire, session: std.json.Value, image: bool, deadline: u64) -> Option<Vec<Model>> needs { std.sys.Clock } {
     if acp_text(session, "sessionId").is_none() { return .None }
     let option = match acp_model_option(session) { .Some { value } => value, .None => return .None }
     if option.values.len() == 0u64 { return .None }
@@ -691,7 +755,7 @@ fn acp_survey(mut child: std.sys.IoChild, mut wire: AcpWire, session: std.json.V
             let name = option.values[i].name.clone()
             if efforts.contains(id) { continue }
             if std.sys.Clock.now() >= survey_deadline { break }
-            selected = match acp_set_model(mut child, mut wire, selected, id, survey_deadline) {
+            selected = match acp_set_model(catalog, mut child, mut wire, selected, id, survey_deadline) {
                 .Some { value } => value,
                 // The session may have changed already: stop rather than guess.
                 .None => break,
@@ -720,7 +784,7 @@ fn acp_closed_cleanly(result: Option<std.json.Value>) -> bool {
     true
 }
 
-fn acp_converse(mut child: std.sys.IoChild, cwd: str, deadline: u64) -> Option<Vec<Model>> needs { std.sys.Clock } {
+fn acp_converse(catalog: CliCatalog, mut child: std.sys.IoChild, cwd: str, deadline: u64) -> Option<Vec<Model>> needs { std.sys.Clock } {
     let wire = AcpWire { buf: std.bytes.Bytes.new(), taken: 0u64, next_id: 1u64 }
     let client: Vec<(str, std.json.Value)> = Vec.new()
     client.push(("name", acp_string("brainharness")))
@@ -729,7 +793,7 @@ fn acp_converse(mut child: std.sys.IoChild, cwd: str, deadline: u64) -> Option<V
     init.push(("protocolVersion", json_u64(1u64)))
     init.push(("clientCapabilities", json_object(Vec.new<(str, std.json.Value)>())))
     init.push(("clientInfo", json_object(client)))
-    let initialized = match acp_request(mut child, mut wire, "initialize", json_object(init), deadline) {
+    let initialized = match acp_request(catalog, mut child, mut wire, "initialize", json_object(init), deadline) {
         .Some { value } => value,
         .None => return .None,
     }
@@ -753,11 +817,11 @@ fn acp_converse(mut child: std.sys.IoChild, cwd: str, deadline: u64) -> Option<V
     let start: Vec<(str, std.json.Value)> = Vec.new()
     start.push(("cwd", acp_string(cwd)))
     start.push(("mcpServers", json_list(Vec.new<std.json.Value>())))
-    let session = match acp_request(mut child, mut wire, "session/new", json_object(start), deadline) {
+    let session = match acp_request(catalog, mut child, mut wire, "session/new", json_object(start), deadline) {
         .Some { value } => value,
         .None => return .None,
     }
-    let models = match acp_survey(mut child, mut wire, session, image, deadline) {
+    let models = match acp_survey(catalog, mut child, mut wire, session, image, deadline) {
         .Some { value } => value,
         .None => return .None,
     }
@@ -770,16 +834,16 @@ fn acp_converse(mut child: std.sys.IoChild, cwd: str, deadline: u64) -> Option<V
         let params: Vec<(str, std.json.Value)> = Vec.new()
         params.push(("sessionId", json_str(session_id)))
         let close_deadline = std.num.min(std.sys.Clock.now() + ACP_CLOSE_NS, deadline)
-        if !acp_closed_cleanly(acp_request(mut child, mut wire, "session/close", json_object(params), close_deadline)) { return .None }
+        if !acp_closed_cleanly(acp_request(catalog, mut child, mut wire, "session/close", json_object(params), close_deadline)) { return .None }
     }
     .Some(models)
 }
 
 /// Asks the installed CLI, with its own sign-in, which models it offers.
 /// The whole process group is killed before this returns.
-fn antigravity_discover(binary: str, env: Vec<str>) -> Option<Vec<Model>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+fn antigravity_discover(catalog: CliCatalog, binary: str, system: CliSystem) -> Option<Vec<Model>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let suffix = try { random_hex32()? } catch { std.os.Errno { .. } => return .None }
-    let cwd = std.path.join(cli_temp_dir(), "lh-agy-catalog-$suffix")
+    let cwd = std.path.join(system.temp_dir, "lh-agy-catalog-$suffix")
     try { std.sys.Fs.create_dir_mode(cwd, 448u32)? } catch { std.sys.IoError { .. } => return .None }
     defer { try { std.sys.Fs.remove_tree(cwd)? } catch { std.sys.IoError { .. } => {} } }
     let cmd = std.sys.command(binary)
@@ -789,14 +853,17 @@ fn antigravity_discover(binary: str, env: Vec<str>) -> Option<Vec<Model>> needs 
     std.sys.arg(mut cmd, "--sandbox")
     std.sys.in_dir(mut cmd, cwd)
     std.sys.timeout(mut cmd, ACP_TIMEOUT_NS)
-    cmd.env = .Some(env.clone())
+    cmd.env = .Some(system.env.clone())
+    if cli_stopped(catalog) { return .None }
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     let deadline = std.sys.Clock.now() + ACP_TIMEOUT_NS
     try {
         let child = std.sys.spawn_io(cmd, options)?
-        let models = acp_converse(mut child, cwd, deadline)
+        let models = acp_converse(catalog, mut child, cwd, deadline)
         child.close_stdin()
-        let _ = try { child.wait_within(ACP_EXIT_NS)? } catch { std.sys.IoError { .. } => .None }
+        if !cli_stopped(catalog) {
+            let _ = try { child.wait_within(ACP_EXIT_NS)? } catch { std.sys.IoError { .. } => .None }
+        }
         child.abort()
         models
     } catch {
@@ -820,15 +887,31 @@ fn agy_cache_empty() -> AgyCache {
 /// What the CLIs advertised, kept in memory only.
 pub struct CliCatalog {
     inner: std.sync.Mutex<AgyCache>,
+    stop: std.sync.Atomic<bool>,
 }
 
 pub fn cli_catalog_new() -> CliCatalog {
-    CliCatalog { inner: std.sync.Mutex.new(agy_cache_empty()) }
+    CliCatalog { inner: std.sync.Mutex.new(agy_cache_empty()), stop: std.sync.Atomic.new(false) }
 }
 
 pub fn cli_catalog_close(move catalog: CliCatalog) {
-    let CliCatalog { inner } = move catalog
+    let CliCatalog { inner, stop } = move catalog
+    let _ = std.sync.Atomic.into_inner(move stop)
     let _ = std.sync.Mutex.into_inner(move inner)
+}
+
+/// For server shutdown: every running probe kills its child and gives up.
+pub fn cli_catalog_stop(catalog: CliCatalog) {
+    catalog.stop.store(true, std.sync.Ordering.Release)
+}
+
+fn cli_stopped(catalog: CliCatalog) -> bool {
+    catalog.stop.load(std.sync.Ordering.Acquire)
+}
+
+/// For an opt-out that arrived while a probe ran.
+pub fn antigravity_forget(catalog: CliCatalog) {
+    agy_cache_put(catalog, agy_cache_empty())
 }
 
 fn agy_cache_put(catalog: CliCatalog, move next: AgyCache) {
@@ -852,8 +935,8 @@ fn agy_cached_status(catalog: CliCatalog, binary: str, now: u64) -> Option<CliSt
 }
 
 /// Call only while Antigravity is enabled. `force` skips the cache.
-pub fn antigravity_refresh(catalog: CliCatalog, paths: Paths, force: bool) -> CliStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let binary = match antigravity_binary() {
+pub fn antigravity_refresh(catalog: CliCatalog, system: CliSystem, force: bool) -> CliStatus needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let binary = match cli_binaries(system.dirs, "agy").get_cloned(0u64) {
         .Some { value } => value,
         .None => {
             agy_cache_put(catalog, agy_cache_empty())
@@ -866,11 +949,10 @@ pub fn antigravity_refresh(catalog: CliCatalog, paths: Paths, force: bool) -> Cl
             .None => {},
         }
     }
-    let env = cli_child_env(paths, true)
-    let status = antigravity_installation(binary, env)
+    let status = antigravity_installation(catalog, binary, system)
     let models: Vec<Model> = Vec.new()
     if status.state == "meets-minimum" {
-        match antigravity_discover(binary, env) {
+        match antigravity_discover(catalog, binary, system) {
             .Some { value } => {
                 models = value
                 status.model_count = .Some(models.len())
@@ -879,7 +961,7 @@ pub fn antigravity_refresh(catalog: CliCatalog, paths: Paths, force: bool) -> Cl
         }
     }
     // A replaced installation must not publish a late result.
-    if antigravity_binary() == .Some(binary.clone()) {
+    if cli_binaries(system.dirs, "agy").get_cloned(0u64) == .Some(binary.clone()) {
         agy_cache_put(catalog, AgyCache {
             binary: .Some(binary),
             status: .Some((status.state.clone(), status.version.clone(), status.model_count, status.catalog_error.clone())),

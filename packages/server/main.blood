@@ -1041,6 +1041,14 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
             }
         }
         let body_bytes = http.Request.body_bytes(req)
+        if stt_host_enabled(state.stt) {
+            let config = config_from_env()
+            config.url_host = url_host.clone()
+            config.scheme = scheme.clone()
+            if probe_defer(state.paths, state.stt, id, config, wire.head.method, raw_path, path, headers) {
+                return stt_await_reply(mut tx)
+            }
+        }
         if wire.head.method is http.Method.Post && stt_host_enabled(state.stt) {
             let config = config_from_env()
             config.url_host = url_host.clone()
@@ -1258,7 +1266,7 @@ const TURN_CHUNKS_PER_STEP: u64 = 256u64
 // The per-chat stream that will carry these does not exist yet.
 priv fn seam_deliver_turn_chunk(_chunk: TurnChunk) {}
 
-priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32, streams: EventStreams, state: view ServerState) -> Result<u8, str>
+priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32, streams: EventStreams, state: view ServerState, clis: view core.CliCatalog) -> Result<u8, str>
     needs { std.sys.Host, http.StreamApp, TurnRunner, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
@@ -1294,6 +1302,13 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
         defer uploads.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
         // Runs before the scope joins the workers.
         defer stt_host_shutdown(state.stt)
+        let probes = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..PROBE_RUNNERS {
+            probes.push_linear(fork { run_probe_worker(state.paths, state.stt, clis, waker) })
+        }
+        defer probes.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
+        // Runs before the scope joins the workers.
+        defer probe_shutdown(state.stt, clis)
         stt_host_enable(state.stt)
         let has_more = false
         while !reactor.is_drained() && !std.tasks.scope_cancelled() {
@@ -1333,7 +1348,7 @@ priv fn run_server(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
 {
     let fetch_config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.DnsLookup, http.ClientFetch(fetch_config), ServerStreamApp(move url_host, move static_config, streams, state, key_store) } {
-        serve_loop(listener, watcher, addr, streams, state)?
+        serve_loop(listener, watcher, addr, streams, state, key_store.clis)?
     }
 }
 

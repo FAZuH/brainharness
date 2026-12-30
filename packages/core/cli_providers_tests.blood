@@ -47,7 +47,7 @@ priv fn clip_agy_body(version: str) -> str {
 }
 
 test "claude installation prefers the first version meeting the minimum" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("cli-claude-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir: str = std.r#test.TempDir.path(tmp)
@@ -55,8 +55,10 @@ test "claude installation prefers the first version meeting the minimum" {
         let old = clip_script(dir, "old", "echo '2.0.0 (Claude Code)'")?
         let good = clip_script(dir, "good", "echo 'claude 2.1.259'")?
         let newer = clip_script(dir, "newer", "echo '9.0.0'")?
+        let catalog = cli_catalog_new()
+        defer cli_catalog_close(move catalog)
 
-        let found = claude_installation(clip_paths(dir), [old.clone(), good.clone(), newer.clone()])
+        let found = claude_installation(catalog, cli_system(clip_paths(dir), false), [old.clone(), good.clone(), newer.clone()])
 
         std.test.assert_eq_str("state", found.status.state, "meets-minimum")
         assert found.binary == .Some(good)
@@ -65,15 +67,17 @@ test "claude installation prefers the first version meeting the minimum" {
 }
 
 test "claude installation reports the newest outdated version" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("cli-claude-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir: str = std.r#test.TempDir.path(tmp)
         clip_env(dir)
         let older = clip_script(dir, "older", "echo 1.9.9")?
         let newest = clip_script(dir, "newest", "echo 2.1.258")?
+        let catalog = cli_catalog_new()
+        defer cli_catalog_close(move catalog)
 
-        let found = claude_installation(clip_paths(dir), [older.clone(), newest.clone()])
+        let found = claude_installation(catalog, cli_system(clip_paths(dir), false), [older.clone(), newest.clone()])
 
         std.test.assert_eq_str("state", found.status.state, "update-required")
         assert found.status.version == .Some("2.1.258")
@@ -81,7 +85,7 @@ test "claude installation reports the newest outdated version" {
 }
 
 test "claude version probe treats a misbehaving CLI as unchecked" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("cli-claude-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir: str = std.r#test.TempDir.path(tmp)
@@ -89,8 +93,10 @@ test "claude version probe treats a misbehaving CLI as unchecked" {
         let failing = clip_script(dir, "failing", "echo 2.1.259; exit 1")?
         let garbage = clip_script(dir, "garbage", "echo 'v2 maybe'")?
         let flood = clip_script(dir, "flood", "echo 2.1.259; head -c 100000 /dev/zero")?
+        let catalog = cli_catalog_new()
+        defer cli_catalog_close(move catalog)
 
-        let found = claude_installation(clip_paths(dir), [failing.clone(), garbage.clone(), flood.clone()])
+        let found = claude_installation(catalog, cli_system(clip_paths(dir), false), [failing.clone(), garbage.clone(), flood.clone()])
 
         std.test.assert_eq_str("state", found.status.state, "version-unchecked")
         assert found.binary.is_none()
@@ -105,9 +111,11 @@ test "claude version probe returns although a grandchild holds the output pipe" 
         let dir: str = std.r#test.TempDir.path(tmp)
         clip_env(dir)
         let holder = clip_script(dir, "holder", "sleep 20 &\necho 2.1.259")?
+        let catalog = cli_catalog_new()
+        defer cli_catalog_close(move catalog)
         let start = std.sys.Clock.now()
 
-        let _ = claude_installation(clip_paths(dir), [holder.clone()])
+        let _ = claude_installation(catalog, cli_system(clip_paths(dir), false), [holder.clone()])
 
         assert std.sys.Clock.now() - start < 10_000_000_000u64
     }
@@ -142,7 +150,7 @@ test "antigravity discovery lists the advertised models and forgets a removed CL
         defer cli_catalog_close(move catalog)
         assert antigravity_discovery_needed(catalog)
 
-        let status = antigravity_refresh(catalog, clip_paths(dir), false)
+        let status = antigravity_refresh(catalog, cli_system(clip_paths(dir), true), false)
 
         std.test.assert_eq_str("state", status.state, "meets-minimum")
         assert status.model_count == .Some(2u64)
@@ -163,7 +171,7 @@ test "antigravity discovery failure is a catalog error" {
         let catalog = cli_catalog_new()
         defer cli_catalog_close(move catalog)
 
-        let status = antigravity_refresh(catalog, clip_paths(dir), false)
+        let status = antigravity_refresh(catalog, cli_system(clip_paths(dir), true), false)
 
         assert status.model_count.is_none()
         assert status.catalog_error == .Some(ANTIGRAVITY_DISCOVERY_ERROR)
@@ -181,9 +189,25 @@ test "antigravity below the minimum is not started for discovery" {
         let catalog = cli_catalog_new()
         defer cli_catalog_close(move catalog)
 
-        let status = antigravity_refresh(catalog, clip_paths(dir), false)
+        let status = antigravity_refresh(catalog, cli_system(clip_paths(dir), true), false)
 
         std.test.assert_eq_str("state", status.state, "update-required")
         assert status.model_count.is_none() && status.catalog_error.is_none()
+    }
+}
+
+test "a reply that takes a while is still read" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-claude-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        clip_env(dir)
+        let slow = clip_script(dir, "slow", "sleep 0.3; echo 2.1.259")?
+        let catalog = cli_catalog_new()
+        defer cli_catalog_close(move catalog)
+
+        let found = claude_installation(catalog, cli_system(clip_paths(dir), false), [slow.clone()])
+
+        std.test.assert_eq_str("state", found.status.state, "meets-minimum")
     }
 }

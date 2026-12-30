@@ -1,0 +1,72 @@
+namespace server
+
+// `--version` checks and model discovery run on their own worker tasks, so a
+// slow vendor CLI neither stalls the server loop nor an upload. As in the old
+// server, callers that arrive while a CLI is being probed share that run.
+
+// One per CLI: more could never be busy.
+pub const PROBE_RUNNERS: u64 = 2u64
+pub const PROBE_QUEUE_CAPACITY: u64 = 2u64
+
+priv fn probe_waiting_take(host: view SttHost, agy: bool) -> Vec<http.ConnId> {
+    host.state.with { mut st =>
+        if agy {
+            std.mem.replace(mut st.agy_waiting, Vec.new())
+        } else {
+            std.mem.replace(mut st.claude_waiting, Vec.new())
+        }
+    }
+}
+
+// Never blocks. False when the server is shutting down.
+pub fn probe_queue(host: view SttHost, id: http.ConnId, move probe: CliProbe) -> bool {
+    let agy: bool = probe is CliProbe.Antigravity { .. }
+    let first: bool = host.state.with { mut st =>
+        if agy {
+            st.agy_waiting.push(id)
+            st.agy_waiting.len() == 1u64
+        } else {
+            st.claude_waiting.push(id)
+            st.claude_waiting.len() == 1u64
+        }
+    }
+    if !first { return true }
+    match host.probes.try_send(move probe) {
+        .Ok(_) => true,
+        .Err(_) => {
+            let _ = probe_waiting_take(host, agy)
+            false
+        },
+    }
+}
+
+// Defers a request that has to run a CLI. False leaves it to the ordinary
+// handlers, which answer the refusals.
+pub fn probe_defer(paths: core.Paths, host: view SttHost, id: http.ConnId, config: AccessConfig, method: http.Method, raw_path: str, path: str, headers: [Header]) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !(method is http.Method.Get) || check("GET", path, headers, config).is_some() { return false }
+    match cli_provider_route_step(paths, config, method, raw_path, path, headers) {
+        .Some { value } => match value {
+            .Probe { probe } => probe_queue(host, id, probe),
+            .Reply { .. } => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn run_probe_worker(paths: core.Paths, host: view SttHost, clis: view core.CliCatalog, waker: view std.sys.Waker) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    while true {
+        let probe = try { host.probes.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let agy: bool = probe is CliProbe.Antigravity { .. }
+        let response = cli_probe_run(paths, clis, probe)
+        for id in probe_waiting_take(host, agy) {
+            let _ = host.done.send(SttDone { id, response: response.clone() })
+        }
+        waker.wake()
+    }
+}
+
+// Kills running probes and lets the workers return.
+pub fn probe_shutdown(host: view SttHost, clis: view core.CliCatalog) {
+    core.cli_catalog_stop(clis)
+    std.sync.Channel.close(host.probes)
+}
