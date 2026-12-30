@@ -1,0 +1,531 @@
+// Behaviour follows pi-ai 1.10.0 `openai-completions` (MIT, Copyright (c) 2026
+// Earendil Inc.); see LICENSE-THIRD-PARTY.
+namespace core
+
+// The OpenAI Chat Completions request. The stream is in
+// llm_completions_stream.blood.
+
+priv const LLM_USER_AGENT: str = "learnharness/0.9.3"
+priv const LLM_APP_NAME: str = "brainharness"
+priv const LLM_APP_URL: str = "https://github.com/amosblomqvist/learnharness"
+
+pub const LLM_REASONING_FIELDS: [str; 3] = ["reasoning_content", "reasoning", "reasoning_text"]
+
+// What the endpoint accepts, guessed from the provider and its address.
+pub struct CompletionsCompat {
+    pub store: bool
+    pub developer_role: bool
+    pub reasoning_effort: bool
+    pub max_tokens_field: str
+    pub reasoning_content_required: bool
+    pub thinking_format: str
+    pub openrouter: bool
+    pub long_cache: bool
+}
+
+priv fn completions_has(text: str, parts: Vec<str>) -> bool {
+    for part in parts {
+        if text.contains(part) { return true }
+    }
+    false
+}
+
+pub fn completions_compat(provider: str, base_url: str) -> CompletionsCompat {
+    let zai = provider == "zai" || provider == "zai-coding-cn" || completions_has(base_url, ["api.z.ai", "open.bigmodel.cn"])
+    let together = provider == "together" || completions_has(base_url, ["api.together.ai", "api.together.xyz"])
+    let moonshot = provider == "moonshotai" || provider == "moonshotai-cn" || base_url.contains("api.moonshot.")
+    let openrouter = provider == "openrouter" || base_url.contains("openrouter.ai")
+    let workers = provider == "cloudflare-workers-ai" || base_url.contains("api.cloudflare.com")
+    let gateway = provider == "cloudflare-ai-gateway" || base_url.contains("gateway.ai.cloudflare.com")
+    let nvidia = provider == "nvidia" || base_url.contains("integrate.api.nvidia.com")
+    let ant = provider == "ant-ling" || base_url.contains("api.ant-ling.com")
+    let cerebras = provider == "cerebras" || base_url.contains("cerebras.ai")
+    let deepseek = provider == "deepseek" || completions_lower(base_url).contains("deepseek.com")
+    let grok = provider == "xai" || base_url.contains("api.x.ai")
+    let chutes = base_url.contains("chutes.ai")
+    let opencode = provider == "opencode" || base_url.contains("opencode.ai")
+    let nonstandard = nvidia || cerebras || grok || together || chutes || deepseek || zai || moonshot || opencode || workers || gateway || ant
+    let format: str = if deepseek || ant { "deepseek" }
+        else if zai { "zai" }
+        else if together { "together" }
+        else if openrouter { "openrouter" }
+        else { "openai" }
+    CompletionsCompat {
+        store: !nonstandard,
+        developer_role: provider == "openai" || base_url.contains("api.openai.com"),
+        reasoning_effort: !(grok || zai || moonshot || together || gateway || nvidia || ant),
+        max_tokens_field: if chutes || deepseek || moonshot || gateway || together || nvidia || ant || zai { "max_tokens" } else { "max_completion_tokens" },
+        reasoning_content_required: deepseek,
+        thinking_format: format,
+        openrouter,
+        long_cache: !(together || workers || gateway || nvidia || ant),
+    }
+}
+
+priv fn completions_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+// ---- reasoning replay data ----
+
+priv fn completions_is_field(name: str) -> bool {
+    for field in LLM_REASONING_FIELDS {
+        if field == name { return true }
+    }
+    false
+}
+
+priv fn completions_optional_str(v: std.json.Value, key: str) -> bool {
+    match obj_get(v, key) {
+        .Some(found) => found is .Null || found is .Str { .. },
+        .None => true,
+    }
+}
+
+// A well-formed `reasoning_details` entry.
+pub fn completions_is_detail(v: std.json.Value) -> bool {
+    if !v.is_object() || !completions_optional_str(v, "id") { return false }
+    if obj_get(v, "format") is .Some(format) {
+        if value_as_str(format) is .None { return false }
+    }
+    if obj_get(v, "index") is .Some(index) {
+        if value_number_f64(index) is .None { return false }
+    }
+    let kind: str = obj_get_str(v, "type") ?? ""
+    if kind == "reasoning.summary" { return obj_get_str(v, "summary") is .Some(_) }
+    if kind == "reasoning.encrypted" { return obj_get_str(v, "data") is .Some(_) }
+    if kind == "reasoning.text" { return obj_get_str(v, "text") is .Some(_) && completions_optional_str(v, "signature") }
+    false
+}
+
+priv struct CompletionsReplay {
+    // "details", "opaque" or "field".
+    kind: str
+    field: str = ""
+    opaque: str = ""
+    details: Vec<std.json.Value> = []
+}
+
+priv fn completions_decode_signature(signature: str) -> Option<CompletionsReplay> {
+    if signature.is_empty() { return .None }
+    if completions_is_field(signature) { return .Some(CompletionsReplay { kind: "field", field: signature.clone() }) }
+    if !signature.starts_with("[") && !signature.starts_with("{") { return .None }
+    let parsed: std.json.Value = match parse_json(decode_internal_str(signature)) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if signature.starts_with("[") {
+        let details = json_items(parsed)
+        if details.is_empty() { return .None }
+        for d in details {
+            if !completions_is_detail(d) { return .None }
+        }
+        return .Some(CompletionsReplay { kind: "details", details })
+    }
+    let opaque: str = obj_get_str(parsed, "reasoning_opaque") ?? ""
+    if opaque.is_empty() { return .None }
+    let field: str = ""
+    if obj_get(parsed, "field") is .Some(found) {
+        field = value_as_str(found) ?? ""
+        if !completions_is_field(field) { return .None }
+    }
+    .Some(CompletionsReplay { kind: "opaque", field, opaque })
+}
+
+// Older sessions kept the encrypted detail on the tool call itself.
+priv fn completions_legacy_detail(signature: str) -> Option<std.json.Value> {
+    if !signature.starts_with("{") { return .None }
+    let parsed: std.json.Value = match parse_json(decode_internal_str(signature)) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !completions_is_detail(parsed) || (obj_get_str(parsed, "type") ?? "") != "reasoning.encrypted" { return .None }
+    if (obj_get_str(parsed, "id") ?? "").is_empty() || (obj_get_str(parsed, "data") ?? "").is_empty() { return .None }
+    .Some(parsed)
+}
+
+priv fn completions_replay(thinking: Vec<ThinkingContent>, calls: Vec<ToolCall>) -> Option<CompletionsReplay> {
+    let signatures: Vec<Option<CompletionsReplay>> = []
+    for t in thinking { signatures.push(completions_decode_signature(t.thinking_signature ?? "")) }
+    for s in signatures {
+        if s is .Some(found) {
+            if found.kind == "details" { return .Some(found.clone()) }
+        }
+    }
+    let legacy: Vec<std.json.Value> = []
+    for c in calls {
+        if completions_legacy_detail(c.thought_signature ?? "") is .Some(d) { legacy.push(d) }
+    }
+    if !legacy.is_empty() { return .Some(CompletionsReplay { kind: "details", details: legacy }) }
+    let last: Option<CompletionsReplay> = .None
+    for s in signatures {
+        if s is .Some(found) {
+            if found.kind == "opaque" { last = .Some(found.clone()) }
+        }
+    }
+    if last is .Some(found) { return .Some(found.clone()) }
+    for i in 0..thinking.len() {
+        if std.text.trim(thinking[i].thinking).is_empty() { continue }
+        if signatures[i] is .Some(found) {
+            if found.kind == "field" { return .Some(found.clone()) }
+        }
+        return .None
+    }
+    .None
+}
+
+// ---- messages ----
+
+priv fn completions_text_part(text: str) -> std.json.Value {
+    let part = std.json.object()
+    part.push("type", json_istr("text"))
+    part.push("text", json_istr(text))
+    part.finish()
+}
+
+priv fn completions_image_part(image: ImageContent) -> std.json.Value {
+    let url = std.json.object()
+    url.push("url", json_istr("data:${image.mime_type};base64,${image.data}"))
+    let part = std.json.object()
+    part.push("type", json_istr("image_url"))
+    part.push("image_url", url.finish())
+    part.finish()
+}
+
+priv fn completions_plain(role: str, content: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("role", json_istr(role))
+    o.push("content", content)
+    o.finish()
+}
+
+priv fn completions_assistant(message: AssistantMessage, model: Model, compat: CompletionsCompat) -> Option<std.json.Value> {
+    let text: str = ""
+    let thinking: Vec<ThinkingContent> = []
+    let calls: Vec<ToolCall> = []
+    for b in message.content {
+        match b {
+            .Text { block } => {
+                if !std.text.trim(block.text).is_empty() { text.push(llm_sanitize(block.text)) }
+            },
+            .Thinking { block } => thinking.push(block.clone()),
+            .ToolCall { call } => calls.push(call.clone()),
+            _ => {},
+        }
+    }
+    let replay: Option<CompletionsReplay> = completions_replay(thinking, calls)
+    let thoughts: Vec<str> = []
+    for t in thinking {
+        if !std.text.trim(t.thinking).is_empty() { thoughts.push(t.thinking.clone()) }
+    }
+    let o = std.json.object()
+    o.push("role", json_istr("assistant"))
+    o.push("content", if text.is_empty() { json_null() } else { json_istr(text) })
+    let field: str = ""
+    let kind: str = ""
+    if replay is .Some(found) {
+        kind = found.kind.clone()
+        field = found.field.clone()
+    }
+    if model.provider == "opencode-go" && field == "reasoning" { field = "reasoning_content" }
+    let wrote_reasoning_content = false
+    if !thoughts.is_empty() && kind != "details" && !field.is_empty() {
+        o.push(field, json_istr(std.text.join(thoughts, "\n")))
+        wrote_reasoning_content = field == "reasoning_content"
+    }
+    if !calls.is_empty() {
+        let list: Vec<std.json.Value> = []
+        for call in calls {
+            let function = std.json.object()
+            function.push("name", json_istr(call.name))
+            function.push("arguments", json_str(write_json_compact(call.arguments)))
+            let entry = std.json.object()
+            entry.push("id", json_istr(call.id))
+            entry.push("type", json_istr("function"))
+            entry.push("function", function.finish())
+            list.push(entry.finish())
+        }
+        o.push("tool_calls", json_list(list))
+    }
+    if replay is .Some(found) {
+        if found.kind == "details" { o.push("reasoning_details", json_list(found.details)) }
+        if found.kind == "opaque" { o.push("reasoning_opaque", json_istr(found.opaque)) }
+    }
+    if compat.reasoning_content_required && (model.reasoning ?? false) && !wrote_reasoning_content {
+        o.push("reasoning_content", json_istr(""))
+    }
+    if text.is_empty() && calls.is_empty() { return .None }
+    .Some(o.finish())
+}
+
+priv fn completions_messages(context: Context, model: Model, compat: CompletionsCompat) -> Vec<std.json.Value> {
+    let history: Vec<Message> = llm_history(context.messages, model)
+    let out: Vec<std.json.Value> = []
+    let system: str = llm_system_text(context)
+    if !system.is_empty() {
+        let role: str = if (model.reasoning ?? false) && compat.developer_role { "developer" } else { "system" }
+        out.push(completions_plain(role, json_istr(llm_sanitize(system))))
+    }
+    let images: Vec<std.json.Value> = []
+    let n: u64 = history.len()
+    for i in 0..n {
+        match history[i] {
+            .User { message } => {
+                if message.content is .Some(content) {
+                    match content {
+                        .Text { text } => out.push(completions_plain("user", json_istr(llm_sanitize(text)))),
+                        .Blocks { blocks } => {
+                            let parts: Vec<std.json.Value> = []
+                            for b in blocks {
+                                match b {
+                                    .Text { block } => {
+                                        if !block.text.is_empty() { parts.push(completions_text_part(llm_sanitize(block.text))) }
+                                    },
+                                    .Image { block } => parts.push(completions_image_part(block)),
+                                    _ => {},
+                                }
+                            }
+                            if !parts.is_empty() { out.push(completions_plain("user", json_list(parts))) }
+                        },
+                    }
+                }
+            },
+            .Assistant { message } => {
+                if completions_assistant(message, model, compat) is .Some(value) { out.push(value) }
+            },
+            .ToolResult { message } => {
+                let texts: Vec<str> = []
+                let found: Vec<std.json.Value> = []
+                for b in message.content {
+                    match b {
+                        .Text { block } => texts.push(block.text.clone()),
+                        .Image { block } => found.push(completions_image_part(block)),
+                        _ => {},
+                    }
+                }
+                let text: str = std.text.join(texts, "\n")
+                if std.text.trim(text).is_empty() { text = if found.is_empty() { "(no tool output)" } else { "(see attached image)" } }
+                let o = std.json.object()
+                o.push("role", json_istr("tool"))
+                o.push("content", json_istr(llm_sanitize(text)))
+                o.push("tool_call_id", json_istr(message.tool_call_id))
+                out.push(o.finish())
+                if llm_accepts_images(model) {
+                    for part in found { images.push(part.clone()) }
+                }
+                // Images follow the whole run of results, as one user message.
+                let more: bool = i + 1 < n && history[i + 1] is .ToolResult { .. }
+                if !more && !images.is_empty() {
+                    let parts: Vec<std.json.Value> = [completions_text_part("Attached image(s) from tool result:")]
+                    for part in images { parts.push(part.clone()) }
+                    out.push(completions_plain("user", json_list(parts)))
+                    images = []
+                }
+            },
+            .Other { .. } => {},
+        }
+    }
+    out
+}
+
+// ---- body ----
+
+priv fn completions_typed(kind: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", json_istr(kind))
+    o.finish()
+}
+
+priv fn completions_effort(model: Model, level: ThinkingLevel) -> std.json.Value {
+    json_istr(llm_mapped_level(model, level) ?? level.as_str())
+}
+
+priv fn completions_thinking(mut o: std.json.ObjectBuilder, model: Model, compat: CompletionsCompat, effort: Option<ThinkingLevel>) {
+    if !(model.reasoning ?? false) { return }
+    let format: str = compat.thinking_format.clone()
+    if format == "zai" {
+        match effort {
+            .Some(_) => {
+                let thinking = std.json.object()
+                thinking.push("type", json_istr("enabled"))
+                thinking.push("clear_thinking", json_bool(false))
+                o.push("thinking", thinking.finish())
+            },
+            .None => o.push("thinking", completions_typed("disabled")),
+        }
+    } else if format == "deepseek" {
+        match effort {
+            .Some(level) => {
+                o.push("thinking", completions_typed("enabled"))
+                if compat.reasoning_effort { o.push("reasoning_effort", completions_effort(model, level)) }
+            },
+            .None => {
+                if !llm_off_unsupported(model) { o.push("thinking", completions_typed("disabled")) }
+            },
+        }
+    } else if format == "openrouter" {
+        let value: Option<std.json.Value> = match effort {
+            .Some(level) => .Some(completions_effort(model, level)),
+            .None => if llm_off_unsupported(model) { .None }
+                else { .Some(json_istr(llm_mapped_level(model, ThinkingLevel.Off) ?? "none")) },
+        }
+        if value is .Some(v) {
+            let reasoning = std.json.object()
+            reasoning.push("effort", v)
+            o.push("reasoning", reasoning.finish())
+        }
+    } else if format == "together" {
+        let reasoning = std.json.object()
+        reasoning.push("enabled", json_bool(effort is .Some(_)))
+        o.push("reasoning", reasoning.finish())
+        if effort is .Some(level) {
+            if compat.reasoning_effort { o.push("reasoning_effort", completions_effort(model, level)) }
+        }
+    } else if compat.reasoning_effort {
+        match effort {
+            .Some(level) => o.push("reasoning_effort", completions_effort(model, level)),
+            .None => {
+                if llm_mapped_level(model, ThinkingLevel.Off) is .Some(off) { o.push("reasoning_effort", json_istr(off)) }
+            },
+        }
+    }
+}
+
+priv fn completions_tool_choice(choice: ToolChoice) -> std.json.Value {
+    match choice {
+        .Auto => json_istr("auto"),
+        .Disabled => json_istr("none"),
+        .Required => json_istr("required"),
+        .Function { name } => {
+            let function = std.json.object()
+            function.push("name", json_istr(name))
+            let o = std.json.object()
+            o.push("type", json_istr("function"))
+            o.push("function", function.finish())
+            o.finish()
+        },
+    }
+}
+
+priv fn completions_body(request: LlmRequest, compat: CompletionsCompat, base_url: str) -> str {
+    let model: Model = request.model.clone()
+    let retention: CacheRetention = request.options.cache_retention ?? CacheRetention.Short
+    let long: bool = retention == CacheRetention.Long && compat.long_cache
+    let o = std.json.object()
+    o.push("model", json_istr(model.id))
+    o.push("messages", json_list(completions_messages(request.context, model, compat)))
+    o.push("stream", json_bool(true))
+    if retention != CacheRetention.Disabled && (base_url.contains("api.openai.com") || long) {
+        if request.options.session_id is .Some(session) { o.push("prompt_cache_key", json_istr(completions_first_chars(session, 64))) }
+    }
+    if long { o.push("prompt_cache_retention", json_istr("24h")) }
+    let usage = std.json.object()
+    usage.push("include_usage", json_bool(true))
+    o.push("stream_options", usage.finish())
+    if compat.store { o.push("store", json_bool(false)) }
+    let max: f64 = llm_clamp_max_tokens(model, request.context, request.options.max_tokens ?? model.max_tokens)
+    if max != 0.0 { o.push(compat.max_tokens_field, json_f64(max)) }
+    if request.options.temperature is .Some(t) { o.push("temperature", json_f64(t)) }
+    if !request.context.tools.is_empty() {
+        let tools: Vec<std.json.Value> = []
+        for tool in request.context.tools {
+            let entry = std.json.object()
+            entry.push("type", json_istr("function"))
+            entry.push("function", tool.to_json())
+            tools.push(entry.finish())
+        }
+        o.push("tools", json_list(tools))
+    }
+    if request.options.tool_choice is .Some(choice) { o.push("tool_choice", completions_tool_choice(choice)) }
+    let level: ThinkingLevel = llm_clamp_thinking(model, request.options.thinking_level ?? ThinkingLevel.Off)
+    let effort: Option<ThinkingLevel> = if level == ThinkingLevel.Off { .None } else { .Some(level) }
+    completions_thinking(mut o, model, compat, effort)
+    write_json_compact(o.finish())
+}
+
+priv fn completions_first_chars(s: str, max: u64) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for c in std.text.chars(s) {
+        if n == max { break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out
+}
+
+// ---- request ----
+
+// Sets `name`, replacing any header of that name; `.None` removes it.
+priv fn completions_set_header(mut headers: Vec<(str, str)>, name: str, value: Option<str>) {
+    let wanted: str = completions_lower(name)
+    let kept: Vec<(str, str)> = []
+    for h in headers {
+        if completions_lower(h.0) != wanted { kept.push((h.0.clone(), h.1.clone())) }
+    }
+    if value is .Some(v) { kept.push((name.clone(), v.clone())) }
+    headers = kept
+}
+
+priv fn completions_host(url: str) -> str {
+    try { completions_lower(http.parse_url(url)?.host) } catch { http.BadUrl {} => completions_lower(url) }
+}
+
+// The HTTP request for `request`, or why none can be made.
+pub fn completions_request(request: LlmRequest) -> Result<ProviderRequest, str> {
+    let model: Model = request.model.clone()
+    let key: str = request.auth.api_key ?? ""
+    if key.is_empty() {
+        let authorized = false
+        for h in request.auth.headers {
+            let name: str = completions_lower(h.0)
+            if name != "authorization" && name != "cf-aig-authorization" { continue }
+            if h.1 is .Some(v) {
+                if !std.text.trim(v).is_empty() { authorized = true }
+            }
+        }
+        if !authorized { return .Err("No API key for provider: ${model.provider}") }
+        key = "unused"
+    }
+    let base: str = match request.auth.base_url {
+        .Some(url) => url.clone(),
+        .None => decode_internal_str(model.base_url),
+    }
+    let compat: CompletionsCompat = completions_compat(model.provider, base)
+    let host: str = completions_host(base)
+    let opencode: bool = model.provider == "opencode" || model.provider == "opencode-go" || host == "opencode.ai"
+    let retention: CacheRetention = request.options.cache_retention ?? CacheRetention.Short
+    let session: str = decode_internal_str(request.options.session_id ?? "")
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("User-Agent", LLM_USER_AGENT.clone())]
+    completions_set_header(mut headers, "Authorization", .Some("Bearer $key"))
+    if compat.openrouter {
+        completions_set_header(mut headers, "HTTP-Referer", .Some(LLM_APP_URL.clone()))
+        completions_set_header(mut headers, "X-OpenRouter-Title", .Some(LLM_APP_NAME.clone()))
+    } else if model.provider == "nvidia" || host == "integrate.api.nvidia.com" {
+        completions_set_header(mut headers, "X-BILLING-INVOKE-ORIGIN", .Some("Brainharness"))
+    } else if opencode {
+        completions_set_header(mut headers, "x-opencode-client", .Some(LLM_APP_NAME.clone()))
+    }
+    if model.headers is .Some(extra) {
+        for h in extra { completions_set_header(mut headers, decode_internal_str(h.0), .Some(decode_internal_str(h.1))) }
+    }
+    if compat.openrouter && retention != CacheRetention.Disabled && !session.is_empty() {
+        completions_set_header(mut headers, "x-session-id", .Some(session.clone()))
+    }
+    completions_set_header(mut headers, "content-type", .Some("application/json"))
+    if opencode && !session.is_empty() { completions_set_header(mut headers, "x-opencode-session", .Some(session.clone())) }
+    for h in request.auth.headers { completions_set_header(mut headers, h.0, h.1) }
+    let path: str = if base.ends_with("/") { "chat/completions" } else { "/chat/completions" }
+    .Ok(ProviderRequest {
+        url: "$base$path",
+        headers,
+        body: completions_body(request, compat, base),
+        trust: request.trust,
+        options: request.transport.clone(),
+    })
+}

@@ -162,7 +162,7 @@ test "built-in endpoints need HTTPS and a public host" {
 priv fn verdict(status: u16, move header: Option<str>, move skip: Vec<u16>) -> bool {
     transport_is_retryable(
         TransportFailure {
-            error: TransportError.Status { status, body: "" },
+            error: TransportError.Status { status, body: "", retry_after_ms: .None },
             status: .Some(status),
             should_retry: header,
             retry_after_ms: .None,

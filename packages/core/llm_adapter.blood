@@ -1,0 +1,284 @@
+namespace core
+
+// The one way the agent loop talks to a model. `Llm.open` never fails: every
+// problem arrives as an `Error` event, and each reply ends in exactly one
+// `Done` or `Error`, after which `Llm.next` returns `.None`. Every stream must
+// be closed. Tests and the loop's tests use `Llm.Scripted`.
+//
+// `Llm.Live` sends through the `http.Client` it was provided with, so build one
+// per trust level (`transport_client_config(request.trust)`). `trust` comes
+// from configuration, never from request input.
+
+pub struct LlmRequest {
+    pub model: Model
+    pub context: Context
+    pub options: RequestOptions = RequestOptions {}
+    pub auth: Auth
+    pub trust: EndpointTrust = EndpointTrust.Public
+    pub transport: TransportOptions = TransportOptions {}
+}
+
+// Turns one provider's stream into reply events. One variant per wire protocol.
+pub enum LlmDecoder {
+    Completions { state: CompletionsState },
+}
+
+pub enum LlmWire {
+    Closed,
+    Open { http: ProviderStream, decoder: LlmDecoder },
+}
+
+pub linear struct LlmStream {
+    pub reply: Reply
+    pub wire: LlmWire
+    pub cancel: Option<std.tasks.CancelToken>
+    // Events already handed out.
+    pub at: u64 = 0
+    // Monotonic time of `open`, for the reply's `durationMs`.
+    pub started_ns: u64 = 0
+}
+
+pub service Llm {
+    fn open(request: LlmRequest) -> LlmStream
+    fn next(mut stream: LlmStream) -> Option<StreamEvent>
+    fn close(move stream: LlmStream)
+}
+
+pub layer Llm.Live: Llm needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn open(request: LlmRequest) -> LlmStream { llm_open(request) }
+    fn next(mut stream: LlmStream) -> Option<StreamEvent> { llm_next(mut stream) }
+    fn close(move stream: LlmStream) { llm_close(move stream) }
+}
+
+/// A fake provider: every `open` replays `script`.
+pub layer Llm.Scripted(script: Vec<StreamEvent>): Llm needs { http.Client } {
+    fn open(request: LlmRequest) -> LlmStream {
+        let reply = reply_new(request.model, 0.0)
+        reply.events = script.clone()
+        LlmStream { reply, wire: LlmWire.Closed, cancel: .None }
+    }
+    fn next(mut stream: LlmStream) -> Option<StreamEvent> { llm_take(mut stream) }
+    fn close(move stream: LlmStream) { llm_close(move stream) }
+}
+
+priv fn llm_take(mut s: LlmStream) -> Option<StreamEvent> {
+    if s.at >= s.reply.events.len() { return .None }
+    let event: StreamEvent = s.reply.events[s.at].clone()
+    s.at += 1
+    .Some(event)
+}
+
+priv fn llm_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match cancel {
+        .Some(token) => token.is_cancelled(),
+        .None => false,
+    }
+}
+
+// How often a blocked read looks at the request's cancel token.
+priv const LLM_CANCEL_POLL_NS: u64 = 20000000
+
+// `provider_open`, ended early when `cancel` is cancelled.
+priv fn llm_connect(request: ProviderRequest, cancel: Option<std.tasks.CancelToken>) -> Result<ProviderStream, TransportError>
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let signal: std.tasks.CancelToken = match cancel {
+        .Some(token) => token,
+        .None => return try provider_open(request),
+    }
+    let finished: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let result = scope {
+        let token: std.tasks.CancelToken = std.tasks.scope_token()
+        let watcher = fork {
+            while !finished.token().wait_timeout(LLM_CANCEL_POLL_NS) {
+                if signal.is_cancelled() {
+                    token.cancel()
+                    break
+                }
+            }
+        }
+        let opened = try provider_open(request)
+        finished.cancel()
+        std.tasks.Task.join_ok<()>(move watcher)
+        opened
+    }
+    std.tasks.CancelSource.close(move finished)
+    result
+}
+
+priv fn llm_read(mut http_stream: ProviderStream, cancel: Option<std.tasks.CancelToken>) -> Result<Option<SseEvent>, TransportError>
+    needs { http.Client, std.tasks.Tasks } {
+    let signal: std.tasks.CancelToken = match cancel {
+        .Some(token) => token,
+        .None => return try provider_next(mut http_stream),
+    }
+    if signal.is_cancelled() { return .Err(TransportError.Cancelled) }
+    // Buffered events need no read, so no watcher either.
+    if http_stream.has_ready() { return try provider_next(mut http_stream) }
+    let finished: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let result = scope {
+        let token: std.tasks.CancelToken = std.tasks.scope_token()
+        let watcher = fork {
+            while !finished.token().wait_timeout(LLM_CANCEL_POLL_NS) {
+                if signal.is_cancelled() {
+                    token.cancel()
+                    break
+                }
+            }
+        }
+        let read = try provider_next(mut http_stream)
+        finished.cancel()
+        std.tasks.Task.join_ok<()>(move watcher)
+        read
+    }
+    std.tasks.CancelSource.close(move finished)
+    result
+}
+
+// Records how long the reply took on its closing event.
+priv fn llm_stamp(mut reply: Reply, started_ns: u64) needs { std.sys.Clock } {
+    let ms: f64 = ((std.sys.Clock.now() - started_ns + 500000) / 1000000).to_f64()
+    let n: u64 = reply.events.len()
+    if n == 0 { return }
+    let last: StreamEvent = llm_timed(reply.events[n - 1], ms)
+    reply.events.truncate(n - 1)
+    reply.events.push(last)
+}
+
+priv fn llm_timed(event: StreamEvent, ms: f64) -> StreamEvent {
+    match event {
+        .Done { reason, message } => StreamEvent.Done { reason, message: llm_with_duration(message, ms) },
+        .Error { reason, message, error } => StreamEvent.Error { reason, message: llm_with_duration(message, ms), error: error.clone() },
+        _ => event.clone(),
+    }
+}
+
+priv fn llm_with_duration(message: AssistantMessage, ms: f64) -> AssistantMessage {
+    let out: AssistantMessage = message.clone()
+    out.duration_ms = .Some(ms)
+    out.rest.order.push("durationMs")
+    out
+}
+
+priv fn llm_failed(move reply: Reply, cancel: Option<std.tasks.CancelToken>, started_ns: u64) -> LlmStream
+    needs { std.sys.Clock } {
+    llm_stamp(mut reply, started_ns)
+    LlmStream { reply, wire: LlmWire.Closed, cancel }
+}
+
+priv fn llm_open(request: LlmRequest) -> LlmStream
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let started: u64 = std.sys.Clock.now()
+    let now: f64 = (std.sys.Clock.wall().ns / 1000000).to_f64()
+    let reply = reply_new(request.model, now)
+    let cancel = request.options.cancel
+    let api: str = match request.model.api {
+        .Some(a) => a.as_str(),
+        .None => "",
+    }
+    if api != "openai-completions" {
+        reply_fail(mut reply, StopReason.Error, "No adapter for API: $api", .None)
+        return llm_failed(reply, cancel, started)
+    }
+    let built: Result<ProviderRequest, str> = completions_request(request)
+    let outgoing: ProviderRequest = match built {
+        .Ok(value) => value.clone(),
+        .Err(problem) => {
+            reply_fail(mut reply, StopReason.Error, problem, .None)
+            return llm_failed(reply, cancel, started)
+        },
+    }
+    if llm_cancelled(cancel) {
+        reply_fail(mut reply, StopReason.Aborted, "Request was aborted", .None)
+        return llm_failed(reply, cancel, started)
+    }
+    let opened = llm_connect(outgoing, cancel)
+    match move opened {
+        .Ok(http_stream) => {
+            reply_start(mut reply)
+            let state = completions_state(request.model, request.auth.api_key ?? "")
+            LlmStream { reply, wire: LlmWire.Open { http: move http_stream, decoder: LlmDecoder.Completions { state } }, cancel, started_ns: started }
+        },
+        .Err(problem) => {
+            let cancelled = problem is .Cancelled || llm_cancelled(cancel)
+            if cancelled {
+                reply_fail(mut reply, StopReason.Aborted, "Request was aborted", .None)
+            } else {
+                let error: ProviderError = completions_http_error(problem)
+                let shown: str = error.message.clone()
+                reply_fail(mut reply, StopReason.Error, shown, .Some(error))
+            }
+            llm_failed(reply, cancel, started)
+        },
+    }
+}
+
+priv fn llm_next(mut s: LlmStream) -> Option<StreamEvent> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    while true {
+        if llm_take(mut s) is .Some(event) { return .Some(event) }
+        let wire: LlmWire = std.mem.replace(mut s.wire, LlmWire.Closed)
+        match move wire {
+            .Closed => return .None,
+            .Open { http, decoder } => {
+                let http_stream: ProviderStream = move http
+                let state: LlmDecoder = move decoder
+                let (ended, state): (bool, LlmDecoder) = llm_step(mut s.reply, mut http_stream, move state, s.cancel)
+                if ended {
+                    llm_stamp(mut s.reply, s.started_ns)
+                    provider_close(move http_stream)
+                } else {
+                    let old: LlmWire = std.mem.replace(mut s.wire, LlmWire.Open { http: move http_stream, decoder: move state })
+                    llm_drop_wire(move old)
+                }
+            },
+        }
+    }
+    .None
+}
+
+// Handles one upstream event. The flag is true once the reply has ended.
+priv fn llm_step(
+    mut reply: Reply,
+    mut http_stream: ProviderStream,
+    move decoder: LlmDecoder,
+    cancel: Option<std.tasks.CancelToken>,
+) -> (bool, LlmDecoder) needs { http.Client, std.tasks.Tasks } {
+    let read = llm_read(mut http_stream, cancel)
+    let ambient = read is .Err(.Cancelled)
+    match move decoder {
+        .Completions { state } => {
+            let inner: CompletionsState = move state
+            let ended = false
+            if ambient || llm_cancelled(cancel) {
+                completions_abort(mut inner, mut reply)
+                ended = true
+            } else {
+                match read {
+                    .Ok(found) => match found {
+                        .Some(event) => ended = completions_feed(mut inner, mut reply, event),
+                        .None => {
+                            completions_end(mut inner, mut reply)
+                            ended = true
+                        },
+                    },
+                    .Err(problem) => {
+                        completions_broken(mut inner, mut reply, problem)
+                        ended = true
+                    },
+                }
+            }
+            (ended, LlmDecoder.Completions { state: move inner })
+        },
+    }
+}
+
+priv fn llm_drop_wire(move wire: LlmWire) needs { http.Client } {
+    match move wire {
+        .Closed => {},
+        .Open { http, .. } => provider_close(move http),
+    }
+}
+
+priv fn llm_close(move s: LlmStream) needs { http.Client } {
+    let LlmStream { wire, .. } = move s
+    llm_drop_wire(move wire)
+}

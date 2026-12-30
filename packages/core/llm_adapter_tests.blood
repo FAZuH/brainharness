@@ -1,0 +1,141 @@
+namespace core
+
+priv fn adapter_model(base: str) -> Model {
+    custom_model(
+        parse_json("{\"id\":\"m1\"}") ?? std.json.Value.Null,
+        parse_json("{}") ?? std.json.Value.Null,
+        base,
+    )
+}
+
+priv fn adapter_context() -> Context {
+    let message: Message = parse_message(parse_json("{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}") ?? std.json.Value.Null)
+    Context { system_prompt: .None, messages: [message], tools: [] }
+}
+
+priv fn adapter_kind(event: StreamEvent) -> str {
+    match event {
+        .Start => "start",
+        .TextStart { .. } => "text_start",
+        .TextDelta { delta, .. } => "text_delta $delta",
+        .TextEnd { content, .. } => "text_end $content",
+        .Done { reason, .. } => "done ${reason.as_str()}",
+        .Error { reason, message, .. } => "error ${reason.as_str()} ${message.error_message ?? ""} blocks=${message.content.len()}",
+        _ => "other",
+    }
+}
+
+// Drains one reply, cancelling `source` once the first text delta arrives.
+priv fn adapter_drain(request: LlmRequest, source: std.tasks.CancelSource) -> str needs { Llm } {
+    let out: Vec<str> = []
+    let stream: LlmStream = Llm.open(request)
+    while Llm.next(mut stream) is .Some(event) {
+        let line: str = adapter_kind(event)
+        if line.starts_with("text_delta") { source.cancel() }
+        out.push(line)
+    }
+    Llm.close(move stream)
+    std.text.join(out, ";")
+}
+
+test "a scripted adapter replays its events once" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let script: Vec<StreamEvent> = [StreamEvent.Start, StreamEvent.TextDelta { content_index: 0, delta: "hi" }]
+            let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            let request: LlmRequest = custom_request(adapter_model("http://127.0.0.1:1/v1"), adapter_context(), RequestOptions {}, .None)
+            let got: str = provide { Llm.Scripted(script) } { adapter_drain(request, source) }
+            std.tasks.CancelSource.close(move source)
+            std.test.assert_eq_str("events", got, "start;text_delta hi")
+        }
+    }
+}
+
+test "cancelling during a blocked read ends the reply as aborted and keeps the text" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            let request: LlmRequest = custom_request(adapter_model("http://127.0.0.1:${port}/v1"), adapter_context(), RequestOptions {}, .None)
+            request.options.cancel = .Some(source.token())
+            let before: u64 = std.sys.Clock.now()
+            scope {
+                let server = fork {
+                    try {
+                        let _ = serve_and_hold(listener, "data: {\"choices\":[{\"delta\":{\"content\":\"par\"}}]}\n\n")?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                }
+                let got: str = provide { Llm.Live } { adapter_drain(request, source) }
+                std.test.assert_eq_str("events", got, "start;text_start;text_delta par;text_end par;error aborted Request was aborted blocks=1")
+                assert std.tasks.Task.join_ok<bool>(move server)
+            }
+            assert std.sys.Clock.now() - before < 5_000_000_000u64
+            std.tasks.CancelSource.close(move source)
+        }
+    }
+}
+
+test "a request cancelled before it starts is never sent" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            source.cancel()
+            // Nothing listens on port 1: an attempt would report a connection error.
+            let request: LlmRequest = custom_request(adapter_model("http://127.0.0.1:1/v1"), adapter_context(), RequestOptions {}, .None)
+            request.options.cancel = .Some(source.token())
+            let got: str = provide { Llm.Live } { adapter_drain(request, source) }
+            std.tasks.CancelSource.close(move source)
+            std.test.assert_eq_str("events", got, "error aborted Request was aborted blocks=0")
+        }
+    }
+}
+
+test "custom models take the user pin, then the server row, then the default" {
+    let row: std.json.Value = parse_json("{\"id\":\"q\",\"context\":32000,\"maxTokens\":2000,\"image\":true,\"reasoning\":true}") ?? std.json.Value.Null
+    let pins: std.json.Value = parse_json("{\"q\":{\"context\":64000,\"reasoning\":false}}") ?? std.json.Value.Null
+    let pinned: Model = custom_model(row, pins, "http://x/v1")
+    assert pinned.context_window == 64000.0
+    assert pinned.max_tokens == 2000.0
+    assert !(pinned.reasoning ?? true)
+    let bare: Model = adapter_model("http://x/v1")
+    assert bare.context_window == CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW
+    assert bare.max_tokens == CUSTOM_MODEL_DEFAULT_MAX_TOKENS
+}
+
+test "a keyless custom endpoint sends the placeholder key and allows images" {
+    let request: LlmRequest = custom_request(adapter_model("http://x/v1"), adapter_context(), RequestOptions {}, .None)
+    std.test.assert_eq_str("key", request.auth.api_key ?? "", "not-needed")
+    assert llm_accepts_images(request.model)
+    assert request.trust is .Configured
+}
+
+test "a later write wins over a wrong-typed value the message was read with" {
+    let parsed: Message = parse_message(parse_json("{\"role\":\"assistant\",\"content\":[],\"errorMessage\":7}") ?? std.json.Value.Null)
+    let shown: str = match parsed {
+        .Assistant { message } => {
+            let changed: AssistantMessage = message.clone()
+            changed.error_message = .Some("boom")
+            write_json_compact(AssistantMessage.to_json(changed))
+        },
+        _ => "not an assistant message",
+    }
+    assert shown.contains("\"errorMessage\":\"boom\"")
+    assert !shown.contains("\"errorMessage\":7")
+}
+
+// Answers one request with `body`, then waits for the client to hang up.
+priv fn serve_and_hold(listener: std.os.Fd, body: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(peer, mut got)?
+    let answer: str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n$body"
+    let _ = std.sys.Net.send(peer, std.bytes.of_str(answer).view_of())?
+    while std.sys.Net.recv(peer, mut got)? > 0 {}
+    true
+}

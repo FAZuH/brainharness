@@ -39,6 +39,8 @@ fn f_blocks(key: str, blocks: Vec<ContentBlock>) -> Field {
 }
 
 // Keys in `rest` are already internal strings, so the object is built directly.
+// A typed field that holds more than its default wins over a value of another
+// type kept in `rest`, so a later write is never lost.
 fn encode_object(rest: JsonRest, fields: Vec<Field>) -> std.json.Value {
     let extra: std.Map<str, std.json.Value> = std.Map.new()
     for e in rest.extra { extra.insert(e.0.clone(), e.1.clone()) }
@@ -46,11 +48,15 @@ fn encode_object(rest: JsonRest, fields: Vec<Field>) -> std.json.Value {
     for f in fields {
         if f.value is .Some(v) { known.insert(f.key.clone(), v.clone()) }
     }
+    let written: std.Set<str> = std.Set.new()
+    for f in fields {
+        if f.value is .Some(_) && !f.default_value { written.insert(f.key.clone()) }
+    }
     let used: std.Set<str> = std.Set.new()
     let o = std.json.object()
     for k in rest.order {
         let found: Option<std.json.Value> = match extra.lookup(k) {
-            .Some { value } => .Some(value),
+            .Some { value } => if written.contains(k) { known.lookup(k) } else { .Some(value) },
             .None => known.lookup(k),
         }
         if found is .Some(v) {

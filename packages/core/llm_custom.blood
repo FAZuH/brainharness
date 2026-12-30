@@ -1,0 +1,50 @@
+namespace core
+
+// Models and requests of the custom OpenAI-compatible endpoint.
+
+pub const CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW: f64 = 8192.0
+pub const CUSTOM_MODEL_DEFAULT_MAX_TOKENS: f64 = 4096.0
+
+// The placeholder a keyless server receives.
+priv const CUSTOM_KEYLESS_KEY: str = "not-needed"
+
+priv fn custom_limit(pin: std.json.Value, row: std.json.Value, key: str, fallback: f64) -> f64 {
+    for source in [pin.clone(), row.clone()] {
+        if obj_get(source, key) is .Some(v) {
+            if value_number_f64(v) is .Some(n) { return n }
+        }
+    }
+    fallback
+}
+
+// One discovered model. `row` and `overrides` are the sanitized settings values
+// (`EffectiveCustomProvider`); a user's pin wins over what the server reported.
+pub fn custom_model(row: std.json.Value, overrides: std.json.Value, base_url: str) -> Model {
+    let id: str = json_get_istr(row, "id") ?? ""
+    let pin: std.json.Value = obj_get(overrides, decode_internal_str(id)) ?? std.json.object().finish()
+    let model: Model = parse_model(std.json.object().finish())
+    model.id = id.clone()
+    model.name = id
+    model.api = .Some(Api.OpenAICompletions)
+    model.provider = CUSTOM_PROVIDER_ID.clone()
+    model.base_url = encode_plain_str(base_url)
+    model.reasoning = .Some(obj_get_bool(pin, "reasoning") ?? obj_get_bool(row, "reasoning") ?? false)
+    model.input = .Some(if obj_get_bool(row, "image") ?? false { ["text", "image"] } else { ["text"] })
+    model.context_window = custom_limit(pin, row, "context", CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW)
+    model.max_tokens = custom_limit(pin, row, "maxTokens", CUSTOM_MODEL_DEFAULT_MAX_TOKENS)
+    model
+}
+
+// A request to the custom endpoint. `api_key` is `.None` for a keyless one.
+// Image attempts are the endpoint owner's call, so they are always allowed.
+pub fn custom_request(model: Model, move context: Context, move options: RequestOptions, api_key: Option<str>) -> LlmRequest {
+    let permitted: Model = model.clone()
+    permitted.input = .Some(["text", "image"])
+    LlmRequest {
+        model: permitted,
+        context,
+        options,
+        auth: Auth { api_key: .Some(api_key.clone() ?? CUSTOM_KEYLESS_KEY.clone()), headers: [], base_url: .None },
+        trust: EndpointTrust.Configured,
+    }
+}

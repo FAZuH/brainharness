@@ -1,0 +1,596 @@
+// `repair_json`, `short_hash` and `tool_arguments` are adapted from Bloodborne
+// (MIT, Copyright (c) 2026 Earendil Inc.); see LICENSE-THIRD-PARTY. The rules
+// around them follow pi-ai 1.10.0, under the same license.
+namespace core
+
+// What every provider adapter needs: history clean-up, limits, cost and the
+// parsing of streamed tool arguments.
+
+// ---- text ----
+
+// JavaScript `length` (UTF-16 units) of an internal string.
+pub fn llm_utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    let marked = false
+    for c in std.text.chars(s) {
+        if marked {
+            marked = false
+            if c >= 0xe000u32 && c <= 0xe800u32 { continue }
+        }
+        if c == 0xe000u32 { marked = true }
+        n += if c > 0xffffu32 { 2 } else { 1 }
+    }
+    n
+}
+
+// Drops unpaired surrogates, which providers reject.
+pub fn llm_sanitize(s: str) -> str {
+    if !s.contains("\u{E000}") { return s.clone() }
+    let out: str = ""
+    let marked = false
+    for c in std.text.chars(s) {
+        if marked {
+            marked = false
+            if c >= 0xe001u32 && c <= 0xe800u32 { continue }
+            std.text.push_scalar(mut out, 0xe000u32)
+            if c == 0xe000u32 {
+                std.text.push_scalar(mut out, c)
+                continue
+            }
+        }
+        if c == 0xe000u32 { marked = true } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn llm_short_hash(text: str) -> str {
+    let h1: u32 = 0xdeadbeef
+    let h2: u32 = 0x41c6ce57
+    for scalar in std.text.chars(text) {
+        let units: Vec<u32> = []
+        let point: u32 = scalar
+        if scalar > 0xffffu32 {
+            units.push(0xd800u32 + ((scalar - 0x10000u32) >> 10u32))
+            units.push(0xdc00u32 + ((scalar - 0x10000u32) & 0x3ffu32))
+        } else {
+            units.push(point)
+        }
+        for c in units {
+            h1 = (h1 ^ c) * 2654435761
+            h2 = (h2 ^ c) * 1597334677
+        }
+    }
+    h1 = (h1 ^ (h1 >> 16)) * 2246822507 ^ (h2 ^ (h2 >> 13)) * 3266489909
+    h2 = (h2 ^ (h2 >> 16)) * 2246822507 ^ (h1 ^ (h1 >> 13)) * 3266489909
+    "${llm_base36(h2)}${llm_base36(h1)}"
+}
+
+priv fn llm_base36(n: u32) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    let rest = n.to_u64()
+    loop {
+        let d = rest % 36
+        out = "${digits[d..d + 1]}$out"
+        rest /= 36
+        if rest == 0 { break }
+    }
+    out
+}
+
+// ---- tool arguments ----
+
+// Escapes raw control characters inside strings and doubles backslashes that
+// start no escape.
+pub fn llm_repair_json(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let in_string = false
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if !in_string {
+            out.push_byte(c)
+            if c == '"' { in_string = true }
+        } else if c == '"' {
+            out.push_byte(c)
+            in_string = false
+        } else if c == '\\' {
+            i += llm_repair_escape(text, i, mut out)
+        } else if c < 32 {
+            llm_put_control(mut out, c)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+// Copies the escape at `at` if it is a real one, and answers how many extra bytes it took.
+priv fn llm_repair_escape(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 {
+    if at + 1 >= text.len() {
+        out.push_str("\\\\")
+        return 0
+    }
+    let next = text.byte(at + 1)
+    if next == 'u' {
+        if at + 5 < text.len() && llm_is_hex4(text, at + 2) {
+            for k in at..at + 6 { out.push_byte(text.byte(k)) }
+            return 5
+        }
+    } else if next == '"' || next == '\\' || next == '/' || next == 'b' || next == 'f' || next == 'n'
+        || next == 'r' || next == 't' {
+        out.push_byte('\\')
+        out.push_byte(next)
+        return 1
+    }
+    out.push_str("\\\\")
+    0
+}
+
+priv fn llm_is_hex4(text: str, at: u64) -> bool {
+    for k in at..at + 4 {
+        let b = text.byte(k)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex { return false }
+    }
+    true
+}
+
+priv fn llm_put_control(mut out: std.bytes.Bytes, c: u8) {
+    if c == '\n' {
+        out.push_str("\\n")
+    } else if c == '\r' {
+        out.push_str("\\r")
+    } else if c == '\t' {
+        out.push_str("\\t")
+    } else {
+        out.push_str("\\u00")
+        out.push_byte(if c >= 16 { '1' } else { '0' })
+        let low = c % 16
+        out.push_byte(if low < 10 { '0' + low } else { 'a' + (low - 10) })
+    }
+}
+
+// The arguments of a finished tool call, and what was wrong with them.
+pub fn llm_tool_arguments(raw: str) -> (std.json.Value, Option<str>) {
+    let empty: std.json.Value = std.json.object().finish()
+    if std.text.trim(raw).is_empty() { return (empty, .None) }
+    let parsed: Option<std.json.Value> = match parse_json(raw) {
+        .Some(v) => .Some(v),
+        .None => parse_json(llm_repair_json(raw)),
+    }
+    let problem: str = match parsed {
+        .Some(v) => {
+            if v.is_object() { return (v, .None) }
+            "Tool arguments must be a JSON object"
+        },
+        .None => "Tool arguments are not valid JSON",
+    }
+    (empty, .Some("$problem\n\nReceived arguments:\n$raw"))
+}
+
+// ---- thinking levels ----
+
+priv fn llm_level_supported(model: Model, level: ThinkingLevel) -> bool {
+    if !(model.reasoning ?? false) { return level == ThinkingLevel.Off }
+    if model.thinking_level_map is .Some(map) {
+        let name = level.as_str()
+        for e in map {
+            if e.0 == name { return e.1 is .Some(_) }
+        }
+    }
+    !(level == ThinkingLevel.Xhigh || level == ThinkingLevel.Max)
+}
+
+priv fn llm_levels() -> Vec<ThinkingLevel> {
+    [ThinkingLevel.Off, ThinkingLevel.Minimal, ThinkingLevel.Low, ThinkingLevel.Medium,
+        ThinkingLevel.High, ThinkingLevel.Xhigh, ThinkingLevel.Max]
+}
+
+// The nearest level the model supports, looking upwards first.
+pub fn llm_clamp_thinking(model: Model, level: ThinkingLevel) -> ThinkingLevel {
+    if llm_level_supported(model, level) { return level }
+    let all = llm_levels()
+    let at: u64 = 0
+    for i in 0..all.len() {
+        if all[i] == level { at = i }
+    }
+    for i in at..all.len() {
+        if llm_level_supported(model, all[i]) { return all[i] }
+    }
+    let i: u64 = at
+    while i > 0 {
+        i -= 1
+        if llm_level_supported(model, all[i]) { return all[i] }
+    }
+    ThinkingLevel.Off
+}
+
+// The level used when none was chosen.
+pub fn llm_default_thinking(model: Model) -> ThinkingLevel {
+    for level in [ThinkingLevel.Medium, ThinkingLevel.Low, ThinkingLevel.High,
+        ThinkingLevel.Minimal, ThinkingLevel.Xhigh, ThinkingLevel.Max] {
+        if llm_level_supported(model, level) { return level }
+    }
+    ThinkingLevel.Off
+}
+
+// What the provider calls `level`, if the model renames it.
+pub fn llm_mapped_level(model: Model, level: ThinkingLevel) -> Option<str> {
+    if model.thinking_level_map is .Some(map) {
+        let name = level.as_str()
+        for e in map {
+            if e.0 == name { return e.1.clone() }
+        }
+    }
+    .None
+}
+
+// Whether the model refuses to have reasoning turned off.
+pub fn llm_off_unsupported(model: Model) -> bool {
+    if model.thinking_level_map is .Some(map) {
+        for e in map {
+            if e.0 == "off" { return e.1 is .None }
+        }
+    }
+    false
+}
+
+// ---- history ----
+
+priv const LLM_NO_RESULT: str = "No result provided"
+priv const LLM_USER_IMAGE_OMITTED: str = "(image omitted: model does not support images)"
+priv const LLM_TOOL_IMAGE_OMITTED: str = "(tool image omitted: model does not support images)"
+
+pub fn llm_accepts_images(model: Model) -> bool {
+    if model.input is .Some(kinds) { return kinds.contains("image") }
+    false
+}
+
+// The system prompt: the context's own, then every system entry in the history.
+pub fn llm_system_text(context: Context) -> str {
+    let parts: Vec<str> = []
+    if context.system_prompt is .Some(prompt) {
+        if !prompt.is_empty() { parts.push(prompt.clone()) }
+    }
+    for m in context.messages {
+        if m is .Other { raw } {
+            if (json_get_istr(raw, "role") ?? "") != "system" { continue }
+            let text: str = ""
+            if json_get_istr(raw, "content") is .Some(s) {
+                text = s
+            } else if obj_get(raw, "content") is .Some(list) {
+                let pieces: Vec<str> = []
+                for item in json_items(list) {
+                    if (json_get_istr(item, "type") ?? "") == "text" { pieces.push(json_get_istr(item, "text") ?? "") }
+                }
+                text = std.text.join(pieces, "\n")
+            }
+            if !text.is_empty() { parts.push(text) }
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+// Images become one note per run of them.
+priv fn llm_drop_images(blocks: Vec<ContentBlock>, note: str) -> Vec<ContentBlock> {
+    let out: Vec<ContentBlock> = []
+    let noted = false
+    for b in blocks {
+        if b is .Image { .. } {
+            if !noted {
+                out.push(ContentBlock.Text { block: TextContent { text: note.clone(), text_signature: .None, rest: JsonRest.new() } })
+            }
+            noted = true
+            continue
+        }
+        noted = false
+        if b is .Text { block } { noted = block.text == note }
+        out.push(b.clone())
+    }
+    out
+}
+
+priv struct LlmPending {
+    calls: Vec<ToolCall> = []
+    answered: Vec<str> = []
+}
+
+// Answers every call that never got a result.
+priv fn llm_close_calls(mut pending: LlmPending, mut out: Vec<Message>) {
+    for call in pending.calls {
+        if pending.answered.contains(call.id) { continue }
+        out.push(Message.ToolResult { message: ToolResultMessage {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            content: [ContentBlock.Text { block: TextContent { text: LLM_NO_RESULT.clone(), text_signature: .None, rest: JsonRest.new() } }],
+            details: .None,
+            usage: .None,
+            is_error: .Some(true),
+            timestamp: .None,
+            rest: JsonRest.new(),
+        } })
+    }
+    pending.calls = []
+    pending.answered = []
+}
+
+priv fn llm_same_model(m: AssistantMessage, model: Model) -> bool {
+    let same_api: bool = match m.api {
+        .Some(a) => match model.api {
+            .Some(b) => a.as_str() == b.as_str(),
+            .None => false,
+        },
+        .None => false,
+    }
+    same_api && m.provider == model.provider && m.model == model.id
+}
+
+/// The history as the target model can read it: foreign reasoning and
+/// signatures removed, broken turns dropped, every call answered. `new_id`
+/// gives the id another model's tool call is replayed under.
+pub fn llm_history(messages: Vec<Message>, model: Model) -> Vec<Message> {
+    let out: Vec<Message> = []
+    let pending: LlmPending = LlmPending {}
+    let renamed: Vec<(str, str)> = []
+    let images = llm_accepts_images(model)
+    for m in messages {
+        match m {
+            .User { message } => {
+                llm_close_calls(mut pending, mut out)
+                let user: UserMessage = message.clone()
+                if !images {
+                    if message.content is .Some(content) {
+                        if content is .Blocks { blocks } {
+                            user.content = .Some(UserContent.Blocks { blocks: llm_drop_images(blocks, LLM_USER_IMAGE_OMITTED) })
+                        }
+                    }
+                }
+                out.push(Message.User { message: user })
+            },
+            .ToolResult { message } => {
+                let result: ToolResultMessage = message.clone()
+                if !images { result.content = llm_drop_images(message.content, LLM_TOOL_IMAGE_OMITTED) }
+                for pair in renamed {
+                    if pair.0 == message.tool_call_id { result.tool_call_id = pair.1.clone() }
+                }
+                pending.answered.push(result.tool_call_id.clone())
+                out.push(Message.ToolResult { message: result })
+            },
+            .Assistant { message } => {
+                llm_close_calls(mut pending, mut out)
+                let same = llm_same_model(message, model)
+                let content: Vec<ContentBlock> = []
+                let calls: Vec<ToolCall> = []
+                for b in message.content {
+                    match b {
+                        .Thinking { block } => {
+                            if !same { continue }
+                            let signed = (block.redacted ?? false) || !(block.thinking_signature ?? "").is_empty()
+                            if signed || !std.text.trim(block.thinking).is_empty() { content.push(b.clone()) }
+                        },
+                        .Text { block } => {
+                            if same {
+                                content.push(b.clone())
+                            } else {
+                                content.push(ContentBlock.Text { block: TextContent { text: block.text.clone(), text_signature: .None, rest: JsonRest.new() } })
+                            }
+                        },
+                        .ToolCall { call } => {
+                            let copy: ToolCall = call.clone()
+                            if !same {
+                                copy.thought_signature = .None
+                                let id = llm_replay_id(call.id, model)
+                                if id != call.id {
+                                    renamed.push((call.id.clone(), id.clone()))
+                                    copy.id = id
+                                }
+                            }
+                            calls.push(copy.clone())
+                            content.push(ContentBlock.ToolCall { call: copy })
+                        },
+                        _ => content.push(b.clone()),
+                    }
+                }
+                let broken: bool = match message.stop_reason {
+                    .Some(r) => r == StopReason.Error || r == StopReason.Aborted,
+                    .None => false,
+                }
+                if broken { continue }
+                if !calls.is_empty() {
+                    pending.calls = calls
+                    pending.answered = []
+                }
+                let copy: AssistantMessage = message.clone()
+                copy.content = content
+                out.push(Message.Assistant { message: copy })
+            },
+            .Other { .. } => {},
+        }
+    }
+    llm_close_calls(mut pending, mut out)
+    out
+}
+
+priv fn llm_id_chars(s: str) -> str {
+    let out: str = ""
+    for scalar in std.text.chars(s) {
+        let c: u32 = scalar
+        let ok = (c >= 97u32 && c <= 122u32) || (c >= 65u32 && c <= 90u32)
+            || (c >= 48u32 && c <= 57u32) || c == 95u32 || c == 45u32
+        if ok {
+            std.text.push_scalar(mut out, c)
+        } else {
+            out.push(if c > 0xffffu32 { "__" } else { "_" })
+        }
+    }
+    out
+}
+
+// Responses ids are `call|item` and too long for Chat Completions.
+priv fn llm_replay_id(id: str, model: Model) -> str {
+    let bar: Option<u64> = try { .Some(id.find("|")?) } catch { NotFound {} => .None }
+    if bar is .Some(at) {
+        let call = llm_id_chars(id[0..at].clone())
+        let item = llm_id_chars(id[at + 1..id.len()].clone())
+        let joined: str = if item.is_empty() { call.clone() } else { "${call}_$item" }
+        if joined.len() <= 40 { return joined }
+        let full = llm_short_hash(id)
+        let hash: str = full[0..std.num.min<u64>(8, full.len())].clone()
+        let keep: u64 = std.num.min<u64>(call.len(), 40 - hash.len() - 1)
+        let head: str = call[0..keep].clone()
+        return "${head}_$hash"
+    }
+    if model.provider == "openai" && id.len() > 40 { return id[0..id.floor_char_boundary(40)].clone() }
+    id.clone()
+}
+
+// ---- limits and cost ----
+
+priv const LLM_IMAGE_CHARS: u64 = 4800
+priv const LLM_SAFETY_TOKENS: f64 = 4096.0
+priv const LLM_MIN_OUTPUT_WITH_RATIO: f64 = 32768.0
+
+priv fn llm_tokens(chars: u64) -> f64 {
+    std.f64.ceil(chars.to_f64() / 3.5)
+}
+
+priv fn llm_block_chars(blocks: Vec<ContentBlock>) -> u64 {
+    let n: u64 = 0
+    for b in blocks {
+        n += match b {
+            .Text { block } => llm_utf16_len(block.text),
+            _ => LLM_IMAGE_CHARS,
+        }
+    }
+    n
+}
+
+priv fn llm_message_tokens(m: Message) -> f64 {
+    match m {
+        .User { message } => llm_tokens(match message.content {
+            .Some(content) => match content {
+                .Text { text } => llm_utf16_len(text),
+                .Blocks { blocks } => llm_block_chars(blocks),
+            },
+            .None => 0,
+        }),
+        .ToolResult { message } => llm_tokens(llm_block_chars(message.content)),
+        .Assistant { message } => {
+            let n: u64 = 0
+            for b in message.content {
+                n += match b {
+                    .Text { block } => llm_utf16_len(block.text),
+                    .Thinking { block } => llm_utf16_len(block.thinking),
+                    .ToolCall { call } => llm_utf16_len(call.name) + llm_utf16_len(write_json_compact(call.arguments)),
+                    _ => 0,
+                }
+            }
+            llm_tokens(n)
+        },
+        .Other { .. } => 0.0,
+    }
+}
+
+priv fn llm_usage_tokens(m: Message) -> Option<f64> {
+    if m is .Assistant { message } {
+        if message.stop_reason is .Some(r) {
+            if r == StopReason.Error || r == StopReason.Aborted { return .None }
+        }
+        if message.usage is .Some(u) {
+            let total = if u.total_tokens != 0.0 { u.total_tokens } else { u.input + u.output + u.cache_read + u.cache_write }
+            if total > 0.0 { return .Some(total) }
+        }
+    }
+    .None
+}
+
+priv fn llm_timestamp(m: Message) -> Option<f64> {
+    match m {
+        .User { message } => message.timestamp,
+        .Assistant { message } => message.timestamp,
+        .ToolResult { message } => message.timestamp,
+        .Other { .. } => .None,
+    }
+}
+
+priv fn llm_context_tokens(context: Context) -> f64 {
+    // The last usage report that still describes everything before it.
+    let newest: f64 = 0.0
+    let used: Option<(u64, f64)> = .None
+    for i in 0..context.messages.len() {
+        if llm_timestamp(context.messages[i]) is .Some(at) {
+            if at >= newest {
+                if llm_usage_tokens(context.messages[i]) is .Some(total) { used = .Some((i, total)) }
+                newest = at
+            }
+        }
+    }
+    let tokens: f64 = 0.0
+    let from: u64 = 0
+    match used {
+        .Some(found) => {
+            tokens = found.1
+            from = found.0 + 1
+        },
+        .None => {
+            let system = llm_system_text(context)
+            if !system.is_empty() || !context.tools.is_empty() {
+                tokens = llm_tokens(llm_utf16_len(system))
+                if !context.tools.is_empty() {
+                    let tools: Vec<std.json.Value> = []
+                    for t in context.tools { tools.push(t.to_json()) }
+                    tokens += llm_tokens(llm_utf16_len(write_json_compact(json_list(tools))))
+                }
+            }
+        },
+    }
+    for i in from..context.messages.len() { tokens += llm_message_tokens(context.messages[i]) }
+    tokens
+}
+
+// Fits `wanted` output tokens into what the context window has left.
+pub fn llm_clamp_max_tokens(model: Model, context: Context, wanted: f64) -> f64 {
+    if model.context_window <= 0.0 { return std.f64.max(1.0, wanted) }
+    let input = llm_context_tokens(context)
+    let margin = std.f64.max(LLM_SAFETY_TOKENS, std.f64.ceil(input * 0.15))
+    let room = model.context_window - input - margin
+    if room < LLM_MIN_OUTPUT_WITH_RATIO {
+        room = std.f64.min(LLM_MIN_OUTPUT_WITH_RATIO, model.context_window - input - LLM_SAFETY_TOKENS)
+    }
+    std.f64.min(wanted, std.f64.max(1.0, room))
+}
+
+// Fills `usage.cost` from the model's prices.
+pub fn llm_price(model: Model, mut usage: Usage) {
+    let rates: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    if model.cost is .Some(c) {
+        rates = (c.input, c.output, c.cache_read, c.cache_write)
+        if c.tiers is .Some(tiers) {
+            let seen = usage.input + usage.cache_read + usage.cache_write
+            let matched: f64 = -1.0
+            for t in tiers {
+                if seen > t.input_tokens_above && t.input_tokens_above > matched {
+                    rates = (t.input, t.output, t.cache_read, t.cache_write)
+                    matched = t.input_tokens_above
+                }
+            }
+        }
+    }
+    let long_write = usage.cache_write_1h ?? 0.0
+    let input = rates.0 / 1000000.0 * usage.input
+    let output = rates.1 * usage.output / 1000000.0
+    let cache_read = rates.2 / 1000000.0 * usage.cache_read
+    let cache_write = (rates.3 * (usage.cache_write - long_write) + rates.0 * 2.0 * long_write) / 1000000.0
+    usage.cost = .Some(UsageCost {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        total: input + output + cache_read + cache_write,
+        total_from_provider: .Some(false),
+        rest: JsonRest.new(),
+    })
+}

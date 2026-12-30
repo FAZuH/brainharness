@@ -53,7 +53,7 @@ pub enum TransportError {
     PrivateAddress,
     Redirect { status: u16 },
     // `body` is at most `max_error_body` bytes, with request secrets removed.
-    Status { status: u16, body: str },
+    Status { status: u16, body: str, retry_after_ms: Option<f64> },
     RetryDelayExceeded { delay_ms: u64, max_ms: u64, status: u16, body: str },
     Timeout { phase: str },
     Cancelled,
@@ -67,7 +67,7 @@ pub fn transport_error_message(e: TransportError) -> str {
         .Insecure => "Provider endpoint must use HTTPS",
         .PrivateAddress => "Provider endpoint resolves to a private address",
         .Redirect { status } => "Provider redirects are not allowed (HTTP $status)",
-        .Status { status, body } => transport_status_text(status, body),
+        .Status { status, body, .. } => transport_status_text(status, body),
         .RetryDelayExceeded { delay_ms, max_ms, status, body } => {
             let delay: u64 = transport_ceil_secs(delay_ms)
             let max: u64 = transport_ceil_secs(max_ms)
@@ -572,12 +572,14 @@ pub fn provider_open(req: ProviderRequest) -> ProviderStream
                 http.Client.close_body_quiet(move body)
                 let text: str = read?
                 failure = TransportFailure {
-                    error: TransportError.Status { status, body: text },
+                    error: TransportError.Status { status, body: text.clone(), retry_after_ms: .None },
                     status: .Some(status),
                     should_retry: transport_header(headers, "x-should-retry"),
                     retry_after_ms: transport_header(headers, "retry-after-ms"),
                     retry_after: transport_header(headers, "retry-after"),
                 }
+                let asked: Option<f64> = transport_server_delay_ms(failure, std.sys.Clock.wall())
+                failure.error = TransportError.Status { status, body: text, retry_after_ms: asked }
             }
         } catch {
             err => failure = transport_failure(move err),
@@ -607,6 +609,11 @@ pub fn provider_open(req: ProviderRequest) -> ProviderStream
         }
     }
     fail TransportError.Cancelled
+}
+
+// Whether `provider_next` can answer without reading.
+pub fn ProviderStream.has_ready(s: ProviderStream) -> bool {
+    s.at < s.ready.len() || s.eof
 }
 
 // The next event, or `None` once the stream ended (`[DONE]` or end of body).

@@ -1,0 +1,407 @@
+namespace core
+
+// Each golden case holds what pi-ai 1.10.0 `openai-completions` sent and
+// emitted for the same input against a local fake server. `durationMs` and
+// `timestamp` are written as 0 on both sides.
+
+priv struct Golden {
+    model: str
+    system: Option<str>
+    messages: str
+    tools: str
+    status: str
+    reply: str
+}
+
+priv struct Ran {
+    path: str
+    head: str
+    body: str
+    events: str
+}
+
+priv fn golden_json(text: str) -> std.json.Value {
+    parse_json(text) ?? std.json.Value.Null
+}
+
+priv fn golden_request(case: Golden, base: str, move options: RequestOptions) -> LlmRequest {
+    let messages: Vec<Message> = []
+    for m in json_items(golden_json(case.messages)) { messages.push(parse_message(m)) }
+    let tools: Vec<ToolSpec> = []
+    for t in json_items(golden_json(case.tools)) {
+        tools.push(ToolSpec {
+            name: json_get_istr(t, "name") ?? "",
+            description: json_get_istr(t, "description") ?? "",
+            parameters: obj_get(t, "parameters") ?? std.json.Value.Null,
+        })
+    }
+    LlmRequest {
+        model: parse_model(golden_json(case.model.replace("@BASE@", base))),
+        context: Context { system_prompt: case.system.clone(), messages, tools },
+        options,
+        auth: Auth { api_key: .Some("sk-fake"), headers: [], base_url: .None },
+        trust: EndpointTrust.Configured,
+    }
+}
+
+// Reads one request, headers and `content-length` body, then answers it.
+priv fn golden_serve(listener: std.os.Fd, status: str, reply: str) -> str
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let text: str = ""
+    while !golden_complete(text) {
+        if std.sys.Net.recv(peer, mut got)? == 0 { break }
+        text = std.text.from_utf8_lossy(got.view_of())
+    }
+    let answer: str = "HTTP/1.1 $status\r\nConnection: close\r\n\r\n$reply"
+    let _ = std.sys.Net.send(peer, std.bytes.of_str(answer).view_of())?
+    text
+}
+
+priv fn golden_split(request: str) -> Option<(str, str)> {
+    let at: u64 = try { request.find("\r\n\r\n")? } catch { NotFound {} => return .None }
+    .Some((request[0..at + 2].clone(), request[at + 4..request.len()].clone()))
+}
+
+priv fn golden_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+priv fn golden_first_line(head: str) -> str {
+    let at: u64 = try { head.find("\r\n")? } catch { NotFound {} => return head.clone() }
+    head[0..at].clone()
+}
+
+priv fn golden_complete(request: str) -> bool {
+    let (head, body): (str, str) = match golden_split(request) {
+        .Some(parts) => (parts.0.clone(), parts.1.clone()),
+        .None => return false,
+    }
+    golden_lower(head).contains("content-length: ${body.len()}\r\n")
+}
+
+priv fn golden_message(message: AssistantMessage) -> str {
+    let shown: AssistantMessage = message.clone()
+    shown.timestamp = .Some(0.0)
+    if shown.duration_ms is .Some(_) { shown.duration_ms = .Some(0.0) }
+    write_json_compact(AssistantMessage.to_json(shown))
+}
+
+priv fn golden_line(event: StreamEvent) -> str {
+    match event {
+        .Start => "start",
+        .TextStart { content_index } => "text_start $content_index",
+        .TextDelta { content_index, delta } => "text_delta $content_index $delta",
+        .TextEnd { content_index, content } => "text_end $content_index $content",
+        .ThinkingStart { content_index } => "thinking_start $content_index",
+        .ThinkingDelta { content_index, delta } => "thinking_delta $content_index $delta",
+        .ThinkingEnd { content_index, content } => "thinking_end $content_index $content",
+        .ToolCallStart { content_index, id, name } => "toolcall_start $content_index $id $name",
+        .ToolCallDelta { content_index, delta } => "toolcall_delta $content_index $delta",
+        .ToolCallEnd { content_index, tool_call } => "toolcall_end $content_index ${write_json_compact(ToolCall.to_json(tool_call))}",
+        .Done { reason, message } => "done ${reason.as_str()} ${golden_message(message)}",
+        .Error { reason, message, .. } => "error ${reason.as_str()} ${golden_message(message)}",
+    }
+}
+
+// Drains one reply, one line per event.
+priv fn golden_drain(request: LlmRequest) -> str needs { Llm } {
+    let out: str = ""
+    let stream: LlmStream = Llm.open(request)
+    while Llm.next(mut stream) is .Some(event) {
+        out.push(golden_line(event))
+        out.push("\n")
+    }
+    Llm.close(move stream)
+    out
+}
+
+priv fn run_golden(case: Golden, move options: RequestOptions) -> Ran
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let request: LlmRequest = golden_request(case, "http://127.0.0.1:${port}/v1", move options)
+    scope {
+        let server = fork {
+            try { golden_serve(listener, case.status, case.reply)? } catch { std.sys.IoError { .. } => "the fake server failed" }
+        }
+        let events: str = provide { Llm.Live } { golden_drain(request) }
+        let seen: str = std.tasks.Task.join_ok<str>(move server)
+        let (head, body): (str, str) = match golden_split(seen) {
+            .Some(parts) => (parts.0.clone(), parts.1.clone()),
+            .None => ("", ""),
+        }
+        let path: str = golden_first_line(head)
+        Ran { path, head, body, events }
+    }
+}
+
+test "a tool conversation with images matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-completions","provider":"custom","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":8192,"maxTokens":4096,"baseUrl":"@BASE@"}"##,
+        system: .Some("Be brief."),
+        messages: r##"[{"role":"user","content":"read a.txt","timestamp":1},{"role":"assistant","content":[{"type":"thinking","thinking":"plan","thinkingSignature":"reasoning_content"},{"type":"text","text":"Reading."},{"type":"toolCall","id":"call_1","name":"read","arguments":{"path":"a.txt"}}],"api":"openai-completions","provider":"custom","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2},{"role":"toolResult","toolCallId":"call_1","toolName":"read","content":[{"type":"text","text":"hello é 😀"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"isError":false,"timestamp":3},{"role":"user","content":[{"type":"text","text":"and this"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"timestamp":4}]"##,
+        tools: r##"[{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]"##,
+        status: "200 OK",
+        reply: r##"data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Th"}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"reasoning_content":"ink"}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"content":"He"}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"content":"llo"}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{\"pa"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"b\"}"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c2","type":"function","function":{"name":"read","arguments":""}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"id":"r1","model":"m1","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":7,"total_tokens":27,"prompt_tokens_details":{"cached_tokens":5},"completion_tokens_details":{"reasoning_tokens":3}}}
+
+data: [DONE]
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { thinking_level: .Some(ThinkingLevel.High), session_id: .Some("sess-1") })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/chat/completions HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"read a.txt"},{"role":"assistant","content":"Reading.","reasoning_content":"plan","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]},{"role":"tool","content":"hello é 😀","tool_call_id":"call_1"},{"role":"user","content":[{"type":"text","text":"Attached image(s) from tool result:"},{"type":"image_url","image_url":{"url":"data:image/png;base64,aGk="}}]},{"role":"user","content":[{"type":"text","text":"and this"},{"type":"image_url","image_url":{"url":"data:image/png;base64,aGk="}}]}],"stream":true,"stream_options":{"include_usage":true},"store":false,"max_completion_tokens":1292,"tools":[{"type":"function","function":{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],"reasoning_effort":"high"}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+thinking_start 0
+thinking_delta 0 Th
+thinking_delta 0 ink
+text_start 1
+text_delta 1 He
+text_delta 1 llo
+toolcall_start 2 c1 read
+toolcall_delta 2 {"pa
+toolcall_delta 2 th":"b"}
+toolcall_start 3 c2 read
+toolcall_delta 3 
+thinking_end 0 Think
+text_end 1 Hello
+toolcall_end 2 {"type":"toolCall","id":"c1","name":"read","arguments":{"path":"b"}}
+toolcall_end 3 {"type":"toolCall","id":"c2","name":"read","arguments":{}}
+done toolUse {"role":"assistant","content":[{"type":"thinking","thinking":"Think","thinkingSignature":"reasoning_content"},{"type":"text","text":"Hello"},{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"b"}},{"type":"toolCall","id":"c2","name":"read","arguments":{}}],"api":"openai-completions","provider":"custom","model":"m1","usage":{"input":15,"output":7,"cacheRead":5,"cacheWrite":0,"reasoning":3,"totalTokens":27,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0,"totalFromProvider":false}},"stopReason":"toolUse","timestamp":0,"responseId":"r1","rawStopReason":"tool_calls","durationMs":0}
+"##)
+    assert golden_lower(got.head).contains("\r\nauthorization: bearer sk-fake\r\n")
+    assert golden_lower(got.head).contains("\r\nuser-agent: learnharness/0.9.3\r\n")
+        }
+    }
+}
+
+test "DeepSeek compatibility and pricing match the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-completions","provider":"deepseek","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":8192,"maxTokens":4096,"baseUrl":"@BASE@"}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"content":"Cut"}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+data: {"id":"r1","model":"m1","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":500,"prompt_cache_hit_tokens":400}}
+
+data: [DONE]
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { max_tokens: .Some(100.0), temperature: .Some(0.5) })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/chat/completions HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"max_tokens":100,"temperature":0.5,"thinking":{"type":"disabled"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+text_start 0
+text_delta 0 Cut
+text_end 0 Cut
+done length {"role":"assistant","content":[{"type":"text","text":"Cut"}],"api":"openai-completions","provider":"deepseek","model":"m1","usage":{"input":600,"output":500,"cacheRead":400,"cacheWrite":0,"reasoning":0,"totalTokens":1500,"cost":{"input":0.0012,"output":0.004,"cacheRead":0.00039999999999999996,"cacheWrite":0,"total":0.0056,"totalFromProvider":false}},"stopReason":"length","timestamp":0,"responseId":"r1","rawStopReason":"length","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "OpenRouter reasoning details and billed cost match the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-completions","provider":"openrouter","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":8192,"maxTokens":4096,"baseUrl":"@BASE@"}"##,
+        system: .Some("S"),
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"reasoning":"a","reasoning_details":[{"type":"reasoning.text","text":"a","index":0,"format":"f"}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"reasoning":"b","reasoning_details":[{"type":"reasoning.text","text":"b","index":0,"signature":"sig"}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"content":"ok"}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"r1","model":"m1","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"cost":0.25,"is_byok":false}}
+
+data: [DONE]
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { thinking_level: .Some(ThinkingLevel.Low), session_id: .Some("sess-2"), cache_retention: .Some(CacheRetention.Long) })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/chat/completions HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","messages":[{"role":"system","content":"S"},{"role":"user","content":"hi"}],"stream":true,"prompt_cache_key":"sess-2","prompt_cache_retention":"24h","stream_options":{"include_usage":true},"store":false,"max_completion_tokens":4094,"reasoning":{"effort":"low"}}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+thinking_start 0
+thinking_delta 0 a
+thinking_delta 0 b
+text_start 1
+text_delta 1 ok
+thinking_end 0 ab
+text_end 1 ok
+done stop {"role":"assistant","content":[{"type":"thinking","thinking":"ab","thinkingSignature":"[{\"type\":\"reasoning.text\",\"text\":\"ab\",\"index\":0,\"format\":\"f\",\"signature\":\"sig\"}]"},{"type":"text","text":"ok"}],"api":"openai-completions","provider":"openrouter","model":"m1","usage":{"input":10,"output":2,"cacheRead":0,"cacheWrite":0,"reasoning":0,"totalTokens":12,"cost":{"input":0.000019999999999999998,"output":0.000016,"cacheRead":0,"cacheWrite":0,"total":0.25,"totalFromProvider":true}},"stopReason":"stop","timestamp":0,"responseId":"r1","rawStopReason":"stop","durationMs":0}
+"##)
+    assert golden_lower(got.head).contains("\r\nx-session-id: sess-2\r\n")
+        }
+    }
+}
+
+test "a rejected request reports the old error text" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-completions","provider":"custom","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":8192,"maxTokens":4096,"baseUrl":"@BASE@"}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "400 Bad Request",
+        reply: r##"{"error":{"message":"bad model","type":"invalid_request_error","code":"x"}}"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/chat/completions HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"store":false,"max_completion_tokens":4095}"##)
+    std.test.assert_eq_str("events", got.events, r##"error error {"role":"assistant","content":[],"api":"openai-completions","provider":"custom","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":0,"errorMessage":"400: {\"message\":\"bad model\",\"type\":\"invalid_request_error\",\"code\":\"x\"}","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "an error inside the stream keeps the partial text" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-completions","provider":"custom","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":8192,"maxTokens":4096,"baseUrl":"@BASE@"}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"content":"par"}}]}
+
+data: {"error":{"message":"overloaded","code":529}}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/chat/completions HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"store":false,"max_completion_tokens":4095}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+text_start 0
+text_delta 0 par
+error error {"role":"assistant","content":[{"type":"text","text":"par"}],"api":"openai-completions","provider":"custom","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":0,"responseId":"r1","errorMessage":"overloaded","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "a stream without finish_reason fails" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-completions","provider":"custom","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":8192,"maxTokens":4096,"baseUrl":"@BASE@"}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"content":"par"}}]}
+
+data: [DONE]
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/chat/completions HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"store":false,"max_completion_tokens":4095}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+text_start 0
+text_delta 0 par
+text_end 0 par
+error error {"role":"assistant","content":[{"type":"text","text":"par"}],"api":"openai-completions","provider":"custom","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":0,"responseId":"r1","errorMessage":"Stream ended without finish_reason","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "a content filter stop is an error" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-completions","provider":"custom","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":8192,"maxTokens":4096,"baseUrl":"@BASE@"}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}
+
+data: [DONE]
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { tool_choice: .Some(ToolChoice.Disabled) })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/chat/completions HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"store":false,"max_completion_tokens":4095,"tool_choice":"none"}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+error error {"role":"assistant","content":[],"api":"openai-completions","provider":"custom","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":0,"responseId":"r1","rawStopReason":"content_filter","errorMessage":"Provider finish_reason: content_filter","durationMs":0}
+"##)
+        }
+    }
+}
+
+test "replayed history from another model matches the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-completions","provider":"openai","reasoning":true,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":8192,"maxTokens":4096,"baseUrl":"@BASE@"}"##,
+        system: .Some("Sys"),
+        messages: r##"[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","data":"aGk=","mimeType":"image/png"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"timestamp":1},{"role":"assistant","content":[{"type":"thinking","thinking":"other thoughts","thinkingSignature":"reasoning_content"},{"type":"thinking","thinking":"  ","thinkingSignature":""},{"type":"toolCall","id":"call_abcdefghijklmnopqrstuvwxyz|fc_0123456789abcdefghij+/=","name":"read","arguments":{"path":"a","n":1.5,"big":1e+21}},{"type":"toolCall","id":"orphan","name":"read","arguments":{}}],"api":"openai-responses","provider":"openai","model":"other","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2},{"role":"toolResult","toolCallId":"call_abcdefghijklmnopqrstuvwxyz|fc_0123456789abcdefghij+/=","toolName":"read","content":[{"type":"image","data":"aGk=","mimeType":"image/png"}],"isError":false,"timestamp":3},{"role":"assistant","content":[{"type":"text","text":"half"}],"api":"openai-completions","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","errorMessage":"boom","timestamp":4},{"role":"assistant","content":[{"type":"text","text":"  "}],"api":"openai-completions","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":5},{"role":"user","content":"next \ud800 end","timestamp":6}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"content":"ok"}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions { thinking_level: .Some(ThinkingLevel.Xhigh) })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/chat/completions HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","messages":[{"role":"developer","content":"Sys"},{"role":"user","content":[{"type":"text","text":"look"},{"type":"text","text":"(image omitted: model does not support images)"}]},{"role":"assistant","content":null,"tool_calls":[{"id":"call_abcdefghijklmnopqrstuvwxyz_137w50v1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\",\"n\":1.5,\"big\":1e+21}"}},{"id":"orphan","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","content":"(tool image omitted: model does not support images)","tool_call_id":"call_abcdefghijklmnopqrstuvwxyz_137w50v1"},{"role":"tool","content":"No result provided","tool_call_id":"orphan"},{"role":"user","content":"next  end"}],"stream":true,"stream_options":{"include_usage":true},"store":false,"max_completion_tokens":1,"reasoning_effort":"high"}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+text_start 0
+text_delta 0 ok
+text_end 0 ok
+done stop {"role":"assistant","content":[{"type":"text","text":"ok"}],"api":"openai-completions","provider":"openai","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":0,"responseId":"r1","rawStopReason":"stop","durationMs":0}
+"##)
+        }
+    }
+}

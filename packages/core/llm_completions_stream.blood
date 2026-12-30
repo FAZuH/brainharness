@@ -1,0 +1,536 @@
+// Behaviour follows pi-ai 1.10.0 `openai-completions` (MIT, Copyright (c) 2026
+// Earendil Inc.); see LICENSE-THIRD-PARTY.
+namespace core
+
+// Turns Chat Completions SSE events into reply events. Every field of a chunk
+// is optional and may have any type; a wrong one is ignored.
+
+priv const COMPLETIONS_ERROR_BODY_CHARS: u64 = 4000
+
+pub struct CompletionsState {
+    pub model: Model
+    // Removed from error text in case a provider echoes it.
+    pub secret: str = ""
+    pub text_at: Option<u64> = .None
+    pub thinking_at: Option<u64> = .None
+    // The field the reasoning text arrived in.
+    pub reasoning_field: str = ""
+    pub details: Vec<std.json.Value> = []
+    pub opaque: str = ""
+    pub finished: bool = false
+    // OpenRouter only.
+    pub native_finish: str = ""
+    pub calls_by_index: Vec<(f64, u64)> = []
+    pub calls_by_id: Vec<(str, u64)> = []
+}
+
+pub fn completions_state(model: Model, secret: str) -> CompletionsState {
+    CompletionsState { model: model.clone(), secret: secret.clone() }
+}
+
+// ---- errors ----
+
+priv fn completions_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        _ => value_number_f64(v) != .Some(0.0),
+    }
+}
+
+// The text of a provider's `error` value, as the OpenAI SDK words it.
+priv fn completions_error_text(error: std.json.Value) -> str {
+    if obj_get(error, "message") is .Some(message) {
+        if completions_truthy(message) {
+            if value_as_str(message) is .Some(text) { return decode_internal_str(text) }
+            return write_json_compact(message)
+        }
+    }
+    write_json_compact(error)
+}
+
+priv fn completions_add_raw(mut message: str, error: std.json.Value) {
+    let raw: std.json.Value = match obj_get(error, "metadata") {
+        .Some(metadata) => match obj_get(metadata, "raw") {
+            .Some(v) => v,
+            .None => return,
+        },
+        .None => return,
+    }
+    if !completions_truthy(raw) { return }
+    let text: str = match value_as_str(raw) {
+        .Some(s) => decode_internal_str(s),
+        .None => write_json_compact(raw),
+    }
+    if !message.contains(text) { message.push("\n$text") }
+}
+
+priv fn completions_truncate(text: str) -> str {
+    let total: u64 = llm_utf16_len(text)
+    if total <= COMPLETIONS_ERROR_BODY_CHARS { return text.clone() }
+    let cut: u64 = text.floor_char_boundary(std.num.min<u64>(text.len(), COMPLETIONS_ERROR_BODY_CHARS))
+    let head: str = text[0..cut].clone()
+    "$head... [truncated ${total - COMPLETIONS_ERROR_BODY_CHARS} chars]"
+}
+
+priv fn completions_body_message(status: u16, body: str) -> str {
+    let parsed: Option<std.json.Value> = parse_json(body)
+    let inner: Option<std.json.Value> = match parsed {
+        .Some(v) => if v.is_object() { obj_get(v, "error") } else { .None },
+        .None => .None,
+    }
+    let said: str = match inner {
+        .Some(error) => if completions_truthy(error) { completions_error_text(error) } else { "" },
+        .None => if parsed is .None { body.clone() } else { "" },
+    }
+    let message: str = if said.is_empty() { "$status status code (no body)" } else { "$status $said" }
+    if inner is .Some(error) {
+        if error.is_object() && !object_entries(error).is_empty() {
+            let shown: str = completions_truncate(write_json_compact(error))
+            if !message.contains(shown) { message = "$status: $shown" }
+        }
+        completions_add_raw(mut message, error)
+    }
+    message
+}
+
+// What a failed request reports.
+pub fn completions_http_error(problem: TransportError) -> ProviderError {
+    let status: Option<u64> = .None
+    let body: Option<str> = .None
+    let retry_after_ms: Option<f64> = .None
+    let message: str = match problem {
+        .Status { status: code, body: text, retry_after_ms: after } => {
+            status = .Some(code.to_u64())
+            body = .Some(encode_plain_str(text))
+            retry_after_ms = after
+            completions_body_message(code, text)
+        },
+        .RetryDelayExceeded { delay_ms, .. } => {
+            retry_after_ms = .Some(delay_ms.to_f64())
+            transport_error_message(problem)
+        },
+        .Timeout { .. } => "Request timed out.",
+        .Network { detail } => "Connection error.: $detail",
+        _ => transport_error_message(problem),
+    }
+    ProviderError { status, message: encode_plain_str(message), body, retry_after_ms }
+}
+
+// ---- chunks ----
+
+priv fn completions_number(v: std.json.Value, key: str) -> Option<f64> {
+    match obj_get(v, key) {
+        .Some(found) => value_number_f64(found),
+        .None => .None,
+    }
+}
+
+priv fn completions_text(v: std.json.Value, key: str) -> str {
+    obj_get_str(v, key) ?? ""
+}
+
+priv fn completions_object(v: std.json.Value, key: str) -> std.json.Value {
+    match obj_get(v, key) {
+        .Some(found) => if found.is_object() { found } else { std.json.Value.Null },
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn completions_valid_cost(v: std.json.Value, key: str) -> Option<f64> {
+    match completions_number(v, key) {
+        .Some(n) => if std.f64.is_finite(n) && n >= 0.0 { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+// OpenRouter reports what it billed; that replaces the catalog total.
+priv fn completions_billed(mut usage: Usage, raw: std.json.Value) {
+    let cost: f64 = match completions_valid_cost(raw, "cost") {
+        .Some(n) => n,
+        .None => return,
+    }
+    let byok: bool = match obj_get_bool(raw, "is_byok") {
+        .Some(b) => b,
+        .None => return,
+    }
+    let total: f64 = cost
+    if byok {
+        let details: std.json.Value = completions_object(raw, "cost_details")
+        let upstream: f64 = match completions_valid_cost(details, "upstream_inference_cost") {
+            .Some(n) => n,
+            .None => {
+                let null_total: bool = match obj_get(details, "upstream_inference_cost") {
+                    .Some(v) => v is .Null,
+                    .None => false,
+                }
+                if !null_total { return }
+                let prompt: Option<f64> = completions_valid_cost(details, "upstream_inference_prompt_cost")
+                let output: Option<f64> = completions_valid_cost(details, "upstream_inference_completions_cost")
+                match prompt {
+                    .Some(a) => match output {
+                        .Some(b) => a + b,
+                        .None => return,
+                    },
+                    .None => return,
+                }
+            },
+        }
+        total += upstream
+    }
+    if usage.cost is .Some(old) {
+        let updated: UsageCost = old.clone()
+        updated.total = total
+        updated.total_from_provider = .Some(true)
+        usage.cost = .Some(updated)
+    }
+}
+
+priv fn completions_usage(raw: std.json.Value, model: Model) -> Usage {
+    let prompt_details: std.json.Value = completions_object(raw, "prompt_tokens_details")
+    let output_details: std.json.Value = completions_object(raw, "completion_tokens_details")
+    let prompt: f64 = completions_number(raw, "prompt_tokens") ?? 0.0
+    let read: f64 = completions_number(prompt_details, "cached_tokens")
+        ?? completions_number(raw, "prompt_cache_hit_tokens")
+        ?? completions_number(raw, "cached_tokens")
+        ?? 0.0
+    let write: f64 = completions_number(prompt_details, "cache_write_tokens") ?? 0.0
+    let reasoning: f64 = completions_number(output_details, "reasoning_tokens") ?? 0.0
+    if reasoning == 0.0 { reasoning = completions_number(raw, "reasoning_tokens") ?? 0.0 }
+    let usage: Usage = parse_usage(std.json.object().finish())
+    usage.input = std.f64.max(0.0, prompt - read - write)
+    usage.output = completions_number(raw, "completion_tokens") ?? 0.0
+    usage.cache_read = read
+    usage.cache_write = write
+    usage.reasoning = .Some(reasoning)
+    usage.total_tokens = usage.input + usage.output + read + write
+    llm_price(model, mut usage)
+    if completions_is_openrouter(model) { completions_billed(mut usage, raw) }
+    usage
+}
+
+priv fn completions_is_openrouter(model: Model) -> bool {
+    model.provider == "openrouter" || model.base_url.contains("openrouter.ai")
+}
+
+priv fn completions_stop(reason: str) -> (StopReason, str) {
+    if reason == "stop" || reason == "end" { (StopReason.Stop, "") }
+    else if reason == "length" { (StopReason.Length, "") }
+    else if reason == "function_call" || reason == "tool_calls" { (StopReason.ToolUse, "") }
+    else { (StopReason.Error, "Provider finish_reason: $reason") }
+}
+
+priv fn completions_finish_reason(mut s: CompletionsState, mut reply: Reply, choice: std.json.Value) {
+    if completions_is_openrouter(s.model) {
+        let native: str = completions_text(choice, "native_finish_reason")
+        if !native.is_empty() { s.native_finish = native }
+    }
+    let value: std.json.Value = match obj_get(choice, "finish_reason") {
+        .Some(v) => v,
+        .None => return,
+    }
+    if !completions_truthy(value) { return }
+    let reason: str = match value_as_str(value) {
+        .Some(text) => text,
+        .None => write_json_compact(value),
+    }
+    let (stop, problem): (StopReason, str) = completions_stop(reason)
+    reply_note(mut reply, "rawStopReason")
+    reply.raw_stop_reason = .Some(reason.clone())
+    reply.stop_reason = stop
+    if !problem.is_empty() {
+        reply_note(mut reply, "errorMessage")
+        reply.error_message = .Some(problem.clone())
+    }
+    if !s.native_finish.is_empty() && s.native_finish != reason {
+        reply.raw_stop_reason = .Some("$reason.${s.native_finish}")
+        if stop == StopReason.Error { reply.error_message = .Some("$problem (native_finish_reason: ${s.native_finish})") }
+    }
+    s.finished = true
+}
+
+priv fn completions_thinking_block(mut s: CompletionsState, mut reply: Reply, signature: str) -> u64 {
+    if s.thinking_at is .Some(at) { return at }
+    let at = reply_open(mut reply, ReplyBlock { kind: ReplyKind.Thinking, signature: signature.clone() })
+    s.thinking_at = .Some(at)
+    at
+}
+
+priv fn completions_reasoning(mut s: CompletionsState, mut reply: Reply, delta: std.json.Value) {
+    for field in LLM_REASONING_FIELDS {
+        let text: str = completions_text(delta, field)
+        if text.is_empty() { continue }
+        let signature: str = if s.model.provider == "opencode-go" && field == "reasoning" { "reasoning_content" } else { field.clone() }
+        s.reasoning_field = signature.clone()
+        let at = completions_thinking_block(mut s, mut reply, signature)
+        reply_delta(mut reply, at, text)
+        break
+    }
+    let opaque: str = completions_text(delta, "reasoning_opaque")
+    if !opaque.is_empty() {
+        let _ = completions_thinking_block(mut s, mut reply, "")
+        s.opaque = opaque
+    }
+    if obj_get(delta, "reasoning_details") is .Some(list) {
+        if !list.is_array() { return }
+        for raw in json_items(list) {
+            let detail: std.json.Value = raw.clone()
+            if !completions_is_detail(detail) {
+                // A signature-only text delta carries no text.
+                if !detail.is_object() || completions_text(detail, "signature").is_empty() { continue }
+                if completions_text(detail, "type") != "reasoning.text" { continue }
+                let absent: bool = match obj_get(detail, "text") {
+                    .Some(v) => v is .Null,
+                    .None => true,
+                }
+                if !absent { continue }
+                detail = object_set(detail, "text", json_istr(""))
+                if !completions_is_detail(detail) { continue }
+            }
+            let _ = completions_thinking_block(mut s, mut reply, "")
+            completions_append_detail(mut s.details, detail)
+        }
+    }
+}
+
+priv fn completions_missing(v: std.json.Value, key: str) -> bool {
+    match obj_get(v, key) {
+        .Some(found) => found is .Null,
+        .None => true,
+    }
+}
+
+// Text and summary deltas of one entry merge; everything else stays apart.
+priv fn completions_append_detail(mut details: Vec<std.json.Value>, detail: std.json.Value) {
+    let n: u64 = details.len()
+    if n > 0 {
+        let last: std.json.Value = details[n - 1].clone()
+        let kind: str = completions_text(detail, "type")
+        let same_index: bool = match completions_number(detail, "index") {
+            .Some(a) => match completions_number(last, "index") {
+                .Some(b) => a == b,
+                .None => true,
+            },
+            .None => true,
+        }
+        if same_index && kind == completions_text(last, "type") && (kind == "reasoning.text" || kind == "reasoning.summary") {
+            let field: str = if kind == "reasoning.text" { "text" } else { "summary" }
+            let joined: str = completions_text(last, field)
+            joined.push(completions_text(detail, field))
+            last = object_set(last, field, json_istr(joined))
+            if kind == "reasoning.text" {
+                let signature: str = completions_text(detail, "signature")
+                if !signature.is_empty() && completions_text(last, "signature").is_empty() {
+                    last = object_set(last, "signature", json_istr(signature))
+                }
+            }
+            if completions_missing(last, "id") && obj_get(detail, "id") is .Some(id) { last = object_set(last, "id", id) }
+            if completions_text(last, "format").is_empty() && obj_get(detail, "format") is .Some(format) {
+                last = object_set(last, "format", format)
+            }
+            if completions_missing(last, "index") && obj_get(detail, "index") is .Some(index) {
+                last = object_set(last, "index", index)
+            }
+            details.truncate(n - 1)
+            details.push(last)
+            return
+        }
+    }
+    details.push(detail.clone())
+}
+
+priv fn completions_tool_call(mut s: CompletionsState, mut reply: Reply, call: std.json.Value) {
+    let index: Option<f64> = completions_number(call, "index")
+    let id: str = completions_text(call, "id")
+    let function: std.json.Value = completions_object(call, "function")
+    let name: str = completions_text(function, "name")
+    let found: Option<u64> = .None
+    if index is .Some(i) {
+        for entry in s.calls_by_index {
+            if entry.0 == i { found = .Some(entry.1) }
+        }
+    }
+    if found is .None && !id.is_empty() {
+        for entry in s.calls_by_id {
+            if entry.0 == id { found = .Some(entry.1) }
+        }
+    }
+    let at: u64 = match found {
+        .Some(at) => at,
+        .None => reply_open(mut reply, ReplyBlock { kind: ReplyKind.ToolCall, id: id.clone(), name: name.clone() }),
+    }
+    if index is .Some(i) {
+        let known = false
+        for entry in s.calls_by_index {
+            if entry.0 == i { known = true }
+        }
+        if !known { s.calls_by_index.push((i, at)) }
+    }
+    if !id.is_empty() {
+        let kept: Vec<(str, u64)> = []
+        for entry in s.calls_by_id {
+            if entry.0 != id { kept.push((entry.0.clone(), entry.1)) }
+        }
+        kept.push((id.clone(), at))
+        s.calls_by_id = kept
+        if reply.blocks[at].id.is_empty() { reply.blocks[at].id = id.clone() }
+    }
+    if reply.blocks[at].name.is_empty() { reply.blocks[at].name = name }
+    reply_delta(mut reply, at, completions_text(function, "arguments"))
+}
+
+priv fn completions_chunk(mut s: CompletionsState, mut reply: Reply, chunk: std.json.Value) {
+    if !chunk.is_object() { return }
+    let id: str = completions_text(chunk, "id")
+    if reply.response_id is .None && !id.is_empty() {
+        reply_note(mut reply, "responseId")
+        reply.response_id = .Some(id)
+    }
+    let served: str = completions_text(chunk, "model")
+    if reply.response_model is .None && !served.is_empty() && served != s.model.id {
+        reply_note(mut reply, "responseModel")
+        reply.response_model = .Some(served)
+    }
+    let usage: std.json.Value = completions_object(chunk, "usage")
+    if usage.is_object() { reply.usage = completions_usage(usage, s.model) }
+    let choice: std.json.Value = match obj_get(chunk, "choices") {
+        .Some(list) => if list.is_array() { list_at(list, 0) ?? std.json.Value.Null } else { std.json.Value.Null },
+        .None => std.json.Value.Null,
+    }
+    if !choice.is_object() { return }
+    // Some providers put usage on the choice instead.
+    let choice_usage: std.json.Value = completions_object(choice, "usage")
+    if !usage.is_object() && choice_usage.is_object() { reply.usage = completions_usage(choice_usage, s.model) }
+    completions_finish_reason(mut s, mut reply, choice)
+    let delta: std.json.Value = completions_object(choice, "delta")
+    if !delta.is_object() { return }
+    completions_reasoning(mut s, mut reply, delta)
+    let content: str = completions_text(delta, "content")
+    if !content.is_empty() {
+        let at: u64 = match s.text_at {
+            .Some(at) => at,
+            .None => reply_open(mut reply, ReplyBlock { kind: ReplyKind.Text }),
+        }
+        s.text_at = .Some(at)
+        reply_delta(mut reply, at, content)
+    }
+    if obj_get(delta, "tool_calls") is .Some(calls) {
+        if !calls.is_array() { return }
+        for call in json_items(calls) {
+            if call.is_object() { completions_tool_call(mut s, mut reply, call) }
+        }
+    }
+}
+
+// ---- endings ----
+
+// Stores what a later request must send back on the thinking block.
+priv fn completions_keep_replay(s: CompletionsState, mut reply: Reply) {
+    let at: u64 = match s.thinking_at {
+        .Some(at) => at,
+        .None => return,
+    }
+    if !s.details.is_empty() {
+        reply.blocks[at].signature = encode_plain_str(write_json_compact(json_list(s.details)))
+    } else if !s.opaque.is_empty() {
+        let o = std.json.object()
+        if !s.reasoning_field.is_empty() { o.push("field", json_istr(s.reasoning_field)) }
+        o.push("reasoning_opaque", json_istr(s.opaque))
+        reply.blocks[at].signature = encode_plain_str(write_json_compact(o.finish()))
+    }
+}
+
+priv fn completions_stream_error(s: CompletionsState, mut reply: Reply, message: str, move error: Option<ProviderError>) {
+    completions_keep_replay(s, mut reply)
+    reply_fail(mut reply, StopReason.Error, message, error)
+}
+
+priv fn completions_reported(s: CompletionsState, mut reply: Reply, error: std.json.Value) {
+    let message: str = completions_error_text(error)
+    completions_add_raw(mut message, error)
+    if s.secret.len() >= 4 { message = message.replace(s.secret, "[redacted]") }
+    let shown: str = encode_plain_str(message)
+    completions_stream_error(s, mut reply, shown, .Some(ProviderError {
+        status: .None,
+        message: shown.clone(),
+        body: .None,
+        retry_after_ms: .None,
+    }))
+}
+
+// Handles one SSE event. True once the reply has ended.
+pub fn completions_feed(mut s: CompletionsState, mut reply: Reply, event: SseEvent) -> bool {
+    let data: std.json.Value = match parse_json(event.data) {
+        .Some(v) => v,
+        .None => {
+            completions_stream_error(s, mut reply, "Error reading response: malformed server-sent event JSON.", .None)
+            return true
+        },
+    }
+    if event.event.starts_with("thread.") { return false }
+    let error: Option<std.json.Value> = obj_get(data, "error")
+    if event.event == "error" {
+        match error {
+            .Some(found) => completions_reported(s, mut reply, if found is .Null { data } else { found.clone() }),
+            .None => completions_reported(s, mut reply, data),
+        }
+        return true
+    }
+    if error is .Some(found) {
+        if completions_truthy(found) {
+            completions_reported(s, mut reply, found)
+            return true
+        }
+    }
+    completions_chunk(mut s, mut reply, data)
+    false
+}
+
+// The upstream stream ended.
+pub fn completions_end(mut s: CompletionsState, mut reply: Reply) {
+    completions_keep_replay(s, mut reply)
+    reply_finish_blocks(mut reply)
+    if reply.stop_reason == StopReason.Stop && completions_lowercase_is(s.native_finish, "malformed_response") {
+        let visible = false
+        for b in reply.blocks {
+            if b.kind is .ToolCall || (b.kind is .Text && !std.text.trim(b.body).is_empty()) { visible = true }
+        }
+        if !visible {
+            reply.stop_reason = StopReason.Error
+            reply_note(mut reply, "errorMessage")
+            reply.error_message = .Some("OpenRouter returned an empty response (native_finish_reason: ${s.native_finish})")
+        }
+    }
+    if reply.stop_reason == StopReason.Error {
+        let message: str = reply.error_message.clone() ?? "Provider returned an error stop reason"
+        reply_fail(mut reply, StopReason.Error, message, .None)
+    } else if !s.finished || reply.stop_reason == StopReason.Pending {
+        reply_fail(mut reply, StopReason.Error, "Stream ended without finish_reason", .None)
+    } else {
+        reply_done(mut reply)
+    }
+}
+
+priv fn completions_lowercase_is(text: str, wanted: str) -> bool {
+    if text.len() != wanted.len() { return false }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if (if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }) != wanted.byte(i) { return false }
+    }
+    true
+}
+
+// The caller cancelled: what arrived is kept and closed off.
+pub fn completions_abort(mut s: CompletionsState, mut reply: Reply) {
+    completions_keep_replay(s, mut reply)
+    reply_finish_blocks(mut reply)
+    reply_fail(mut reply, StopReason.Aborted, "Request was aborted", .None)
+}
+
+// The connection failed; open blocks are left unended.
+pub fn completions_broken(mut s: CompletionsState, mut reply: Reply, problem: TransportError) {
+    let error: ProviderError = completions_http_error(problem)
+    let message: str = error.message.clone()
+    completions_stream_error(s, mut reply, message, .Some(error))
+}

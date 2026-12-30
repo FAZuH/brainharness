@@ -1,0 +1,175 @@
+namespace core
+
+// The assistant reply an adapter builds while it streams, with the events that
+// report each change. Every provider adapter writes into one of these.
+
+@derive(Copy)
+pub enum ReplyKind {
+    Text,
+    Thinking,
+    ToolCall,
+}
+
+pub struct ReplyBlock {
+    pub kind: ReplyKind
+    // Text, reasoning, or a tool call's raw argument text.
+    pub body: str = ""
+    // Reasoning replay data.
+    pub signature: str = ""
+    pub id: str = ""
+    pub name: str = ""
+    // Arguments were parsed once the call ended.
+    pub arguments: Option<std.json.Value> = .None
+    pub arguments_error: Option<str> = .None
+}
+
+pub struct Reply {
+    pub blocks: Vec<ReplyBlock> = []
+    pub events: Vec<StreamEvent> = []
+    pub api: Api
+    pub provider: str
+    pub model: str
+    pub timestamp: f64
+    pub usage: Usage
+    pub stop_reason: StopReason = StopReason.Pending
+    pub response_id: Option<str> = .None
+    pub response_model: Option<str> = .None
+    pub raw_stop_reason: Option<str> = .None
+    pub error_message: Option<str> = .None
+    // The order the optional fields above were first set, kept in the JSON.
+    pub order: Vec<str> = []
+}
+
+pub fn reply_new(model: Model, timestamp: f64) -> Reply {
+    let api: Api = match model.api {
+        .Some(a) => a.clone(),
+        .None => Api.Other { name: "" },
+    }
+    let usage: Usage = parse_usage(std.json.object().finish())
+    usage.cost = .Some(UsageCost {
+        input: 0.0,
+        output: 0.0,
+        cache_read: 0.0,
+        cache_write: 0.0,
+        total: 0.0,
+        total_from_provider: .None,
+        rest: JsonRest.new(),
+    })
+    Reply { api, provider: model.provider.clone(), model: model.id.clone(), timestamp, usage }
+}
+
+pub fn reply_note(mut r: Reply, key: str) {
+    if !r.order.contains(key) { r.order.push(key.clone()) }
+}
+
+pub fn reply_start(mut r: Reply) {
+    r.events.push(StreamEvent.Start)
+}
+
+pub fn reply_open(mut r: Reply, move block: ReplyBlock) -> u64 {
+    let at = r.blocks.len()
+    let event: StreamEvent = match block.kind {
+        .Text => StreamEvent.TextStart { content_index: at },
+        .Thinking => StreamEvent.ThinkingStart { content_index: at },
+        .ToolCall => StreamEvent.ToolCallStart { content_index: at, id: block.id.clone(), name: block.name.clone() },
+    }
+    r.blocks.push(block)
+    r.events.push(event)
+    at
+}
+
+pub fn reply_delta(mut r: Reply, at: u64, delta: str) {
+    r.blocks[at].body.push(delta)
+    let event: StreamEvent = match r.blocks[at].kind {
+        .Text => StreamEvent.TextDelta { content_index: at, delta: delta.clone() },
+        .Thinking => StreamEvent.ThinkingDelta { content_index: at, delta: delta.clone() },
+        .ToolCall => StreamEvent.ToolCallDelta { content_index: at, delta: delta.clone() },
+    }
+    r.events.push(event)
+}
+
+priv fn reply_block(b: ReplyBlock) -> ContentBlock {
+    match b.kind {
+        .Text => ContentBlock.Text { block: TextContent { text: b.body.clone(), text_signature: .None, rest: JsonRest.new() } },
+        .Thinking => ContentBlock.Thinking { block: ThinkingContent {
+            thinking: b.body.clone(),
+            thinking_signature: .Some(b.signature.clone()),
+            redacted: .None,
+            rest: JsonRest.new(),
+        } },
+        .ToolCall => ContentBlock.ToolCall { call: reply_tool_call(b) },
+    }
+}
+
+priv fn reply_tool_call(b: ReplyBlock) -> ToolCall {
+    // A call cut off by a failure shows what its text parses to so far.
+    let arguments: std.json.Value = match b.arguments {
+        .Some(v) => v.clone(),
+        .None => llm_tool_arguments(b.body).0,
+    }
+    ToolCall {
+        id: b.id.clone(),
+        name: b.name.clone(),
+        arguments,
+        thought_signature: .None,
+        namespace_name: .None,
+        arguments_error: b.arguments_error.clone(),
+        rest: JsonRest.new(),
+    }
+}
+
+// Ends every block in order, parsing tool arguments.
+pub fn reply_finish_blocks(mut r: Reply) {
+    for at in 0..r.blocks.len() {
+        let event: StreamEvent = match r.blocks[at].kind {
+            .Text => StreamEvent.TextEnd { content_index: at, content: r.blocks[at].body.clone() },
+            .Thinking => StreamEvent.ThinkingEnd { content_index: at, content: r.blocks[at].body.clone() },
+            .ToolCall => {
+                let (arguments, problem): (std.json.Value, Option<str>) = llm_tool_arguments(r.blocks[at].body)
+                r.blocks[at].arguments = .Some(arguments)
+                r.blocks[at].arguments_error = problem
+                StreamEvent.ToolCallEnd { content_index: at, tool_call: reply_tool_call(r.blocks[at]) }
+            },
+        }
+        r.events.push(event)
+    }
+}
+
+pub fn reply_message(r: Reply) -> AssistantMessage {
+    let content: Vec<ContentBlock> = []
+    for b in r.blocks { content.push(reply_block(b)) }
+    let order: Vec<str> = ["role", "content", "api", "provider", "model", "usage", "stopReason", "timestamp"]
+    for key in r.order { order.push(key.clone()) }
+    AssistantMessage {
+        content,
+        api: .Some(r.api.clone()),
+        provider: r.provider.clone(),
+        model: r.model.clone(),
+        response_model: r.response_model.clone(),
+        response_id: r.response_id.clone(),
+        provider_thinking_level: .None,
+        thinking_level: .None,
+        usage: .Some(r.usage.clone()),
+        stop_reason: .Some(r.stop_reason),
+        error_message: r.error_message.clone(),
+        raw_stop_reason: r.raw_stop_reason.clone(),
+        timestamp: .Some(r.timestamp),
+        duration_ms: .None,
+        rest: JsonRest { order, extra: [] },
+    }
+}
+
+pub fn reply_done(mut r: Reply) {
+    let reason = r.stop_reason
+    let message = reply_message(r)
+    r.events.push(StreamEvent.Done { reason, message })
+}
+
+// Ends the reply as failed. `message` must be in internal form.
+pub fn reply_fail(mut r: Reply, reason: StopReason, message: str, move error: Option<ProviderError>) {
+    r.stop_reason = reason
+    reply_note(mut r, "errorMessage")
+    r.error_message = .Some(message.clone())
+    let built = reply_message(r)
+    r.events.push(StreamEvent.Error { reason, message: built, error })
+}
