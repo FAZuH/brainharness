@@ -277,6 +277,69 @@ test "retries only as configured" {
     }
 }
 
+test "an ancient or far Retry-After date does not overflow" {
+    assert delay(.None, .Some("Mon, 01 Jan 1680 00:00:00 GMT")) == 0.0
+    let far: f64 = delay(.None, .Some("Fri, 31 Dec 9999 23:59:59 GMT"))
+    assert far == -1.0 || far == TRANSPORT_MAX_DELAY_MS
+    assert delay(.None, .Some("Wed, 01 Jan 2200 00:00:00 GMT")) == TRANSPORT_MAX_DELAY_MS
+}
+
+test "huge server delays are clamped with the limit removed" {
+    assert delay(.Some("1e300"), .None) == TRANSPORT_MAX_DELAY_MS
+    assert delay(.None, .Some("1e306")) == TRANSPORT_MAX_DELAY_MS
+    assert delay(.Some("-1e300"), .None) == 0.0
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            for header in ["retry-after-ms: 1e300\r\n", "retry-after: 99999999999999999999\r\n"] {
+                let busy = fake_reply(fake_head("429 Too Many Requests", header, ""))
+                let waited: bool = try {
+                    with_timeout(std.time.millis(300)) {
+                        let _ = try exchange([busy.clone()], TransportOptions { max_retries: 1, max_retry_delay_ms: 0 })
+                    }
+                    false
+                } catch {
+                    std.tasks.Timeout { .. } => true
+                }
+                assert waited
+            }
+        }
+    }
+}
+
+test "a cut-off key is redacted at the end of an error body" {
+    let secrets: Vec<str> = ["sk-test-secret", "Bearer sk-test-secret"]
+    std.test.assert_eq_str("cut", transport_redact("bad sk-test-se", secrets), "bad [redacted]")
+    std.test.assert_eq_str("bearer", transport_redact("got Bearer sk-te", secrets), "got [redacted]")
+    std.test.assert_eq_str("half a character", transport_redact("sk-test\u{FFFD}", secrets), "[redacted]")
+    std.test.assert_eq_str("echoes", transport_redact("sk-test-secretsk-test-secretBearer sk-test-secret sk-t", secrets), "[redacted][redacted][redacted] [redacted]")
+    std.test.assert_eq_str("too short to matter", transport_redact("ask", secrets), "ask")
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            // Redaction shrinks the echoes, which pulls the cut key inside the bound.
+            let text: str = ""
+            for _ in 0..40 { text.push("sk-test-secret;") }
+            text.push("sk-test-sec")
+            let (got, _) = exchange([fake_reply(fake_head("401 Unauthorized", "", text))], TransportOptions { max_error_body: 600 })?
+            assert !got.error.contains("sk-t")
+            assert got.error.ends_with("[redacted]")
+        }
+    }
+}
+
+test "a trickling error body is cut off" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let parts: Vec<str> = [fake_head("500 Internal Server Error", "", "start")]
+            for _ in 0..200 { parts.push(".") }
+            let before: u64 = std.sys.Clock.now()
+            let (got, _) = exchange([FakeReply { parts }], TransportOptions { error_body_ms: 150, idle_ms: 1000 })?
+            assert got.error.starts_with("500: start")
+            // The whole reply takes 3 s to send; the server stops once the client hangs up.
+            assert std.sys.Clock.now() - before < 2_000_000_000u64
+        }
+    }
+}
+
 test "header and idle timeouts end a silent stream" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {

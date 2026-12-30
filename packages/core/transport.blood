@@ -8,6 +8,9 @@ namespace core
 
 pub const TRANSPORT_READ_CHUNK: u64 = 16384
 
+// Ceiling on any server-requested delay, so a hostile header cannot overflow.
+pub const TRANSPORT_MAX_DELAY_MS: f64 = 2147483647.0
+
 priv const LF: u8 = '\n'
 priv const CR: u8 = '\r'
 
@@ -29,6 +32,8 @@ pub struct TransportOptions {
     pub max_retry_delay_ms: u64 = 60000
     pub no_retry_statuses: Vec<u16> = []
     pub max_error_body: u64 = 65536
+    // Total time for reading an error body; `idle_ms` alone lets it trickle forever.
+    pub error_body_ms: u64 = 30000
     pub max_stream_bytes: u64 = 268435456
     pub max_line_bytes: u64 = 16777216
     pub max_event_bytes: u64 = 16777216
@@ -335,18 +340,25 @@ priv fn transport_is_digit(b: u8) -> bool {
 priv fn transport_server_delay_ms(f: TransportFailure, now: std.time.Timestamp) -> Option<f64> {
     let precise: str = f.retry_after_ms ?? ""
     if precise.len() > 0 {
-        if transport_parse_float(precise) is .Some(ms) { return .Some(if ms < 0.0 { 0.0 } else { ms }) }
+        if transport_parse_float(precise) is .Some(ms) { return .Some(transport_clamp_delay(ms)) }
     }
     let after: str = f.retry_after ?? ""
     if after.len() == 0 { return .None }
     let ms: f64 = match transport_parse_float(after) {
         .Some(seconds) => seconds * 1000.0,
         .None => match http.parse_date(after) {
-            .Some(at) => ((at.ns - now.ns) / 1000000).to_f64(),
+            // Compared first: an ancient date would overflow the subtraction.
+            .Some(at) => if at.ns <= now.ns { 0.0 } else { ((at.ns - now.ns) / 1000000).to_f64() },
             .None => return .None,
         },
     }
-    .Some(if ms < 0.0 { 0.0 } else { ms })
+    .Some(transport_clamp_delay(ms))
+}
+
+priv fn transport_clamp_delay(ms: f64) -> f64 {
+    if ms < 0.0 { return 0.0 }
+    if ms > TRANSPORT_MAX_DELAY_MS { return TRANSPORT_MAX_DELAY_MS }
+    ms
 }
 
 // 0.5 s doubling to 8 s, less up to a quarter; `jitter` is in [0, 1).
@@ -435,31 +447,80 @@ priv fn transport_send(move request: http.ClientRequest) -> http.OpenedResponse 
     try { http.Client.open(request)? } catch { err => fail transport_map_error(err) }
 }
 
+// Removes every secret, and a secret's beginning (4 bytes or more) that the
+// text ends with because it was cut off.
+priv fn transport_redact(move text: str, secrets: Vec<str>) -> str {
+    // Longest first, so `Bearer key` goes before `key` alone.
+    let left: Vec<str> = secrets.clone()
+    while left.len() > 0 {
+        let longest: u64 = 0
+        for secret in left { longest = std.num.max<u64>(longest, secret.len()) }
+        let rest: Vec<str> = []
+        for secret in left {
+            if secret.len() == longest {
+                text = text.replace(secret, "[redacted]")
+            } else {
+                rest.push(secret.clone())
+            }
+        }
+        left = rest
+    }
+    // A cut inside a character decodes to U+FFFD.
+    let end: u64 = text.len()
+    while end >= 3 && text[0..end].ends_with("\u{FFFD}") { end -= 3 }
+    let head: str = text[0..end].clone()
+    let tail: u64 = 0
+    for secret in secrets {
+        let k: u64 = std.num.min<u64>(secret.len(), head.len())
+        while k >= 4 && k > tail {
+            if secret.is_char_boundary(k) && head.ends_with(secret[0..k]) { tail = k }
+            k -= 1
+        }
+    }
+    if tail == 0 { return text }
+    let kept: str = head[0..head.len() - tail].clone()
+    kept.push("[redacted]")
+    kept
+}
+
 priv fn transport_error_body(
     mut body: http.BodyHandle,
     options: TransportOptions,
     secrets: Vec<str>,
-) -> str needs { http.Client } fails { TransportError } {
+) -> str needs { http.Client, std.tasks.Tasks } fails { TransportError } {
     // Read past the bound by one secret so truncation cannot leave a partial key.
     let margin: u64 = 0
     for secret in secrets { margin = std.num.max<u64>(margin, secret.len()) }
     let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     let done: bool = false
-    while !done && bytes.len() < options.max_error_body + margin {
-        try {
-            let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, TRANSPORT_READ_CHUNK)?
-            bytes.push_bytes(chunk.data.view_of())
-            done = chunk.done
-        } catch {
-            err => {
-                // A broken error body still leaves the status; an abort does not.
-                if transport_map_error(err) is .Cancelled { fail TransportError.Cancelled }
-                done = true
-            },
+    let budget_ns: u64 = std.num.min<u64>(options.error_body_ms, 2147483647) * 1000000
+    let finished: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    // A watchdog cancels this scope, so a slow body cannot outlast the budget.
+    // A broken or slow error body still leaves the status; an abort does not.
+    scope {
+        let token: std.tasks.CancelToken = std.tasks.scope_token()
+        let watchdog = fork {
+            if !finished.token().wait_timeout(budget_ns) { token.cancel() }
         }
+        while !done && bytes.len() < options.max_error_body + margin {
+            try {
+                let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, TRANSPORT_READ_CHUNK)?
+                bytes.push_bytes(chunk.data.view_of())
+                done = chunk.done
+            } catch {
+                _ => done = true,
+            }
+        }
+        finished.cancel()
+        std.tasks.Task.join_ok<()>(move watchdog)
     }
-    let text: str = std.text.from_utf8_lossy(bytes.view_of())
-    for secret in secrets { text = text.replace(secret, "[redacted]") }
+    std.tasks.CancelSource.close(move finished)
+    let aborted: bool = scope {
+        let token: std.tasks.CancelToken = std.tasks.scope_token()
+        token.is_cancelled()
+    }
+    if aborted { fail TransportError.Cancelled }
+    let text: str = transport_redact(std.text.from_utf8_lossy(bytes.view_of()), secrets)
     let cut: u64 = text.floor_char_boundary(std.num.min<u64>(text.len(), options.max_error_body))
     text[0..cut].clone()
 }
