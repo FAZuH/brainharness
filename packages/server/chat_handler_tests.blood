@@ -346,3 +346,24 @@ test "pending plugin question guard matches the old unreadable and resolved deri
     assert ch_has_pending_plugin_question([ch_json_val(posed), ch_json_val(failed)])
     assert !ch_has_pending_plugin_question([ch_json_val(posed), ch_json_val(cancelled)])
 }
+
+test "POST /api/chat accepts a ready custom provider and refuses it without its binding" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        ch_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"customProvider\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"authMode\":\"keyless\",\"credentialBindingId\":\"0123456789abcdef0123456789abcdef\",\"models\":[{\"id\":\"plain\"}]}}"))?
+            std.sys.Fs.write("/data/chats/chat_ch_custom.json", std.bytes.of_str("{\"version\":2,\"id\":\"chat_ch_custom\",\"title\":\"Custom\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"settings\":{\"model\":{\"provider\":\"custom\",\"id\":\"plain\"}},\"messages\":[]}"))?
+            let body = "{\"chatId\":\"chat_ch_custom\",\"input\":{\"type\":\"text\",\"text\":\"hi\"}}"
+            provide { ServerExchange(resolve_config("/")) } {
+                let refused = http.call_exchange(ce_post_req("/api/chat", body))
+                assert refused.status == 503u16
+                assert refused.body_text()?.contains("\"code\":\"provider_key_missing\",\"provider\":\"custom\"")
+
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"__learnharness_custom_provider_binding\":\"{\\\"version\\\":1,\\\"id\\\":\\\"0123456789abcdef0123456789abcdef\\\",\\\"authMode\\\":\\\"keyless\\\",\\\"baseUrl\\\":\\\"http://127.0.0.1:9/v1\\\"}\"}"))?
+                let accepted = http.call_exchange(ce_post_req("/api/chat", body))
+                assert accepted.status == 501u16
+            }
+        }
+    }
+}

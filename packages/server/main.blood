@@ -1323,7 +1323,7 @@ test "boot response includes appearance when present" {
             prompts_dir: "/prompts",
             shared_data_dir: "/schema-data",
         }
-        let key_store = core.key_store_new()
+        let key_store = core.key_store_new()?
         defer core.key_store_close(move key_store)
         let boot = boot_response(paths, key_store)
         match core.obj_get_obj(boot, "appearance") {
@@ -1350,7 +1350,7 @@ test "boot response omits appearance when absent" {
             prompts_dir: "/prompts",
             shared_data_dir: "/schema-data",
         }
-        let key_store = core.key_store_new()
+        let key_store = core.key_store_new()?
         defer core.key_store_close(move key_store)
         let boot = boot_response(paths, key_store)
         match core.obj_get_obj(boot, "appearance") {
