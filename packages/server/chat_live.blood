@@ -14,9 +14,10 @@ struct LiveChat {
     log: Vec<str>,
     // Log position of the snapshot each running slot may still replace.
     slots: std.Map<str, u64>,
-    // Updates held back until the flush window ends, oldest slot first.
+    // Updates held back until the flush window ends, oldest slot first. They
+    // are serialised only then: each one is the whole reply so far.
     order: Vec<str>,
-    pending: std.Map<str, str>,
+    pending: std.Map<str, std.json.Value>,
     due_ms: u64,
     subs: Vec<u64>,
 }
@@ -70,7 +71,7 @@ fn live_chat_new() -> LiveChat {
         log: Vec.new<str>(),
         slots: std.Map.new<str, u64>(),
         order: Vec.new<str>(),
-        pending: std.Map.new<str, str>(),
+        pending: std.Map.new<str, std.json.Value>(),
         due_ms: 0u64,
         subs: Vec.new<u64>(),
     }
@@ -112,10 +113,14 @@ fn live_send(mut st: LiveState, subs: Vec<u64>, text: str) {
 
 fn live_flush_chat(mut st: LiveState, mut chat: LiveChat) {
     for slot in chat.order {
-        if chat.pending.lookup(slot) is .Some { value } { live_send(mut st, chat.subs, value) }
+        if chat.pending.lookup(slot) is .Some { value } {
+            let frame = live_frame(core.write_json_compact(value.clone()))
+            if chat.slots.lookup(slot) is .Some { value: at } { chat.log[at] = frame.clone() }
+            live_send(mut st, chat.subs, frame)
+        }
     }
     chat.order = Vec.new<str>()
-    chat.pending = std.Map.new<str, str>()
+    chat.pending = std.Map.new<str, std.json.Value>()
     chat.due_ms = 0u64
 }
 
@@ -131,27 +136,24 @@ pub fn live_deliver(hub: view LiveHub, chunk: TurnChunk, now_ms: u64) {
                     if value.turn_id <= chunk.turn_id || chunk.turn_id == 0u64 { live_end_chat(mut st, chat_id) }
                 }
             },
-            .Update { slot } => {
+            .Update { slot, value } => {
                 if live_turn_chat(mut st, chat_id, chunk.turn_id) is .Some(chat) {
-                    let frame = live_frame(chunk.data)
-                    match chat.slots.lookup(slot) {
-                        .Some { value } => chat.log[value] = frame.clone(),
-                        .None => {
-                            chat.slots.insert(slot.clone(), chat.log.len())
-                            chat.log.push(frame.clone())
-                        },
+                    // Holds the slot's place; the flush fills it in.
+                    if !chat.slots.contains(slot) {
+                        chat.slots.insert(slot.clone(), chat.log.len())
+                        chat.log.push("")
                     }
                     if !chat.pending.contains(slot) { chat.order.push(slot.clone()) }
-                    chat.pending.insert(slot.clone(), frame)
+                    chat.pending.insert(slot.clone(), value.clone())
                     if chat.due_ms == 0u64 { chat.due_ms = now_ms + st.flush_ms }
                     st.chats.insert(chat_id.clone(), chat)
                 }
             },
             .Event { frees } => {
                 if live_turn_chat(mut st, chat_id, chunk.turn_id) is .Some(chat) {
-                    if frees is .Some(slot) { let _ = chat.slots.remove(slot) }
                     // Anything held back precedes this boundary on the wire.
                     live_flush_chat(mut st, mut chat)
+                    if frees is .Some(slot) { let _ = chat.slots.remove(slot) }
                     let frame = live_frame(chunk.data)
                     chat.log.push(frame.clone())
                     live_send(mut st, chat.subs, frame)
@@ -176,6 +178,8 @@ pub fn live_attach(hub: view LiveHub, id: http.ConnId, chat_id: str) {
     let key = id.raw()
     hub.state.with { mut st =>
         let chat: LiveChat = st.chats.remove(chat_id) ?? live_chat_new()
+        // The replay must hold what is still waiting for the window.
+        live_flush_chat(mut st, mut chat)
         let replay = ""
         for frame in chat.log { replay.push(frame) }
         chat.subs.push(key)

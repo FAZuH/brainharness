@@ -30,7 +30,7 @@ pub enum ChunkKind {
     // A boundary frame. `frees` names the update slot it supersedes.
     Event { frees: Option<str> },
     // The latest snapshot of one running message or tool.
-    Update { slot: str },
+    Update { slot: str, value: std.json.Value },
     // A new turn begins: forget the last failure.
     Begin,
     // A settlement failure to tell later viewers.

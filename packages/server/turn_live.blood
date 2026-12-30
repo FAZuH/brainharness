@@ -17,7 +17,8 @@ fn turn_frame(rt: view JobRuntime, waker: view std.sys.Waker, job: TurnJob, valu
     let _ = turn_publish(rt.turns, waker, TurnChunk {
         chat_id: job.chat_id.clone(),
         turn_id: job.turn_id,
-        data: core.write_json_compact(value),
+        // An update carries its value in `kind`.
+        data: if kind is .Update { .. } { "" } else { core.write_json_compact(value) },
         kind: kind.clone(),
     })
 }
@@ -136,7 +137,7 @@ fn turn_record(mut state: TurnLog, event: core.AgentEvent) -> (std.json.Value, C
         },
         .MessageUpdate { message } => {
             let mapped = turn_assistant(mut state.ids, message)
-            (core.AgentEvent.MessageUpdate { message: mapped }.to_json(), ChunkKind.Update { slot: "message" })
+            (std.json.Value.Null, ChunkKind.Update { slot: "message", value: core.AgentEvent.MessageUpdate { message: mapped }.to_json() })
         },
         .MessageEnd { message } => {
             let mapped = turn_message(mut state.ids, message)

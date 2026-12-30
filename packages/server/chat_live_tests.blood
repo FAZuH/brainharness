@@ -8,7 +8,7 @@ test "updates wait for the flush window and a later event releases them" {
     let hub = live_hub_new()
     defer live_hub_close(move hub)
 
-    live_deliver(hub, clt_chunk(1u64, "{}", ChunkKind.Update { slot: "message" }), 1000u64)
+    live_deliver(hub, clt_chunk(1u64, "", ChunkKind.Update { slot: "message", value: std.json.Value.Null }), 1000u64)
     assert live_wait_ms(hub, 1040u64) == .Some(60u64)
 
     live_deliver(hub, clt_chunk(1u64, "{}", ChunkKind.Event { frees: .Some("message") }), 1050u64)
@@ -24,4 +24,23 @@ test "a settlement failure is kept until the chat's next turn begins" {
 
     live_deliver(hub, clt_chunk(2u64, "", ChunkKind.Begin), 0u64)
     assert live_failure(hub, "chat_live").is_none()
+}
+
+priv fn clt_update(text: str) -> TurnChunk {
+    clt_chunk(1u64, "", ChunkKind.Update { slot: "message", value: core.json_str(text) })
+}
+
+test "only the latest update of a window reaches the replay and the views" {
+    let hub = live_hub_new()
+    defer live_hub_close(move hub)
+    let conn = http.ConnId { slot: 1u32, gen: 1u32 }
+
+    live_deliver(hub, clt_update("a"), 0u64)
+    live_deliver(hub, clt_update("ab"), 1u64)
+    live_attach(hub, conn, "chat_live")
+
+    let out: str = hub.state.with { mut st =>
+        match st.conns.lookup(conn.raw()) { .Some { value } => value.out.clone(), .None => "" }
+    }
+    std.test.assert_eq_str("replay", out, "data: \"ab\"\n\n")
 }
