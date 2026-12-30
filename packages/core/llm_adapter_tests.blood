@@ -139,3 +139,30 @@ priv fn serve_and_hold(listener: std.os.Fd, body: str) -> bool needs { std.sys.N
     while std.sys.Net.recv(peer, mut got)? > 0 {}
     true
 }
+
+test "keys from auth headers are redacted from an error inside the stream" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            let request: LlmRequest = custom_request(adapter_model("http://127.0.0.1:${port}/v1"), adapter_context(), RequestOptions {}, .None)
+            request.auth.headers = [("cf-aig-authorization", .Some("Bearer gw-secret-1")), ("x-custom", .Some("sk-secret-2"))]
+            scope {
+                let server = fork {
+                    try {
+                        let _ = golden_serve(listener, "200 OK", "data: {\"error\":{\"message\":\"bad gw-secret-1 and sk-secret-2\"}}\n\n")?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                }
+                let got: str = provide { Llm.Live } { adapter_drain(request, source) }
+                std.test.assert_eq_str("events", got, "start;error error bad [redacted] and [redacted] blocks=0")
+                assert std.tasks.Task.join_ok<bool>(move server)
+            }
+            std.tasks.CancelSource.close(move source)
+        }
+    }
+}

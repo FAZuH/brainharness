@@ -244,12 +244,12 @@ priv fn transport_lower(s: str) -> str {
 
 // ---- secrets ----
 
-priv fn transport_secrets(req: ProviderRequest) -> Vec<str> {
+fn transport_secrets(req: ProviderRequest) -> Vec<str> {
     let out: Vec<str> = []
     for header in req.headers {
         let (name, value): (str, str) = header
         let key: str = transport_lower(name)
-        if key == "authorization" || key == "proxy-authorization" || key == "cookie" || key.contains("key") || key.contains("token") {
+        if key.contains("authorization") || key == "cookie" || key.contains("key") || key.contains("token") {
             transport_add_secret(mut out, value)
             let space: u64 = value.find(" ") ?? value.len()
             if space < value.len() { transport_add_secret(mut out, value[space + 1..value.len()]) }
@@ -268,7 +268,7 @@ priv fn transport_secrets(req: ProviderRequest) -> Vec<str> {
     out
 }
 
-priv fn transport_add_secret(mut out: Vec<str>, value: str) {
+fn transport_add_secret(mut out: Vec<str>, value: str) {
     let trimmed: str = value.trim().clone()
     if trimmed.len() >= 4 { out.push(trimmed) }
 }
@@ -449,7 +449,7 @@ priv fn transport_send(move request: http.ClientRequest) -> http.OpenedResponse 
 
 // Removes every secret, and a secret's beginning (4 bytes or more) that the
 // text ends with because it was cut off.
-priv fn transport_redact(move text: str, secrets: Vec<str>) -> str {
+fn transport_redact(move text: str, secrets: Vec<str>) -> str {
     // Longest first, so `Bearer key` goes before `key` alone.
     let left: Vec<str> = secrets.clone()
     while left.len() > 0 {

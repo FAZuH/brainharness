@@ -1,0 +1,199 @@
+// Behaviour follows pi-ai 1.10.0 `utils/streaming-json` (MIT, Copyright (c) 2026
+// Earendil Inc.); see LICENSE-THIRD-PARTY.
+namespace core
+
+// Tool arguments of a call cut off by a failure. The text is read leniently and
+// rewritten as finished JSON: open strings and containers are closed, and a key
+// or value that has not started is left out.
+
+priv struct PartialFrame {
+    array: bool
+    // False for a container in a position that takes no value: it is not written.
+    live: bool
+    // 0 wants a key, 1 a colon, 2 a value, 3 a comma. Only 3 matters in arrays.
+    phase: u64
+    members: u64 = 0
+    // The raw text of the last key, quoted.
+    key: str = ""
+}
+
+priv fn partial_delimiter(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 58 || c == 123 || c == 125 || c == 91 || c == 93 || c == 34
+}
+
+priv fn partial_digits(t: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    i
+}
+
+// Where a JSON number starting at 0 ends before its exponent, or 0.
+priv fn partial_mantissa(t: str) -> u64 {
+    let i: u64 = if t.len() > 0 && t.byte(0) == '-' { 1u64 } else { 0u64 }
+    let end: u64 = partial_digits(t, i)
+    if end == i || (t.byte(i) == '0' && end > i + 1) { return 0 }
+    if end < t.len() && t.byte(end) == '.' {
+        let fraction: u64 = partial_digits(t, end + 1)
+        if fraction == end + 1 { return 0 }
+        end = fraction
+    }
+    end
+}
+
+// What a number or literal token shows. `open` means the text stopped inside it.
+priv fn partial_scalar(t: str, open: bool) -> Option<str> {
+    for literal in ["true", "false", "null"] {
+        if t == literal || (open && literal.starts_with(t)) { return .Some(literal.clone()) }
+    }
+    if open && t.len() > 64 { return .None }
+    let end: u64 = partial_mantissa(t)
+    if end == 0 { return .None }
+    if end == t.len() { return .Some(t.clone()) }
+    if t.byte(end) != 'e' && t.byte(end) != 'E' { return .None }
+    let i: u64 = end + 1
+    if i < t.len() && (t.byte(i) == '+' || t.byte(i) == '-') { i += 1 }
+    if i == t.len() {
+        return if open { .Some(t[0..end].clone()) } else { .None }
+    }
+    if partial_digits(t, i) == t.len() { .Some(t.clone()) } else { .None }
+}
+
+// The quoted string starting at `at`, finished if the text stops inside it.
+// Answers the string, the index after it and whether it was terminated.
+priv fn partial_string(text: str, at: u64) -> (str, u64, bool) {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let i: u64 = at + 1
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '"' {
+            out.push_byte(c)
+            return (out.into_str_lossy(), i + 1, true)
+        }
+        if c == '\\' {
+            // An escape the text stops inside is held back.
+            if i + 1 >= text.len() { break }
+            if text.byte(i + 1) == 'u' && i + 6 > text.len() && partial_hex_tail(text, i + 2) { break }
+            i += llm_repair_escape(text, i, mut out)
+        } else if c < 32 {
+            llm_put_control(mut out, c)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+    (out.into_str_lossy(), text.len(), false)
+}
+
+priv fn partial_hex_tail(text: str, from: u64) -> bool {
+    for k in from..text.len() {
+        let b = text.byte(k)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+// Whether the innermost container takes a value here.
+priv fn partial_takes_value(stack: Vec<PartialFrame>) -> bool {
+    let n: u64 = stack.len()
+    if n == 0 { return true }
+    let live: bool = stack[n - 1].live
+    live && (stack[n - 1].array || ((stack[n - 1].phase == 1 || stack[n - 1].phase == 2) && !stack[n - 1].key.is_empty()))
+}
+
+// Writes the separator and key in front of a value.
+priv fn partial_lead(mut stack: Vec<PartialFrame>, mut out: str) {
+    let n: u64 = stack.len()
+    if n == 0 { return }
+    if stack[n - 1].members > 0 { out.push(",") }
+    stack[n - 1].members += 1
+    if !stack[n - 1].array {
+        out.push(stack[n - 1].key)
+        out.push(":")
+    }
+}
+
+priv fn partial_ended(mut stack: Vec<PartialFrame>) {
+    let n: u64 = stack.len()
+    if n > 0 { stack[n - 1].phase = 3 }
+}
+
+// The arguments object the unfinished `text` shows so far.
+pub fn llm_partial_arguments(text: str) -> std.json.Value {
+    let empty: std.json.Value = std.json.object().finish()
+    let stack: Vec<PartialFrame> = []
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let n: u64 = stack.len()
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+        } else if c == 34 {
+            let (quoted, next, closed): (str, u64, bool) = partial_string(text, i)
+            i = next
+            if n > 0 && !stack[n - 1].array && (stack[n - 1].phase == 0 || stack[n - 1].phase == 3) {
+                if closed {
+                    stack[n - 1].key = quoted.clone()
+                    stack[n - 1].phase = 1
+                }
+                continue
+            }
+            // Arguments are an object, so a string at the root shows nothing.
+            if n == 0 { return empty }
+            if partial_takes_value(stack) {
+                partial_lead(mut stack, mut out)
+                out.push(quoted)
+            }
+            partial_ended(mut stack)
+        } else if c == 123 || c == 91 {
+            if n == 0 && c == 91 { return empty }
+            let live: bool = partial_takes_value(stack)
+            if live {
+                partial_lead(mut stack, mut out)
+                out.push(if c == 91 { "[" } else { "{" })
+            }
+            stack.push(PartialFrame { array: c == 91, live, phase: if c == 91 { 2u64 } else { 0u64 } })
+            i += 1
+        } else if c == 125 || c == 93 {
+            i += 1
+            if n == 0 { continue }
+            if stack[n - 1].live { out.push(if stack[n - 1].array { "]" } else { "}" }) }
+            stack.truncate(n - 1)
+            // Text after the root value is ignored.
+            if n == 1 { break }
+            partial_ended(mut stack)
+        } else if c == 58 {
+            if n > 0 && !stack[n - 1].array && stack[n - 1].phase == 1 { stack[n - 1].phase = 2 }
+            i += 1
+        } else if c == 44 {
+            if n > 0 { stack[n - 1].phase = if stack[n - 1].array { 2u64 } else { 0u64 } }
+            i += 1
+        } else {
+            let takes: bool = partial_takes_value(stack)
+            let end: u64 = i + 1
+            while end < text.len() && !partial_delimiter(text.byte(end)) { end += 1 }
+            let token: str = std.text.from_utf8_lossy(std.bytes.of_str(text).view_of()[i..end])
+            let value: Option<str> = partial_scalar(token, end == text.len())
+            i = end
+            if value is .Some(shown) {
+                if n == 0 { return empty }
+                if takes {
+                    partial_lead(mut stack, mut out)
+                    out.push(shown)
+                }
+            }
+            partial_ended(mut stack)
+        }
+    }
+    let left: u64 = stack.len()
+    while left > 0 {
+        left -= 1
+        if stack[left].live { out.push(if stack[left].array { "]" } else { "}" }) }
+    }
+    match parse_json(out) {
+        .Some(v) => if v.is_object() { v } else { empty },
+        .None => empty,
+    }
+}

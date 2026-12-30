@@ -10,22 +10,24 @@ priv const COMPLETIONS_ERROR_BODY_CHARS: u64 = 4000
 pub struct CompletionsState {
     pub model: Model
     // Removed from error text in case a provider echoes it.
-    pub secret: str = ""
+    pub secrets: Vec<str> = []
     pub text_at: Option<u64> = .None
     pub thinking_at: Option<u64> = .None
     // The field the reasoning text arrived in.
     pub reasoning_field: str = ""
     pub details: Vec<std.json.Value> = []
+    // Text of the last detail not yet joined into it.
+    pub details_tail: str = ""
     pub opaque: str = ""
     pub finished: bool = false
     // OpenRouter only.
     pub native_finish: str = ""
-    pub calls_by_index: Vec<(f64, u64)> = []
-    pub calls_by_id: Vec<(str, u64)> = []
+    pub calls_by_index: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub calls_by_id: std.Map<str, u64> = std.Map.new<str, u64>()
 }
 
-pub fn completions_state(model: Model, secret: str) -> CompletionsState {
-    CompletionsState { model: model.clone(), secret: secret.clone() }
+pub fn completions_state(model: Model, move secrets: Vec<str>) -> CompletionsState {
+    CompletionsState { model: model.clone(), secrets }
 }
 
 // ---- errors ----
@@ -289,7 +291,7 @@ priv fn completions_reasoning(mut s: CompletionsState, mut reply: Reply, delta: 
                 if !completions_is_detail(detail) { continue }
             }
             let _ = completions_thinking_block(mut s, mut reply, "")
-            completions_append_detail(mut s.details, detail)
+            completions_append_detail(mut s, detail)
         }
     }
 }
@@ -301,11 +303,23 @@ priv fn completions_missing(v: std.json.Value, key: str) -> bool {
     }
 }
 
+priv fn completions_join_detail(mut s: CompletionsState) {
+    let n: u64 = s.details.len()
+    if n == 0 || s.details_tail.is_empty() { return }
+    let last: std.json.Value = s.details[n - 1].clone()
+    let field: str = if completions_text(last, "type") == "reasoning.text" { "text" } else { "summary" }
+    let joined: str = completions_text(last, field)
+    joined.push(s.details_tail)
+    s.details.truncate(n - 1)
+    s.details.push(object_set(last, field, json_istr(joined)))
+    s.details_tail = ""
+}
+
 // Text and summary deltas of one entry merge; everything else stays apart.
-priv fn completions_append_detail(mut details: Vec<std.json.Value>, detail: std.json.Value) {
-    let n: u64 = details.len()
+priv fn completions_append_detail(mut s: CompletionsState, detail: std.json.Value) {
+    let n: u64 = s.details.len()
     if n > 0 {
-        let last: std.json.Value = details[n - 1].clone()
+        let last: std.json.Value = s.details[n - 1].clone()
         let kind: str = completions_text(detail, "type")
         let same_index: bool = match completions_number(detail, "index") {
             .Some(a) => match completions_number(last, "index") {
@@ -316,9 +330,7 @@ priv fn completions_append_detail(mut details: Vec<std.json.Value>, detail: std.
         }
         if same_index && kind == completions_text(last, "type") && (kind == "reasoning.text" || kind == "reasoning.summary") {
             let field: str = if kind == "reasoning.text" { "text" } else { "summary" }
-            let joined: str = completions_text(last, field)
-            joined.push(completions_text(detail, field))
-            last = object_set(last, field, json_istr(joined))
+            s.details_tail.push(completions_text(detail, field))
             if kind == "reasoning.text" {
                 let signature: str = completions_text(detail, "signature")
                 if !signature.is_empty() && completions_text(last, "signature").is_empty() {
@@ -332,12 +344,13 @@ priv fn completions_append_detail(mut details: Vec<std.json.Value>, detail: std.
             if completions_missing(last, "index") && obj_get(detail, "index") is .Some(index) {
                 last = object_set(last, "index", index)
             }
-            details.truncate(n - 1)
-            details.push(last)
+            s.details.truncate(n - 1)
+            s.details.push(last)
             return
         }
     }
-    details.push(detail.clone())
+    completions_join_detail(mut s)
+    s.details.push(detail.clone())
 }
 
 priv fn completions_tool_call(mut s: CompletionsState, mut reply: Reply, call: std.json.Value) {
@@ -345,35 +358,20 @@ priv fn completions_tool_call(mut s: CompletionsState, mut reply: Reply, call: s
     let id: str = completions_text(call, "id")
     let function: std.json.Value = completions_object(call, "function")
     let name: str = completions_text(function, "name")
+    let slot: str = match index {
+        .Some(i) => "$i",
+        .None => "",
+    }
     let found: Option<u64> = .None
-    if index is .Some(i) {
-        for entry in s.calls_by_index {
-            if entry.0 == i { found = .Some(entry.1) }
-        }
-    }
-    if found is .None && !id.is_empty() {
-        for entry in s.calls_by_id {
-            if entry.0 == id { found = .Some(entry.1) }
-        }
-    }
+    if !slot.is_empty() { found = s.calls_by_index.lookup(slot) }
+    if found is .None && !id.is_empty() { found = s.calls_by_id.lookup(id) }
     let at: u64 = match found {
         .Some(at) => at,
         .None => reply_open(mut reply, ReplyBlock { kind: ReplyKind.ToolCall, id: id.clone(), name: name.clone() }),
     }
-    if index is .Some(i) {
-        let known = false
-        for entry in s.calls_by_index {
-            if entry.0 == i { known = true }
-        }
-        if !known { s.calls_by_index.push((i, at)) }
-    }
+    if !slot.is_empty() && s.calls_by_index.lookup(slot) is .None { s.calls_by_index.insert(slot, at) }
     if !id.is_empty() {
-        let kept: Vec<(str, u64)> = []
-        for entry in s.calls_by_id {
-            if entry.0 != id { kept.push((entry.0.clone(), entry.1)) }
-        }
-        kept.push((id.clone(), at))
-        s.calls_by_id = kept
+        s.calls_by_id.insert(id.clone(), at)
         if reply.blocks[at].id.is_empty() { reply.blocks[at].id = id.clone() }
     }
     if reply.blocks[at].name.is_empty() { reply.blocks[at].name = name }
@@ -426,7 +424,8 @@ priv fn completions_chunk(mut s: CompletionsState, mut reply: Reply, chunk: std.
 // ---- endings ----
 
 // Stores what a later request must send back on the thinking block.
-priv fn completions_keep_replay(s: CompletionsState, mut reply: Reply) {
+priv fn completions_keep_replay(mut s: CompletionsState, mut reply: Reply) {
+    completions_join_detail(mut s)
     let at: u64 = match s.thinking_at {
         .Some(at) => at,
         .None => return,
@@ -441,17 +440,17 @@ priv fn completions_keep_replay(s: CompletionsState, mut reply: Reply) {
     }
 }
 
-priv fn completions_stream_error(s: CompletionsState, mut reply: Reply, message: str, move error: Option<ProviderError>) {
-    completions_keep_replay(s, mut reply)
+priv fn completions_stream_error(mut s: CompletionsState, mut reply: Reply, message: str, move error: Option<ProviderError>) {
+    completions_keep_replay(mut s, mut reply)
     reply_fail(mut reply, StopReason.Error, message, error)
 }
 
-priv fn completions_reported(s: CompletionsState, mut reply: Reply, error: std.json.Value) {
+priv fn completions_reported(mut s: CompletionsState, mut reply: Reply, error: std.json.Value) {
     let message: str = completions_error_text(error)
     completions_add_raw(mut message, error)
-    if s.secret.len() >= 4 { message = message.replace(s.secret, "[redacted]") }
+    message = transport_redact(move message, s.secrets)
     let shown: str = encode_plain_str(message)
-    completions_stream_error(s, mut reply, shown, .Some(ProviderError {
+    completions_stream_error(mut s, mut reply, shown, .Some(ProviderError {
         status: .None,
         message: shown.clone(),
         body: .None,
@@ -464,7 +463,7 @@ pub fn completions_feed(mut s: CompletionsState, mut reply: Reply, event: SseEve
     let data: std.json.Value = match parse_json(event.data) {
         .Some(v) => v,
         .None => {
-            completions_stream_error(s, mut reply, "Error reading response: malformed server-sent event JSON.", .None)
+            completions_stream_error(mut s, mut reply, "Error reading response: malformed server-sent event JSON.", .None)
             return true
         },
     }
@@ -472,14 +471,14 @@ pub fn completions_feed(mut s: CompletionsState, mut reply: Reply, event: SseEve
     let error: Option<std.json.Value> = obj_get(data, "error")
     if event.event == "error" {
         match error {
-            .Some(found) => completions_reported(s, mut reply, if found is .Null { data } else { found.clone() }),
-            .None => completions_reported(s, mut reply, data),
+            .Some(found) => completions_reported(mut s, mut reply, if found is .Null { data } else { found.clone() }),
+            .None => completions_reported(mut s, mut reply, data),
         }
         return true
     }
     if error is .Some(found) {
         if completions_truthy(found) {
-            completions_reported(s, mut reply, found)
+            completions_reported(mut s, mut reply, found)
             return true
         }
     }
@@ -489,7 +488,7 @@ pub fn completions_feed(mut s: CompletionsState, mut reply: Reply, event: SseEve
 
 // The upstream stream ended.
 pub fn completions_end(mut s: CompletionsState, mut reply: Reply) {
-    completions_keep_replay(s, mut reply)
+    completions_keep_replay(mut s, mut reply)
     reply_finish_blocks(mut reply)
     if reply.stop_reason == StopReason.Stop && completions_lowercase_is(s.native_finish, "malformed_response") {
         let visible = false
@@ -523,7 +522,7 @@ priv fn completions_lowercase_is(text: str, wanted: str) -> bool {
 
 // The caller cancelled: what arrived is kept and closed off.
 pub fn completions_abort(mut s: CompletionsState, mut reply: Reply) {
-    completions_keep_replay(s, mut reply)
+    completions_keep_replay(mut s, mut reply)
     reply_finish_blocks(mut reply)
     reply_fail(mut reply, StopReason.Aborted, "Request was aborted", .None)
 }
@@ -532,5 +531,5 @@ pub fn completions_abort(mut s: CompletionsState, mut reply: Reply) {
 pub fn completions_broken(mut s: CompletionsState, mut reply: Reply, problem: TransportError) {
     let error: ProviderError = completions_http_error(problem)
     let message: str = error.message.clone()
-    completions_stream_error(s, mut reply, message, .Some(error))
+    completions_stream_error(mut s, mut reply, message, .Some(error))
 }

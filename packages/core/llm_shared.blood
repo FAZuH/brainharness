@@ -108,7 +108,7 @@ pub fn llm_repair_json(text: str) -> str {
 }
 
 // Copies the escape at `at` if it is a real one, and answers how many extra bytes it took.
-priv fn llm_repair_escape(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 {
+fn llm_repair_escape(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 {
     if at + 1 >= text.len() {
         out.push_str("\\\\")
         return 0
@@ -138,7 +138,7 @@ priv fn llm_is_hex4(text: str, at: u64) -> bool {
     true
 }
 
-priv fn llm_put_control(mut out: std.bytes.Bytes, c: u8) {
+fn llm_put_control(mut out: std.bytes.Bytes, c: u8) {
     if c == '\n' {
         out.push_str("\\n")
     } else if c == '\r' {

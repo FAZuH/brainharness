@@ -376,6 +376,105 @@ error error {"role":"assistant","content":[],"api":"openai-completions","provide
     }
 }
 
+test "arguments cut off by a stream error match the old library" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+    let case = Golden {
+        model: r##"{"id":"m1","name":"m1","api":"openai-completions","provider":"custom","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":8192,"maxTokens":4096,"baseUrl":"@BASE@"}"##,
+        system: .None,
+        messages: r##"[{"role":"user","content":"hi","timestamp":1}]"##,
+        tools: r##"[]"##,
+        status: "200 OK",
+        reply: r##"data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"read","arguments":"{\"c\":\"x\\"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c1","type":"function","function":{"name":"read","arguments":"{\"e\":1e+"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":"c2","type":"function","function":{"name":"read","arguments":"{\"path\":\"/a/lo"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":3,"id":"c3","type":"function","function":{"name":"read","arguments":"{\"pa"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":4,"id":"c4","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":5,"id":"c5","type":"function","function":{"name":"read","arguments":"{\"a\":1,\"b\":[true,{\"c\":\"x\\\\"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":6,"id":"c6","type":"function","function":{"name":"read","arguments":"{\"n\":12e"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":7,"id":"c7","type":"function","function":{"name":"read","arguments":"{\"ok\":tr,"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":8,"id":"c8","type":"function","function":{"name":"read","arguments":"{\"ok\":tr"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":9,"id":"c9","type":"function","function":{"name":"read","arguments":"{\"s\":\"\\u00e9\\u00"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":10,"id":"c10","type":"function","function":{"name":"read","arguments":"{\"x\":-"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":11,"id":"c11","type":"function","function":{"name":"read","arguments":"{\"a\":\"\\\\q b\\nc"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":12,"id":"c12","type":"function","function":{"name":"read","arguments":"{\"a\" 1 \"b\":[2 3,"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":13,"id":"c13","type":"function","function":{"name":"read","arguments":"{\"a\":1}{\"z\":2"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":14,"id":"c14","type":"function","function":{"name":"read","arguments":"[1,2"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":15,"id":"c15","type":"function","function":{"name":"read","arguments":"{\"k\":{\"d\":\"\\ud83d"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":16,"id":"c16","type":"function","function":{"name":"read","arguments":"{\"u\":\"\\\\uZ"}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":17,"id":"c17","type":"function","function":{"name":"read","arguments":"{\"m\":01,\"n\":1."}}]}}]}
+
+data: {"id":"r1","model":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":18,"id":"c18","type":"function","function":{"name":"read","arguments":"{\"a\":nul,\"b\":{"}}]}}]}
+
+data: {"error":{"message":"overloaded"}}
+
+"##,
+    }
+    let got: Ran = run_golden(case, RequestOptions {  })?
+    std.test.assert_eq_str("path", got.path, "POST /v1/chat/completions HTTP/1.1")
+    std.test.assert_eq_str("body", got.body, r##"{"model":"m1","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"store":false,"max_completion_tokens":4095}"##)
+    std.test.assert_eq_str("events", got.events, r##"start
+toolcall_start 0 c0 read
+toolcall_delta 0 {"c":"x\
+toolcall_start 1 c1 read
+toolcall_delta 1 {"e":1e+
+toolcall_start 2 c2 read
+toolcall_delta 2 {"path":"/a/lo
+toolcall_start 3 c3 read
+toolcall_delta 3 {"pa
+toolcall_start 4 c4 read
+toolcall_delta 4 {"path":
+toolcall_start 5 c5 read
+toolcall_delta 5 {"a":1,"b":[true,{"c":"x\\
+toolcall_start 6 c6 read
+toolcall_delta 6 {"n":12e
+toolcall_start 7 c7 read
+toolcall_delta 7 {"ok":tr,
+toolcall_start 8 c8 read
+toolcall_delta 8 {"ok":tr
+toolcall_start 9 c9 read
+toolcall_delta 9 {"s":"\u00e9\u00
+toolcall_start 10 c10 read
+toolcall_delta 10 {"x":-
+toolcall_start 11 c11 read
+toolcall_delta 11 {"a":"\\q b\nc
+toolcall_start 12 c12 read
+toolcall_delta 12 {"a" 1 "b":[2 3,
+toolcall_start 13 c13 read
+toolcall_delta 13 {"a":1}{"z":2
+toolcall_start 14 c14 read
+toolcall_delta 14 [1,2
+toolcall_start 15 c15 read
+toolcall_delta 15 {"k":{"d":"\ud83d
+toolcall_start 16 c16 read
+toolcall_delta 16 {"u":"\\uZ
+toolcall_start 17 c17 read
+toolcall_delta 17 {"m":01,"n":1.
+toolcall_start 18 c18 read
+toolcall_delta 18 {"a":nul,"b":{
+error error {"role":"assistant","content":[{"type":"toolCall","id":"c0","name":"read","arguments":{"c":"x"}},{"type":"toolCall","id":"c1","name":"read","arguments":{"e":1}},{"type":"toolCall","id":"c2","name":"read","arguments":{"path":"/a/lo"}},{"type":"toolCall","id":"c3","name":"read","arguments":{}},{"type":"toolCall","id":"c4","name":"read","arguments":{}},{"type":"toolCall","id":"c5","name":"read","arguments":{"a":1,"b":[true,{"c":"x\\"}]}},{"type":"toolCall","id":"c6","name":"read","arguments":{"n":12}},{"type":"toolCall","id":"c7","name":"read","arguments":{}},{"type":"toolCall","id":"c8","name":"read","arguments":{"ok":true}},{"type":"toolCall","id":"c9","name":"read","arguments":{"s":"é"}},{"type":"toolCall","id":"c10","name":"read","arguments":{}},{"type":"toolCall","id":"c11","name":"read","arguments":{"a":"\\q b\nc"}},{"type":"toolCall","id":"c12","name":"read","arguments":{"a":1,"b":[2,3]}},{"type":"toolCall","id":"c13","name":"read","arguments":{"a":1}},{"type":"toolCall","id":"c14","name":"read","arguments":{}},{"type":"toolCall","id":"c15","name":"read","arguments":{"k":{"d":"\ud83d"}}},{"type":"toolCall","id":"c16","name":"read","arguments":{"u":"\\uZ"}},{"type":"toolCall","id":"c17","name":"read","arguments":{}},{"type":"toolCall","id":"c18","name":"read","arguments":{"b":{}}}],"api":"openai-completions","provider":"custom","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":0,"responseId":"r1","errorMessage":"overloaded","durationMs":0}
+"##)
+        }
+    }
+}
+
 test "replayed history from another model matches the old library" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {

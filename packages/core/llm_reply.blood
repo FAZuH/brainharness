@@ -102,10 +102,10 @@ priv fn reply_block(b: ReplyBlock) -> ContentBlock {
 }
 
 priv fn reply_tool_call(b: ReplyBlock) -> ToolCall {
-    // A call cut off by a failure shows what its text parses to so far.
+    // A call cut off by a failure shows what had arrived.
     let arguments: std.json.Value = match b.arguments {
         .Some(v) => v.clone(),
-        .None => llm_tool_arguments(b.body).0,
+        .None => llm_partial_arguments(b.body),
     }
     ToolCall {
         id: b.id.clone(),

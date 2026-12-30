@@ -165,6 +165,21 @@ priv fn llm_failed(move reply: Reply, cancel: Option<std.tasks.CancelToken>, sta
     LlmStream { reply, wire: LlmWire.Closed, cancel }
 }
 
+// What a provider could echo back in an error: the request's credentials and
+// every header value the caller's auth added.
+priv fn llm_secrets(outgoing: ProviderRequest, auth: Auth) -> Vec<str> {
+    let out: Vec<str> = transport_secrets(outgoing)
+    transport_add_secret(mut out, auth.api_key ?? "")
+    for header in auth.headers {
+        if header.1 is .Some(value) {
+            transport_add_secret(mut out, value)
+            let space: u64 = value.find(" ") ?? value.len()
+            if space < value.len() { transport_add_secret(mut out, value[space + 1..value.len()]) }
+        }
+    }
+    out
+}
+
 priv fn llm_open(request: LlmRequest) -> LlmStream
     needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let started: u64 = std.sys.Clock.now()
@@ -191,11 +206,12 @@ priv fn llm_open(request: LlmRequest) -> LlmStream
         reply_fail(mut reply, StopReason.Aborted, "Request was aborted", .None)
         return llm_failed(reply, cancel, started)
     }
+    let secrets: Vec<str> = llm_secrets(outgoing, request.auth)
     let opened = llm_connect(outgoing, cancel)
     match move opened {
         .Ok(http_stream) => {
             reply_start(mut reply)
-            let state = completions_state(request.model, request.auth.api_key ?? "")
+            let state = completions_state(request.model, move secrets)
             LlmStream { reply, wire: LlmWire.Open { http: move http_stream, decoder: LlmDecoder.Completions { state } }, cancel, started_ns: started }
         },
         .Err(problem) => {
