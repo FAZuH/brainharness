@@ -1,0 +1,413 @@
+namespace core
+
+priv struct Drained {
+    events: Vec<str> = []
+    done: bool = false
+    error: str = ""
+}
+
+priv struct FakeReply {
+    parts: Vec<str>
+    // Keep the connection open after the last part until the client closes it.
+    hold: bool = false
+}
+
+priv fn fake_head(status: str, extra: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nConnection: close\r\n$extra\r\n$body"
+}
+
+priv fn fake_reply(move text: str) -> FakeReply {
+    FakeReply { parts: [text] }
+}
+
+priv fn fake_send(peer: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let _ = std.sys.Net.send(peer, std.bytes.of_str(text).view_of())?
+}
+
+// Serves one connection and returns the request it read.
+priv fn fake_serve(listener: std.os.Fd, reply: FakeReply) -> str needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let peer: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).ends_with("\r\n\r\nEND") {
+        if std.sys.Net.recv(peer, mut got)? == 0 { break }
+    }
+    for part in reply.parts {
+        fake_send(peer, part)?
+        try { std.tasks.sleep(std.time.millis(15))? } catch { std.tasks.Cancelled { .. } => {} }
+    }
+    if reply.hold {
+        let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+        while std.sys.Net.recv(peer, mut sink)? > 0 {}
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn fake_request(port: u16, move options: TransportOptions) -> ProviderRequest {
+    ProviderRequest {
+        url: "http://127.0.0.1:${port}/v1/x",
+        headers: [("Authorization", "Bearer sk-test-secret"), ("content-type", "application/json")],
+        body: "END",
+        trust: EndpointTrust.Configured,
+        options,
+    }
+}
+
+priv fn drain(req: ProviderRequest) -> Drained needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let out: Drained = Drained {}
+    try {
+        let stream: ProviderStream = provider_open(req)?
+        let finished: bool = false
+        while !finished {
+            try {
+                match provider_next(mut stream)? {
+                    .Some(e) => out.events.push("${e.event}|${e.data}"),
+                    .None => finished = true,
+                }
+            } catch {
+                err => {
+                    out.error = transport_error_message(err)
+                    finished = true
+                },
+            }
+        }
+        out.done = stream.saw_done
+        provider_close(move stream)
+    } catch {
+        err => out.error = transport_error_message(err),
+    }
+    out
+}
+
+// Runs one client call against a server that answers `replies` in order.
+priv fn exchange(move replies: Vec<FakeReply>, options: TransportOptions) -> (Drained, Vec<str>)
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork {
+            let requests: Vec<str> = []
+            for reply in replies {
+                try { requests.push(fake_serve(listener, reply)?) } catch { std.sys.IoError { .. } => {} }
+            }
+            requests
+        }
+        let got: Drained = drain(fake_request(port, options.clone()))
+        let requests: Vec<str> = std.tasks.Task.join_ok<Vec<str>>(move server)
+        (got, requests)
+    }
+}
+
+priv fn decode_chunks(text: str, at: u64) -> str fails { TransportError } {
+    let d: SseDecoder = sse_decoder(1024, 1024)
+    let out: Vec<SseEvent> = []
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    sse_push(mut d, bytes.view_of()[0..at], mut out)?
+    sse_push(mut d, bytes.view_of()[at..bytes.len()], mut out)?
+    sse_finish(mut d, mut out)?
+    let shown: str = ""
+    for e in out { shown.push("<${e.event}|${e.data}>") }
+    shown
+}
+
+priv fn decode_error(text: str, max_line: u64, max_event: u64) -> str {
+    let d: SseDecoder = sse_decoder(max_line, max_event)
+    let out: Vec<SseEvent> = []
+    try {
+        sse_push(mut d, std.bytes.of_str(text).view_of(), mut out)?
+        ""
+    } catch {
+        err => transport_error_message(err),
+    }
+}
+
+test "SSE decoding is the same wherever the chunk boundary falls" {
+    let text: str = "\u{FEFF}: hi\r\ndata: a\r\ndata:b\r\rdata:  é\n\nevent: ping\n\nid: 7\n\ndata\ndata: [DONE]\r\n\r\ndata: tail"
+    let want: str = "<|a\nb><| é><ping|><|\n[DONE]><|tail>"
+    for at in 0..=text.len() {
+        std.test.assert_eq_str("split at $at", decode_chunks(text, at)?, want)
+    }
+}
+
+test "SSE lines and events are size limited" {
+    std.test.assert_eq_str("line", decode_error("data: 0123456789", 8, 1024), "Provider response too large: SSE line")
+    std.test.assert_eq_str("data", decode_error("data: abcd\ndata: efgh\n", 64, 8), "Provider response too large: SSE event")
+    std.test.assert_eq_str("empty data lines", decode_error("data\ndata\ndata\ndata\n", 64, 2), "Provider response too large: SSE event")
+    std.test.assert_eq_str("event name", decode_error("event: abcdefghij\n", 64, 8), "Provider response too large: SSE event")
+}
+
+priv fn check_url(url: str, trust: EndpointTrust) -> str {
+    try {
+        transport_check_url(url, trust)?
+        "ok"
+    } catch {
+        err => transport_error_message(err),
+    }
+}
+
+test "built-in endpoints need HTTPS and a public host" {
+    std.test.assert_eq_str("https", check_url("https://api.example.com/v1", EndpointTrust.Public), "ok")
+    std.test.assert_eq_str("http", check_url("http://api.example.com/v1", EndpointTrust.Public), "Provider endpoint must use HTTPS")
+    for url in ["https://localhost/x", "https://LocalHost./x", "https://127.0.0.1/x", "https://10.1.2.3/x", "https://[::1]:8/x"] {
+        std.test.assert_eq_str(url, check_url(url, EndpointTrust.Public), "Provider endpoint resolves to a private address")
+    }
+    std.test.assert_eq_str("configured", check_url("http://127.0.0.1:1/v1", EndpointTrust.Configured), "ok")
+    assert !transport_client_config(EndpointTrust.Public).allow_http
+    assert !transport_client_config(EndpointTrust.Public).allow_private_ips
+    assert transport_client_config(EndpointTrust.Configured).allow_private_ips
+}
+
+priv fn verdict(status: u16, move header: Option<str>, move skip: Vec<u16>) -> bool {
+    transport_is_retryable(
+        TransportFailure {
+            error: TransportError.Status { status, body: "" },
+            status: .Some(status),
+            should_retry: header,
+            retry_after_ms: .None,
+            retry_after: .None,
+        },
+        TransportOptions { no_retry_statuses: skip },
+    )
+}
+
+test "retry verdicts follow status and x-should-retry" {
+    for status in [408u16, 409u16, 429u16, 500u16, 529u16] { assert verdict(status, .None, []) }
+    for status in [400u16, 401u16, 403u16, 404u16] { assert !verdict(status, .None, []) }
+    assert verdict(400u16, .Some("true"), [])
+    assert !verdict(503u16, .Some("false"), [])
+    assert !verdict(429u16, .Some("true"), [429u16])
+    assert transport_is_retryable(transport_failure(TransportError.Network { detail: "x" }), TransportOptions {})
+    assert !transport_is_retryable(transport_failure(TransportError.Cancelled), TransportOptions {})
+    assert !transport_is_retryable(transport_failure(TransportError.PrivateAddress), TransportOptions {})
+}
+
+priv fn delay(move ms: Option<str>, move after: Option<str>) -> f64 {
+    let failure = TransportFailure {
+        error: TransportError.Cancelled,
+        status: .None,
+        should_retry: .None,
+        retry_after_ms: ms,
+        retry_after: after,
+    }
+    let now: std.time.Timestamp = try { std.time.parse_rfc3339("2026-12-30T00:00:00Z")? } catch { std.Malformed { .. } => return -2.0 }
+    transport_server_delay_ms(failure, now) ?? -1.0
+}
+
+test "retry delays read the server headers and otherwise back off" {
+    assert delay(.Some("250"), .Some("9")) == 250.0
+    assert delay(.Some("abc"), .Some("2")) == 2000.0
+    assert delay(.None, .Some("1.5s")) == 1500.0
+    assert delay(.None, .Some("Wed, 30 Dec 2026 00:00:03 GMT")) == 3000.0
+    assert delay(.None, .Some("Tue, 29 Dec 2026 00:00:00 GMT")) == 0.0
+    assert delay(.None, .Some("soon")) == -1.0
+    assert delay(.Some(""), .None) == -1.0
+    assert transport_backoff_ms(0, 0.0) == 500.0
+    assert transport_backoff_ms(2, 0.0) == 2000.0
+    assert transport_backoff_ms(40, 0.0) == 8000.0
+    assert transport_backoff_ms(0, 0.5) == 437.5
+}
+
+test "streams events from a fake server across split writes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let reply = FakeReply {
+                parts: [
+                    fake_head("200 OK", "Content-Type: text/event-stream\r\n", "da"),
+                    "ta: one\r",
+                    "\n\r\n: keep\n\ndata: two\n",
+                    "\ndata: [DONE]\n\ndata: late\n\n",
+                ],
+            }
+            let (got, requests) = exchange([reply], TransportOptions {})?
+            std.test.assert_eq_str("error", got.error, "")
+            std.test.assert_eq_str("events", std.text.join(got.events, ";"), "|one;|two")
+            assert got.done
+            assert requests[0].starts_with("POST /v1/x HTTP/1.1\r\n")
+            assert requests[0].contains("sk-test-secret")
+
+            let cut = fake_reply(fake_head("200 OK", "", "data: partial"))
+            let (short, _) = exchange([cut], TransportOptions {})?
+            std.test.assert_eq_str("eof flush", std.text.join(short.events, ";"), "|partial")
+            assert !short.done
+
+            let big = fake_reply(fake_head("200 OK", "", "data: 0123456789012345678901234567890\n\n"))
+            let (over, _) = exchange([big], TransportOptions { max_stream_bytes: 16 })?
+            std.test.assert_eq_str("stream cap", over.error, "Provider response too large: body")
+        }
+    }
+}
+
+test "upstream errors are bounded values without credentials" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let echoed = fake_reply(fake_head("401 Unauthorized", "", "bad key sk-test-secret; sent Bearer sk-test-secret"))
+            let (got, _) = exchange([echoed], TransportOptions {})?
+            std.test.assert_eq_str("redacted", got.error, "401: bad key [redacted]; sent [redacted]")
+
+            let long = fake_reply(fake_head("400 Bad Request", "", "abcdefsk-test-secret and more"))
+            let (cut, _) = exchange([long], TransportOptions { max_error_body: 9 })?
+            std.test.assert_eq_str("no partial key", cut.error, "400: abcdef[re")
+
+            let moved = fake_reply(fake_head("302 Found", "Location: http://127.0.0.2:9/steal\r\n", ""))
+            let (redirect, requests) = exchange([moved], TransportOptions { max_retries: 2 })?
+            std.test.assert_eq_str("redirect", redirect.error, "Provider redirects are not allowed (HTTP 302)")
+            std.test.assert_eq("one request", requests.len(), 1u64)
+        }
+    }
+}
+
+test "retries only as configured" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let busy: str = fake_head("429 Too Many Requests", "retry-after-ms: 1\r\n", "slow down")
+            let fine: str = fake_head("200 OK", "", "data: ok\n\n")
+            let (got, requests) = exchange([fake_reply(busy.clone()), fake_reply(fine)], TransportOptions { max_retries: 1 })?
+            std.test.assert_eq_str("retried", std.text.join(got.events, ";"), "|ok")
+            std.test.assert_eq("two requests", requests.len(), 2u64)
+
+            let (none, _) = exchange([fake_reply(busy)], TransportOptions {})?
+            std.test.assert_eq_str("default", none.error, "429: slow down")
+
+            let later = fake_reply(fake_head("503 Service Unavailable", "retry-after: 120\r\n", "down"))
+            let (capped, _) = exchange([later], TransportOptions { max_retries: 3 })?
+            std.test.assert_eq_str("capped", capped.error, "Server requested 120s retry delay (max: 60s). 503: down")
+        }
+    }
+}
+
+test "header and idle timeouts end a silent stream" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let mute = FakeReply { parts: [], hold: true }
+            let (header, _) = exchange([mute], TransportOptions { headers_ms: 200 })?
+            std.test.assert_eq_str("header", header.error, "Request timed out (response headers)")
+
+            let stalled = FakeReply { parts: [fake_head("200 OK", "", "data: a\n\n")], hold: true }
+            let (idle, _) = exchange([stalled], TransportOptions { idle_ms: 200 })?
+            std.test.assert_eq_str("first", std.text.join(idle.events, ";"), "|a")
+            std.test.assert_eq_str("idle", idle.error, "Request timed out (idle)")
+        }
+    }
+}
+
+test "another task aborts a blocked stream" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            let abort: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+            let started: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+            let before: u64 = std.sys.Clock.now()
+            scope {
+                let server = fork {
+                    let reply = FakeReply { parts: [fake_head("200 OK", "", "data: a\n\n")], hold: true }
+                    try {
+                        let _ = fake_serve(listener, reply)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                }
+                let aborter = fork {
+                    let _ = try { started.recv()? } catch { _ => false }
+                    try { std.tasks.sleep(std.time.millis(100))? } catch { std.tasks.Cancelled { .. } => {} }
+                    let _ = abort.try_send(true)
+                }
+                let outcome: str = race {
+                    {
+                        let shown: str = ""
+                        try {
+                            let stream: ProviderStream = provider_open(fake_request(port, TransportOptions {}))?
+                            try {
+                                let _ = provider_next(mut stream)?
+                                let _ = started.try_send(true)
+                                let _ = provider_next(mut stream)?
+                                shown = "event"
+                            } catch {
+                                err => shown = transport_error_message(err),
+                            }
+                            provider_close(move stream)
+                        } catch {
+                            err => shown = transport_error_message(err),
+                        }
+                        shown
+                    },
+                    {
+                        let _ = try { abort.recv()? } catch { _ => false }
+                        "aborted"
+                    },
+                }
+                std.test.assert_eq_str("outcome", outcome, "aborted")
+                std.tasks.Task.join_ok<()>(move aborter)
+                // Returns only once the client has closed its side of the connection.
+                assert std.tasks.Task.join_ok<bool>(move server)
+            }
+            assert std.sys.Clock.now() - before < 5_000_000_000u64
+            std.sync.Channel.release(move abort)
+            std.sync.Channel.release(move started)
+        }
+    }
+}
+
+test "an abort ends a retry wait" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let busy = fake_reply(fake_head("429 Too Many Requests", "retry-after: 30\r\n", ""))
+            let before: u64 = std.sys.Clock.now()
+            let finished: bool = try {
+                with_timeout(std.time.millis(300)) {
+                    let _ = try exchange([busy.clone()], TransportOptions { max_retries: 1 })
+                }
+                true
+            } catch {
+                std.tasks.Timeout { .. } => false
+            }
+            assert !finished
+            assert std.sys.Clock.now() - before < 5_000_000_000u64
+        }
+    }
+}
+
+test "two streams run at once on one client" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            scope {
+                // Neither reply is finished until both requests have their first part.
+                let server = fork {
+                    try {
+                        let first = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move first)
+                        let second = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move second)
+                        for peer_first in [true, false] {
+                            let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+                            let peer_bytes: u64 = if peer_first { std.sys.Net.recv(first, mut sink)? } else { std.sys.Net.recv(second, mut sink)? }
+                            assert peer_bytes > 0
+                        }
+                        let head: str = fake_head("200 OK", "", "data: a\n\n")
+                        fake_send(first, head)?
+                        fake_send(second, head)?
+                        fake_send(second, "data: [DONE]\n\n")?
+                        fake_send(first, "data: [DONE]\n\n")?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                }
+                let one = fork { drain(fake_request(port, TransportOptions {})) }
+                let two: Drained = drain(fake_request(port, TransportOptions {}))
+                let first: Drained = std.tasks.Task.join_ok<Drained>(move one)
+                assert std.tasks.Task.join_ok<bool>(move server)
+                assert first.done && two.done
+                std.test.assert_eq_str("one", std.text.join(first.events, ";"), "|a")
+                std.test.assert_eq_str("two", std.text.join(two.events, ";"), "|a")
+            }
+        }
+    }
+}

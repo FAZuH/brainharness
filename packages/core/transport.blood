@@ -1,0 +1,587 @@
+namespace core
+
+// Streaming HTTP POST to an LLM provider, its SSE decoder and the retry rules.
+// The caller supplies `http.Client` (see `transport_client_config`; `ClientFetch`
+// buffers whole bodies and must not be used here). Cancellation is the ambient
+// task scope. Errors never carry the URL or request headers. Redirects are never
+// followed, so credentials cannot reach another host.
+
+pub const TRANSPORT_READ_CHUNK: u64 = 16384
+
+priv const LF: u8 = '\n'
+priv const CR: u8 = '\r'
+
+@derive(Copy)
+pub enum EndpointTrust {
+    // Built-in providers: HTTPS only, no localhost or private addresses.
+    Public,
+    // Explicitly configured endpoints (custom provider, fake servers).
+    Configured,
+}
+
+pub struct TransportOptions {
+    pub connect_ms: u64 = 10000
+    pub headers_ms: u64 = 300000
+    // Longest silence between two body reads.
+    pub idle_ms: u64 = 300000
+    pub max_retries: u64 = 0
+    // Longest server-requested delay that is honoured; 0 removes the limit.
+    pub max_retry_delay_ms: u64 = 60000
+    pub no_retry_statuses: Vec<u16> = []
+    pub max_error_body: u64 = 65536
+    pub max_stream_bytes: u64 = 268435456
+    pub max_line_bytes: u64 = 16777216
+    pub max_event_bytes: u64 = 16777216
+}
+
+pub struct ProviderRequest {
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+    pub trust: EndpointTrust = EndpointTrust.Public
+    pub options: TransportOptions = TransportOptions {}
+}
+
+pub enum TransportError {
+    InvalidRequest { detail: str },
+    Insecure,
+    PrivateAddress,
+    Redirect { status: u16 },
+    // `body` is at most `max_error_body` bytes, with request secrets removed.
+    Status { status: u16, body: str },
+    RetryDelayExceeded { delay_ms: u64, max_ms: u64, status: u16, body: str },
+    Timeout { phase: str },
+    Cancelled,
+    Network { detail: str },
+    TooLarge { detail: str },
+}
+
+pub fn transport_error_message(e: TransportError) -> str {
+    match e {
+        .InvalidRequest { detail } => "Invalid provider request: $detail",
+        .Insecure => "Provider endpoint must use HTTPS",
+        .PrivateAddress => "Provider endpoint resolves to a private address",
+        .Redirect { status } => "Provider redirects are not allowed (HTTP $status)",
+        .Status { status, body } => transport_status_text(status, body),
+        .RetryDelayExceeded { delay_ms, max_ms, status, body } => {
+            let delay: u64 = transport_ceil_secs(delay_ms)
+            let max: u64 = transport_ceil_secs(max_ms)
+            let cause: str = transport_status_text(status, body)
+            "Server requested ${delay}s retry delay (max: ${max}s). $cause"
+        },
+        .Timeout { phase } => "Request timed out ($phase)",
+        .Cancelled => "Request was aborted",
+        .Network { detail } => "Connection error: $detail",
+        .TooLarge { detail } => "Provider response too large: $detail",
+    }
+}
+
+priv fn transport_status_text(status: u16, body: str) -> str {
+    if body.len() == 0 { return "$status status code (no body)" }
+    "$status: $body"
+}
+
+priv fn transport_ceil_secs(ms: u64) -> u64 {
+    ms / 1000 + if ms % 1000 == 0 { 0 } else { 1 }
+}
+
+// ---- SSE ----
+
+pub struct SseEvent {
+    pub event: str
+    pub data: str
+}
+
+// Incremental decoder over bytes: LF, CRLF or CR line ends, `:` comments, `data`
+// lines joined by LF. Only new bytes are scanned.
+pub struct SseDecoder {
+    pub line: std.bytes.Bytes
+    pub data: std.bytes.Bytes
+    pub event: str
+    pub has_data: bool
+    pub skip_lf: bool
+    pub first_line: bool
+    pub max_line: u64
+    pub max_event: u64
+}
+
+pub fn sse_decoder(max_line: u64, max_event: u64) -> SseDecoder {
+    SseDecoder {
+        line: std.bytes.Bytes.new(),
+        data: std.bytes.Bytes.new(),
+        event: "",
+        has_data: false,
+        skip_lf: false,
+        first_line: true,
+        max_line,
+        max_event,
+    }
+}
+
+pub fn sse_push(mut d: SseDecoder, chunk: [u8], mut out: Vec<SseEvent>) fails { TransportError } {
+    let n: u64 = chunk.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = chunk[i]
+        if d.skip_lf {
+            d.skip_lf = false
+            if b == LF {
+                i += 1
+                start = i
+                continue
+            }
+        }
+        if b != LF && b != CR {
+            i += 1
+            continue
+        }
+        sse_append_line(mut d, chunk[start..i])?
+        sse_end_line(mut d, mut out)?
+        d.skip_lf = b == CR
+        i += 1
+        start = i
+    }
+    sse_append_line(mut d, chunk[start..n])?
+}
+
+// Ends the stream: an unterminated line and an unterminated event still count.
+pub fn sse_finish(mut d: SseDecoder, mut out: Vec<SseEvent>) fails { TransportError } {
+    if d.line.len() > 0 { sse_end_line(mut d, mut out)? }
+    d.skip_lf = false
+    sse_flush(mut d, mut out)
+}
+
+priv fn sse_append_line(mut d: SseDecoder, part: [u8]) fails { TransportError } {
+    if d.line.len() + part.len() > d.max_line { fail TransportError.TooLarge { detail: "SSE line" } }
+    d.line.push_bytes(part)
+}
+
+priv fn sse_end_line(mut d: SseDecoder, mut out: Vec<SseEvent>) fails { TransportError } {
+    let line: std.bytes.Bytes = std.mem.replace(mut d.line, std.bytes.Bytes.new())
+    let view: [u8] = line.view_of()
+    let n: u64 = view.len()
+    let from: u64 = 0
+    if d.first_line {
+        d.first_line = false
+        if n >= 3 && view[0] == 0xEFu8 && view[1] == 0xBBu8 && view[2] == 0xBFu8 { from = 3 }
+    }
+    if from == n {
+        sse_flush(mut d, mut out)
+        return
+    }
+    if view[from] == 0x3au8 { return }
+    let colon: u64 = from
+    while colon < n && view[colon] != 0x3au8 { colon += 1 }
+    let value_at: u64 = if colon < n { colon + 1 } else { n }
+    if value_at < n && view[value_at] == 0x20u8 { value_at += 1 }
+    let field: str = std.text.from_utf8_lossy(view[from..colon])
+    if field == "event" {
+        if n - value_at > d.max_event { fail TransportError.TooLarge { detail: "SSE event" } }
+        d.event = std.text.from_utf8_lossy(view[value_at..n])
+    } else if field == "data" {
+        // The joining LF counts, so endless empty data lines are bounded too.
+        if d.data.len() + 1 + (n - value_at) > d.max_event { fail TransportError.TooLarge { detail: "SSE event" } }
+        if d.has_data { d.data.push_byte(LF) }
+        d.has_data = true
+        d.data.push_bytes(view[value_at..n])
+    }
+}
+
+priv fn sse_flush(mut d: SseDecoder, mut out: Vec<SseEvent>) {
+    if d.event.len() > 0 || d.has_data {
+        out.push(SseEvent { event: d.event.clone(), data: std.text.from_utf8_lossy(d.data.view_of()) })
+    }
+    d.event = ""
+    d.data.clear()
+    d.has_data = false
+}
+
+// ---- endpoint policy ----
+
+pub fn transport_client_config(trust: EndpointTrust) -> http.ClientReactorConfig {
+    let open: bool = match trust {
+        .Public => false,
+        .Configured => true,
+    }
+    http.ClientReactorConfig.default().with_allow_http(open).with_allow_private_ips(open)
+}
+
+// Checked before any I/O; the client layer also checks resolved addresses.
+priv fn transport_check_url(url: str, trust: EndpointTrust) fails { TransportError } {
+    let parsed: http.Url = try { http.parse_url(url)? } catch {
+        _ => fail TransportError.InvalidRequest { detail: "invalid URL" },
+    }
+    if trust is .Configured { return }
+    if !(parsed.scheme is .Https) { fail TransportError.Insecure }
+    let host: str = transport_bare_host(parsed.host)
+    if host == "localhost" || host.ends_with(".localhost") || http.is_private(host) {
+        fail TransportError.PrivateAddress
+    }
+}
+
+priv fn transport_bare_host(host: str) -> str {
+    let lower: str = transport_lower(host)
+    let n: u64 = lower.len()
+    if n >= 2 && lower.starts_with("[") && lower.ends_with("]") { return lower[1..n - 1].clone() }
+    if lower.ends_with(".") { return lower[0..n - 1].clone() }
+    lower
+}
+
+priv fn transport_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b >= 0x41u8 && b <= 0x5au8 { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- secrets ----
+
+priv fn transport_secrets(req: ProviderRequest) -> Vec<str> {
+    let out: Vec<str> = []
+    for header in req.headers {
+        let (name, value): (str, str) = header
+        let key: str = transport_lower(name)
+        if key == "authorization" || key == "proxy-authorization" || key == "cookie" || key.contains("key") || key.contains("token") {
+            transport_add_secret(mut out, value)
+            let space: u64 = value.find(" ") ?? value.len()
+            if space < value.len() { transport_add_secret(mut out, value[space + 1..value.len()]) }
+        }
+    }
+    let question: u64 = req.url.find("?") ?? req.url.len()
+    if question < req.url.len() {
+        for pair in req.url[question + 1..req.url.len()].clone().split("&") {
+            let eq: u64 = pair.find("=") ?? pair.len()
+            if eq < pair.len() {
+                let key: str = transport_lower(pair[0..eq])
+                if key.contains("key") || key.contains("token") { transport_add_secret(mut out, pair[eq + 1..pair.len()]) }
+            }
+        }
+    }
+    out
+}
+
+priv fn transport_add_secret(mut out: Vec<str>, value: str) {
+    let trimmed: str = value.trim().clone()
+    if trimmed.len() >= 4 { out.push(trimmed) }
+}
+
+// ---- retry rules ----
+
+priv struct TransportFailure {
+    error: TransportError,
+    status: Option<u16>,
+    should_retry: Option<str>,
+    retry_after_ms: Option<str>,
+    retry_after: Option<str>,
+}
+
+priv fn transport_is_retryable(f: TransportFailure, options: TransportOptions) -> bool {
+    match f.error {
+        .Status { .. } => {},
+        .Timeout { .. } => {},
+        .Network { .. } => {},
+        _ => return false,
+    }
+    let verdict: str = f.should_retry ?? ""
+    if verdict == "false" { return false }
+    if f.status is .Some(s) {
+        if options.no_retry_statuses.contains(s) { return false }
+        if verdict == "true" { return true }
+        return s == 408u16 || s == 409u16 || s == 429u16 || s >= 500u16
+    }
+    true
+}
+
+// JavaScript `parseFloat`: the longest numeric prefix, `None` for NaN or infinity.
+priv fn transport_parse_float(s: str) -> Option<f64> {
+    let text: str = s.trim().clone()
+    let n: u64 = text.len()
+    let i: u64 = 0
+    if i < n && (text.byte(i) == 0x2bu8 || text.byte(i) == 0x2du8) { i += 1 }
+    let digits: u64 = 0
+    while i < n && transport_is_digit(text.byte(i)) {
+        i += 1
+        digits += 1
+    }
+    if i < n && text.byte(i) == 0x2eu8 {
+        i += 1
+        while i < n && transport_is_digit(text.byte(i)) {
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { return .None }
+    if i < n && (text.byte(i) == 0x65u8 || text.byte(i) == 0x45u8) {
+        let j: u64 = i + 1
+        if j < n && (text.byte(j) == 0x2bu8 || text.byte(j) == 0x2du8) { j += 1 }
+        if j < n && transport_is_digit(text.byte(j)) {
+            while j < n && transport_is_digit(text.byte(j)) { j += 1 }
+            i = j
+        }
+    }
+    let value: f64 = try { std.num.parse_f64(text[0..i])? } catch { std.Malformed { .. } => return .None }
+    if value - value != 0.0 { return .None }
+    .Some(value)
+}
+
+priv fn transport_is_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+// The delay a server asked for, in milliseconds (never negative).
+priv fn transport_server_delay_ms(f: TransportFailure, now: std.time.Timestamp) -> Option<f64> {
+    let precise: str = f.retry_after_ms ?? ""
+    if precise.len() > 0 {
+        if transport_parse_float(precise) is .Some(ms) { return .Some(if ms < 0.0 { 0.0 } else { ms }) }
+    }
+    let after: str = f.retry_after ?? ""
+    if after.len() == 0 { return .None }
+    let ms: f64 = match transport_parse_float(after) {
+        .Some(seconds) => seconds * 1000.0,
+        .None => match http.parse_date(after) {
+            .Some(at) => ((at.ns - now.ns) / 1000000).to_f64(),
+            .None => return .None,
+        },
+    }
+    .Some(if ms < 0.0 { 0.0 } else { ms })
+}
+
+// 0.5 s doubling to 8 s, less up to a quarter; `jitter` is in [0, 1).
+priv fn transport_backoff_ms(retry_index: u64, jitter: f64) -> f64 {
+    let base: f64 = 500.0
+    let i: u64 = 0
+    while i < retry_index && base < 8000.0 {
+        base = base * 2.0
+        i += 1
+    }
+    if base > 8000.0 { base = 8000.0 }
+    base * (1.0 - jitter * 0.25)
+}
+
+priv fn transport_jitter() -> f64 needs { std.sys.Random } {
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(2)? } catch { _ => return 0.0 }
+    (bytes[0].to_u64() * 256 + bytes[1].to_u64()).to_f64() / 65536.0
+}
+
+// ---- stream ----
+
+pub linear struct ProviderStream {
+    pub status: u16
+    pub headers: http.ClientHeaders
+    priv body: http.BodyHandle
+    priv decoder: SseDecoder
+    priv ready: Vec<SseEvent>
+    priv at: u64
+    priv eof: bool
+    // Body bytes left before `max_stream_bytes`; the client does not cap streams.
+    priv room: u64
+    // Whether the stream ended with a `[DONE]` event.
+    pub saw_done: bool
+}
+
+priv fn transport_map_error(err: http.ClientError) -> TransportError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Cancelled => TransportError.Cancelled,
+            http.RequestError.Timeout { phase } => TransportError.Timeout { phase: transport_phase(phase) },
+            http.RequestError.Insecure => TransportError.Insecure,
+            http.RequestError.PrivateAddress { .. } => TransportError.PrivateAddress,
+            http.RequestError.InvalidUrl { .. } => TransportError.InvalidRequest { detail: "invalid URL" },
+            http.RequestError.InvalidHeader { .. } => TransportError.InvalidRequest { detail: "invalid header" },
+            http.RequestError.Dns { .. } => TransportError.Network { detail: "name lookup failed" },
+            http.RequestError.Connect { .. } => TransportError.Network { detail: "connect failed" },
+            http.RequestError.Tls { .. } => TransportError.Network { detail: "TLS failed" },
+            _ => TransportError.Network { detail: "transport failed" },
+        },
+        http.ClientError.Response { kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { .. } => TransportError.TooLarge { detail: "body" },
+            _ => TransportError.Network { detail: "malformed response" },
+        },
+    }
+}
+
+priv fn transport_phase(phase: http.TimeoutPhase) -> str {
+    match phase {
+        .Connect => "connect",
+        .Header => "response headers",
+        .Idle => "idle",
+        .Total => "total",
+    }
+}
+
+priv fn transport_build(req: ProviderRequest) -> http.ClientRequest fails { TransportError } {
+    let request: http.ClientRequest = http.ClientRequest.post(req.url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: req.options.connect_ms,
+            headers_ms: req.options.headers_ms,
+            idle_ms: req.options.idle_ms,
+            total_ms: 0,
+        })
+        .with_max_response_bytes(req.options.max_stream_bytes)
+        .with_bytes_body(std.bytes.of_str(req.body))
+    for header in req.headers {
+        let (name, value): (str, str) = header
+        request = try { request.with_header(name, value)? } catch {
+            _ => fail TransportError.InvalidRequest { detail: "invalid header" },
+        }
+    }
+    request
+}
+
+priv fn transport_send(move request: http.ClientRequest) -> http.OpenedResponse needs { http.Client } fails { TransportError } {
+    try { http.Client.open(request)? } catch { err => fail transport_map_error(err) }
+}
+
+priv fn transport_error_body(
+    mut body: http.BodyHandle,
+    options: TransportOptions,
+    secrets: Vec<str>,
+) -> str needs { http.Client } fails { TransportError } {
+    // Read past the bound by one secret so truncation cannot leave a partial key.
+    let margin: u64 = 0
+    for secret in secrets { margin = std.num.max<u64>(margin, secret.len()) }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: bool = false
+    while !done && bytes.len() < options.max_error_body + margin {
+        try {
+            let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, TRANSPORT_READ_CHUNK)?
+            bytes.push_bytes(chunk.data.view_of())
+            done = chunk.done
+        } catch {
+            err => {
+                // A broken error body still leaves the status; an abort does not.
+                if transport_map_error(err) is .Cancelled { fail TransportError.Cancelled }
+                done = true
+            },
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(bytes.view_of())
+    for secret in secrets { text = text.replace(secret, "[redacted]") }
+    let cut: u64 = text.floor_char_boundary(std.num.min<u64>(text.len(), options.max_error_body))
+    text[0..cut].clone()
+}
+
+priv fn transport_failure(move error: TransportError) -> TransportFailure {
+    TransportFailure { error, status: .None, should_retry: .None, retry_after_ms: .None, retry_after: .None }
+}
+
+priv fn transport_header(headers: http.ClientHeaders, name: str) -> Option<str> {
+    match headers.get(name) {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+// Opens the stream, retrying per `options` until a 2xx head arrives. Nothing is
+// retried once the stream has started. Every successful result must be closed
+// with `provider_close`.
+pub fn provider_open(req: ProviderRequest) -> ProviderStream
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { TransportError } {
+    transport_check_url(req.url, req.trust)?
+    let secrets: Vec<str> = transport_secrets(req)
+    let attempt: u64 = 0
+    while true {
+        let failure: TransportFailure = transport_failure(TransportError.Cancelled)
+        try {
+            let request: http.ClientRequest = transport_build(req)?
+            let opened: http.OpenedResponse = transport_send(move request)?
+            let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+            if status >= 200u16 && status < 300u16 {
+                return ProviderStream {
+                    status,
+                    headers,
+                    body: move body,
+                    decoder: sse_decoder(req.options.max_line_bytes, req.options.max_event_bytes),
+                    ready: [],
+                    at: 0,
+                    eof: false,
+                    room: req.options.max_stream_bytes,
+                    saw_done: false,
+                }
+            }
+            if status >= 300u16 && status < 400u16 {
+                http.Client.close_body_quiet(move body)
+                failure = transport_failure(TransportError.Redirect { status })
+            } else {
+                let read: Result<str, TransportError> = try transport_error_body(mut body, req.options, secrets)
+                http.Client.close_body_quiet(move body)
+                let text: str = read?
+                failure = TransportFailure {
+                    error: TransportError.Status { status, body: text },
+                    status: .Some(status),
+                    should_retry: transport_header(headers, "x-should-retry"),
+                    retry_after_ms: transport_header(headers, "retry-after-ms"),
+                    retry_after: transport_header(headers, "retry-after"),
+                }
+            }
+        } catch {
+            err => failure = transport_failure(move err),
+        }
+        if attempt >= req.options.max_retries || !transport_is_retryable(failure, req.options) {
+            fail failure.error.clone()
+        }
+        let now: std.time.Timestamp = std.sys.Clock.wall()
+        let delay_ms: f64 = match transport_server_delay_ms(failure, now) {
+            .Some(ms) => {
+                let max: u64 = req.options.max_retry_delay_ms
+                if max > 0 && ms > max.to_f64() {
+                    let status: u16 = failure.status ?? 0u16
+                    let body: str = match failure.error {
+                        .Status { body, .. } => body.clone(),
+                        _ => "",
+                    }
+                    fail TransportError.RetryDelayExceeded { delay_ms: ms.to_u64(), max_ms: max, status, body }
+                }
+                ms
+            },
+            .None => transport_backoff_ms(attempt, transport_jitter()),
+        }
+        attempt += 1
+        try { std.tasks.sleep(std.time.millis(delay_ms.to_i64()))? } catch {
+            std.tasks.Cancelled { .. } => fail TransportError.Cancelled,
+        }
+    }
+    fail TransportError.Cancelled
+}
+
+// The next event, or `None` once the stream ended (`[DONE]` or end of body).
+pub fn provider_next(mut s: ProviderStream) -> Option<SseEvent> needs { http.Client } fails { TransportError } {
+    while true {
+        if s.at < s.ready.len() {
+            let event: SseEvent = s.ready.get_cloned(s.at) ?? SseEvent { event: "", data: "" }
+            s.at += 1
+            if event.data.starts_with("[DONE]") {
+                s.saw_done = true
+                s.eof = true
+                s.ready.clear()
+                s.at = 0
+                return .None
+            }
+            return .Some(event)
+        }
+        if s.eof { return .None }
+        s.ready.clear()
+        s.at = 0
+        let chunk: http.ClientBodyChunk = try { http.Client.read_body(mut s.body, TRANSPORT_READ_CHUNK)? } catch {
+            err => fail transport_map_error(err),
+        }
+        if chunk.data.len() > s.room { fail TransportError.TooLarge { detail: "body" } }
+        s.room -= chunk.data.len()
+        sse_push(mut s.decoder, chunk.data.view_of(), mut s.ready)?
+        if chunk.done {
+            sse_finish(mut s.decoder, mut s.ready)?
+            s.eof = true
+        }
+    }
+    .None
+}
+
+// Releases the connection; before end of body this aborts the request.
+pub fn provider_close(move s: ProviderStream) needs { http.Client } {
+    let ProviderStream { body, .. } = move s
+    http.Client.close_body_quiet(move body)
+}
