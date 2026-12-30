@@ -79,41 +79,6 @@ fn turn_usage_step(usage: core.Usage) -> core.CallUsage {
     }
 }
 
-// ─── Question stopper ────────────────────────────────────────────────────────
-
-// A posed question, a posed practice problem or a concluded probe ends the
-// turn: the learner answers in the next request.
-fn turn_should_stop(kind: core.SessionKind, turn: core.FinishedTurn) -> bool {
-    let posed: Vec<str> = []
-    let probes: Vec<str> = []
-    for block in turn.message.content {
-        if block is .ToolCall { call } {
-            if core.is_question_tool(call.name) || (kind is core.SessionKind.Practice && call.name == core.practice_problem_tool()) {
-                posed.push(call.id.clone())
-            } else if kind is core.SessionKind.Prober && call.name == "probe_done" {
-                probes.push(call.id.clone())
-            }
-        }
-    }
-    let all_clean = posed.len() > 0u64
-    for id in posed {
-        let clean = false
-        for result in turn.tool_results {
-            if result.tool_call_id == id { clean = !(result.is_error ?? false) }
-        }
-        if !clean { all_clean = false }
-    }
-    if all_clean { return true }
-    for id in probes {
-        for result in turn.tool_results {
-            if result.tool_call_id != id || (result.is_error ?? false) { continue }
-            let details: std.json.Value = result.details ?? std.json.Value.Null
-            if !(core.obj_get(details, "ok") is .Some(std.json.Value.Bool { value: false })) { return true }
-        }
-    }
-    false
-}
-
 // ─── Loop services ───────────────────────────────────────────────────────────
 
 layer LiveHost(
@@ -131,7 +96,7 @@ layer LiveHost(
     }
 
     fn finish_turn(turn: core.FinishedTurn) -> core.TurnDecision {
-        if turn_should_stop(kind, turn) { return core.TurnDecision.End }
+        if core.turn_waits_for_learner(kind, turn.message, turn.tool_results) { return core.TurnDecision.End }
         // The loop looks at the steering queue right after this.
         for steer in runtime_take_steers(rt, job.chat_id, job.turn_id) {
             control.steer(core.parse_message(steer))
