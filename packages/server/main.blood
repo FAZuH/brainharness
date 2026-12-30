@@ -1114,6 +1114,24 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
                 .None => {},
             }
         }
+        // A POST whose chat is due for compaction waits on a worker.
+        if wire.head.method is http.Method.Post && path == "/api/chat" && turn_host_enabled(state.job_runtime.turns) {
+            let config = config_from_env()
+            config.url_host = url_host.clone()
+            config.scheme = scheme.clone()
+            if check("POST", path, headers, config).is_none() {
+                match chat_post_gate(state.paths, key_store, state.job_runtime, id, body_bytes) {
+                    .Some { value } => match value {
+                        .Queued => return stt_await_reply(mut tx),
+                        .Reply { response } => {
+                            http.write_response(mut tx, response, date, close, http.BodyMode.Full)
+                            return http.StreamAction.Respond
+                        },
+                    },
+                    .None => {},
+                }
+            }
+        }
         let response = respond_raw_with_runtime(state.paths, state.data_lock, key_store, state.sub_store, streams.events.bus, state.price_catalog, state.model_catalog_cache, state.job_runtime, static_config, url_host, scheme, raw_path, wire.head.method, headers, body_bytes, http.Request.header(req, "if-none-match"))
         let mode = if wire.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
         http.write_response(mut tx, response, date, close, mode)
@@ -1343,6 +1361,16 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
         defer workers.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
         // Runs before the scope joins the workers.
         defer turn_host_shutdown(state.job_runtime.turns)
+        let compactors = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..COMPACTION_RUNNERS {
+            compactors.push_linear(fork {
+                run_compaction_worker(state.paths, state.data_lock, streams.events.bus, state.job_runtime, state.stt, waker, key_store)
+            })
+        }
+        defer compactors.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
+        // Runs before the scope joins the workers.
+        defer compaction_host_shutdown(state.job_runtime.compaction)
+        if TurnRunner.ready() { compaction_host_enable(state.job_runtime.compaction) }
         let uploads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0u64..STT_RUNNERS {
             uploads.push_linear(fork { run_stt_worker(state.stt, waker) })

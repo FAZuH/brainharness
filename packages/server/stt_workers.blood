@@ -176,6 +176,11 @@ pub fn run_stt_worker(host: view SttHost, waker: view std.sys.Waker) needs { std
     }
 }
 
+// Answers a connection held by `stt_await_reply`.
+pub fn stt_send_reply(host: view SttHost, id: http.ConnId, response: http.Response) {
+    let _ = host.done.send(SttDone { id, response: response.clone() })
+}
+
 // Called by the server loop: writes finished replies and closes each
 // connection once its reply has left.
 pub fn stt_flush(mut r: http.Reactor, t: http.SocketTransport, host: view SttHost, now: http.Now) needs { std.sys.Net, std.sys.Poll } {

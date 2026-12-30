@@ -48,6 +48,8 @@ layer TrtRunner(move fake: std.sync.Shared<std.sync.Mutex<TrtFakeState>>): TurnR
         }
         200i64
     }
+
+    fn compact(_chat_id: str, _kick: bool, _rt: view JobRuntime, _waker: view std.sys.Waker, _cancel: std.tasks.CancelToken, _data_lock: view std.sync.Mutex<()>, _key_store: view core.KeyStore, _bus: core.EventBus) {}
 }
 
 fn trt_release(fake: view std.sync.Shared<std.sync.Mutex<TrtFakeState>>, chat: str) {
@@ -517,7 +519,7 @@ test "the server answers requests during a turn and stops with it in flight" {
         fake.with_mutex { mut st =>
             let _ = st.flooding.insert("chat_a")
         }
-        provide { TrtRunner(fake.share()) } {
+        provide { std.sys.Env.Snapshot, TrtRunner(fake.share()) } {
             scope {
                 let client = fork { trt_drive_server(port, state.paths.data, state.data_lock, streams.events.bus, state.job_runtime, fake)? }
                 let served: Result<u8, str> = try {

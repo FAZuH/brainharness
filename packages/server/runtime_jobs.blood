@@ -55,6 +55,7 @@ pub struct JobRuntime {
     reservations: DeletionReservations,
     folder_scopes: FolderDeletionScopes,
     turns: TurnHost,
+    compaction: CompactionHost,
 }
 
 pub fn job_runtime_new() -> JobRuntime {
@@ -72,11 +73,13 @@ pub fn job_runtime_new() -> JobRuntime {
         reservations: deletion_reservations_new(),
         folder_scopes: folder_deletion_scopes_new(),
         turns: turn_host_new(),
+        compaction: compaction_host_new(),
     }
 }
 
 pub fn job_runtime_close(move rt: JobRuntime) {
-    let JobRuntime { state, reservations, folder_scopes, turns } = move rt
+    let JobRuntime { state, reservations, folder_scopes, turns, compaction } = move rt
+    compaction_host_close(move compaction)
     let _ = std.sync.Mutex.into_inner(move state)
     deletion_reservations_close(move reservations)
     folder_deletion_scopes_close(move folder_scopes)

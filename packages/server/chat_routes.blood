@@ -584,14 +584,15 @@ priv fn cr_dispatch_jobs_json(data_dir: str, chat_id: str) -> std.json.Value nee
 
 // ─── Route handlers ──────────────────────────────────────────────────────────
 
-priv fn list_chats_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>) -> http.Response needs { std.sys.Fs } {
+priv fn list_chats_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, job_runtime: JobRuntime) -> http.Response needs { std.sys.Fs } {
     let summaries = std.sync.Mutex.with<(), Vec<core.ChatRecord>>(data_lock, |mut _u: ()| -> Vec<core.ChatRecord> {
         core.list_chats(paths.data)
     })
     let items: Vec<std.json.Value> = Vec.new()
     for summary in summaries {
         let obj = core.object_set(summary.raw, "busy", core.json_bool(false))
-        obj = core.object_set(obj, "compacting", core.json_bool(false))
+        let id: str = core.obj_get_str(summary.raw, "id") ?? ""
+        obj = core.object_set(obj, "compacting", core.json_bool(compaction_running(job_runtime.compaction, id)))
         items.push(obj)
     }
     let o = std.json.object()
@@ -744,7 +745,7 @@ priv fn get_chat_response(paths: core.Paths, key_store: core.KeyStore, price_cat
     projected = core.object_without(projected, "antigravityResume")
     projected = core.object_set(projected, "pricing", core.SessionPricing.to_json(pricing))
     projected = core.object_set(projected, "turnInFlight", core.json_bool(runtime_is_turn_running(job_runtime, core.encode_plain_str(id))))
-    projected = core.object_set(projected, "compacting", core.json_bool(false))
+    projected = core.object_set(projected, "compacting", core.json_bool(compaction_running(job_runtime.compaction, core.encode_plain_str(id))))
     projected = core.object_set(projected, "coverage", coverage)
     projected = core.object_set(projected, "hasRecord", core.json_bool(cr_has_record(chat)))
     projected = core.object_set(projected, "pluginRecordBoundPractice", core.json_bool(cr_plugin_record_bound_practice(chat)))
@@ -885,7 +886,7 @@ priv fn chat_route_response(
     match target {
         ChatRouteTarget.Collection => {
             if is_get {
-                .Some(list_chats_response(paths, data_lock))
+                .Some(list_chats_response(paths, data_lock, job_runtime))
             } else if method is http.Method.Post {
                 .Some(create_chat_response(paths, data_lock, bus, body))
             } else {

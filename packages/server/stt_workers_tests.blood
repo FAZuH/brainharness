@@ -106,7 +106,7 @@ test "a waiting upload leaves the server serving, and is cancelled by disconnect
         defer event_streams_close(move streams)
         let fake = trt_fake_new()
         defer std.sync.Shared.release_mutex(move fake)
-        provide { TrtRunner(fake.share()) } {
+        provide { std.sys.Env.Snapshot, TrtRunner(fake.share()) } {
             scope {
                 let client = fork { sttw_drive(port, fake_port, endpoint, state.stt)? }
                 let served: Result<u8, str> = try {

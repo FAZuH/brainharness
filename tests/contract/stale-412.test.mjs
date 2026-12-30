@@ -173,3 +173,29 @@ test("POST /api/chats/:id/steer returns 412 when the live session binding is los
 		await fake.close();
 	}
 });
+
+test("POST /api/chat compacts an over-threshold chat before its turn", { skip }, async () => {
+	const fake = await startFakeAiServer({ modelIds: ["fake-tutor-1"] });
+	try {
+		await withCaseServer("chat-compaction-gate", { mutate: removeCompactionMarker }, async (server) => {
+			const base = server.url;
+			await configureFakeProvider(base, fake);
+			assertJsonResponse(await call(base, "PUT", `/api/chats/${GOLDEN_TEACH}/settings`, {
+				body: { model: { provider: "custom", id: "fake-tutor-1" } },
+			}));
+			fake.enqueue({ chunks: ["Compaction summary."] });
+			fake.enqueue({ chunks: ["After compaction."] });
+			const sent = await call(base, "POST", "/api/chat", {
+				body: { chatId: GOLDEN_TEACH, input: { type: "text", text: "Go on" } },
+			});
+			assertJsonResponse(sent);
+			await waitForTurnSettled(base, GOLDEN_TEACH);
+			const detail = await getJson(base, `/api/chats/${GOLDEN_TEACH}`);
+			const marker = detail.messages.find((message) => message.customType === "compaction");
+			assert.ok(marker?.content.endsWith("\n\nCompaction summary."));
+			assert.equal(detail.compacting, false);
+		});
+	} finally {
+		await fake.close();
+	}
+});

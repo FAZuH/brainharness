@@ -6,8 +6,6 @@ namespace server
 // exact old order, up to the point where a model turn would start.
 //
 // Seams left for unported subsystems:
-// - seam_chat_await_compaction: compaction does not run in Blood yet.
-// - seam_compaction_in_flight: compaction does not run in Blood yet.
 // - seam_turn_requires_foreground: no live ACP replay refusal notices yet.
 
 pub struct ChatOccurrence {
@@ -716,12 +714,6 @@ priv fn ch_validate_input_targets(record: core.ChatRecord, messages: [std.json.V
 
 // ─── Seams for unported subsystems ───────────────────────────────────────────
 
-pub fn seam_chat_await_compaction(_chat_id: str) {}
-
-pub fn seam_compaction_in_flight(_chat_id: str) -> bool {
-    false
-}
-
 pub fn seam_turn_requires_foreground(_chat_id: str) -> bool {
     false
 }
@@ -818,7 +810,9 @@ priv fn ch_start_turn_locked(
        !ch_same_json_opt(captured_kind, record.kind_raw()) {
         return error_response(409u16, "The saved session changed.")
     }
-    if runtime_is_turn_running(job_runtime, chat_id_internal) { return ch_turn_in_flight_response() }
+    if runtime_is_turn_running(job_runtime, chat_id_internal) || compaction_running(job_runtime.compaction, chat_id_internal) {
+        return ch_turn_in_flight_response()
+    }
     let msgs = core.json_items(record.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
     if ch_validate_input_targets(record, msgs.view_of(), input) is .Err(problem) {
         return error_response_raw(400u16, problem)
@@ -997,6 +991,16 @@ priv fn ch_save_parallel_answer_locked(
 
 // ─── HTTP handler for POST /api/chat ─────────────────────────────────────────
 
+/// A POST that passed every check before the compaction gate.
+pub struct ChatPending {
+    pub chat_id: str,
+    pub input_val: std.json.Value,
+    pub input: ChatInput,
+    pub created_at: Option<std.json.Value>,
+    pub kind: Option<std.json.Value>,
+    pub conversation: core.EffectiveModelSpec,
+}
+
 pub fn post_chat_response(
     paths: core.Paths,
     data_lock: view std.sync.Mutex<()>,
@@ -1005,13 +1009,26 @@ pub fn post_chat_response(
     job_runtime: JobRuntime,
     body: str,
 ) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    match post_chat_prepare(paths, key_store, job_runtime, body) {
+        .Ok { value } => post_chat_finish(paths, data_lock, key_store, bus, job_runtime, value),
+        .Err { error } => error,
+    }
+}
+
+/// The checks ahead of the compaction gate. `Err` is the refusal.
+pub fn post_chat_prepare(
+    paths: core.Paths,
+    key_store: core.KeyStore,
+    job_runtime: JobRuntime,
+    body: str,
+) -> Result<ChatPending, http.Response> needs { std.sys.Fs, std.sys.Env } {
     // 1. handleChatRequest: JSON parse, null check, chatId check, parseChatInput.
     let parsed = match core.parse_json(body) {
         .Some { value } => value,
-        .None => return error_response(400u16, "Invalid JSON body"),
+        .None => return .Err(error_response(400u16, "Invalid JSON body")),
     }
     if parsed.is_null() {
-        return error_response(400u16, "Invalid JSON body")
+        return .Err(error_response(400u16, "Invalid JSON body"))
     }
     let chat_id_internal = if parsed.is_object() {
         match core.obj_get(parsed, "chatId") {
@@ -1022,7 +1039,7 @@ pub fn post_chat_response(
         ""
     }
     if chat_id_internal.is_empty() {
-        return error_response(404u16, "Unknown chat")
+        return .Err(error_response(404u16, "Unknown chat"))
     }
     let input_val = if parsed.is_object() {
         core.obj_get(parsed, "input") ?? std.json.Value.Null
@@ -1031,7 +1048,7 @@ pub fn post_chat_response(
     }
     let input = match parse_chat_input(input_val) {
         .Ok { value } => value,
-        .Err { error } => return error_response_raw(400u16, error),
+        .Err { error } => return .Err(error_response_raw(400u16, error)),
     }
 
     let chat_id_plain = core.decode_internal_str(chat_id_internal)
@@ -1039,64 +1056,64 @@ pub fn post_chat_response(
     // 2. handleChatInput: chat lookup, deletion reservation, session kind check.
     let saved = match core.get_chat(paths.data, chat_id_plain) {
         .Some { value } => value,
-        .None => return error_response(404u16, "Unknown chat"),
+        .None => return .Err(error_response(404u16, "Unknown chat")),
     }
     if chat_deletion_reserved(job_runtime.reservations, chat_id_plain) {
-        return ch_deletion_pending_response()
+        return .Err(ch_deletion_pending_response())
     }
     match seam_side_chat_session_kind_check(saved) {
-        .Some { value } => return value,
+        .Some { value } => return .Err(value),
         .None => {},
     }
     if chat_deletion_reserved(job_runtime.reservations, chat_id_plain) {
-        return ch_deletion_pending_response()
+        return .Err(ch_deletion_pending_response())
     }
 
     // Re-read after session-kind/reconciliation seam.
     let record = match core.get_chat(paths.data, chat_id_plain) {
         .Some { value } => value,
-        .None => return error_response(404u16, "Unknown chat"),
+        .None => return .Err(error_response(404u16, "Unknown chat")),
     }
     if chat_deletion_reserved(job_runtime.reservations, chat_id_plain) {
-        return ch_deletion_pending_response()
+        return .Err(ch_deletion_pending_response())
     }
     let captured_created_at = record.created_at_raw()
     let captured_kind = record.kind_raw()
     if !ch_same_json_opt(saved.created_at_raw(), captured_created_at) ||
        !ch_same_json_opt(saved.kind_raw(), captured_kind) {
-        return error_response(409u16, "The saved session changed.")
+        return .Err(error_response(409u16, "The saved session changed."))
     }
 
     let msgs = core.json_items(record.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
     let is_background = input is ChatInput.Continue
     if is_background && ch_has_pending_acp_learner_write_failure(msgs.view_of()) {
-        return error_response(403u16, "Antigravity could not send your input.")
+        return .Err(error_response(403u16, "Antigravity could not send your input."))
     }
 
     // 3. Input target & eligibility validation (before BYOK/key gates).
     match ch_assert_plugin_question_input_allowed(msgs.view_of(), input) {
         .Ok { .. } => {},
-        .Err { error } => return error_response_raw(400u16, error),
+        .Err { error } => return .Err(error_response_raw(400u16, error)),
     }
     match ch_assert_native_submission_target(msgs.view_of(), input) {
         .Ok { .. } => {},
-        .Err { error } => return error_response_raw(400u16, error),
+        .Err { error } => return .Err(error_response_raw(400u16, error)),
     }
     match input {
         ChatInput.PluginProblemSubmission { .. } => {
-            return error_response(400u16, "This problem is no longer active. Sync the saved session before trying again.")
+            return .Err(error_response(400u16, "This problem is no longer active. Sync the saved session before trying again."))
         },
         ChatInput.PluginQuestionAnswer { .. } => {
-            return error_response(400u16, "This question is no longer pending. Sync the saved session before trying again.")
+            return .Err(error_response(400u16, "This question is no longer pending. Sync the saved session before trying again."))
         },
         ChatInput.Retry => match ch_check_retry_eligible(msgs.view_of()) {
             .Ok { .. } => {},
-            .Err { error } => return error_response_raw(400u16, error),
+            .Err { error } => return .Err(error_response_raw(400u16, error)),
         },
         ChatInput.RetryQuestion { message_id, content_index, tool_call_id } => {
             match ch_question_recovery_ok(msgs.view_of(), message_id, content_index, tool_call_id) {
                 .Ok { .. } => {},
-                .Err { error } => return error_response_raw(400u16, error),
+                .Err { error } => return .Err(error_response_raw(400u16, error)),
             }
         },
         _ => {},
@@ -1107,24 +1124,47 @@ pub fn post_chat_response(
     let user_settings = core.read_settings(paths, dictation)
     let conversation = match core.resolve_conversation_spec(record.settings(), user_settings) {
         .Some { value } => value,
-        .None => return models_not_configured_strong_response(),
+        .None => return .Err(models_not_configured_strong_response()),
     }
 
     // 5. Key-presence gate.
-    let refreshed = match core.get_chat(paths.data, chat_id_plain) {
-        .Some { value } => value,
-        .None => return error_response(404u16, "Unknown chat"),
-    }
+    if core.get_chat(paths.data, chat_id_plain).is_none() { return .Err(error_response(404u16, "Unknown chat")) }
     if !core.key_store_provider_key_present(key_store, paths, user_settings, conversation.provider) {
-        return provider_key_missing_response(conversation.provider, ["strong"])
+        return .Err(provider_key_missing_response(conversation.provider, ["strong"]))
     }
 
     if !ch_submitted_images_match(input_val, input) {
-        return error_response(400u16, "Submitted image bytes do not match their declared format")
+        return .Err(error_response(400u16, "Submitted image bytes do not match their declared format"))
     }
 
-    // 6. Compaction gate seam.
-    seam_chat_await_compaction(chat_id_plain)
+    .Ok(ChatPending {
+        chat_id: chat_id_internal.clone(),
+        input_val,
+        input,
+        created_at: captured_created_at,
+        kind: captured_kind,
+        conversation,
+    })
+}
+
+/// The rest of the POST, after the chat's compaction if one was due.
+pub fn post_chat_finish(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
+    bus: core.EventBus,
+    job_runtime: JobRuntime,
+    pending: ChatPending,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let chat_id_internal: str = pending.chat_id.clone()
+    let chat_id_plain = core.decode_internal_str(chat_id_internal)
+    let input_val = pending.input_val.clone()
+    let input = pending.input.clone()
+    let captured_created_at = pending.created_at.clone()
+    let captured_kind = pending.kind.clone()
+    let conversation = pending.conversation.clone()
+    let is_background = input is ChatInput.Continue
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
     let post_compaction = match core.get_chat(paths.data, chat_id_plain) {
         .Some { value } => value,
         .None => return error_response(404u16, "Unknown chat"),
@@ -1158,8 +1198,12 @@ pub fn post_chat_response(
     if chat_deletion_reserved(job_runtime.reservations, chat_id_plain) {
         return ch_deletion_pending_response()
     }
-    if seam_compaction_in_flight(chat_id_plain) {
+    if compaction_running(job_runtime.compaction, chat_id_internal) {
         return ch_turn_in_flight_response()
+    }
+    // A compaction may have landed: what could be retried may not be now.
+    if input is ChatInput.Retry {
+        if ch_check_retry_eligible(post_msgs.view_of()) is .Err(error) { return error_response_raw(400u16, error) }
     }
     let answer_to_save = match ch_validate_input_targets(post_compaction, post_msgs.view_of(), input) {
         .Ok { value } => value,
@@ -1200,8 +1244,6 @@ pub fn post_chat_response(
     }
 
     // 12. Claim the chat, save the input and queue the turn.
-    let _ = refreshed
-    let _ = conversation
     if !turn_host_enabled(job_runtime.turns) {
         return error_response(501u16, "Chat model turns are not implemented.")
     }

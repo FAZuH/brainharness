@@ -402,3 +402,16 @@ test "POST /api/chat saves the input, claims the chat and refuses a second turn"
         }
     }
 }
+
+test "a chat has one compaction at a time, and no worker takes work until enabled" {
+    provide { std.sys.Host } {
+        let host = compaction_host_new()
+        assert compaction_begin(host, "c1")
+        assert !compaction_begin(host, "c1")
+        assert compaction_running(host, "c1") && !compaction_running(host, "c2")
+        compaction_end(host, "c1")
+        assert compaction_begin(host, "c1")
+        assert !compaction_queue(host, CompactionWork.Kick { chat_id: "c1" })
+        compaction_host_close(move host)
+    }
+}

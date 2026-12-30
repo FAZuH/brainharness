@@ -62,6 +62,10 @@ pub service TurnRunner {
     // Returns the turn's HTTP-style status. `cancel` is cancelled on abort and
     // shutdown.
     fn run(job: TurnJob, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken, data_lock: view std.sync.Mutex<()>, key_store: view core.KeyStore, bus: core.EventBus) -> i64 fails { TurnFailed }
+
+    // Compacts the chat if it is due. `kick` gives up when a compaction or a
+    // turn already runs; otherwise it waits for a running compaction first.
+    fn compact(chat_id: str, kick: bool, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken, data_lock: view std.sync.Mutex<()>, key_store: view core.KeyStore, bus: core.EventBus)
 }
 
 pub layer NoTurnRunner: TurnRunner {
@@ -70,6 +74,8 @@ pub layer NoTurnRunner: TurnRunner {
     fn run(_job: TurnJob, _rt: view JobRuntime, _waker: view std.sys.Waker, _cancel: std.tasks.CancelToken, _data_lock: view std.sync.Mutex<()>, _key_store: view core.KeyStore, _bus: core.EventBus) -> i64 fails { TurnFailed } {
         fail TurnFailed { message: "model turns are not available" }
     }
+
+    fn compact(_chat_id: str, _kick: bool, _rt: view JobRuntime, _waker: view std.sys.Waker, _cancel: std.tasks.CancelToken, _data_lock: view std.sync.Mutex<()>, _key_store: view core.KeyStore, _bus: core.EventBus) {}
 }
 
 priv struct TurnTarget {
@@ -314,6 +320,8 @@ pub fn run_turn_worker(
         if turn_host_closing(rt.turns) { continue }
         runtime_finish_turn(data_dir, data_lock, bus, rt, job, end)
         turn_host_forget(rt.turns, job.turn_id)
+        // The settle kick, after the chat stopped counting as running.
+        if shown { let _ = compaction_queue(rt.compaction, CompactionWork.Kick { chat_id: job.chat_id.clone() }) }
         if shown {
             turn_publish_event(bus, waker, core.EVENT_TURN_SETTLED, turn_chat_event(job.chat_id))
         }

@@ -10,9 +10,9 @@ namespace core
 //   deleted or a connection that may not run background work;
 // - settle kick: after a turn is persisted, start it in the background with
 //   `pending` empty;
-// - turn-start gate: after the wait, call it on the request's own thread and
-//   pass the messages the input would append as `pending`, then re-read the
-//   chat;
+// - turn-start gate: after the wait, run it before the request claims the
+//   chat, then re-read the chat. The old server counts the coming input only
+//   when side-chat updates ride with it, so `pending` is empty until those run;
 // - overflow recovery: nothing extra, the next turn's gate compacts.
 // `compact_chat` itself returns `Skipped` when the chat is under the threshold
 // and for Antigravity, which keeps its own history.
@@ -120,49 +120,75 @@ priv fn compaction_messages(data_dir: str, chat_id: str) -> Option<(Vec<std.json
     .Some((json_items(messages), record.tree()))
 }
 
-/// Compacts the chat if it is over the threshold. Only a complete, non-empty
-/// summary changes anything.
-pub fn compact_chat(data_dir: str, bus: EventBus, chat_id: str, job: CompactionJob) -> CompactionOutcome
-    needs { Llm, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
-    if job.target.model.provider == antigravity_provider() { return CompactionOutcome.Skipped }
+pub enum CompactionStart {
+    Stop { outcome: CompactionOutcome },
+    Ready { plan: CompactionPlan },
+}
+
+/// Whether the chat is over its threshold, without touching anything.
+pub fn compaction_due(data_dir: str, chat_id: str, job: CompactionJob) -> bool needs { std.sys.Fs } {
+    if job.target.model.provider == antigravity_provider() { return false }
+    let (messages, _tree): (Vec<std.json.Value>, Option<std.json.Value>) = match compaction_messages(data_dir, chat_id) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let model: Option<Model> = if job.include_reasoning { .Some(job.target.model.clone()) } else { .None }
+    for m in job.pending { messages.push(m.clone()) }
+    compaction_projected_tokens(messages.view_of(), job.system_prompt_tokens, model) > job.threshold_tokens
+}
+
+/// Reads the chat and picks what to summarize. Changes nothing.
+pub fn compaction_start(data_dir: str, chat_id: str, job: CompactionJob) -> CompactionStart needs { std.sys.Fs } {
+    let skip = CompactionStart.Stop { outcome: CompactionOutcome.Skipped }
+    if job.target.model.provider == antigravity_provider() { return skip }
     let (messages, tree): (Vec<std.json.Value>, Option<std.json.Value>) = match compaction_messages(data_dir, chat_id) {
         .Some { value } => value,
-        .None => return CompactionOutcome.Skipped,
+        .None => return skip,
     }
     let model: Option<Model> = if job.include_reasoning { .Some(job.target.model.clone()) } else { .None }
     let projected: Vec<std.json.Value> = messages.clone()
     for m in job.pending { projected.push(m.clone()) }
     let tokens = compaction_projected_tokens(projected.view_of(), job.system_prompt_tokens, model)
-    if tokens <= job.threshold_tokens { return CompactionOutcome.Skipped }
-    let plan: CompactionPlan = match compaction_plan(messages.view_of(), tree, tokens, model) {
-        .Nothing => return CompactionOutcome.Skipped,
-        .Stuck => return CompactionOutcome.Stuck,
-        .Unreadable => return CompactionOutcome.Failed { message: "A saved message cannot be read" },
-        .Ready { plan } => plan.clone(),
+    if tokens <= job.threshold_tokens { return skip }
+    match compaction_plan(messages.view_of(), tree, tokens, model) {
+        .Nothing => skip,
+        .Stuck => CompactionStart.Stop { outcome: CompactionOutcome.Stuck },
+        .Unreadable => CompactionStart.Stop { outcome: CompactionOutcome.Failed { message: "A saved message cannot be read" } },
+        .Ready { plan } => CompactionStart.Ready { plan: plan.clone() },
     }
-    compaction_emit(bus, EVENT_COMPACTION_CHANGED, chat_id, .Some(true))
-    let outcome = compaction_commit(data_dir, bus, chat_id, job, plan)
-    compaction_emit(bus, EVENT_COMPACTION_CHANGED, chat_id, .Some(false))
-    outcome
 }
 
-priv fn compaction_commit(data_dir: str, bus: EventBus, chat_id: str, job: CompactionJob, plan: CompactionPlan) -> CompactionOutcome
-    needs { Llm, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
-    let ids: Result<(str, str, str), str> = try {
-        .Ok((new_message_id()?, uuid_v4()?, uuid_v4()?))
-    } catch { std.os.Errno { .. } => .Err("No randomness for message ids") }
-    let (marker_id, usage_id, session_id): (str, str, str) = match ids {
+/// The `compaction-changed` event around a summary.
+pub fn compaction_announce(bus: EventBus, chat_id: str, running: bool) {
+    compaction_emit(bus, EVENT_COMPACTION_CHANGED, chat_id, .Some(running))
+}
+
+/// The model call for a plan.
+pub fn compaction_reply_for(plan: CompactionPlan, job: CompactionJob) -> Result<CompactionSummary, str> needs { Llm, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let session_id: Result<str, str> = try { .Ok(uuid_v4()?) } catch { std.os.Errno { .. } => .Err("No randomness for message ids") }
+    let session: str = match session_id {
         .Ok { value } => value,
-        .Err { error } => return CompactionOutcome.Failed { message: error.clone() },
+        .Err { error } => return .Err(error.clone()),
     }
-    let reply: CompactionSummary = match compaction_summarize(job.target, plan.prompt, job.cancel, session_id) {
-        .Ok { value } => value,
-        .Err { error } => return CompactionOutcome.Failed { message: error.clone() },
-    }
+    let reply: CompactionSummary = compaction_summarize(job.target, plan.prompt, job.cancel, session)?
     if job.cancel is .Some(token) {
-        if token.is_cancelled() { return CompactionOutcome.Failed { message: "Request was aborted" } }
+        if token.is_cancelled() { return .Err("Request was aborted") }
     }
+    .Ok(reply)
+}
+
+/// Saves the marker and its usage. The caller holds whatever lock guards the
+/// chat file.
+pub fn compaction_save(data_dir: str, bus: EventBus, chat_id: str, job: CompactionJob, plan: CompactionPlan, reply: CompactionSummary) -> CompactionOutcome
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if js_trim(reply.summary).is_empty() { return CompactionOutcome.Skipped }
+    let ids: Result<(str, str), str> = try {
+        .Ok((new_message_id()?, uuid_v4()?))
+    } catch { std.os.Errno { .. } => .Err("No randomness for message ids") }
+    let (marker_id, usage_id): (str, str) = match ids {
+        .Ok { value } => value,
+        .Err { error } => return CompactionOutcome.Failed { message: error.clone() },
+    }
     let model_id = "${job.target.model.provider}:${job.target.model.id}"
     let at = iso_now()
     let marker = compaction_marker(marker_id, reply.summary, plan, model_id, at, std.time.wall_ns() / 1000000i64)
@@ -193,9 +219,28 @@ priv fn compaction_commit(data_dir: str, bus: EventBus, chat_id: str, job: Compa
         model: decode_internal_str(model_id),
         steps,
     }
-    if append_turn_usage(data_dir, chat_id, entry, false) is .Err(error) {
-        return CompactionOutcome.Failed { message: error.clone() }
+    // The marker is in the chat by now. As in the old server, a lost usage
+    // entry only drops the `record-changed` event.
+    if append_turn_usage(data_dir, chat_id, entry, false) is .Err(_) {
+        return CompactionOutcome.Done { marker_id }
     }
     compaction_emit(bus, EVENT_RECORD_CHANGED, chat_id, .None)
     CompactionOutcome.Done { marker_id }
+}
+
+/// Compacts the chat if it is over the threshold. Only a complete, non-empty
+/// summary changes anything.
+pub fn compact_chat(data_dir: str, bus: EventBus, chat_id: str, job: CompactionJob) -> CompactionOutcome
+    needs { Llm, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let plan: CompactionPlan = match compaction_start(data_dir, chat_id, job) {
+        .Stop { outcome } => return outcome.clone(),
+        .Ready { plan } => plan.clone(),
+    }
+    compaction_announce(bus, chat_id, true)
+    let outcome = match compaction_reply_for(plan, job) {
+        .Ok { value } => compaction_save(data_dir, bus, chat_id, job, plan, value),
+        .Err { error } => CompactionOutcome.Failed { message: error.clone() },
+    }
+    compaction_announce(bus, chat_id, false)
+    outcome
 }

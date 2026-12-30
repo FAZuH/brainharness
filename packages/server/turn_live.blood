@@ -343,6 +343,111 @@ fn turn_saved_messages(record: core.ChatRecord) -> Vec<std.json.Value> {
     core.json_items(record.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
 }
 
+// ─── Compaction ──────────────────────────────────────────────────────────────
+
+// How often a waiter looks at a running compaction.
+const TURN_COMPACTION_POLL_NS: u64 = 10000000u64
+
+/// What a compaction of this chat would run with, `.None` when the chat or its
+/// model cannot be used. The coming input is not counted: the old server only
+/// did so when side-chat updates rode with it, and those do not run yet.
+pub fn turn_compaction_job(paths: core.Paths, key_store: core.KeyStore, chat: str) -> Option<core.CompactionJob> needs { std.sys.Fs, std.sys.Env } {
+    let record = match core.get_chat(paths.data, chat) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let defaults = load_defaults_or_empty(paths.shared_data_dir)
+    let user_settings = core.read_settings(paths, dictation)
+    let target = match core.resolve_turn(paths, key_store, user_settings, defaults, dictation, Vec.new<core.Model>(), core.TurnRequest.Conversation { chat_settings: record.settings() }) {
+        .Ok { value } => value,
+        .Err { .. } => return .None,
+    }
+    let effective = core.resolve_settings(user_settings, defaults, dictation)
+    let grammar = match core.load_prompt_grammar(paths.shared_data_dir) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    // The size of the plain teaching prompt, as the old server measured it.
+    let tools = std.Map.new<str, bool>()
+    tools.insert("query_sessions", effective.agent.tools.lookup("query_sessions") ?? true)
+    let plain = core.SessionTurn {
+        model_provider: "",
+        model_id: "",
+        switches: std.Map.new<str, bool>(),
+        tools,
+        graph_tools: false,
+    }
+    let kind = if record.kind() is .Some { value: "practice" } { core.SessionKind.Practice } else { core.SessionKind.Teacher }
+    let prompt = core.compose_system_prompt(kind, plain, paths.prompts_dir, paths.prompts_override_dir, grammar)
+    // The CLI providers report no catalog window.
+    let provider: str = target.model.provider.clone()
+    let window: Option<f64> = if provider == "claude-code" || provider == "antigravity" || target.model.context_window <= 0.0 {
+        .None
+    } else {
+        .Some(target.model.context_window)
+    }
+    .Some(core.CompactionJob {
+        target,
+        threshold_tokens: core.compaction_effective_threshold(.Some(effective.compaction.threshold_tokens.to_f64()), window),
+        system_prompt_tokens: core.compaction_prompt_tokens(prompt),
+        include_reasoning: effective.compaction.include_reasoning,
+    })
+}
+
+// Saves the summary under data_lock: the learner may write meanwhile.
+fn turn_save_compaction(data_dir: str, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, chat: str, job: core.CompactionJob, plan: core.CompactionPlan, reply: core.CompactionSummary) -> core.CompactionOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    std.sync.Mutex.with<(), core.CompactionOutcome>(data_lock, |mut _u: ()| -> core.CompactionOutcome {
+        core.compaction_save(data_dir, bus, chat, job, plan, reply)
+    })
+}
+
+// Runs the chat's compaction. The caller has claimed it.
+fn turn_compact_claimed(paths: core.Paths, key_store: core.KeyStore, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, waker: view std.sys.Waker, chat_id: str, cancel: std.tasks.CancelToken)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Stdio } {
+    let chat: str = core.decode_internal_str(chat_id)
+    let job: core.CompactionJob = match turn_compaction_job(paths, key_store, chat) {
+        .Some { value } => value,
+        .None => return,
+    }
+    job.cancel = .Some(cancel)
+    let plan: core.CompactionPlan = match core.compaction_start(paths.data, chat, job) {
+        .Ready { plan } => plan.clone(),
+        .Stop { outcome } => {
+            turn_log_compaction(chat, outcome.clone())
+            return
+        },
+    }
+    core.compaction_announce(bus, chat, true)
+    waker.wake()
+    let reply: Result<core.CompactionSummary, str> = provide { http.Client.Reactor(core.transport_client_config(core.agent_trust(job.target))) } {
+        provide { core.Llm.Live } { core.compaction_reply_for(plan, job) }
+    }
+    let outcome = match reply {
+        .Ok { value } => turn_save_compaction(paths.data, data_lock, bus, chat, job, plan, value),
+        .Err { error } => core.CompactionOutcome.Failed { message: error.clone() },
+    }
+    turn_log_compaction(chat, outcome)
+    core.compaction_announce(bus, chat, false)
+    waker.wake()
+}
+
+fn turn_log_compaction(chat: str, outcome: core.CompactionOutcome) needs { std.sys.Stdio } {
+    match outcome {
+        .Stuck => std.sys.Stdio.eprintln("[chat $chat] compaction skipped — the kept tail alone exceeds the threshold (raise it or shrink the tail)"),
+        .Failed { message } => std.sys.Stdio.eprintln("[chat $chat] compaction failed: $message"),
+        _ => {},
+    }
+}
+
+// The turn-start gate's wait: false when cancelled first.
+fn turn_claim_compaction(rt: view JobRuntime, chat_id: str, cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    while !compaction_begin(rt.compaction, chat_id) {
+        if cancel.wait_timeout(TURN_COMPACTION_POLL_NS) { return false }
+    }
+    true
+}
+
 // Appends the wake's markers to the record before the model sees them.
 fn turn_save_wake(paths: core.Paths, data_lock: view std.sync.Mutex<()>, chat: str, steers: Vec<std.json.Value>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
     std.sync.Mutex.with<(), Result<(), str>>(data_lock, |mut _u: ()| -> Result<(), str> {
@@ -589,7 +694,7 @@ fn turn_settle(
 /// Runs turns against the configured providers.
 pub layer LiveTurnRunner(
     move paths: core.Paths,
-): TurnRunner needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client } {
+): TurnRunner needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Stdio } {
     fn ready() -> bool { true }
 
     fn run(job: TurnJob, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken, data_lock: view std.sync.Mutex<()>, key_store: view core.KeyStore, bus: core.EventBus) -> i64 fails { TurnFailed } {
@@ -598,6 +703,11 @@ pub layer LiveTurnRunner(
         }
         let _ = turn_publish(rt.turns, waker, TurnChunk { chat_id: job.chat_id.clone(), turn_id: job.turn_id, data: "", kind: ChunkKind.Begin })
         let chat: str = core.decode_internal_str(job.chat_id)
+        // A wake passes the turn-start gate here; a POST passed it already.
+        if job.work is .Wake { .. } && turn_claim_compaction(rt, job.chat_id, cancel.clone()) {
+            turn_compact_claimed(paths, key_store, data_lock, bus, waker, job.chat_id, cancel.clone())
+            compaction_end(rt.compaction, job.chat_id)
+        }
         if job.work is .Wake { steers, .. } {
             if turn_save_wake(paths, data_lock, chat, steers) is .Err(problem) {
                 turn_report_error(rt, waker, job, TURN_REPLY_FAILED)
@@ -625,5 +735,22 @@ pub layer LiveTurnRunner(
         turn_settle(paths, data_lock, bus, job, rt, waker, model, log)
         let _ = std.sync.Mutex.into_inner(move log)
         200i64
+    }
+
+    fn compact(chat_id: str, kick: bool, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken, data_lock: view std.sync.Mutex<()>, key_store: view core.KeyStore, bus: core.EventBus) {
+        if kick {
+            // Claimed under data_lock, where turns claim the chat.
+            let claimed: bool = std.sync.Mutex.with<(), bool>(data_lock, |mut _u: ()| -> bool {
+                !runtime_is_turn_running(rt, chat_id) && compaction_begin(rt.compaction, chat_id)
+            })
+            if !claimed { return }
+        } else {
+            if !turn_claim_compaction(rt, chat_id, cancel.clone()) { return }
+        }
+        let chat: str = core.decode_internal_str(chat_id)
+        if !chat_deletion_reserved(rt.reservations, chat) && (kick || !runtime_is_turn_running(rt, chat_id)) {
+            turn_compact_claimed(paths, key_store, data_lock, bus, waker, chat_id, cancel)
+        }
+        compaction_end(rt.compaction, chat_id)
     }
 }

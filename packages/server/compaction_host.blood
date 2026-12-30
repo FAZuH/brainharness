@@ -1,0 +1,120 @@
+namespace server
+
+// The server half of compaction (old runtime/compaction.ts): at most one run
+// per chat, and the workers that run the settle kick and the turn-start gate
+// off the server loop. The contract is at the top of core/compaction_run.blood.
+
+pub const COMPACTION_RUNNERS: u64 = 4u64
+
+pub enum CompactionWork {
+    // A turn settled: compact now, while the learner reads.
+    Kick { chat_id: str },
+    // A POST that has to wait: compact, then finish the request.
+    Gate { conn: http.ConnId, request: ChatPending },
+}
+
+priv struct CompactionState {
+    enabled: bool,
+    running: std.Set<str>,
+}
+
+pub struct CompactionHost {
+    jobs: std.sync.Channel<CompactionWork>,
+    state: std.sync.Mutex<CompactionState>,
+    // Cancels running summaries at shutdown.
+    stop: std.tasks.CancelSource,
+}
+
+pub fn compaction_host_new() -> CompactionHost {
+    CompactionHost {
+        jobs: std.sync.Channel.unbounded<CompactionWork>(),
+        state: std.sync.Mutex.new(CompactionState { enabled: false, running: std.Set.new<str>() }),
+        stop: std.tasks.CancelSource.new(),
+    }
+}
+
+pub fn compaction_host_close(move host: CompactionHost) {
+    let CompactionHost { jobs, state, stop } = move host
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move jobs)
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn compaction_host_enable(host: view CompactionHost) {
+    host.state.with { mut st => st.enabled = true }
+}
+
+pub fn compaction_host_shutdown(host: view CompactionHost) {
+    host.stop.cancel()
+    std.sync.Channel.close(host.jobs)
+}
+
+/// Never blocks. False when no worker will take it.
+pub fn compaction_queue(host: view CompactionHost, work: CompactionWork) -> bool {
+    let enabled: bool = host.state.with { mut st => st.enabled }
+    if !enabled { return false }
+    host.jobs.try_send(work.clone()).is_ok()
+}
+
+pub fn compaction_running(host: view CompactionHost, chat_id: str) -> bool {
+    host.state.with { mut st => st.running.contains(chat_id) }
+}
+
+/// Claims the chat's one compaction. False when one is running.
+pub fn compaction_begin(host: view CompactionHost, chat_id: str) -> bool {
+    host.state.with { mut st => st.running.insert(chat_id.clone()) }
+}
+
+pub fn compaction_end(host: view CompactionHost, chat_id: str) {
+    host.state.with { mut st =>
+        let _ = st.running.remove(chat_id)
+    }
+}
+
+pub fn run_compaction_worker(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: view JobRuntime,
+    replies: view SttHost,
+    waker: view std.sys.Waker,
+    key_store: view core.KeyStore,
+) needs { TurnRunner, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let stop: std.tasks.CancelToken = rt.compaction.stop.token()
+    while true {
+        let work = try { rt.compaction.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if stop.is_cancelled() { continue }
+        match work {
+            .Kick { chat_id } => TurnRunner.compact(chat_id, true, rt, waker, stop.clone(), data_lock, key_store, bus),
+            .Gate { conn, request } => {
+                TurnRunner.compact(request.chat_id, false, rt, waker, stop.clone(), data_lock, key_store, bus)
+                if stop.is_cancelled() { continue }
+                let response = post_chat_finish(paths, data_lock, key_store, bus, rt, request)
+                stt_send_reply(replies, conn, response)
+                waker.wake()
+            },
+        }
+    }
+}
+
+pub enum ChatPostGate {
+    Reply { response: http.Response },
+    Queued,
+}
+
+/// `POST /api/chat` when the chat has to wait for a compaction, or one already
+/// runs. `.None` leaves the request to the ordinary handlers.
+pub fn chat_post_gate(paths: core.Paths, key_store: core.KeyStore, rt: view JobRuntime, conn: http.ConnId, body_bytes: [u8]) -> Option<ChatPostGate> needs { std.sys.Fs, std.sys.Env } {
+    let body: str = if body_bytes.len == 0u64 { "" } else { std.text.from_utf8_lossy(body_bytes) }
+    let request: ChatPending = match post_chat_prepare(paths, key_store, rt, body) {
+        .Ok { value } => value,
+        .Err { error } => return .Some(ChatPostGate.Reply { response: error }),
+    }
+    let chat: str = core.decode_internal_str(request.chat_id)
+    let due: bool = compaction_running(rt.compaction, request.chat_id) || match turn_compaction_job(paths, key_store, chat) {
+        .Some { value } => !runtime_is_turn_running(rt, request.chat_id) && core.compaction_due(paths.data, chat, value),
+        .None => false,
+    }
+    if !due { return .None }
+    if compaction_queue(rt.compaction, CompactionWork.Gate { conn, request }) { .Some(ChatPostGate.Queued) } else { .None }
+}
