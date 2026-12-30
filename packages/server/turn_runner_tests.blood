@@ -1,0 +1,522 @@
+namespace server
+
+struct TrtFakeState {
+    started: Vec<str>,
+    cancelled: Vec<str>,
+    released: std.Set<str>,
+    failing: std.Set<str>,
+    flooding: std.Set<str>,
+    stopped_publishing: Vec<str>,
+}
+
+fn trt_fake_new() -> std.sync.Shared<std.sync.Mutex<TrtFakeState>> {
+    std.sync.Shared.new_mutex(TrtFakeState {
+        started: Vec.new(),
+        cancelled: Vec.new(),
+        released: std.Set.new<str>(),
+        failing: std.Set.new<str>(),
+        flooding: std.Set.new<str>(),
+        stopped_publishing: Vec.new(),
+    })
+}
+
+// Several times what the chunk queue holds: it all goes out only if drained.
+const TRT_FLOOD: u64 = 3u64 * TURN_CHUNK_CAPACITY
+
+// A turn stays in flight until the test releases its chat or cancels it.
+layer TrtRunner(move fake: std.sync.Shared<std.sync.Mutex<TrtFakeState>>): TurnRunner needs { std.tasks.Tasks } {
+    fn ready() -> bool { true }
+
+    fn run(job: TurnJob, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken) -> i64 fails { TurnFailed } {
+        let chat: str = job.chat_id.clone()
+        let (fails_now, floods) = fake.with_mutex { mut st =>
+            st.started.push(chat.clone())
+            (st.failing.contains(chat), st.flooding.contains(chat))
+        }
+        if fails_now { fail TurnFailed { message: "provider exploded" } }
+        if floods {
+            for _ in 0u64..TRT_FLOOD {
+                if !turn_publish_chunk(rt.turns, waker, chat, "tok") { break }
+            }
+            fake.with_mutex { mut st => st.stopped_publishing.push(chat.clone()) }
+        }
+        while !cancel.is_cancelled() && !trt_is_released(fake, chat) {
+            try { std.tasks.sleep(std.time.millis(2i64))? } catch { std.tasks.Cancelled { .. } => break }
+        }
+        if cancel.is_cancelled() {
+            fake.with_mutex { mut st => st.cancelled.push(chat.clone()) }
+        }
+        200i64
+    }
+}
+
+fn trt_release(fake: view std.sync.Shared<std.sync.Mutex<TrtFakeState>>, chat: str) {
+    fake.with_mutex { mut st =>
+        let _ = st.released.insert(chat.clone())
+    }
+}
+
+fn trt_is_released(fake: view std.sync.Shared<std.sync.Mutex<TrtFakeState>>, chat: str) -> bool {
+    fake.with_mutex { mut st => st.released.contains(chat) }
+}
+
+fn trt_started(fake: view std.sync.Shared<std.sync.Mutex<TrtFakeState>>) -> Vec<str> {
+    fake.with_mutex { mut st => st.started.clone() }
+}
+
+fn trt_cancelled(fake: view std.sync.Shared<std.sync.Mutex<TrtFakeState>>) -> Vec<str> {
+    fake.with_mutex { mut st => st.cancelled.clone() }
+}
+
+const TRT_WAIT_STEPS: u64 = 2000u64
+
+fn trt_await_started(fake: view std.sync.Shared<std.sync.Mutex<TrtFakeState>>, count: u64) needs { std.tasks.Tasks, std.test.Asserts } {
+    for _ in 0u64..TRT_WAIT_STEPS {
+        if trt_started(fake).len() >= count { return }
+        try { std.tasks.sleep(std.time.millis(2i64))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+    std.test.fail_msg("turns did not start in time")
+}
+
+fn trt_await_settled(rt: view JobRuntime, chat: str) needs { std.tasks.Tasks, std.test.Asserts } {
+    for _ in 0u64..TRT_WAIT_STEPS {
+        if !runtime_is_turn_running(rt, chat) { return }
+        try { std.tasks.sleep(std.time.millis(2i64))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+    std.test.fail_msg("turn did not settle in time")
+}
+
+// A finished background job waiting for its chat: delivering it queues a turn.
+fn trt_queue_turn(
+    dir: str,
+    lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    chat: str,
+) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${dir}/chats")?
+    std.sys.Fs.make_dir_all("${dir}/jobs")?
+    std.sys.Fs.write("${dir}/chats/${chat}.json", std.bytes.of_str("{\"id\":\"${chat}\",\"kind\":\"teach\",\"title\":\"Mitosis\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":[]}"))?
+    std.sys.Fs.write("${dir}/jobs/job_${chat}.json", std.bytes.of_str("{\"id\":\"job_${chat}\",\"kind\":\"research\",\"chatId\":\"${chat}\",\"toolCallId\":\"tc_${chat}\",\"status\":\"done\",\"activity\":\"finished\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"delivery\":{\"kind\":\"result\",\"status\":\"pending\"},\"result\":{\"brief\":\"Cells divide\",\"sources\":[]}}"))?
+    let job = core.job_store_get(dir, "job_${chat}") ?? core.JobRecord { raw: core.json_null() }
+    let steer = build_subagent_steer(job, job.result() ?? core.json_null(), 1000u64)
+    assert runtime_deliver_job_result(dir, lock, bus, rt, steer)
+}
+
+fn trt_paths(dir: str) -> core.Paths {
+    core.Paths {
+        root: dir.clone(),
+        data: dir.clone(),
+        settings_file: "${dir}/settings.json",
+        prompts_override_dir: "${dir}/prompts",
+        themes_dir: "${dir}/themes",
+        auth_file: "${dir}/auth.json",
+        prompts_dir: "${dir}/prompts",
+        shared_data_dir: "${dir}/schema-data",
+    }
+}
+
+test "two turns are in flight at once while data_lock stays free" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Poll.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turn_overlap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.WAKE_TOKEN)?
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(64u64)
+        let rt: JobRuntime = job_runtime_new()
+        let fake = trt_fake_new()
+        defer {
+            std.sys.Waker.release(move waker)
+            try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => std.test.fail_msg("poll close failed") }
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+            std.sync.Shared.release_mutex(move fake)
+        }
+        turn_host_enable(rt.turns)
+        provide { TrtRunner(fake.share()) } {
+            scope {
+                let first = fork { run_turn_worker(dir, lock, bus, rt, waker) }
+                let second = fork { run_turn_worker(dir, lock, bus, rt, waker) }
+                defer {
+                    std.tasks.Task.join_ok(move first)
+                    std.tasks.Task.join_ok(move second)
+                }
+                defer turn_host_shutdown(rt.turns)
+
+                trt_queue_turn(dir, lock, bus, rt, "chat_a")?
+                trt_queue_turn(dir, lock, bus, rt, "chat_b")?
+                trt_await_started(fake, 2u64)
+
+                assert runtime_is_turn_running(rt, "chat_a")
+                assert runtime_is_turn_running(rt, "chat_b")
+                assert !lock.is_locked()
+                // Takes data_lock: it answers only because no turn holds it.
+                std.test.assert_eq("jobs listed", runtime_list_jobs(dir, lock, bus, rt, "chat_a").len(), 1u64)
+                trt_release(fake, "chat_a")
+                trt_release(fake, "chat_b")
+                trt_await_settled(rt, "chat_a")
+                trt_await_settled(rt, "chat_b")
+            }
+        }
+    }
+}
+
+test "aborting one chat's turn cancels it and leaves the other running" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Poll.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turn_abort")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.WAKE_TOKEN)?
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(64u64)
+        let rt: JobRuntime = job_runtime_new()
+        let fake = trt_fake_new()
+        defer {
+            std.sys.Waker.release(move waker)
+            try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => std.test.fail_msg("poll close failed") }
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+            std.sync.Shared.release_mutex(move fake)
+        }
+        turn_host_enable(rt.turns)
+        provide { TrtRunner(fake.share()) } {
+            scope {
+                let first = fork { run_turn_worker(dir, lock, bus, rt, waker) }
+                let second = fork { run_turn_worker(dir, lock, bus, rt, waker) }
+                defer {
+                    std.tasks.Task.join_ok(move first)
+                    std.tasks.Task.join_ok(move second)
+                }
+                defer turn_host_shutdown(rt.turns)
+                trt_queue_turn(dir, lock, bus, rt, "chat_a")?
+                trt_queue_turn(dir, lock, bus, rt, "chat_b")?
+                trt_await_started(fake, 2u64)
+
+                let res = abort_activity_response(trt_paths(dir), lock, bus, rt, "{\"kind\":\"turn\",\"id\":\"chat_a\"}")
+                trt_await_settled(rt, "chat_a")
+
+                std.test.assert_eq("status", res.status, 200u16)
+                std.test.assert_eq("one cancelled", trt_cancelled(fake).len(), 1u64)
+                std.test.assert_eq_str("cancelled chat", trt_cancelled(fake)[0], "chat_a")
+                assert runtime_is_turn_running(rt, "chat_b")
+                trt_release(fake, "chat_b")
+                trt_await_settled(rt, "chat_b")
+            }
+        }
+    }
+}
+
+test "a failing turn leaves its delivery pending and the worker takes the next turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Poll.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turn_fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.WAKE_TOKEN)?
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(64u64)
+        let rt: JobRuntime = job_runtime_new()
+        let fake = trt_fake_new()
+        fake.with_mutex { mut st =>
+            let _ = st.failing.insert("chat_a")
+        }
+        trt_release(fake, "chat_b")
+        defer {
+            std.sys.Waker.release(move waker)
+            try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => std.test.fail_msg("poll close failed") }
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+            std.sync.Shared.release_mutex(move fake)
+        }
+        turn_host_enable(rt.turns)
+        provide { TrtRunner(fake.share()) } {
+            scope {
+                let only = fork { run_turn_worker(dir, lock, bus, rt, waker) }
+                defer std.tasks.Task.join_ok(move only)
+                defer turn_host_shutdown(rt.turns)
+
+                trt_queue_turn(dir, lock, bus, rt, "chat_a")?
+                trt_queue_turn(dir, lock, bus, rt, "chat_b")?
+                trt_await_started(fake, 2u64)
+                trt_await_settled(rt, "chat_a")
+                trt_await_settled(rt, "chat_b")
+
+                let job = core.job_store_get(dir, "job_chat_a") ?? core.JobRecord { raw: core.json_null() }
+                let delivery = job.delivery() ?? core.json_null()
+                std.test.assert_eq_str("delivery", core.obj_get_str(delivery, "status") ?? "", "pending")
+                std.test.assert_eq("still queued", runtime_queued_steers(rt, "chat_a").len(), 1u64)
+                assert waker.signal_count() > 0u64
+            }
+        }
+    }
+}
+
+test "a turn aborted before a worker picks it up never runs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Poll.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turn_queued_abort")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.WAKE_TOKEN)?
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(64u64)
+        let rt: JobRuntime = job_runtime_new()
+        let fake = trt_fake_new()
+        defer {
+            std.sys.Waker.release(move waker)
+            try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => std.test.fail_msg("poll close failed") }
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+            std.sync.Shared.release_mutex(move fake)
+        }
+        turn_host_enable(rt.turns)
+        provide { TrtRunner(fake.share()) } {
+            scope {
+                let only = fork { run_turn_worker(dir, lock, bus, rt, waker) }
+                defer std.tasks.Task.join_ok(move only)
+                defer turn_host_shutdown(rt.turns)
+                trt_queue_turn(dir, lock, bus, rt, "chat_a")?
+                trt_await_started(fake, 1u64)
+                trt_queue_turn(dir, lock, bus, rt, "chat_b")?
+
+                assert turn_abort_chat(rt.turns, "chat_b")
+                trt_release(fake, "chat_a")
+                trt_await_settled(rt, "chat_b")
+
+                std.test.assert_eq("runs", trt_started(fake).len(), 1u64)
+            }
+        }
+    }
+}
+
+test "shutdown cancels the turn in flight, drops the queued one and settles neither" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Poll.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turn_shutdown")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.WAKE_TOKEN)?
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(64u64)
+        let rt: JobRuntime = job_runtime_new()
+        let fake = trt_fake_new()
+        defer {
+            std.sys.Waker.release(move waker)
+            try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => std.test.fail_msg("poll close failed") }
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+            std.sync.Shared.release_mutex(move fake)
+        }
+        turn_host_enable(rt.turns)
+        provide { TrtRunner(fake.share()) } {
+            scope {
+                trt_queue_turn(dir, lock, bus, rt, "chat_a")?
+                trt_queue_turn(dir, lock, bus, rt, "chat_b")?
+                let only = fork { run_turn_worker(dir, lock, bus, rt, waker) }
+                trt_await_started(fake, 1u64)
+
+                turn_host_shutdown(rt.turns)
+                std.tasks.Task.join_ok(move only)
+
+                std.test.assert_eq("runs", trt_started(fake).len(), 1u64)
+                std.test.assert_eq("cancelled", trt_cancelled(fake).len(), 1u64)
+                assert runtime_is_turn_running(rt, "chat_a")
+                assert runtime_is_turn_running(rt, "chat_b")
+                assert !turn_host_queue(rt.turns, "chat_a", TurnWork.Respawn { job_id: "job_late" })
+            }
+        }
+    }
+}
+
+test "shutdown releases a turn blocked on a full chunk queue" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Poll.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turn_full")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.WAKE_TOKEN)?
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(64u64)
+        let rt: JobRuntime = job_runtime_new()
+        let fake = trt_fake_new()
+        fake.with_mutex { mut st =>
+            let _ = st.flooding.insert("chat_a")
+        }
+        defer {
+            std.sys.Waker.release(move waker)
+            try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => std.test.fail_msg("poll close failed") }
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+            std.sync.Shared.release_mutex(move fake)
+        }
+        turn_host_enable(rt.turns)
+        provide { TrtRunner(fake.share()) } {
+            scope {
+                trt_queue_turn(dir, lock, bus, rt, "chat_a")?
+                let only = fork { run_turn_worker(dir, lock, bus, rt, waker) }
+                trt_await_started(fake, 1u64)
+                for _ in 0u64..TRT_WAIT_STEPS {
+                    if rt.turns.chunks.len() == TURN_CHUNK_CAPACITY { break }
+                    try { std.tasks.sleep(std.time.millis(2i64))? } catch { std.tasks.Cancelled { .. } => break }
+                }
+                std.test.assert_eq("full", rt.turns.chunks.len(), TURN_CHUNK_CAPACITY)
+
+                turn_host_shutdown(rt.turns)
+                std.tasks.Task.join_ok(move only)
+
+                std.test.assert_eq("publisher returned", fake.with_mutex { mut st => st.stopped_publishing.len() }, 1u64)
+            }
+        }
+    }
+}
+
+test "a published chunk wakes the loop and is drained in order" {
+    provide { std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.WAKE_TOKEN)?
+        let rt: JobRuntime = job_runtime_new()
+        defer {
+            std.sys.Waker.release(move waker)
+            try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => std.test.fail_msg("poll close failed") }
+            job_runtime_close(move rt)
+        }
+
+        assert turn_publish_chunk(rt.turns, waker, "chat_a", "Cells ")
+        assert turn_publish_chunk(rt.turns, waker, "chat_a", "divide")
+        let chunks: Vec<TurnChunk> = Vec.new()
+        let more = turn_drain_chunks(rt.turns, mut chunks, 8u64)
+
+        assert waker.signal_count() > 0u64
+        assert !more
+        std.test.assert_eq("count", chunks.len(), 2u64)
+        std.test.assert_eq_str("first", chunks[0].data, "Cells ")
+        std.test.assert_eq_str("second", chunks[1].data, "divide")
+    }
+}
+
+fn trt_write_orphan_job(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${dir}/chats")?
+    std.sys.Fs.make_dir_all("${dir}/jobs")?
+    std.sys.Fs.write("${dir}/chats/chat_r.json", std.bytes.of_str("{\"id\":\"chat_r\",\"kind\":\"teach\",\"title\":\"Meiosis\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":[]}"))?
+    std.sys.Fs.write("${dir}/jobs/job_r.json", std.bytes.of_str("{\"id\":\"job_r\",\"kind\":\"research\",\"chatId\":\"chat_r\",\"toolCallId\":\"tc_r\",\"status\":\"running\",\"activity\":\"searching\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\"}"))?
+}
+
+test "a failed respawn turn records the failure on its job" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turn_respawn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        trt_write_orphan_job(dir)?
+        let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let bus: core.EventBus = core.new(64u64)
+        let rt: JobRuntime = job_runtime_new()
+        defer {
+            job_runtime_close(move rt)
+            core.close(move bus)
+            let _ = std.sync.Mutex.into_inner<()>(move lock)
+        }
+        runtime_register_job_live(rt, "job_r")
+
+        runtime_finish_turn(dir, lock, bus, rt, TurnJob { turn_id: 1u64, chat_id: "chat_r", work: TurnWork.Respawn { job_id: "job_r" } }, TurnEnd.Failed { message: "provider exploded" })
+
+        assert !runtime_is_job_live(rt, "job_r")
+        let job = core.job_store_get(dir, "job_r") ?? core.JobRecord { raw: core.json_null() }
+        std.test.assert_eq_str("status", job.status() ?? "", "error")
+        std.test.assert_eq_str("error", job.error() ?? "", "provider exploded")
+    }
+}
+
+fn trt_await_enabled(rt: view JobRuntime) needs { std.tasks.Tasks, std.test.Asserts } {
+    for _ in 0u64..TRT_WAIT_STEPS {
+        if turn_host_enabled(rt.turns) { return }
+        try { std.tasks.sleep(std.time.millis(2i64))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+    std.test.fail_msg("the server did not enable turns in time")
+}
+
+fn trt_await_published(fake: view std.sync.Shared<std.sync.Mutex<TrtFakeState>>) needs { std.tasks.Tasks, std.test.Asserts } {
+    for _ in 0u64..TRT_WAIT_STEPS {
+        let done = fake.with_mutex { mut st => st.stopped_publishing.len() }
+        if done > 0u64 { return }
+        try { std.tasks.sleep(std.time.millis(2i64))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+    std.test.fail_msg("the server loop did not drain the chunks in time")
+}
+
+// Runs beside the server: queues a turn, asks the server about it, stops it.
+fn trt_drive_server(
+    port: u16,
+    dir: str,
+    lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: view JobRuntime,
+    fake: view std.sync.Shared<std.sync.Mutex<TrtFakeState>>,
+) -> http.ClientResponse needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.test.Asserts, http.Client, std.sys.Signals.TestControl } fails { std.sys.IoError } {
+    trt_await_enabled(rt)
+    trt_queue_turn(dir, lock, bus, rt, "chat_a")?
+    trt_await_published(fake)
+    let listed: Result<http.ClientResponse, str> = try {
+        .Ok(http.Client.get("http://127.0.0.1:${port}/api/jobs?chatId=chat_a")?)
+    } catch {
+        e => .Err("$e"),
+    }
+    std.sys.Signals.Test.inject(std.sys.Signal.Term)
+    match listed {
+        .Ok { value } => value,
+        .Err { error } => fail std.sys.io_of(0i32, error),
+    }
+}
+
+// The real server loop: requests are answered while a turn runs, the turn's
+// chunks are drained, and a signal stops the server with a turn in flight.
+test "the server answers requests during a turn and stops with it in flight" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, std.sys.Signals.Test, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turn_serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let local: u32 = std.sys.Ipv4Addr.parse("127.0.0.1")?.bits()
+        let listener = http.listen_on(local, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let watcher = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer close_watch_quiet(move watcher)
+        let key_store = core.key_store_new()?
+        defer core.key_store_close(move key_store)
+        let state = server_state_new(trt_paths(dir))
+        defer server_state_close(move state)
+        let streams = event_streams_new(core.new(64u64))
+        defer event_streams_close(move streams)
+        let fake = trt_fake_new()
+        defer std.sync.Shared.release_mutex(move fake)
+        fake.with_mutex { mut st =>
+            let _ = st.flooding.insert("chat_a")
+        }
+        provide { TrtRunner(fake.share()) } {
+            scope {
+                let client = fork { trt_drive_server(port, state.paths.data, state.data_lock, streams.events.bus, state.job_runtime, fake)? }
+                let served: Result<u8, str> = try {
+                    run_server(listener, watcher, local, "127.0.0.1:${port}", resolve_config(dir), streams, state, key_store)?
+                } catch {
+                    std.sys.IoError { .. } => .Err("io"),
+                }
+                let listed = std.tasks.Task.join(move client)?
+
+                assert served is .Ok(_)
+                std.test.assert_eq("status", listed.status, 200u16)
+                assert listed.text()?.contains("\"turnInFlight\":true")
+                std.test.assert_eq("cancelled", trt_cancelled(fake).len(), 1u64)
+            }
+        }
+    }
+    }
+}

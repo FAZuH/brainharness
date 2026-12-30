@@ -1,0 +1,250 @@
+namespace server
+
+// Background model turns. Code under data_lock only queues a TurnJob; worker
+// tasks run it through the TurnRunner service without any lock and settle it
+// afterwards. The model turn itself does not exist yet (NoTurnRunner).
+//
+// Lock ordering: data_lock, then one of JobRuntime.state, TurnHost.state or
+// DeletionReservations (never two of these together), then EventBus. A runner
+// must not hold any of them while it publishes a chunk or waits.
+
+pub const TURN_RUNNERS: u64 = 4u64
+pub const TURN_CHUNK_CAPACITY: u64 = 1024u64
+
+const TURN_STOP_POLL_MS: i64 = 20i64
+
+pub enum TurnWork {
+    Wake { steers: Vec<std.json.Value>, fire_ids: Vec<str> },
+    Respawn { job_id: str },
+}
+
+pub struct TurnJob {
+    pub turn_id: u64,
+    pub chat_id: str,
+    pub work: TurnWork,
+}
+
+pub struct TurnChunk {
+    pub chat_id: str,
+    pub data: str,
+}
+
+pub struct TurnFailed {
+    pub message: str,
+}
+
+pub enum TurnEnd {
+    Done { status: i64 },
+    Failed { message: str },
+    Aborted,
+}
+
+pub service TurnRunner {
+    // False keeps the server from queueing turns at all.
+    fn ready() -> bool
+
+    // Returns the turn's HTTP-style status. `cancel` is cancelled on abort and
+    // shutdown.
+    fn run(job: TurnJob, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken) -> i64 fails { TurnFailed }
+}
+
+pub layer NoTurnRunner: TurnRunner {
+    fn ready() -> bool { false }
+
+    fn run(_job: TurnJob, _rt: view JobRuntime, _waker: view std.sys.Waker, _cancel: std.tasks.CancelToken) -> i64 fails { TurnFailed } {
+        fail TurnFailed { message: "model turns are not available" }
+    }
+}
+
+priv struct TurnTarget {
+    chat_id: str,
+    job_id: str,
+}
+
+priv struct TurnHostState {
+    enabled: bool,
+    closing: bool,
+    next_id: u64,
+    pending: std.Map<u64, TurnTarget>,
+    aborted: std.Set<u64>,
+}
+
+pub struct TurnHost {
+    jobs: std.sync.Channel<TurnJob>,
+    chunks: std.sync.Channel<TurnChunk>,
+    state: std.sync.Mutex<TurnHostState>,
+}
+
+pub fn turn_host_new() -> TurnHost {
+    TurnHost {
+        jobs: std.sync.Channel.unbounded<TurnJob>(),
+        chunks: std.sync.Channel.new<TurnChunk>(TURN_CHUNK_CAPACITY),
+        state: std.sync.Mutex.new(TurnHostState {
+            enabled: false,
+            closing: false,
+            next_id: 1u64,
+            pending: std.Map.new<u64, TurnTarget>(),
+            aborted: std.Set.new<u64>(),
+        }),
+    }
+}
+
+pub fn turn_host_close(move host: TurnHost) {
+    let TurnHost { jobs, chunks, state } = move host
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move chunks)
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn turn_host_enable(host: view TurnHost) {
+    host.state.with { mut st => st.enabled = true }
+}
+
+pub fn turn_host_enabled(host: view TurnHost) -> bool {
+    host.state.with { mut st => st.enabled }
+}
+
+// Never blocks. False once the host is shutting down.
+pub fn turn_host_queue(host: view TurnHost, chat_id: str, work: TurnWork) -> bool {
+    let job_id: str = match work {
+        .Respawn { job_id } => job_id.clone(),
+        .Wake { .. } => "",
+    }
+    let turn_id: u64 = host.state.with { mut st =>
+        let id = st.next_id
+        st.next_id = id + 1u64
+        st.pending.insert(id, TurnTarget { chat_id: chat_id.clone(), job_id })
+        id
+    }
+    match host.jobs.try_send(TurnJob { turn_id, chat_id: chat_id.clone(), work: work.clone() }) {
+        .Ok(_) => true,
+        .Err(_) => {
+            turn_host_forget(host, turn_id)
+            false
+        },
+    }
+}
+
+priv fn turn_host_forget(host: view TurnHost, turn_id: u64) {
+    host.state.with { mut st =>
+        let _ = st.pending.remove(turn_id)
+        let _ = st.aborted.remove(turn_id)
+    }
+}
+
+priv fn turn_host_mark_aborted(host: view TurnHost, chat_id: str, job_id: str) -> bool {
+    host.state.with { mut st =>
+        let hits: Vec<u64> = Vec.new()
+        for id in st.pending.keys_view() {
+            match st.pending.lookup(id) {
+                .Some { value } => {
+                    let hit = if job_id.is_empty() { value.job_id.is_empty() && value.chat_id == chat_id } else { value.job_id == job_id }
+                    if hit { hits.push(id) }
+                },
+                .None => {},
+            }
+        }
+        for id in hits { let _ = st.aborted.insert(id) }
+        hits.len() > 0u64
+    }
+}
+
+pub fn turn_abort_chat(host: view TurnHost, chat_id: str) -> bool {
+    turn_host_mark_aborted(host, chat_id, "")
+}
+
+pub fn turn_abort_job(host: view TurnHost, job_id: str) -> bool {
+    turn_host_mark_aborted(host, "", job_id)
+}
+
+pub fn turn_aborted(host: view TurnHost, turn_id: u64) -> bool {
+    host.state.with { mut st => st.aborted.contains(turn_id) }
+}
+
+pub fn turn_host_closing(host: view TurnHost) -> bool {
+    host.state.with { mut st => st.closing }
+}
+
+// Stops accepting work, cancels running turns and releases blocked publishers.
+pub fn turn_host_shutdown(host: view TurnHost) {
+    host.state.with { mut st => st.closing = true }
+    std.sync.Channel.close(host.jobs)
+    std.sync.Channel.close(host.chunks)
+}
+
+// Blocks while the server loop is behind. False once the turn is cancelled or
+// the server is shutting down.
+pub fn turn_publish_chunk(host: view TurnHost, waker: view std.sys.Waker, chat_id: str, data: str) -> bool {
+    match host.chunks.send(TurnChunk { chat_id: chat_id.clone(), data: data.clone() }) {
+        .Ok(_) => {
+            waker.wake()
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn turn_publish_event(bus: core.EventBus, waker: view std.sys.Waker, kind: str, data: str) {
+    let _ = core.emit(bus, kind, data)
+    waker.wake()
+}
+
+// Hands up to `max` queued chunks to the caller. True when more may be waiting.
+pub fn turn_drain_chunks(host: view TurnHost, mut out: Vec<TurnChunk>, max: u64) -> bool {
+    for _ in 0u64..max {
+        match host.chunks.try_recv() {
+            .Ok(chunk) => out.push(chunk),
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn turn_wait_stop(host: view TurnHost, turn_id: u64) needs { std.tasks.Tasks } {
+    while !turn_aborted(host, turn_id) && !turn_host_closing(host) {
+        try { std.tasks.sleep(std.time.millis(TURN_STOP_POLL_MS))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+priv fn turn_run_arm(job: TurnJob, rt: view JobRuntime, waker: view std.sys.Waker, end: view std.sync.Mutex<Option<TurnEnd>>) needs { TurnRunner, std.tasks.Tasks } {
+    scope {
+        let result: TurnEnd = try {
+            TurnEnd.Done { status: TurnRunner.run(job, rt, waker, std.tasks.scope_token())? }
+        } catch {
+            TurnFailed { message } => TurnEnd.Failed { message },
+        }
+        end.with { mut slot => slot = .Some(result) }
+    }
+}
+
+priv fn turn_execute(job: TurnJob, rt: view JobRuntime, waker: view std.sys.Waker) -> TurnEnd needs { TurnRunner, std.tasks.Tasks } {
+    if turn_aborted(rt.turns, job.turn_id) { return TurnEnd.Aborted }
+    let end: std.sync.Mutex<Option<TurnEnd>> = std.sync.Mutex.new<Option<TurnEnd>>(.None)
+    race {
+        turn_run_arm(job.clone(), rt, waker, end),
+        turn_wait_stop(rt.turns, job.turn_id),
+    }
+    let result = std.sync.Mutex.into_inner(move end)
+    // A runner that returns because it was cancelled still counts as aborted.
+    if turn_aborted(rt.turns, job.turn_id) { return TurnEnd.Aborted }
+    result ?? TurnEnd.Aborted
+}
+
+pub fn run_turn_worker(
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: view JobRuntime,
+    waker: view std.sys.Waker,
+) needs { TurnRunner, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    while true {
+        let job = try { rt.turns.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if turn_host_closing(rt.turns) { continue }
+        let end = turn_execute(job, rt, waker)
+        // Shutdown writes nothing: the next start recovers from disk.
+        if turn_host_closing(rt.turns) { continue }
+        runtime_finish_turn(data_dir, data_lock, bus, rt, job, end)
+        turn_host_forget(rt.turns, job.turn_id)
+        waker.wake()
+    }
+}

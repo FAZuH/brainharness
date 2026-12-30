@@ -2,9 +2,10 @@ namespace server
 
 // Runtime job wake pipeline, abort registry, pending-delivery restore and
 // stale-job recovery, ported from old-ts packages/server/src/runtime/jobs.ts.
-// Turn runner and respawn do not exist in Blood yet: callers pass seams via
-// the *_with entrypoints, and default entrypoints use no-op seams that never
-// mark an undelivered job delivered or mutate a running job to "recovering".
+// Turns run in the background (turn_runner.blood): code here only queues them
+// and runtime_finish_turn settles them. While JobRuntime.turns is not enabled,
+// an undelivered job is never marked delivered and a running job is never
+// mutated to "recovering" by the default entrypoints.
 // Plugin workers and plugin records are dropped on purpose.
 //
 // Lock ordering: always acquire data_lock BEFORE JobRuntime.state, never the
@@ -13,18 +14,6 @@ namespace server
 const RJ_SWEEP_THROTTLE_MS: u64 = 30_000u64
 
 const RJ_HANDOFF_TEXT: str = "Next: plan the full teaching arc from my current understanding to the goal understanding. Apply the teaching methodology in your system prompt, and find the optimal way to teach me this. Find the unconditional truths, plan the motivated derivations/discoveries, so every reasoning step has to land as obviously true. Take your time here and really think this through. When it's genuinely reasoned out, call plan_init and present the plan; I'll accept it or ask for changes."
-
-@derive(Copy)
-pub struct WakeOutcome {
-    pub status: i64,
-    pub turn_running: bool,
-}
-
-@derive(Copy)
-pub enum TurnRunnerSeam {
-    Noop,
-    Wired,
-}
 
 @derive(Copy)
 pub enum RespawnSeam {
@@ -64,6 +53,8 @@ priv struct JobRuntimeState {
 pub struct JobRuntime {
     state: std.sync.Mutex<JobRuntimeState>,
     reservations: DeletionReservations,
+    folder_scopes: FolderDeletionScopes,
+    turns: TurnHost,
 }
 
 pub fn job_runtime_new() -> JobRuntime {
@@ -79,13 +70,17 @@ pub fn job_runtime_new() -> JobRuntime {
             last_sweep_set: false,
         }),
         reservations: deletion_reservations_new(),
+        folder_scopes: folder_deletion_scopes_new(),
+        turns: turn_host_new(),
     }
 }
 
 pub fn job_runtime_close(move rt: JobRuntime) {
-    let JobRuntime { state, reservations } = move rt
+    let JobRuntime { state, reservations, folder_scopes, turns } = move rt
     let _ = std.sync.Mutex.into_inner(move state)
     deletion_reservations_close(move reservations)
+    folder_deletion_scopes_close(move folder_scopes)
+    turn_host_close(move turns)
 }
 
 priv fn rj_now_ms() -> u64 needs { std.sys.Clock } {
@@ -1019,8 +1014,6 @@ priv fn rj_pump_locked(
     bus: core.EventBus,
     rt: JobRuntime,
     chat_id: str,
-    runner_seam: TurnRunnerSeam,
-    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
 ) needs { std.sys.Fs, std.sys.Clock } {
     if chat_id.is_empty() { return }
     let q = runtime_queued_steers(rt, chat_id)
@@ -1060,7 +1053,7 @@ priv fn rj_pump_locked(
         }
     }
     if fire_steers.len() == 0u64 { return }
-    if runner_seam is TurnRunnerSeam.Noop {
+    if !turn_host_enabled(rt.turns) {
         for steer in fire_steers {
             rj_defer_or_reject(rt, chat_id, steer)
         }
@@ -1101,8 +1094,26 @@ priv fn rj_pump_locked(
         }
         st.queues.insert(chat_id.clone(), next)
     }
-    // A real runner must be called outside data_lock.
-    let outcome = run_turn(chat_id, fire_steers.clone())
+    runtime_register_turn(rt, chat_id)
+    if !turn_host_queue(rt.turns, chat_id, TurnWork.Wake { steers: fire_steers.clone(), fire_ids: fire_ids.clone() }) {
+        runtime_unregister_turn(rt, chat_id)
+        for steer in fire_steers {
+            rj_defer_or_reject(rt, chat_id, steer)
+        }
+    }
+}
+
+// Settles a wake after its turn is over. A turn that did not persist a steer
+// leaves a job delivery pending and drops any other marker.
+priv fn rj_settle_wake_locked(
+    data_dir: str,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    chat_id: str,
+    fire_ids: Vec<str>,
+    status: i64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    runtime_unregister_turn(rt, chat_id)
     // Re-read persisted chat record: only canonical persistence acknowledges job delivery.
     match core.get_chat(data_dir, core.decode_internal_str(chat_id)) {
         .Some { value: saved } => {
@@ -1111,7 +1122,7 @@ priv fn rj_pump_locked(
         },
         .None => {},
     }
-    if outcome.status == 403i64 || outcome.status == 409i64 {
+    if status == 403i64 || status == 409i64 {
         rt.state.with { mut st =>
             let cur_q: Vec<QueuedSteer> = match st.queues.lookup(chat_id) {
                 .Some { value } => value,
@@ -1140,13 +1151,48 @@ priv fn rj_pump_locked(
     for entry in still_queued {
         let sid = rj_steer_id(entry.steer)
         if !fire_ids.contains(sid) { continue }
-        let is_job = rj_has_job_id(entry.steer)
-        if outcome.status == 200i64 && !is_job {
+        if status == 200i64 && !rj_has_job_id(entry.steer) {
             rj_complete_entry_locked(data_dir, bus, rt, chat_id, entry.steer)
-        } else if outcome.status != 200i64 || (!outcome.turn_running && !runtime_is_turn_running(rt, chat_id)) {
+        } else {
             rj_defer_or_reject(rt, chat_id, entry.steer)
         }
     }
+    // Markers that arrived while the turn ran get their own wake.
+    rj_pump_locked(data_dir, bus, rt, chat_id)
+}
+
+// Takes data_lock: call it only from a turn worker, never under a lock.
+pub fn runtime_finish_turn(
+    data_dir: str,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    job: TurnJob,
+    end: TurnEnd,
+) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Mutex.with<(), ()>(data_lock, |mut _u: ()| -> () {
+        match job.work {
+            .Wake { fire_ids, .. } => {
+                // An aborted turn had been accepted; a failed one had not.
+                let status: i64 = match end {
+                    .Done { status } => status,
+                    .Aborted => 200i64,
+                    .Failed { .. } => -1i64,
+                }
+                rj_settle_wake_locked(data_dir, bus, rt, job.chat_id, fire_ids.clone(), status)
+            },
+            .Respawn { job_id } => {
+                runtime_unregister_job_live(rt, job_id)
+                match end {
+                    .Failed { message } => match core.job_store_get(data_dir, job_id) {
+                        .Some { value } => rj_refuse_job_locked(data_dir, bus, rt, value, message),
+                        .None => {},
+                    },
+                    _ => {},
+                }
+            },
+        }
+    })
 }
 
 pub fn runtime_settle_steers(
@@ -1222,8 +1268,6 @@ pub fn runtime_deliver_job_result_with(
     bus: core.EventBus,
     rt: JobRuntime,
     steer: std.json.Value,
-    runner_seam: TurnRunnerSeam,
-    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } {
     std.sync.Mutex.with<(), bool>(data_lock, |mut _u: ()| -> bool {
         let chat_id = rj_chat_id_of_steer(data_dir, steer)
@@ -1243,7 +1287,7 @@ pub fn runtime_deliver_job_result_with(
             }
         }
         rj_queue_steer_checked_locked(data_dir, bus, rt, chat_id, steer, false)
-        rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
+        rj_pump_locked(data_dir, bus, rt, chat_id)
         true
     })
 }
@@ -1261,10 +1305,6 @@ pub fn runtime_deliver_job_result(
         bus,
         rt,
         steer,
-        TurnRunnerSeam.Noop,
-        |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
-            WakeOutcome { status: -1i64, turn_running: false }
-        },
     )
 }
 
@@ -1274,8 +1314,6 @@ pub fn runtime_abort_job_with(
     bus: core.EventBus,
     rt: JobRuntime,
     job_id: str,
-    runner_seam: TurnRunnerSeam,
-    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
 ) -> AbortOutcome needs { std.sys.Fs, std.sys.Clock } {
     std.sync.Mutex.with<(), AbortOutcome>(data_lock, |mut _u: ()| -> AbortOutcome {
         let job = match core.job_store_get(data_dir, job_id) {
@@ -1306,7 +1344,8 @@ pub fn runtime_abort_job_with(
         let chat_id = job.chat_id() ?? ""
         rj_queue_steer_checked_locked(data_dir, bus, rt, chat_id, build_abort_steer(job, rj_now_ms()), false)
         let _ = runtime_fire_job_abort(rt, job_id)
-        rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
+        let _ = turn_abort_job(rt.turns, job_id)
+        rj_pump_locked(data_dir, bus, rt, chat_id)
         AbortOutcome { ok: true, reason: .None }
     })
 }
@@ -1324,10 +1363,6 @@ pub fn runtime_abort_job(
         bus,
         rt,
         job_id,
-        TurnRunnerSeam.Noop,
-        |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
-            WakeOutcome { status: -1i64, turn_running: false }
-        },
     )
 }
 
@@ -1335,8 +1370,6 @@ pub fn runtime_recover_stale_jobs_locked_with(
     data_dir: str,
     bus: core.EventBus,
     rt: JobRuntime,
-    runner_seam: TurnRunnerSeam,
-    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
     respawn_seam: RespawnSeam,
     respawn: (str) -> (),
 ) needs { std.sys.Fs, std.sys.Clock } {
@@ -1371,7 +1404,7 @@ pub fn runtime_recover_stale_jobs_locked_with(
             let recovered = rj_normalize_legacy_result_locked(data_dir, bus, job)
             if rj_delivery_status(recovered) == .Some("pending") {
                 rj_restore_pending_deliveries_locked(data_dir, bus, rt, chat_id)
-                rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
+                rj_pump_locked(data_dir, bus, rt, chat_id)
             } else if (job.status() ?? "") == "running" && !rj_job_has_result(job) {
                 if (job.kind() ?? "") == "plugin" { continue }
                 if !core.chat_is_native_kind(saved) { continue }
@@ -1384,7 +1417,7 @@ pub fn runtime_recover_stale_jobs_locked_with(
                 } catch {
                     std.sys.IoError { .. } => false,
                 }
-                // A real runner must be called outside data_lock.
+                // Under data_lock: a respawn only checks gates and queues.
                 respawn(job_id)
             }
         }
@@ -1396,13 +1429,11 @@ pub fn runtime_recover_stale_jobs_with(
     data_lock: view std.sync.Mutex<()>,
     bus: core.EventBus,
     rt: JobRuntime,
-    runner_seam: TurnRunnerSeam,
-    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
     respawn_seam: RespawnSeam,
     respawn: (str) -> (),
 ) needs { std.sys.Fs, std.sys.Clock } {
     std.sync.Mutex.with<(), ()>(data_lock, |mut _u: ()| -> () {
-        runtime_recover_stale_jobs_locked_with(data_dir, bus, rt, runner_seam, run_turn, respawn_seam, respawn)
+        runtime_recover_stale_jobs_locked_with(data_dir, bus, rt, respawn_seam, respawn)
     })
 }
 
@@ -1417,10 +1448,6 @@ pub fn runtime_recover_stale_jobs(
         data_lock,
         bus,
         rt,
-        TurnRunnerSeam.Noop,
-        |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
-            WakeOutcome { status: -1i64, turn_running: false }
-        },
         RespawnSeam.Noop,
         |_job_id: str| -> () {},
     )
@@ -1435,10 +1462,6 @@ pub fn runtime_recover_stale_jobs_for_paths_locked(
         paths.data,
         bus,
         rt,
-        TurnRunnerSeam.Noop,
-        |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
-            WakeOutcome { status: -1i64, turn_running: false }
-        },
         RespawnSeam.Wired,
         |job_id: str| -> () {
             runtime_respawn_job_seam_locked(
@@ -1446,10 +1469,6 @@ pub fn runtime_recover_stale_jobs_for_paths_locked(
                 bus,
                 rt,
                 job_id,
-                TurnRunnerSeam.Noop,
-                |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome {
-                    WakeOutcome { status: -1i64, turn_running: false }
-                },
             )
         },
     )
@@ -1522,8 +1541,6 @@ priv fn rj_refuse_job_locked(
     rt: JobRuntime,
     job: core.JobRecord,
     reason: str,
-    runner_seam: TurnRunnerSeam,
-    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
 ) needs { std.sys.Fs, std.sys.Clock } {
     let job_id = match job.id() {
         .Some { value } => value,
@@ -1605,7 +1622,7 @@ priv fn rj_refuse_job_locked(
     }
     let chat_id = after_err.chat_id() ?? ""
     rj_queue_steer_checked_locked(data_dir, bus, rt, chat_id, build_subagent_steer(after_err, result, rj_now_ms()), false)
-    rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
+    rj_pump_locked(data_dir, bus, rt, chat_id)
 }
 
 // Mirrors old-ts jobRunner.runJob pre-model gates during stale-job recovery:
@@ -1617,8 +1634,6 @@ pub fn runtime_respawn_job_seam_locked(
     bus: core.EventBus,
     rt: JobRuntime,
     job_id: str,
-    runner_seam: TurnRunnerSeam,
-    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let job = match core.job_store_get(paths.data, job_id) {
         .Some { value } => value,
@@ -1660,20 +1675,22 @@ pub fn runtime_respawn_job_seam_locked(
                 rt,
                 job,
                 "No model configured — set up your models first (missing: ${slot})",
-                runner_seam,
-                run_turn,
             )
             return
         },
     }
     match provider_key_missing_error(paths, record, provider) {
         .Some { value: msg } => {
-            rj_refuse_job_locked(paths.data, bus, rt, job, msg, runner_seam, run_turn)
+            rj_refuse_job_locked(paths.data, bus, rt, job, msg)
             return
         },
         .None => {},
     }
-    // Model execution / sub-agent respawn is not yet implemented in Blood.
+    if !turn_host_enabled(rt.turns) { return }
+    runtime_register_job_live(rt, job_id)
+    if !turn_host_queue(rt.turns, chat_id, TurnWork.Respawn { job_id: job_id.clone() }) {
+        runtime_unregister_job_live(rt, job_id)
+    }
 }
 
 pub fn runtime_list_jobs_for_paths(
@@ -1696,10 +1713,6 @@ pub fn runtime_list_jobs_for_paths(
                             bus,
                             rt,
                             chat_id,
-                            TurnRunnerSeam.Noop,
-                            |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome {
-                                WakeOutcome { status: -1i64, turn_running: false }
-                            },
                         )
                     }
                 },
@@ -1719,8 +1732,6 @@ pub fn runtime_list_jobs_with(
     bus: core.EventBus,
     rt: JobRuntime,
     chat_id_plain: str,
-    runner_seam: TurnRunnerSeam,
-    run_turn: (str, Vec<std.json.Value>) -> WakeOutcome,
     respawn_seam: RespawnSeam,
     respawn: (str) -> (),
 ) -> Vec<core.JobRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
@@ -1732,14 +1743,14 @@ pub fn runtime_list_jobs_with(
                     let messages = rj_chat_messages(record)
                     if rj_restore_probe_handoff_locked(rt, chat_id, messages.view_of(), false) {
                         rj_restore_pending_deliveries_locked(data_dir, bus, rt, chat_id)
-                        rj_pump_locked(data_dir, bus, rt, chat_id, runner_seam, run_turn)
+                        rj_pump_locked(data_dir, bus, rt, chat_id)
                     }
                 },
                 .None => {},
             }
         }
         if !rj_is_env_test() {
-            runtime_recover_stale_jobs_locked_with(data_dir, bus, rt, runner_seam, run_turn, respawn_seam, respawn)
+            runtime_recover_stale_jobs_locked_with(data_dir, bus, rt, respawn_seam, respawn)
         }
         core.job_store_list(data_dir, chat_id_plain)
     })
@@ -1758,10 +1769,6 @@ pub fn runtime_list_jobs(
         bus,
         rt,
         chat_id_plain,
-        TurnRunnerSeam.Noop,
-        |_chat_id: str, _steers: Vec<std.json.Value>| -> WakeOutcome {
-            WakeOutcome { status: -1i64, turn_running: false }
-        },
         RespawnSeam.Noop,
         |_job_id: str| -> () {},
     )

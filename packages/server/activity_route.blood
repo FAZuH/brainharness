@@ -154,11 +154,11 @@ pub fn abort_activity_response(
         return act_abort_fail(404u16, "not_found")
     }
     if kind == "turn" {
-        if !runtime_is_turn_running(rt, core.encode_plain_str(id)) {
+        // Never report aborted when no turn exists to kill.
+        if !turn_abort_chat(rt.turns, core.encode_plain_str(id)) {
             return act_abort_fail(409u16, "not_running")
         }
-        // Turn runner is not yet implemented in Blood; never report aborted when no turn exists to kill.
-        return act_abort_fail(409u16, "not_running")
+        return act_abort_ok()
     }
     // kind == "extraction": idempotent by design.
     act_abort_ok()

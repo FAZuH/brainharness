@@ -204,8 +204,6 @@ test "recover_stale_jobs normalizes orphans, skips live and plugin jobs, respect
             let respawned: Vec<str> = Vec.new()
             runtime_recover_stale_jobs_with(
                 rjt_data_dir(), lock, bus, rt,
-                TurnRunnerSeam.Noop,
-                |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome { WakeOutcome { status: -1i64, turn_running: false } },
                 RespawnSeam.Wired,
                 |jid: str| -> () { respawned.push(jid.clone()) },
             )
@@ -214,8 +212,6 @@ test "recover_stale_jobs normalizes orphans, skips live and plugin jobs, respect
             std.sys.Clock.Test.advance(std.time.millis(31_000i64))
             runtime_recover_stale_jobs_with(
                 rjt_data_dir(), lock, bus, rt,
-                TurnRunnerSeam.Noop,
-                |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome { WakeOutcome { status: -1i64, turn_running: false } },
                 RespawnSeam.Wired,
                 |jid: str| -> () { respawned.push(jid.clone()) },
             )
@@ -249,12 +245,14 @@ test "deliver_job_result delivers only after canonical persistence" {
         let steer = build_subagent_steer(job, res, 1000u64)
 
         // Runner returning 200 without persisting must NOT acknowledge delivery.
-        let ok = runtime_deliver_job_result_with(
-            rjt_data_dir(), lock, bus, rt, steer.clone(),
-            TurnRunnerSeam.Wired,
-            |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome { WakeOutcome { status: 200i64, turn_running: false } },
-        )
-        assert ok
+        turn_host_enable(rt.turns)
+        assert runtime_deliver_job_result(rjt_data_dir(), lock, bus, rt, steer.clone())
+        assert runtime_is_turn_running(rt, "chat_d")
+        match rt.turns.jobs.try_recv() {
+            .Ok(turn) => runtime_finish_turn(rjt_data_dir(), lock, bus, rt, turn, TurnEnd.Done { status: 200i64 }),
+            .Err(_) => assert false,
+        }
+        assert !runtime_is_turn_running(rt, "chat_d")
         let after_fake = core.job_store_get(rjt_data_dir(), "job_d") ?? core.JobRecord { raw: core.json_null() }
         std.test.assert_eq_str("still pending after unpersisted 200", rjt_delivery_status(after_fake), "pending")
 
@@ -452,8 +450,6 @@ test "null and non-string chat kind are treated as non-native while absent kind 
         let respawned: Vec<str> = Vec.new()
         runtime_recover_stale_jobs_with(
             rjt_data_dir(), lock, bus, rt,
-            TurnRunnerSeam.Noop,
-            |_cid: str, _st: Vec<std.json.Value>| -> WakeOutcome { WakeOutcome { status: -1i64, turn_running: false } },
             RespawnSeam.Wired,
             |jid: str| -> () { respawned.push(jid.clone()) },
         )
