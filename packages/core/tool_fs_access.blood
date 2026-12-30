@@ -1,0 +1,603 @@
+namespace core
+
+// What the learner-file tools may open: the protected locations, the optional
+// allowed folders, the tree walk and the glob rules, as in the old server.
+// Beyond it, `/proc`, `/sys`, `/dev` and NUL bytes are refused.
+// Paths here are POSIX.
+
+pub struct FsContext {
+    pub paths: Paths,
+    /// Relative paths and default searches start here.
+    pub home: str,
+}
+
+pub fn FsContext.from_env(move paths: Paths) -> FsContext needs { std.sys.Env } {
+    let home: str = std.sys.Env.var_non_empty("HOME") ?? "/"
+    FsContext { paths, home }
+}
+
+pub struct FsPolicy {
+    pub restricted: bool,
+    pub folders: Vec<str>,
+    pub unavailable: u64,
+}
+
+const FS_WALK_TIMEOUT_MS: u64 = 10_000u64
+const FS_MAX_OUTPUT_BYTES: u64 = 51_200u64
+const FS_MAX_BRACE_ALTERNATIVES: u64 = 256u64
+const FS_POLICY_UNREADABLE: str = "File-access configuration error: preferences cannot be read. Repair File access in Settings → Agent → Tools."
+
+const FS_SENSITIVE_HOME_PATHS: str = ".claude\n.codex\n.cursor\n.gemini\n.ssh\n.gnupg\n.aws\n.azure\n.config/gcloud\n.kube\n.docker\n.netrc\n.npmrc\n.pypirc\n.git-credentials\nLibrary/Keychains\nLibrary/Cookies\nLibrary/Safari\nLibrary/Application Support/Google/Chrome\nLibrary/Application Support/BraveSoftware\nLibrary/Application Support/Microsoft Edge\nLibrary/Application Support/Firefox\n.mozilla\n.config/google-chrome\n.config/chromium\n.config/BraveSoftware\n.config/microsoft-edge\nAppData/Local/Google/Chrome\nAppData/Local/BraveSoftware\nAppData/Local/Microsoft/Edge\nAppData/Roaming/Mozilla"
+
+fn fs_normal(path: str) -> str { std.path.normalize(path) }
+
+fn fs_basename(path: str) -> str {
+    let bytes: [u8] = path
+    let at = bytes.len
+    while at > 0u64 && bytes[at - 1u64] != '/' { at -= 1u64 }
+    path[at..path.len()].clone()
+}
+
+fn fs_dirname(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some { value } => if value.len == 0u64 { "." } else { value.to_owned() },
+        .None => path.clone(),
+    }
+}
+
+/// Segment-aware containment.
+fn fs_is_within(path: str, root: str) -> bool {
+    let child = fs_normal(path)
+    let parent = fs_normal(root)
+    if child == parent { return true }
+    let prefix: str = if parent.ends_with("/") { parent.clone() } else { "$parent/" }
+    child.starts_with(prefix)
+}
+
+fn fs_is_within_folded(path: str, root: str) -> bool {
+    fs_is_within(std.text.lower(path), std.text.lower(root))
+}
+
+fn fs_relative(path: str, root: str) -> str {
+    let prefix: str = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if path.starts_with(prefix) { path[prefix.len()..path.len()].clone() } else { path.clone() }
+}
+
+fn fs_error_text(e: std.sys.IoError, operation: str) -> str {
+    let kind: str = match e.kind {
+        .NotFound => "ENOENT: no such file or directory",
+        .Denied => "EACCES: permission denied",
+        .NotDir => "ENOTDIR: not a directory",
+        .IsDir => "EISDIR: illegal operation on a directory",
+        _ => std.sys.IoKind.message(e.kind),
+    }
+    let path: str = e.path.clone()
+    "$kind, $operation '$path'"
+}
+
+/// The canonical location; missing trailing names are kept as written.
+/// A loop or a refused directory is an error, never the unchecked spelling.
+fn fs_real_or_missing(path: str) -> std.Result<str, str> needs { std.sys.Fs } {
+    let missing: Vec<str> = Vec.new()
+    let current = path.clone()
+    loop {
+        let found: Option<str> = try {
+            let real = std.sys.Fs.resolve(current)?
+            if std.sys.Fs.exists(real)? { .Some(real) } else { .None }
+        } catch {
+            e => {
+                if !(e.kind is std.sys.IoKind.NotFound) && !(e.kind is std.sys.IoKind.NotDir) {
+                    return .Err(fs_error_text(e, "realpath"))
+                }
+                .None
+            },
+        }
+        let parent = fs_dirname(current)
+        let base: str = match found {
+            .Some { value } => value.clone(),
+            .None => {
+                if parent != current {
+                    missing.push(fs_basename(current))
+                    current = parent
+                    continue
+                }
+                current.clone()
+            },
+        }
+        let out = base
+        let i = missing.len()
+        while i > 0u64 {
+            i -= 1u64
+            out = std.path.join(out, missing[i])
+        }
+        return .Ok(out)
+    }
+}
+
+fn fs_is_hex_run(s: str, from: u64, len: u64) -> bool {
+    for i in from..(from + len) {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+// A version 4 UUID in lower case.
+fn fs_is_uuid(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    if s.byte(8u64) != '-' || s.byte(13u64) != '-' || s.byte(18u64) != '-' || s.byte(23u64) != '-' { return false }
+    let variant = s.byte(19u64)
+    s.byte(14u64) == '4' && (variant == '8' || variant == '9' || variant == 'a' || variant == 'b')
+        && fs_is_hex_run(s, 0u64, 8u64) && fs_is_hex_run(s, 9u64, 4u64) && fs_is_hex_run(s, 15u64, 3u64)
+        && fs_is_hex_run(s, 20u64, 3u64) && fs_is_hex_run(s, 24u64, 12u64)
+}
+
+// `<prefix><uuid><suffix>`, all lower case.
+fn fs_wraps_uuid(name: str, prefix: str, suffix: str) -> bool {
+    name.len() == prefix.len() + 36u64 + suffix.len() && name.starts_with(prefix) && name.ends_with(suffix)
+        && fs_is_uuid(name[prefix.len()..(prefix.len() + 36u64)])
+}
+
+fn fs_is_env_file(path: str) -> bool {
+    let name = std.text.lower(fs_basename(path))
+    name == ".env" || name.starts_with(".env.")
+}
+
+fn fs_is_credential_temp(path: str, directory: str, auth_base: str) -> bool {
+    if fs_dirname(fs_normal(path)) != fs_normal(directory) { return false }
+    let name = std.text.lower(fs_basename(path))
+    if name.starts_with(".auth.json.tmp-") {
+        let rest = name[15u64..name.len()]
+        let digits = !rest.is_empty()
+        for i in 0..rest.len() {
+            if rest.byte(i) < '0' || rest.byte(i) > '9' { digits = false }
+        }
+        if digits { return true }
+    }
+    for owner in ["chatgpt", "github-copilot", "xai"] {
+        if fs_wraps_uuid(name, "$owner-credentials.json.", ".tmp") { return true }
+    }
+    let prefix: str = "${std.text.lower(auth_base)}.tmp-"
+    name.starts_with(prefix) && fs_is_uuid(name[prefix.len()..name.len()])
+}
+
+// Plugin secrets: `core-plugin-data/<id>` and `plugins/<id>/data`.
+fn fs_is_plugin_credential(path: str, data_dir: str) -> bool {
+    let file = fs_normal(path)
+    let name = std.text.lower(fs_basename(file))
+    if name != "credentials.json" && !fs_wraps_uuid(name, ".credentials.json-", ".tmp") { return false }
+    let folder = fs_dirname(file)
+    let data = fs_normal(data_dir)
+    if !fs_is_within(folder, data) || folder == data { return false }
+    let parts = std.text.lower(fs_relative(folder, data)).split("/")
+    (parts.len() == 2u64 && parts[0u64] == "core-plugin-data")
+        || (parts.len() == 3u64 && parts[0u64] == "plugins" && parts[2u64] == "data")
+}
+
+fn fs_credential_files(auth_file: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(auth_file.clone())
+    let dir = fs_dirname(auth_file)
+    for name in ["chatgpt-credentials.json", "github-copilot-credentials.json", "xai-credentials.json"] {
+        out.push(std.path.join(dir, name))
+    }
+    out
+}
+
+// Each protected home location under every spelling that exists on disk.
+fn fs_home_locations(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let listings: Map<str, Vec<str>> = Map.new()
+    let out: Vec<str> = Vec.new()
+    for location in FS_SENSITIVE_HOME_PATHS.split("\n") {
+        let candidates: Vec<str> = Vec.new()
+        candidates.push(home.clone())
+        for segment in location.split("/") {
+            let folded = std.text.lower(segment)
+            let next: Vec<str> = Vec.new()
+            for parent in candidates {
+                if !listings.contains(parent) {
+                    let names: Vec<str> = Vec.new()
+                    try {
+                        for entry in std.sys.Fs.list(parent)? { names.push(entry.name.clone()) }
+                    } catch { std.sys.IoError { .. } => {} }
+                    listings.insert(parent.clone(), names)
+                }
+                let found = false
+                if listings.lookup(parent) is .Some(names) {
+                    for name in names {
+                        if std.text.lower(name) == folded {
+                            next.push(std.path.join(parent, name))
+                            found = true
+                        }
+                    }
+                }
+                if !found { next.push(std.path.join(parent, segment)) }
+            }
+            candidates = next
+        }
+        for candidate in candidates { out.push(candidate.clone()) }
+    }
+    out
+}
+
+// One snapshot of the protected locations, per resolution or walk.
+struct FsGuard {
+    home: str,
+    home_roots: Vec<str>,
+    files: Vec<str>,
+    auth_file: str,
+    auth_dir: str,
+    data: str,
+    data_real: str,
+}
+
+// A broken protected root keeps its named location denied.
+fn fs_protected_real(path: str) -> str needs { std.sys.Fs } {
+    match fs_real_or_missing(path) {
+        .Ok { value } => value.clone(),
+        .Err(_) => path.clone(),
+    }
+}
+
+fn FsGuard.of(context: FsContext) -> FsGuard needs { std.sys.Fs } {
+    let auth_file = fs_normal(context.paths.auth_file)
+    let home_roots: Vec<str> = Vec.new()
+    for named in fs_home_locations(context.home) {
+        home_roots.push(named.clone())
+        home_roots.push(fs_protected_real(named))
+    }
+    let files: Vec<str> = Vec.new()
+    for named in fs_credential_files(auth_file) {
+        files.push(named.clone())
+        files.push(fs_protected_real(named))
+    }
+    FsGuard {
+        home: context.home.clone(),
+        home_roots,
+        files,
+        auth_dir: fs_protected_real(fs_dirname(auth_file)),
+        auth_file,
+        data: context.paths.data.clone(),
+        data_real: fs_protected_real(context.paths.data),
+    }
+}
+
+fn FsGuard.denies(guard: FsGuard, path: str) -> bool {
+    let file = fs_normal(path)
+    for root in ["/proc", "/sys", "/dev"] {
+        if fs_is_within(file, root) { return true }
+    }
+    if fs_is_env_file(file) { return true }
+    let folded = std.text.lower(file)
+    for root in guard.home_roots {
+        if fs_is_within(folded, std.text.lower(root)) { return true }
+    }
+    for root in guard.files {
+        if fs_is_within(file, root) { return true }
+    }
+    let auth_base = fs_basename(guard.auth_file)
+    if fs_is_credential_temp(file, fs_dirname(guard.auth_file), auth_base) { return true }
+    if fs_is_credential_temp(file, guard.auth_dir, auth_base) { return true }
+    fs_is_plugin_credential(file, guard.data) || fs_is_plugin_credential(file, guard.data_real)
+}
+
+fn FsGuard.checked(guard: FsGuard, absolute: str) -> std.Result<str, str> needs { std.sys.Fs } {
+    let refusal: str = "Access denied: $absolute is a protected location. Learner file tools cannot open it. Do not paste credentials or private transcripts into chat. Use another source or a manually reviewed, non-sensitive excerpt."
+    if guard.denies(absolute) { return .Err(refusal) }
+    let real: str = match fs_real_or_missing(absolute) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return .Err(error.clone()),
+    }
+    if guard.denies(real) { return .Err(refusal) }
+    .Ok(real)
+}
+
+fn fs_expand_folder(folder: str, home: str) -> Option<str> {
+    if folder == "~" { return .Some(home.clone()) }
+    if folder.starts_with("~/") { return .Some(fs_normal("$home/${folder[2u64..folder.len()]}")) }
+    if !std.path.is_abs(folder) { return .None }
+    .Some(fs_normal(folder))
+}
+
+// A folder that exists, is a directory and can be listed.
+fn fs_usable_folder(folder: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let real = std.sys.Fs.resolve(folder)?
+        let _ = std.sys.Fs.list(real)?
+        .Some(real)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The current preferences, with unmounted or unreadable folders counted out.
+pub fn resolve_fs_policy(context: FsContext) -> std.Result<FsPolicy, str> needs { std.sys.Fs } {
+    let read = read_file_access_settings(context.paths)
+    if !read.ok { return .Err(read.error.clone()) }
+    let folders: Vec<str> = Vec.new()
+    let wanted: Vec<str> = Vec.new()
+    for folder in read.settings.folders {
+        match fs_expand_folder(folder, context.home) {
+            .Some { value } => wanted.push(value.clone()),
+            .None => return .Err(FS_POLICY_UNREADABLE),
+        }
+    }
+    if !read.settings.restricted { return .Ok(FsPolicy { restricted: false, folders, unavailable: 0u64 }) }
+    let unavailable: u64 = 0u64
+    for folder in wanted {
+        let real: str = match fs_usable_folder(folder) {
+            .Some { value } => value.clone(),
+            .None => {
+                unavailable += 1u64
+                continue
+            },
+        }
+        let covered = false
+        for root in folders {
+            if fs_is_within(real, root) { covered = true }
+        }
+        if covered { continue }
+        let kept: Vec<str> = Vec.new()
+        for root in folders {
+            if !fs_is_within(root, real) { kept.push(root.clone()) }
+        }
+        kept.push(real)
+        folders = kept
+    }
+    .Ok(FsPolicy { restricted: true, folders, unavailable })
+}
+
+fn fs_guard_policy(absolute: str, policy: FsPolicy) -> std.Result<str, str> needs { std.sys.Fs } {
+    let canonical: str = match fs_real_or_missing(absolute) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return .Err(error.clone()),
+    }
+    if !policy.restricted { return .Ok(canonical) }
+    for folder in policy.folders {
+        if fs_is_within(canonical, folder) { return .Ok(canonical) }
+    }
+    .Err("Access denied: $absolute is outside the allowed folders, or no allowed folders are available. Use ls without a path to list allowed folders, or ask the learner to adjust File access in Settings → Agent → Tools.")
+}
+
+/// Relative or absent is home, a leading `~` expands, `~user` stays literal.
+/// Returns the checked canonical location to do IO on. Not a guard against
+/// another process changing the tree meanwhile.
+pub fn resolve_source_path(context: FsContext, path: str, policy: FsPolicy) -> std.Result<str, str> needs { std.sys.Fs } {
+    if path.contains("\0") { return .Err("Access denied: a path cannot contain a NUL byte.") }
+    let home = context.home.clone()
+    let resolved: str = if path.is_empty() {
+        home
+    } else if path == "~" || path.starts_with("~/") {
+        fs_normal("$home${path[1u64..path.len()]}")
+    } else {
+        fs_normal(std.path.join(home, path))
+    }
+    let guard = FsGuard.of(context)
+    match guard.checked(resolved) {
+        .Ok { value } => fs_guard_policy(value, policy),
+        .Err { error } => .Err(error.clone()),
+    }
+}
+
+pub struct FsRoots {
+    pub roots: Vec<str>,
+    pub notices: Vec<str>,
+    pub multi_root: bool,
+}
+
+/// An explicit path, else home, else every usable allowed folder.
+pub fn source_search_roots(context: FsContext, path: str, policy: FsPolicy) -> std.Result<FsRoots, str> needs { std.sys.Fs } {
+    let roots: Vec<str> = Vec.new()
+    let notices: Vec<str> = Vec.new()
+    if !path.is_empty() || !policy.restricted {
+        match resolve_source_path(context, path, policy) {
+            .Ok { value } => roots.push(value.clone()),
+            .Err { error } => return .Err(error.clone()),
+        }
+        return .Ok(FsRoots { roots, notices, multi_root: false })
+    }
+    if policy.unavailable > 0u64 {
+        let n = policy.unavailable
+        notices.push("Skipped $n unavailable allowed folder(s). Check File access settings")
+    }
+    let protected_roots: u64 = 0u64
+    for folder in policy.folders {
+        match resolve_source_path(context, folder, policy) {
+            .Ok { value } => roots.push(value.clone()),
+            .Err(_) => protected_roots += 1u64,
+        }
+    }
+    if protected_roots > 0u64 {
+        notices.push("Skipped $protected_roots protected allowed folder(s); sensitive-location denials cannot be overridden")
+    }
+    if roots.is_empty() {
+        return .Err("Access denied: no accessible allowed folders. Add or repair folders in Settings → Agent → Tools → File access.")
+    }
+    .Ok(FsRoots { roots, notices, multi_root: true })
+}
+
+/// Whole lines up to 50KB.
+fn fs_cap_output(lines: Vec<str>) -> (str, bool) {
+    let out: str = ""
+    for i in 0..lines.len() {
+        let line = lines.get_view(i)
+        if line is .Some(text) {
+            let size = out.len() + text.len + if i > 0u64 { 1u64 } else { 0u64 }
+            if size > FS_MAX_OUTPUT_BYTES { return (out, true) }
+            if i > 0u64 { out.push("\n") }
+            out.push(text)
+        }
+    }
+    (out, false)
+}
+
+fn fs_expand_braces(pattern: str, mut out: Vec<str>) -> bool {
+    let open: u64 = pattern.find("{") catch { NotFound => {
+        out.push(pattern.clone())
+        return out.len() <= FS_MAX_BRACE_ALTERNATIVES
+    } }
+    let close: u64 = pattern.find_from("}", open) catch { NotFound => {
+        out.push(pattern.clone())
+        return out.len() <= FS_MAX_BRACE_ALTERNATIVES
+    } }
+    let before = pattern[0u64..open].clone()
+    let after = pattern[(close + 1u64)..pattern.len()].clone()
+    let inner: str = pattern[(open + 1u64)..close].clone()
+    for alternative in inner.split(",") {
+        if !fs_expand_braces("$before$alternative$after", mut out) { return false }
+    }
+    true
+}
+
+// `*` stays within a segment, `**` crosses `/`, `?` is one unit.
+fn fs_glob_source(glob: str) -> str {
+    let out: str = "^"
+    let at: u64 = 0u64
+    while at < glob.len() {
+        let c = glob.byte(at)
+        if c == '*' {
+            if at + 1u64 < glob.len() && glob.byte(at + 1u64) == '*' {
+                at += 1u64
+                if at + 1u64 < glob.len() && glob.byte(at + 1u64) == '/' {
+                    out.push("(?:[\\s\\S]*/)?")
+                    at += 1u64
+                } else {
+                    out.push("[\\s\\S]*")
+                }
+            } else {
+                out.push("[^/]*")
+            }
+        } else if c == '?' {
+            out.push("[^/]")
+        } else {
+            if regex_is_special(c) { out.push("\\") }
+            out.push_byte(c)
+        }
+        at += 1u64
+    }
+    out.push("$")
+    out
+}
+
+fn regex_is_special(c: u8) -> bool {
+    for special in ".*+?^$(){}|[]\\".chars() {
+        if special == c.to_u32() { return true }
+    }
+    false
+}
+
+struct FsGlobAlternative {
+    regex: Regex,
+    /// A pattern without `/` matches the basename at any depth.
+    on_basename: bool,
+}
+
+struct FsGlob {
+    alternatives: Vec<FsGlobAlternative>,
+}
+
+fn FsGlob.compile(pattern: str) -> std.Result<FsGlob, str> {
+    let expanded: Vec<str> = Vec.new()
+    if pattern.len() > 4096u64 || !fs_expand_braces(pattern, mut expanded) {
+        return .Err("Glob pattern is too large: at most 4096 bytes and 256 brace alternatives")
+    }
+    let alternatives: Vec<FsGlobAlternative> = Vec.new()
+    for i in 0..expanded.len() {
+        let alternative: str = expanded[i].clone()
+        let on_basename = !alternative.contains("/")
+        let effective: str = alternative.clone()
+        if !on_basename {
+            if !effective.starts_with("/") && !effective.starts_with("**/") && effective != "**" {
+                effective = "**/$effective"
+            }
+            if effective.starts_with("/") { effective = effective[1u64..effective.len()].clone() }
+        }
+        match Regex.compile(fs_glob_source(effective), false) {
+            .Ok { value } => alternatives.push(FsGlobAlternative { regex: value.clone(), on_basename }),
+            .Err { error } => return .Err(error.clone()),
+        }
+    }
+    .Ok(FsGlob { alternatives })
+}
+
+fn FsGlob.matches(glob: FsGlob, relative: str, deadline_ns: u64) -> bool needs { std.sys.Clock } {
+    let base = fs_basename(relative)
+    for i in 0..glob.alternatives.len() {
+        if glob.alternatives.get_view(i) is .Some(alternative) {
+            let text: str = if alternative.on_basename { base.clone() } else { relative.clone() }
+            if alternative.regex.test(text, deadline_ns) is .Some(true) { return true }
+        }
+    }
+    false
+}
+
+struct FsFrame {
+    dir: str,
+    entries: Vec<std.sys.DirEntry>,
+    at: u64,
+}
+
+/// Depth-first over the regular files under a root, never following a link nor
+/// entering `node_modules`, `.git`, `Library`, `.Trash` or a protected place.
+struct FsWalk {
+    guard: FsGuard,
+    frames: Vec<FsFrame>,
+    deadline_ns: u64,
+    timed_out: bool,
+    aborted: bool,
+}
+
+fn fs_walk_deadline() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + FS_WALK_TIMEOUT_MS * 1_000_000u64
+}
+
+fn fs_listing(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new() }
+}
+
+fn FsWalk.start(context: FsContext, root: str, policy: FsPolicy, deadline_ns: u64) -> std.Result<FsWalk, str> needs { std.sys.Fs } {
+    let guard = FsGuard.of(context)
+    let named = fs_normal(root)
+    let real: str = match guard.checked(named) {
+        .Ok { value } => match fs_guard_policy(value, policy) {
+            .Ok { value: inner } => inner.clone(),
+            .Err { error } => return .Err(error.clone()),
+        },
+        .Err { error } => return .Err(error.clone()),
+    }
+    let frames: Vec<FsFrame> = Vec.new()
+    frames.push(FsFrame { entries: fs_listing(real), dir: real, at: 0u64 })
+    .Ok(FsWalk { guard, frames, deadline_ns, timed_out: false, aborted: false })
+}
+
+/// The next file, or `None` when the walk is done, late or cancelled.
+fn FsWalk.next(mut walk: FsWalk) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        if std.sys.Clock.now() > walk.deadline_ns {
+            walk.timed_out = true
+            return .None
+        }
+        if std.tasks.scope_cancelled() {
+            walk.aborted = true
+            return .None
+        }
+        if walk.frames.is_empty() { return .None }
+        let top = walk.frames.len() - 1u64
+        let at = walk.frames[top].at
+        if at >= walk.frames[top].entries.len() {
+            let _ = walk.frames.pop() catch { NotFound => break }
+            continue
+        }
+        walk.frames[top].at = at + 1u64
+        let name: str = walk.frames[top].entries[at].name.clone()
+        let kind = walk.frames[top].entries[at].kind
+        let full = std.path.join(walk.frames[top].dir, name)
+        if kind is std.sys.FileKind.Dir {
+            if name == "node_modules" || name == ".git" || name == "Library" || name == ".Trash" { continue }
+            if walk.guard.denies(full) { continue }
+            walk.frames.push(FsFrame { entries: fs_listing(full), dir: full, at: 0u64 })
+        } else if kind is std.sys.FileKind.File {
+            if walk.guard.denies(full) { continue }
+            return .Some(full)
+        }
+    }
+    .None
+}

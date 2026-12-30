@@ -1,0 +1,66 @@
+namespace core
+
+// `sessions-expected.json` was recorded from the old search engine by
+// `tests/fixtures/tool-fs/gen.ts`.
+
+fn ts_text(result: ToolReturn) -> str {
+    match result {
+        .Json { value } => write_json_compact(value),
+        _ => "",
+    }
+}
+
+fn ts_error(result: ToolReturn) -> str {
+    let outcome = tool_outcome("t", result)
+    if !outcome.is_error { return "" }
+    let first = list_at(blocks_to_json(outcome.content), 0u64) ?? std.json.Value.Null
+    json_get_plain(first, "text") ?? ""
+}
+
+fn ts_ran(sql: str) -> ToolReturn {
+    ToolReturn.Json { value: json_str(sql) }
+}
+
+test "grep_sessions finds what the old search found" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("toolsessions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let none = run_grep_sessions_tool(base, tf_args("pattern", "chain"))
+        assert ts_text(none).contains("\"sessions\":0")
+        let fixture = tf_fixture("sessions.json")?
+        let expected = tf_fixture("sessions-expected.json")?
+        let chats = chats_dir(base)
+        std.sys.Fs.make_dir_all(chats)?
+        for chat in json_items(obj_get(fixture, "chats") ?? std.json.Value.Null) {
+            let id = tf_plain(chat, "id")
+            std.sys.write_text(std.path.join(chats, "$id.json"), write_json_compact(chat))?
+        }
+        let index: u64 = 0u64
+        for args in json_items(obj_get(fixture, "cases") ?? std.json.Value.Null) {
+            let want = list_at(expected, index) ?? std.json.Value.Null
+            let result = run_grep_sessions_tool(base, args)
+            let case = write_json_compact(args)
+            if obj_get(want, "error") is .Some(_) {
+                std.test.assert_eq_str("case $index $case", ts_error(result), tf_plain(want, "error"))
+            } else {
+                std.test.assert_eq_str("case $index $case", ts_text(result), tf_plain(want, "text"))
+            }
+            index += 1u64
+        }
+        assert index == list_len(expected)
+    }
+}
+
+test "session tools register and query_sessions passes on only SELECT or WITH" {
+    let registry = ToolRegistry.new()
+    assert register_grep_sessions_tool(mut registry) is .Ok(_)
+    assert register_query_sessions_tool(mut registry) is .Ok(_)
+    assert registry.has("grep_sessions") && registry.has("query_sessions")
+    for sql in ["SELECT 1", "  -- c\n /* d */ with x as (select 1) select * from x"] {
+        assert ts_error(run_query_sessions_tool(tf_args("sql", sql), ts_ran)) == ""
+    }
+    for sql in ["DELETE FROM events", "PRAGMA table_info(events)", "SELECTX", "/* SELECT", "", "SELECT\0"] {
+        assert ts_error(run_query_sessions_tool(tf_args("sql", sql), ts_ran)) != ""
+    }
+}

@@ -1,0 +1,655 @@
+namespace core
+
+// JavaScript regular expressions without the `u` flag, matched on UTF-16 units
+// by a Pike VM, so a model-written pattern cannot backtrack. Backreferences and
+// lookaround are refused.
+
+// Most instructions a pattern may compile to; counted repeats are copied out.
+const REGEX_MAX_PROGRAM: u64 = 8000u64
+const REGEX_MAX_DEPTH: u64 = 100u64
+
+@derive(Copy)
+enum ReInstr {
+    Unit { c: u32 },
+    Any,
+    Class { at: u64 },
+    Split { x: i64, y: i64 },
+    Jmp { x: i64 },
+    Bol,
+    Eol,
+    WordB,
+    NotWordB,
+    Match,
+}
+
+struct ReClass {
+    ranges: Vec<(u32, u32)>,
+    negated: bool,
+}
+
+pub struct Regex {
+    program: Vec<ReInstr>,
+    classes: Vec<ReClass>,
+    ignore_case: bool,
+    /// Set when the whole pattern is one case-sensitive literal.
+    literal: Option<str>,
+}
+
+pub fn utf16_code_units(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let at: u64 = 0u64
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        if c > 0xffffu32 {
+            let v = c - 0x10000u32
+            out.push(0xd800u32 + (v >> 10u32))
+            out.push(0xdc00u32 + (v & 0x3ffu32))
+        } else {
+            out.push(c)
+        }
+        at += d.len
+    }
+    out
+}
+
+fn re_canonical(c: u32) -> u32 {
+    let scalar = match std.text.Char.check(c) {
+        .Some { value } => value,
+        .None => return c,
+    }
+    let up: u32 = std.text.upper_char(scalar)
+    if up > 0xffffu32 || (c >= 128u32 && up < 128u32) { return c }
+    up
+}
+
+struct ReParser {
+    units: Vec<u32>,
+    at: u64,
+    classes: Vec<ReClass>,
+    depth: u64,
+    named_groups: bool,
+}
+
+fn re_peek(p: ReParser, ahead: u64) -> u32 {
+    p.units.get_cloned(p.at + ahead) ?? 0xffffffffu32
+}
+
+fn re_is_digit(c: u32) -> bool { c >= 48u32 && c <= 57u32 }
+
+fn re_hex(c: u32) -> Option<u32> {
+    if re_is_digit(c) { return .Some(c - 48u32) }
+    if c >= 97u32 && c <= 102u32 { return .Some(c - 87u32) }
+    if c >= 65u32 && c <= 70u32 { return .Some(c - 55u32) }
+    .None
+}
+
+fn re_ascii_letter(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+}
+
+fn re_digit_ranges() -> Vec<(u32, u32)> {
+    let r: Vec<(u32, u32)> = Vec.new()
+    r.push((48u32, 57u32))
+    r
+}
+
+fn re_word_ranges() -> Vec<(u32, u32)> {
+    let r: Vec<(u32, u32)> = Vec.new()
+    for pair in [(48u32, 57u32), (65u32, 90u32), (95u32, 95u32), (97u32, 122u32)] { r.push(pair) }
+    r
+}
+
+fn re_space_ranges() -> Vec<(u32, u32)> {
+    let r: Vec<(u32, u32)> = Vec.new()
+    for pair in [
+        (9u32, 13u32), (32u32, 32u32), (160u32, 160u32), (5760u32, 5760u32), (8192u32, 8202u32),
+        (8232u32, 8233u32), (8239u32, 8239u32), (8287u32, 8287u32), (12288u32, 12288u32), (65279u32, 65279u32),
+    ] { r.push(pair) }
+    r
+}
+
+// The ranges of `\d`, `\w`, `\s` and their complements.
+fn re_escape_set(c: u32) -> Option<Vec<(u32, u32)>> {
+    let lower: u32 = if re_ascii_letter(c) { c | 32u32 } else { c }
+    let ranges: Vec<(u32, u32)> = if lower == 100u32 {
+        re_digit_ranges()
+    } else if lower == 119u32 {
+        re_word_ranges()
+    } else if lower == 115u32 {
+        re_space_ranges()
+    } else {
+        return .None
+    }
+    if c >= 97u32 { return .Some(ranges) }
+    let out: Vec<(u32, u32)> = Vec.new()
+    let from: u32 = 0u32
+    for pair in ranges {
+        if pair.0 > from { out.push((from, pair.0 - 1u32)) }
+        from = pair.1 + 1u32
+    }
+    if from <= 0xffffu32 { out.push((from, 0xffffu32)) }
+    .Some(out)
+}
+
+// A character escape after `\`, with `p.at` on the escaped unit.
+fn re_char_escape(mut p: ReParser) -> u32 fails { ReError } {
+    if p.at >= p.units.len() { fail ReError { reason: "\\ at end of pattern" } }
+    let c = re_peek(p, 0u64)
+    p.at += 1u64
+    if c == 'n' { return 10u32 }
+    if c == 'r' { return 13u32 }
+    if c == 't' { return 9u32 }
+    if c == 'f' { return 12u32 }
+    if c == 'v' { return 11u32 }
+    if c == 'c' {
+        let next = re_peek(p, 0u64)
+        if re_ascii_letter(next) {
+            p.at += 1u64
+            return next % 32u32
+        }
+        p.at -= 1u64
+        return 92u32
+    }
+    if c == 'x' || c == 'u' {
+        let digits: u64 = if c == 'x' { 2u64 } else { 4u64 }
+        let value: u32 = 0u32
+        for i in 0..digits {
+            match re_hex(re_peek(p, i)) {
+                .Some { value: h } => value = value * 16u32 + h,
+                .None => return c,
+            }
+        }
+        p.at += digits
+        return value
+    }
+    if c == '0' && !re_is_digit(re_peek(p, 0u64)) { return 0u32 }
+    if re_is_digit(c) { fail ReError { reason: "Backreferences and octal escapes are not supported" } }
+    if c == 'k' && p.named_groups { fail ReError { reason: "Backreferences are not supported" } }
+    c
+}
+
+struct ReError {
+    reason: str,
+}
+
+fn re_class_atom(mut p: ReParser, mut ranges: Vec<(u32, u32)>) -> Option<u32> fails { ReError } {
+    let c = re_peek(p, 0u64)
+    p.at += 1u64
+    if c != '\\' { return .Some(c) }
+    if re_peek(p, 0u64) == 'b' {
+        p.at += 1u64
+        return .Some(8u32)
+    }
+    if re_escape_set(re_peek(p, 0u64)) is .Some(set) {
+        p.at += 1u64
+        for pair in set { ranges.push(pair) }
+        return .None
+    }
+    if re_peek(p, 0u64) == '-' {
+        p.at += 1u64
+        return .Some(45u32)
+    }
+    .Some(re_char_escape(mut p)?)
+}
+
+// `p.at` is just past `[`.
+fn re_class(mut p: ReParser) -> ReClass fails { ReError } {
+    let negated = re_peek(p, 0u64) == '^'
+    if negated { p.at += 1u64 }
+    let ranges: Vec<(u32, u32)> = Vec.new()
+    loop {
+        if p.at >= p.units.len() { fail ReError { reason: "Unterminated character class" } }
+        if re_peek(p, 0u64) == ']' {
+            p.at += 1u64
+            break
+        }
+        let first = re_class_atom(mut p, mut ranges)?
+        if re_peek(p, 0u64) == '-' && p.at + 1u64 < p.units.len() && re_peek(p, 1u64) != ']' {
+            p.at += 1u64
+            let second = re_class_atom(mut p, mut ranges)?
+            match first {
+                .Some { value: lo } => match second {
+                    .Some { value: hi } => {
+                        if lo > hi { fail ReError { reason: "Range out of order in character class" } }
+                        ranges.push((lo, hi))
+                    },
+                    .None => {
+                        ranges.push((lo, lo))
+                        ranges.push((45u32, 45u32))
+                    },
+                },
+                .None => {
+                    ranges.push((45u32, 45u32))
+                    if second is .Some(hi) { ranges.push((hi, hi)) }
+                },
+            }
+        } else if first is .Some(one) {
+            ranges.push((one, one))
+        }
+        if ranges.len() > REGEX_MAX_PROGRAM { fail ReError { reason: "Regular expression too large" } }
+    }
+    ReClass { ranges, negated }
+}
+
+// A decimal count at `from`, saturated, with the position after it.
+fn re_count(p: ReParser, from: u64) -> Option<(u64, u64)> {
+    let at = from
+    let value: u64 = 0u64
+    while re_is_digit(p.units.get_cloned(at) ?? 0u32) {
+        if value < 1_000_000u64 { value = value * 10u64 + ((p.units.get_cloned(at) ?? 48u32) - 48u32).to_u64() }
+        at += 1u64
+    }
+    if at == from { .None } else { .Some((value, at)) }
+}
+
+struct ReRepeat {
+    min: u64,
+    /// `None` is unbounded.
+    max: Option<u64>,
+    end: u64,
+}
+
+// The `{n}`, `{n,}` or `{n,m}` at `p.at`; anything else is a literal brace.
+fn re_braces(p: ReParser) -> Option<ReRepeat> {
+    if re_peek(p, 0u64) != '{' { return .None }
+    let (min, after) = match re_count(p, p.at + 1u64) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let next = p.units.get_cloned(after) ?? 0u32
+    if next == '}' { return .Some(ReRepeat { min, max: .Some(min), end: after + 1u64 }) }
+    if next != ',' { return .None }
+    if (p.units.get_cloned(after + 1u64) ?? 0u32) == '}' { return .Some(ReRepeat { min, max: .None, end: after + 2u64 }) }
+    let (max, end) = match re_count(p, after + 1u64) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if (p.units.get_cloned(end) ?? 0u32) != '}' { return .None }
+    .Some(ReRepeat { min, max: .Some(max), end: end + 1u64 })
+}
+
+fn re_append(mut to: Vec<ReInstr>, from: Vec<ReInstr>) fails { ReError } {
+    if to.len() + from.len() > REGEX_MAX_PROGRAM { fail ReError { reason: "Regular expression too large" } }
+    for i in 0..from.len() { to.push(from[i]) }
+}
+
+// `x` is the preferred branch.
+fn re_split(enter: i64, skip: i64, lazy: bool) -> ReInstr {
+    if lazy { ReInstr.Split { x: skip, y: enter } } else { ReInstr.Split { x: enter, y: skip } }
+}
+
+fn re_star(frag: Vec<ReInstr>, lazy: bool) -> Vec<ReInstr> fails { ReError } {
+    let out: Vec<ReInstr> = Vec.new()
+    let n = frag.len().to_i64()
+    out.push(re_split(1i64, n + 2i64, lazy))
+    re_append(mut out, frag)?
+    out.push(ReInstr.Jmp { x: -(n + 1i64) })
+    out
+}
+
+fn re_optional(frag: Vec<ReInstr>, lazy: bool) -> Vec<ReInstr> fails { ReError } {
+    let out: Vec<ReInstr> = Vec.new()
+    out.push(re_split(1i64, frag.len().to_i64() + 1i64, lazy))
+    re_append(mut out, frag)?
+    out
+}
+
+// Applies the quantifier at `p.at`, if any, to `atom`.
+fn re_quantified(mut p: ReParser, move atom: Vec<ReInstr>) -> Vec<ReInstr> fails { ReError } {
+    let c = re_peek(p, 0u64)
+    let min: u64 = 0u64
+    let max: Option<u64> = .None
+    if c == '*' {
+        p.at += 1u64
+    } else if c == '+' {
+        min = 1u64
+        p.at += 1u64
+    } else if c == '?' {
+        max = .Some(1u64)
+        p.at += 1u64
+    } else if re_braces(p) is .Some(r) {
+        min = r.min
+        max = r.max
+        if max is .Some(m) {
+            if m < min { fail ReError { reason: "numbers out of order in {} quantifier" } }
+        }
+        p.at = r.end
+    } else {
+        return atom
+    }
+    let lazy = re_peek(p, 0u64) == '?'
+    if lazy { p.at += 1u64 }
+    let out: Vec<ReInstr> = Vec.new()
+    if atom.is_empty() { return out }
+    if min > REGEX_MAX_PROGRAM { fail ReError { reason: "Regular expression too large" } }
+    for _ in 0..min { re_append(mut out, atom)? }
+    match max {
+        .None => re_append(mut out, re_star(atom, lazy)?)?,
+        .Some { value } => {
+            if value - min > REGEX_MAX_PROGRAM { fail ReError { reason: "Regular expression too large" } }
+            let optional = re_optional(atom, lazy)?
+            for _ in 0..(value - min) { re_append(mut out, optional)? }
+        },
+    }
+    out
+}
+
+fn re_one(instr: ReInstr) -> Vec<ReInstr> {
+    let out: Vec<ReInstr> = Vec.new()
+    out.push(instr)
+    out
+}
+
+fn re_class_instr(mut p: ReParser, move class: ReClass) -> ReInstr {
+    p.classes.push(class)
+    ReInstr.Class { at: p.classes.len() - 1u64 }
+}
+
+fn re_nothing_to_repeat(p: ReParser) -> bool {
+    let c = re_peek(p, 0u64)
+    c == '*' || c == '+' || c == '?' || re_braces(p) is .Some(_)
+}
+
+// One term: an assertion, or an atom with its quantifier.
+fn re_term(mut p: ReParser) -> Vec<ReInstr> fails { ReError } {
+    if re_nothing_to_repeat(p) { fail ReError { reason: "Nothing to repeat" } }
+    let c = re_peek(p, 0u64)
+    p.at += 1u64
+    if c == '^' { return re_one(ReInstr.Bol) }
+    if c == '$' { return re_one(ReInstr.Eol) }
+    if c == '.' { return re_quantified(mut p, re_one(ReInstr.Any))? }
+    if c == '[' {
+        let class = re_class(mut p)?
+        let instr = re_class_instr(mut p, move class)
+        return re_quantified(mut p, re_one(instr))?
+    }
+    if c == '(' {
+        if re_peek(p, 0u64) == '?' {
+            let kind = re_peek(p, 1u64)
+            let after = re_peek(p, 2u64)
+            if kind == ':' {
+                p.at += 2u64
+            } else if kind == '=' || kind == '!' || (kind == '<' && (after == '=' || after == '!')) {
+                fail ReError { reason: "Lookaround is not supported" }
+            } else if kind == '<' {
+                p.at += 2u64
+                while p.at < p.units.len() && re_peek(p, 0u64) != '>' { p.at += 1u64 }
+                if p.at >= p.units.len() { fail ReError { reason: "Invalid capture group name" } }
+                p.at += 1u64
+                p.named_groups = true
+            } else {
+                fail ReError { reason: "Invalid group" }
+            }
+        }
+        p.depth += 1u64
+        if p.depth > REGEX_MAX_DEPTH { fail ReError { reason: "Regular expression too large" } }
+        let inner = re_alternation(mut p)?
+        p.depth -= 1u64
+        if re_peek(p, 0u64) != ')' { fail ReError { reason: "Unterminated group" } }
+        p.at += 1u64
+        return re_quantified(mut p, inner)?
+    }
+    if c == '\\' {
+        let next = re_peek(p, 0u64)
+        if next == 'b' {
+            p.at += 1u64
+            return re_one(ReInstr.WordB)
+        }
+        if next == 'B' {
+            p.at += 1u64
+            return re_one(ReInstr.NotWordB)
+        }
+        if re_escape_set(next) is .Some(ranges) {
+            p.at += 1u64
+            let instr = re_class_instr(mut p, ReClass { ranges, negated: false })
+            return re_quantified(mut p, re_one(instr))?
+        }
+        let unit = re_char_escape(mut p)?
+        return re_quantified(mut p, re_one(ReInstr.Unit { c: unit }))?
+    }
+    re_quantified(mut p, re_one(ReInstr.Unit { c }))?
+}
+
+fn re_sequence(mut p: ReParser) -> Vec<ReInstr> fails { ReError } {
+    let out: Vec<ReInstr> = Vec.new()
+    while p.at < p.units.len() && re_peek(p, 0u64) != '|' && re_peek(p, 0u64) != ')' {
+        let term = re_term(mut p)?
+        re_append(mut out, term)?
+    }
+    out
+}
+
+fn re_alternation(mut p: ReParser) -> Vec<ReInstr> fails { ReError } {
+    let branches: Vec<Vec<ReInstr>> = Vec.new()
+    branches.push(re_sequence(mut p)?)
+    let total: u64 = 0u64
+    while re_peek(p, 0u64) == '|' {
+        p.at += 1u64
+        branches.push(re_sequence(mut p)?)
+    }
+    for i in 0..branches.len() { total += branches[i].len() + 2u64 }
+    if total > REGEX_MAX_PROGRAM + 2u64 { fail ReError { reason: "Regular expression too large" } }
+    // Each branch jumps to the end of the whole alternation.
+    let end = total - 2u64
+    let out: Vec<ReInstr> = Vec.new()
+    for i in 0..branches.len() {
+        if i + 1u64 == branches.len() {
+            re_append(mut out, branches[i])?
+        } else {
+            out.push(ReInstr.Split { x: 1i64, y: branches[i].len().to_i64() + 2i64 })
+            re_append(mut out, branches[i])?
+            out.push(ReInstr.Jmp { x: end.to_i64() - out.len().to_i64() })
+        }
+    }
+    out
+}
+
+fn re_literal_text(program: Vec<ReInstr>, pattern_units: Vec<u32>) -> Option<str> {
+    if program.len() != pattern_units.len() + 1u64 { return .None }
+    let text: str = ""
+    let high: Option<u32> = .None
+    for i in 0..pattern_units.len() {
+        let unit = pattern_units[i]
+        match program[i] {
+            .Unit { c } => { if c != unit { return .None } },
+            _ => return .None,
+        }
+        match high {
+            .Some { value } => {
+                std.text.push_scalar(mut text, 0x10000u32 + ((value - 0xd800u32) << 10u32) + (unit - 0xdc00u32))
+                high = .None
+            },
+            .None => {
+                if unit >= 0xd800u32 && unit <= 0xdbffu32 {
+                    high = .Some(unit)
+                } else {
+                    std.text.push_scalar(mut text, unit)
+                }
+            },
+        }
+    }
+    .Some(text)
+}
+
+/// The compile error reads as V8's does.
+pub fn Regex.compile(pattern: str, ignore_case: bool) -> std.Result<Regex, str> {
+    let units = utf16_code_units(pattern)
+    let p = ReParser { units: utf16_code_units(pattern), at: 0u64, classes: Vec.new(), depth: 0u64, named_groups: false }
+    let built: std.Result<Vec<ReInstr>, ReError> = try re_program(mut p)
+    match built {
+        .Ok { value } => {
+            let program: Vec<ReInstr> = value.clone()
+            let literal: Option<str> = if ignore_case { .None } else { re_literal_text(program, units) }
+            let classes: Vec<ReClass> = std.mem.take(mut p.classes)
+            .Ok(Regex { program, classes, ignore_case, literal })
+        },
+        .Err { error } => {
+            let flags: str = if ignore_case { "i" } else { "" }
+            .Err("Invalid regular expression: /$pattern/$flags: ${error.reason}")
+        },
+    }
+}
+
+fn re_program(mut p: ReParser) -> Vec<ReInstr> fails { ReError } {
+    let program = re_alternation(mut p)?
+    if p.at < p.units.len() { fail ReError { reason: "Unmatched ')'" } }
+    program.push(ReInstr.Match)
+    program
+}
+
+fn re_lower(c: u32) -> u32 {
+    match std.text.Char.check(c) {
+        .Some { value } => {
+            let down: u32 = std.text.lower_char(value)
+            down
+        },
+        .None => c,
+    }
+}
+
+fn re_in_class(class: ReClass, c: u32, ignore_case: bool) -> bool {
+    let canon: u32 = if ignore_case { re_canonical(c) } else { c }
+    let lower: u32 = if ignore_case { re_lower(canon) } else { c }
+    let found = false
+    for i in 0..class.ranges.len() {
+        let lo = class.ranges[i].0
+        let hi = class.ranges[i].1
+        if c >= lo && c <= hi {
+            found = true
+        } else if ignore_case {
+            if lo == hi {
+                found = re_canonical(lo) == canon
+            } else {
+                found = (canon >= lo && canon <= hi) || (lower >= lo && lower <= hi && re_canonical(lower) == canon)
+            }
+        }
+        if found { break }
+    }
+    found != class.negated
+}
+
+fn re_word_at(text: Vec<u32>, at: u64) -> bool {
+    if at >= text.len() { return false }
+    let c = text[at]
+    re_ascii_letter(c) || re_is_digit(c) || c == 95u32
+}
+
+struct ReThreads {
+    pcs: Vec<u64>,
+    /// Where the match of each thread began.
+    starts: Vec<u64>,
+    /// The generation each instruction was last added in.
+    seen: Vec<u64>,
+    stack: Vec<u64>,
+}
+
+fn ReThreads.new(size: u64) -> ReThreads {
+    ReThreads { pcs: Vec.new(), starts: Vec.new(), seen: Vec.filled(size, 0u64), stack: Vec.new() }
+}
+
+// Follows the empty moves from `pc`, preferred branch first.
+fn re_add(re: Regex, mut threads: ReThreads, pc: u64, start: u64, text: Vec<u32>, at: u64) {
+    let generation = at + 1u64
+    threads.stack.clear()
+    threads.stack.push(pc)
+    while !threads.stack.is_empty() {
+        let here: u64 = threads.stack.pop() catch { NotFound => break }
+        if threads.seen[here] == generation { continue }
+        threads.seen[here] = generation
+        match re.program[here] {
+            .Jmp { x } => threads.stack.push((here.to_i64() + x).to_u64()),
+            .Split { x, y } => {
+                threads.stack.push((here.to_i64() + y).to_u64())
+                threads.stack.push((here.to_i64() + x).to_u64())
+            },
+            .Bol => { if at == 0u64 { threads.stack.push(here + 1u64) } },
+            .Eol => { if at == text.len() { threads.stack.push(here + 1u64) } },
+            .WordB => {
+                let before = at > 0u64 && re_word_at(text, at - 1u64)
+                if before != re_word_at(text, at) { threads.stack.push(here + 1u64) }
+            },
+            .NotWordB => {
+                let before = at > 0u64 && re_word_at(text, at - 1u64)
+                if before == re_word_at(text, at) { threads.stack.push(here + 1u64) }
+            },
+            _ => {
+                threads.pcs.push(here)
+                threads.starts.push(start)
+            },
+        }
+    }
+}
+
+struct ReFound {
+    /// UTF-16 units, as `RegExp.exec` counts them.
+    span: Option<(u64, u64)>,
+    timed_out: bool,
+}
+
+// The leftmost match of the preferred path; with `any`, the first one reached.
+fn re_search(re: Regex, text: Vec<u32>, any: bool, deadline_ns: u64) -> ReFound needs { std.sys.Clock } {
+    let size = re.program.len()
+    let current = ReThreads.new(size)
+    let next = ReThreads.new(size)
+    let anchored = re.program[0u64] is .Bol
+    let span: Option<(u64, u64)> = .None
+    let work: u64 = 0u64
+    for at in 0..(text.len() + 1u64) {
+        // A new match may start at every position until one is found.
+        if span is .None && (at == 0u64 || !anchored) { re_add(re, mut current, 0u64, at, text, at) }
+        if current.pcs.is_empty() && (span is .Some(_) || anchored) { break }
+        let inside = at < text.len()
+        let c: u32 = if inside { text[at] } else { 0u32 }
+        let canon: u32 = if re.ignore_case { re_canonical(c) } else { c }
+        for i in 0..current.pcs.len() {
+            let pc = current.pcs[i]
+            let takes: bool = match re.program[pc] {
+                .Match => {
+                    // Threads after this one are less preferred.
+                    span = .Some((current.starts[i], at))
+                    break
+                },
+                .Unit { c: want } => inside && (c == want || (re.ignore_case && re_canonical(want) == canon)),
+                .Any => inside && c != 10u32 && c != 13u32 && c != 8232u32 && c != 8233u32,
+                .Class { at: index } => inside && re_in_class(re.classes[index], c, re.ignore_case),
+                _ => false,
+            }
+            if takes { re_add(re, mut next, pc + 1u64, current.starts[i], text, at + 1u64) }
+        }
+        if any && span is .Some(_) { break }
+        work += current.pcs.len() + 1u64
+        if work >= 20_000u64 {
+            work = 0u64
+            if std.sys.Clock.now() > deadline_ns { return ReFound { span: .None, timed_out: true } }
+        }
+        current.pcs.clear()
+        current.starts.clear()
+        let spare: Vec<u64> = std.mem.take(mut current.pcs)
+        current.pcs = std.mem.replace(mut next.pcs, move spare)
+        let spare_starts: Vec<u64> = std.mem.take(mut current.starts)
+        current.starts = std.mem.replace(mut next.starts, move spare_starts)
+        let seen: Vec<u64> = std.mem.take(mut current.seen)
+        current.seen = std.mem.replace(mut next.seen, move seen)
+    }
+    ReFound { span, timed_out: false }
+}
+
+/// `RegExp.test`; `None` when `deadline_ns` (of `std.sys.Clock.now`) passed first.
+pub fn Regex.test(re: Regex, line: str, deadline_ns: u64) -> Option<bool> needs { std.sys.Clock } {
+    if re.literal is .Some(literal) { return .Some(line.contains(literal)) }
+    let found = re_search(re, utf16_code_units(line), true, deadline_ns)
+    if found.timed_out { return .None }
+    .Some(found.span is .Some(_))
+}
+
+/// `RegExp.exec` without captures: the matched range of `units` (from
+/// `utf16_code_units`). The outer `None` is a passed deadline.
+pub fn Regex.exec(re: Regex, line: str, units: Vec<u32>, deadline_ns: u64) -> Option<Option<(u64, u64)>> needs { std.sys.Clock } {
+    if re.literal is .Some(literal) {
+        if !line.contains(literal) { return .Some(.None) }
+    }
+    let found = re_search(re, units, false, deadline_ns)
+    if found.timed_out { return .None }
+    .Some(found.span)
+}

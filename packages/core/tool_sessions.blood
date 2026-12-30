@@ -1,0 +1,878 @@
+namespace core
+
+// `grep_sessions` over the saved chats, and the `query_sessions` declaration.
+// Plugin questions and problems are left out. Blood has no SQL engine, so
+// `query_sessions` only checks the statement and hands it to its executor.
+
+const SESSION_MAX_FILE_BYTES: u64 = 33_554_432u64
+const SESSION_MAX_RESULT_BYTES: u64 = 32_768u64
+const SESSION_MAX_EXCERPT_CHARS: u64 = 500u64
+const SESSION_DEADLINE_MS: u64 = 5_000u64
+const SESSION_MAX_SQL_BYTES: u64 = 16_384u64
+const SESSION_TIMED_OUT: str = "Session search timed out"
+const SESSION_BAD_INPUT: str = "Invalid grep_sessions input:"
+
+pub fn register_grep_sessions_tool(mut registry: ToolRegistry) -> std.Result<(), str> {
+    register_tool(mut registry, "grep_sessions", GREP_SESSIONS_TOOL_DESCRIPTION, GREP_SESSIONS_TOOL_SCHEMA, ExecutionMode.Sequential)
+}
+
+pub fn register_query_sessions_tool(mut registry: ToolRegistry) -> std.Result<(), str> {
+    register_tool(mut registry, "query_sessions", QUERY_SESSIONS_TOOL_DESCRIPTION, QUERY_SESSIONS_TOOL_SCHEMA, ExecutionMode.Sequential)
+}
+
+// --- query_sessions ---
+
+// Skips the white space and comments SQLite allows before a statement.
+fn sql_start(sql: str) -> u64 {
+    let at: u64 = 0u64
+    while at < sql.len() {
+        let c = sql.byte(at)
+        let rest = sql[at..sql.len()].clone()
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12u8 {
+            at += 1u64
+        } else if rest.starts_with("\u{FEFF}") {
+            at += 3u64
+        } else if rest.starts_with("--") {
+            at = sql.find_from("\n", at + 2u64) catch { NotFound => sql.len() - 1u64 }
+            at += 1u64
+        } else if rest.starts_with("/*") {
+            at = sql.find_from("*/", at + 2u64) catch { NotFound => sql.len() - 2u64 }
+            at += 2u64
+        } else {
+            break
+        }
+    }
+    at
+}
+
+fn starts_with_keyword(sql: str, at: u64, keyword: str) -> bool {
+    if at + keyword.len() > sql.len() { return false }
+    for i in 0..keyword.len() {
+        if std.text.ascii_upper(sql.byte(at + i)) != keyword.byte(i) { return false }
+    }
+    let end = at + keyword.len()
+    if end == sql.len() { return true }
+    let next = sql.byte(end)
+    !(next == '_' || (next >= '0' && next <= '9') || (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z'))
+}
+
+/// `execute` receives a statement that starts with `SELECT` or `WITH`. It has
+/// to enforce read-only access and its own time, memory and output bounds.
+pub fn run_query_sessions_tool(args: std.json.Value, execute: (str) -> ToolReturn) -> ToolReturn {
+    let sql = arg_str(args, "sql")
+    if sql.contains("\0") || sql.len() > SESSION_MAX_SQL_BYTES {
+        return fs_failed("SQL must be text of at most 16384 UTF-8 bytes")
+    }
+    let at = sql_start(sql)
+    if !starts_with_keyword(sql, at, "SELECT") && !starts_with_keyword(sql, at, "WITH") {
+        return fs_failed("Expected one read-only SQLite SELECT or WITH statement")
+    }
+    execute(sql)
+}
+
+// --- saved evidence ---
+
+struct EvidenceText {
+    field: str,
+    /// The index of an option or choice label.
+    entry: Option<u64>,
+    text: str,
+}
+
+/// One searchable row: an event of the transcript or a side chat message.
+struct EvidenceRow {
+    message_index: u64,
+    part_index: u64,
+    /// The kind of an event, or the role of a side message.
+    kind: str,
+    /// Empty for an event.
+    thread_id: str,
+    texts: Vec<EvidenceText>,
+}
+
+struct SessionEvidence {
+    events: Vec<EvidenceRow>,
+    side_messages: Vec<EvidenceRow>,
+}
+
+fn evidence_row(message_index: u64, part_index: u64, kind: str) -> EvidenceRow {
+    EvidenceRow { message_index, part_index, kind: kind.clone(), thread_id: "", texts: Vec.new() }
+}
+
+fn add_text(mut row: EvidenceRow, field: str, text: Option<str>) {
+    if text is .Some(value) { row.texts.push(EvidenceText { field: field.clone(), entry: .None, text: value.clone() }) }
+}
+
+fn add_labels(mut row: EvidenceRow, field: str, labels: Vec<str>) {
+    for i in 0..labels.len() {
+        row.texts.push(EvidenceText { field: field.clone(), entry: .Some(i), text: labels[i].clone() })
+    }
+}
+
+// A string with something in it besides white space.
+fn ev_text(value: std.json.Value, key: str) -> Option<str> {
+    let found: str = match json_get_plain(value, key) {
+        .Some { value } => value.clone(),
+        .None => return .None,
+    }
+    if js_trim(found).is_empty() { return .None }
+    .Some(found)
+}
+
+fn ev_object(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    obj_get_obj(value, key)
+}
+
+fn ev_items(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match obj_get_list(value, key) {
+        .Some { value } => json_items(value),
+        .None => Vec.new(),
+    }
+}
+
+fn ev_well_shaped(message: std.json.Value) -> bool {
+    if !message.is_object() || ev_text(message, "id") is .None { return false }
+    let role = json_get_plain(message, "role") ?? ""
+    if role == "assistant" {
+        if obj_get_list(message, "content") is .None { return false }
+        for part in ev_items(message, "content") {
+            if !part.is_object() || json_get_istr(part, "type") is .None { return false }
+            if json_get_plain(part, "type") == .Some("toolCall") {
+                if ev_text(part, "name") is .None || ev_text(part, "id") is .None { return false }
+            }
+        }
+        return true
+    }
+    if role == "user" { return json_get_istr(message, "content") is .Some(_) || obj_get_list(message, "content") is .Some(_) }
+    if role == "toolResult" { return ev_text(message, "toolName") is .Some(_) && ev_text(message, "toolCallId") is .Some(_) }
+    role == "custom" && json_get_istr(message, "customType") is .Some(_)
+}
+
+// A tool call of an assistant message and the result that answers it.
+struct CallOccurrence {
+    owner: u64,
+    name: str,
+    id: str,
+    /// Posed by a plugin question.
+    annotated: bool,
+    result: Option<u64>,
+    /// The result came before the next assistant message.
+    batch_result: bool,
+}
+
+struct Occurrences {
+    calls: Vec<CallOccurrence>,
+    /// By `message:part`.
+    positions: Map<str, u64>,
+}
+
+fn is_annotated(message: std.json.Value, part: u64) -> bool {
+    match obj_get(message, "lhQuestions") {
+        .Some { value } => json_has(value, "$part"),
+        .None => false,
+    }
+}
+
+// Results pair with the closest preceding call of their id.
+fn pair_calls(messages: Vec<std.json.Value>) -> Occurrences {
+    let calls: Vec<CallOccurrence> = Vec.new()
+    let positions: Map<str, u64> = Map.new()
+    // The id's latest call, or `None` when siblings share it.
+    let latest: Map<str, Option<u64>> = Map.new()
+    let latest_assistant: Option<u64> = .None
+    for index in 0..messages.len() {
+        let role = json_get_plain(messages[index], "role") ?? ""
+        if role == "assistant" {
+            latest_assistant = .Some(index)
+            let parts = ev_items(messages[index], "content")
+            let ids: std.Set<str> = std.Set.new()
+            for part in 0..parts.len() {
+                if json_get_plain(parts[part], "type") != .Some("toolCall") { continue }
+                let id: str = json_get_plain(parts[part], "id") ?? ""
+                let at = calls.len()
+                calls.push(CallOccurrence {
+                    owner: index,
+                    name: json_get_plain(parts[part], "name") ?? "",
+                    id: id.clone(),
+                    annotated: is_annotated(messages[index], part),
+                    result: .None,
+                    batch_result: false,
+                })
+                positions.insert("$index:$part", at)
+                if ids.contains(id) {
+                    latest.insert(id.clone(), .None)
+                } else {
+                    ids.insert(id.clone())
+                    latest.insert(id.clone(), .Some(at))
+                }
+            }
+        } else if role == "toolResult" {
+            if obj_get(messages[index], "lhQuestionOccurrence") is .Some(_) { continue }
+            let id: str = json_get_plain(messages[index], "toolCallId") ?? ""
+            let at: u64 = match latest.lookup(id) {
+                .Some { value } => match value {
+                    .Some { value: inner } => inner,
+                    .None => continue,
+                },
+                .None => continue,
+            }
+            if calls[at].result is .Some(_) || calls[at].name != (json_get_plain(messages[index], "toolName") ?? "") || calls[at].id != id { continue }
+            calls[at].result = .Some(index)
+            calls[at].batch_result = latest_assistant == .Some(calls[at].owner)
+        }
+    }
+    Occurrences { calls, positions }
+}
+
+fn rendered_labels(value: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for saved in ev_items(value, key) {
+        if value_as_str(saved) is .Some(raw) {
+            let label: str = decode_internal_str(raw)
+            if !js_trim(label).is_empty() { out.push(label) }
+        } else if ev_text(saved, "label") is .Some(label) {
+            out.push(label.clone())
+        }
+    }
+    out
+}
+
+fn is_error_result(result: std.json.Value) -> bool {
+    obj_get_bool(result, "isError") ?? false
+}
+
+struct QuestionRows {
+    pose: EvidenceRow,
+    answer: Option<EvidenceRow>,
+}
+
+fn question_rows(messages: Vec<std.json.Value>, call: CallOccurrence, block: std.json.Value, part: u64) -> Option<QuestionRows> {
+    let expected = tool_question_kind(call.name)
+    let result: Option<std.json.Value> = match call.result {
+        .Some { value } => .Some(messages[value].clone()),
+        .None => .None,
+    }
+    let saved: Option<std.json.Value> = match result {
+        .Some { value } => match ev_object(value, "details") {
+            .Some { value: details } => {
+                let kind_matches = !json_has(details, "kind") || json_get_plain(details, "kind") == .Some(expected.clone())
+                if ev_text(details, "questionText") is .Some(_) && kind_matches { .Some(details.clone()) } else { .None }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let args: std.json.Value = obj_get(block, "arguments") ?? std.json.Value.Null
+    let input: Option<std.json.Value> = parse_question_input(call.name, args)
+    let question: str = match input {
+        .Some { value } => json_get_plain(value, "question") ?? "",
+        .None => match saved {
+            .Some { value } => ev_text(value, "questionText") ?? "",
+            .None => "",
+        },
+    }
+    if question.is_empty() { return .None }
+    let pose = evidence_row(call.owner, part, "question")
+    add_text(mut pose, "text", .Some(question))
+    if input is .Some(parsed) {
+        add_text(mut pose, "context", ev_text(parsed, "details"))
+        if obj_get(parsed, "options") is .Some(options) {
+            let labels: Vec<str> = Vec.new()
+            for pair in normalize_options_pairs(options) { labels.push(decode_internal_str(pair.0)) }
+            add_labels(mut pose, "options_json", labels)
+        }
+    }
+    let result_index: u64 = match call.result {
+        .Some { value } => value,
+        .None => return .Some(QuestionRows { pose, answer: .None }),
+    }
+    let details: std.json.Value = match saved {
+        .Some { value } => value.clone(),
+        .None => return .Some(QuestionRows { pose, answer: .None }),
+    }
+    let answer = evidence_row(result_index, 0u64, "answer")
+    if obj_get_bool(details, "dismissed") == .Some(true) { return .Some(QuestionRows { pose, answer: .Some(answer) }) }
+    let text = ev_text(details, "text")
+    let choices = rendered_labels(details, "answers")
+    let other = ev_text(details, "other")
+    let thinking_key: str = match obj_get(details, "thinking") {
+        .Some { value } => if value is .Null { "note" } else { "thinking" },
+        .None => "note",
+    }
+    let thinking = ev_text(details, thinking_key)
+    let reading = ev_text(details, "readingThinking")
+    let dont_know = obj_get_bool(details, "dontKnow")
+    let graded = expected == "quiz" && dont_know != .Some(true) && obj_get_bool(details, "correct") is .Some(_)
+    let recorded = text is .Some(_) || !choices.is_empty() || other is .Some(_) || thinking is .Some(_) || reading is .Some(_)
+        || dont_know == .Some(true) || graded || ev_text(details, "answeredAt") is .Some(_)
+    if !recorded { return .Some(QuestionRows { pose, answer: .None }) }
+    let parsed_input: std.json.Value = input ?? std.json.Value.Null
+    let reveal: Option<str> = if expected == "quiz" {
+        if json_has(parsed_input, "explanation") { ev_text(parsed_input, "explanation") } else { ev_text(details, "explanation") }
+    } else if expected == "explain" {
+        if json_has(parsed_input, "correctAnswer") { ev_text(parsed_input, "correctAnswer") } else { ev_text(details, "committed") }
+    } else {
+        .None
+    }
+    add_text(mut answer, "text", text)
+    add_labels(mut answer, "options_json", rendered_labels(details, "options"))
+    add_labels(mut answer, "choices_json", choices)
+    add_text(mut answer, "other_text", other)
+    add_text(mut answer, "thinking", thinking)
+    add_text(mut answer, "reading_thinking", reading)
+    add_text(mut answer, "reveal_text", reveal)
+    .Some(QuestionRows { pose, answer: .Some(answer) })
+}
+
+// Not from a turn that was cut short, nor from a pose the provider lost.
+fn clean_call(messages: Vec<std.json.Value>, call: CallOccurrence, block: std.json.Value, native_errors: Map<str, u64>) -> bool {
+    let owner: std.json.Value = messages[call.owner].clone()
+    let stop = json_get_plain(owner, "stopReason") ?? ""
+    if stop == "aborted" || stop == "error" || stop == "pending" || (stop == "length" && call.result is .None) { return false }
+    if obj_get(block, "argumentsError") is .Some(problem) {
+        if nm_is_truthy(problem) { return false }
+    }
+    if json_get_plain(owner, "provider") != .Some(antigravity_provider()) { return true }
+    let owner_id: str = json_get_plain(owner, "id") ?? ""
+    let terminal: u64 = match native_errors.lookup(antigravity_pose_error_id(owner_id)) {
+        .Some { value } => value,
+        .None => return true,
+    }
+    if terminal <= call.owner { return true }
+    let tail: Vec<std.json.Value> = Vec.new()
+    tail.push(messages[terminal].clone())
+    !native_pose_blocked(owner, tail.view_of())
+}
+
+fn side_rows(record: std.json.Value) -> Option<Vec<EvidenceRow>> {
+    let out: Vec<EvidenceRow> = Vec.new()
+    if obj_get(record, "sideChats") is .None { return .Some(out) }
+    if obj_get_list(record, "sideChats") is .None { return .None }
+    let ids: std.Set<str> = std.Set.new()
+    for thread in ev_items(record, "sideChats") {
+        let id: str = match ev_text(thread, "id") {
+            .Some { value } => value.clone(),
+            .None => return .None,
+        }
+        if obj_get_list(thread, "messages") is .None || ids.contains(id) { return .None }
+        ids.insert(id.clone())
+        let entries = ev_items(thread, "messages")
+        for index in 0..entries.len() {
+            if ev_text(entries[index], "id") is .None { return .None }
+            let text: str = match json_get_plain(entries[index], "text") {
+                .Some { value } => value.clone(),
+                .None => return .None,
+            }
+            let role: str = json_get_plain(entries[index], "role") ?? ""
+            if role != "user" && role != "assistant" { return .None }
+            if obj_get(entries[index], "pending") is .Some(pending) {
+                if nm_is_truthy(pending) { continue }
+            }
+            let row = evidence_row(index, 0u64, role)
+            row.thread_id = id.clone()
+            add_text(mut row, "text", .Some(text))
+            out.push(row)
+        }
+    }
+    .Some(out)
+}
+
+struct ActivePose {
+    call_id: str,
+    solution: Option<str>,
+}
+
+/// The learner-facing evidence of one saved chat, in authored order; `None`
+/// when the record is malformed.
+fn project_session_evidence(record: std.json.Value) -> Option<SessionEvidence> {
+    let messages = ev_items(record, "messages")
+    let identities: std.Set<str> = std.Set.new()
+    for message in messages {
+        if !ev_well_shaped(message) { return .None }
+        if !identities.insert(json_get_plain(message, "id") ?? "") { return .None }
+    }
+    let side_messages: Vec<EvidenceRow> = match side_rows(record) {
+        .Some { value } => value.clone(),
+        .None => return .None,
+    }
+    let paired = pair_calls(messages)
+    let native_errors: Map<str, u64> = Map.new()
+    for index in 0..messages.len() {
+        let message: std.json.Value = messages[index].clone()
+        if json_get_plain(message, "role") == .Some("assistant") && json_get_plain(message, "provider") == .Some(antigravity_provider())
+            && json_get_plain(message, "stopReason") == .Some("error") {
+            native_errors.insert(json_get_plain(message, "id") ?? "", index)
+        }
+    }
+    let events: Vec<EvidenceRow> = Vec.new()
+    // Rows that take their place where the result was saved.
+    let result_rows: Map<u64, EvidenceRow> = Map.new()
+    let active: Option<ActivePose> = .None
+    for index in 0..messages.len() {
+        let message: std.json.Value = messages[index].clone()
+        let role = json_get_plain(message, "role") ?? ""
+        if role == "user" {
+            if json_get_plain(message, "content") is .Some(content) {
+                if !js_trim(content).is_empty() {
+                    let row = evidence_row(index, 0u64, "learner_text")
+                    add_text(mut row, "text", .Some(content.clone()))
+                    events.push(row)
+                }
+                continue
+            }
+            let parts = ev_items(message, "content")
+            for part in 0..parts.len() {
+                if json_get_plain(parts[part], "type") != .Some("text") { continue }
+                if ev_text(parts[part], "text") is .Some(text) {
+                    let row = evidence_row(index, part, "learner_text")
+                    add_text(mut row, "text", .Some(text.clone()))
+                    events.push(row)
+                }
+            }
+        } else if role == "assistant" {
+            let parts = ev_items(message, "content")
+            for part in 0..parts.len() {
+                let block: std.json.Value = parts[part].clone()
+                if json_get_plain(block, "type") == .Some("text") {
+                    if ev_text(block, "text") is .Some(text) {
+                        let row = evidence_row(index, part, "tutor_text")
+                        add_text(mut row, "text", .Some(text.clone()))
+                        events.push(row)
+                        continue
+                    }
+                }
+                let at: u64 = match paired.positions.lookup("$index:$part") {
+                    .Some { value } => value,
+                    .None => continue,
+                }
+                if !clean_call(messages, paired.calls[at], block, native_errors) { continue }
+                let name: str = paired.calls[at].name.clone()
+                let result: Option<std.json.Value> = match paired.calls[at].result {
+                    .Some { value } => .Some(messages[value].clone()),
+                    .None => .None,
+                }
+                if name == send_to_user_tool() {
+                    let failed = match result {
+                        .Some { value } => is_error_result(value),
+                        .None => false,
+                    }
+                    let args: std.json.Value = obj_get(block, "arguments") ?? std.json.Value.Null
+                    if ev_text(args, "message") is .Some(prose) {
+                        if !failed {
+                            let row = evidence_row(index, part, "tutor_text")
+                            add_text(mut row, "text", .Some(prose.clone()))
+                            events.push(row)
+                        }
+                    }
+                    continue
+                }
+                if paired.calls[at].annotated { continue }
+                if is_question_tool(name) {
+                    let failed = match result {
+                        .Some { value } => is_error_result(value),
+                        .None => false,
+                    }
+                    if !failed {
+                        if question_rows(messages, paired.calls[at], block, part) is .Some(rows) {
+                            events.push(rows.pose.clone())
+                            if rows.answer is .Some(answer) {
+                                if paired.calls[at].result is .Some(result_index) { result_rows.insert(result_index, answer.clone()) }
+                            }
+                            continue
+                        }
+                    }
+                }
+                if !paired.calls[at].batch_result { continue }
+                let result_index: u64 = match paired.calls[at].result {
+                    .Some { value } => value,
+                    .None => continue,
+                }
+                if obj_get_bool(messages[result_index], "isError") != .Some(false) { continue }
+                let args: std.json.Value = obj_get(block, "arguments") ?? std.json.Value.Null
+                if name == practice_conclude_tool() {
+                    let outcome = ev_text(args, "outcome")
+                    let dismissed = outcome == .Some("dismissed")
+                    // The dismiss marker already records the skip.
+                    if dismissed && json_get_plain(message, "provider") == .Some("synthetic") && json_get_plain(message, "model") == .Some("synthetic-conclude") { continue }
+                    let row = evidence_row(result_index, 0u64, "outcome")
+                    if !dismissed {
+                        add_text(mut row, "text", ev_text(args, "verdict"))
+                        let solution: Option<str> = match active {
+                            .Some { value } => value.solution.clone(),
+                            .None => .None,
+                        }
+                        let reveal: Option<str> = match solution {
+                            .Some { value } => .Some(value.clone()),
+                            .None => ev_text(args, "solutionReveal"),
+                        }
+                        add_text(mut row, "reveal_text", reveal)
+                    }
+                    result_rows.insert(result_index, row)
+                    active = .None
+                    continue
+                }
+                if name != practice_problem_tool() { continue }
+                let statement: str = match ev_text(args, "statement") {
+                    .Some { value } => value.clone(),
+                    .None => continue,
+                }
+                active = .Some(ActivePose { call_id: paired.calls[at].id.clone(), solution: ev_text(args, "modelSolution") })
+                let row = evidence_row(index, part, "problem")
+                add_text(mut row, "text", .Some(statement))
+                events.push(row)
+            }
+        } else if role == "toolResult" {
+            if result_rows.remove(index) is .Some(row) { events.push(row) }
+        } else if role == "custom" {
+            let details: std.json.Value = obj_get(message, "details") ?? std.json.Value.Null
+            let custom = json_get_plain(message, "customType") ?? ""
+            if custom == "practice-thinking" {
+                if ev_text(details, "text") is .Some(text) {
+                    let row = evidence_row(index, 0u64, "work")
+                    add_text(mut row, "text", .Some(text.clone()))
+                    events.push(row)
+                }
+            } else if custom == "problem-dismissed" {
+                if ev_text(details, "problemCallId") is .Some(call_id) {
+                    events.push(evidence_row(index, 0u64, "outcome"))
+                    let posed = match active {
+                        .Some { value } => value.call_id == call_id,
+                        .None => false,
+                    }
+                    if posed { active = .None }
+                }
+            }
+        }
+    }
+    .Some(SessionEvidence { events, side_messages })
+}
+
+// --- grep_sessions ---
+
+struct Excerpt {
+    snippet: str,
+    clipped: bool,
+}
+
+fn after_char(units: Vec<u32>, at: u64) -> u64 {
+    let high = units.get_cloned(at) ?? 0u32
+    let low = units.get_cloned(at + 1u64) ?? 0u32
+    if high >= 0xd800u32 && high <= 0xdbffu32 && low >= 0xdc00u32 && low <= 0xdfffu32 { at + 2u64 } else { at + 1u64 }
+}
+
+fn before_char(units: Vec<u32>, at: u64) -> u64 {
+    if at >= 2u64 && after_char(units, at - 2u64) == at { at - 2u64 } else { at - 1u64 }
+}
+
+fn utf16_text(units: Vec<u32>, from: u64, to: u64) -> str {
+    let out: str = ""
+    let at = from
+    while at < to {
+        let unit = units[at]
+        let next = after_char(units, at)
+        if next == at + 2u64 {
+            std.text.push_scalar(mut out, 0x10000u32 + ((unit - 0xd800u32) << 10u32) + (units[at + 1u64] - 0xdc00u32))
+        } else {
+            std.text.push_scalar(mut out, unit)
+        }
+        at = next
+    }
+    out
+}
+
+fn excerpt_of(units: Vec<u32>, start: u64, end: u64) -> Excerpt {
+    let left = start
+    let right = start
+    let chars: u64 = 0u64
+    while chars < SESSION_MAX_EXCERPT_CHARS && right < end {
+        right = after_char(units, right)
+        chars += 1u64
+    }
+    while chars < SESSION_MAX_EXCERPT_CHARS && (left > 0u64 || right < units.len()) {
+        if left > 0u64 {
+            left = before_char(units, left)
+            chars += 1u64
+        }
+        if chars < SESSION_MAX_EXCERPT_CHARS && right < units.len() {
+            right = after_char(units, right)
+            chars += 1u64
+        }
+    }
+    Excerpt { snippet: utf16_text(units, left, right), clipped: left > 0u64 || right < units.len() }
+}
+
+fn push_position(mut out: Vec<(str, std.json.Value)>, id: str, row: EvidenceRow, side: bool) {
+    out.push(("table", json_str(if side { "side_messages" } else { "events" })))
+    out.push(("session_id", json_str(id)))
+    out.push(("message_index", json_u64(row.message_index)))
+    if side {
+        out.push(("thread_id", json_str(row.thread_id)))
+        out.push(("role", json_str(row.kind)))
+    } else {
+        out.push(("part_index", json_u64(row.part_index)))
+        out.push(("kind", json_str(row.kind)))
+    }
+}
+
+fn push_location(mut out: Vec<(str, std.json.Value)>, found: EvidenceText) {
+    out.push(("field", json_str(found.field)))
+    if found.entry is .Some(index) { out.push(("entry_index", json_u64(index))) }
+}
+
+struct SessionSearch {
+    regex: Regex,
+    limit: u64,
+    context: u64,
+    deadline_ns: u64,
+    hits: Vec<std.json.Value>,
+    bytes: u64,
+    more_hits: bool,
+    clipped_excerpts: bool,
+    over_bytes: bool,
+}
+
+fn session_result(search: SessionSearch, sessions: u64, skipped: u64, finished: bool) -> std.json.Value {
+    let truncated: Vec<(str, std.json.Value)> = Vec.new()
+    truncated.push(("hits", json_bool(search.more_hits)))
+    truncated.push(("excerpts", json_bool(search.clipped_excerpts)))
+    truncated.push(("bytes", json_bool(search.over_bytes)))
+    let coverage: Vec<(str, std.json.Value)> = Vec.new()
+    coverage.push(("sessions", json_u64(sessions)))
+    coverage.push(("skipped", json_u64(skipped)))
+    coverage.push(("complete", json_bool(finished && skipped == 0u64)))
+    coverage.push(("scanFinished", json_bool(finished)))
+    let hits: Vec<std.json.Value> = Vec.new()
+    for hit in search.hits { hits.push(hit.clone()) }
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push(("hits", json_list(hits)))
+    out.push(("truncated", json_object(truncated)))
+    out.push(("coverage", json_object(coverage)))
+    json_object(out)
+}
+
+// Whether to go on; an error is the deadline.
+fn scan_rows(mut search: SessionSearch, id: str, title: Excerpt, rows: Vec<EvidenceRow>, side: bool) -> std.Result<bool, str> needs { std.sys.Clock } {
+    for index in 0..rows.len() {
+        if std.sys.Clock.now() > search.deadline_ns { return .Err(SESSION_TIMED_OUT) }
+        let matched_field: str = ""
+        for t in 0..rows[index].texts.len() {
+            let field: str = rows[index].texts[t].field.clone()
+            if field == matched_field { continue }
+            let units = utf16_code_units(rows[index].texts[t].text)
+            let found: Option<(u64, u64)> = match search.regex.exec(rows[index].texts[t].text, units, search.deadline_ns) {
+                .Some { value } => value,
+                .None => return .Err(SESSION_TIMED_OUT),
+            }
+            let span: (u64, u64) = match found {
+                .Some { value } => value,
+                .None => continue,
+            }
+            matched_field = field
+            if search.hits.len() >= search.limit {
+                search.more_hits = true
+                return .Ok(false)
+            }
+            let start = span.0
+            if start > 0u64 && after_char(units, start - 1u64) > start { start -= 1u64 }
+            let end = span.1
+            let hit: Vec<(str, std.json.Value)> = Vec.new()
+            push_position(mut hit, id, rows[index], side)
+            push_location(mut hit, rows[index].texts[t])
+            let main = excerpt_of(units, start, end)
+            hit.push(("title", json_str(title.snippet)))
+            hit.push(("snippet", json_str(main.snippet)))
+            if rows[index].texts[t].entry is .None {
+                let offset: u64 = 1u64
+                let at: u64 = 0u64
+                while at < start {
+                    at = after_char(units, at)
+                    offset += 1u64
+                }
+                hit.push(("offset", json_u64(offset)))
+                for nul in 0..units.len() {
+                    if units[nul] != 0u32 { continue }
+                    if nul <= end { hit.push(("byte_offset", json_u64(utf16_text(units, 0u64, start).len() + 1u64))) }
+                    break
+                }
+            }
+            let clipped = main.clipped || title.clipped
+            if search.context > 0u64 {
+                let nearby: Vec<std.json.Value> = Vec.new()
+                let span_rows = search.context.to_i64()
+                let relative: i64 = -span_rows
+                while relative <= span_rows {
+                    let other = index.to_i64() + relative
+                    if relative != 0i64 && other >= 0i64 && other < rows.len().to_i64() {
+                        let n = other.to_u64()
+                        if !side || rows[n].thread_id == rows[index].thread_id {
+                            let entry: Vec<(str, std.json.Value)> = Vec.new()
+                            push_position(mut entry, id, rows[n], side)
+                            entry.push(("relative", std.json.Value.from_i64(relative)))
+                            if !rows[n].texts.is_empty() {
+                                push_location(mut entry, rows[n].texts[0u64])
+                                let preview = excerpt_of(utf16_code_units(rows[n].texts[0u64].text), 0u64, 0u64)
+                                clipped = clipped || preview.clipped
+                                entry.push(("snippet", json_str(preview.snippet)))
+                            }
+                            nearby.push(json_object(entry))
+                        }
+                    }
+                    relative += 1i64
+                }
+                hit.push(("context", json_list(nearby)))
+            }
+            let value = json_object(hit)
+            let size = write_json_compact(value).len() + if search.hits.is_empty() { 0u64 } else { 1u64 }
+            if search.bytes + size > SESSION_MAX_RESULT_BYTES {
+                search.over_bytes = true
+                return .Ok(false)
+            }
+            search.bytes += size
+            search.hits.push(value)
+            search.clipped_excerpts = search.clipped_excerpts || clipped
+        }
+    }
+    .Ok(true)
+}
+
+struct SavedSession {
+    title: str,
+    evidence: SessionEvidence,
+}
+
+fn is_session_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+fn is_saved_time(text: str) -> bool {
+    try {
+        let _ = std.time.parse_rfc3339(text)?
+        true
+    } catch { std.Malformed { .. } => false }
+}
+
+// The record of one chat file; `None` counts it as skipped.
+fn read_saved_session(path: str, id: str) -> Option<SavedSession> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, SESSION_MAX_FILE_BYTES)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let text: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => return .None }
+    let body: str = if text.starts_with("\u{FEFF}") { text[3u64..text.len()].clone() } else { text.clone() }
+    let record: std.json.Value = match parse_json(body) {
+        .Some { value } => value.clone(),
+        .None => return .None,
+    }
+    if json_get_plain(record, "id") != .Some(id.clone()) || obj_get(record, "messages") is .None || obj_get_list(record, "messages") is .None { return .None }
+    let title: str = match json_get_plain(record, "title") {
+        .Some { value } => value.clone(),
+        .None => return .None,
+    }
+    if obj_get(record, "version") is .Some(_) {
+        let version: f64 = obj_get_f64(record, "version") ?? 0.0
+        if version != 1.0 && version != CURRENT_CHAT_VERSION.to_f64() { return .None }
+    }
+    if obj_get(record, "kind") is .Some(_) {
+        let kind: str = json_get_plain(record, "kind") ?? ""
+        if kind != "teach" && kind != "practice" { return .None }
+    }
+    if !is_saved_time(json_get_plain(record, "createdAt") ?? "") || !is_saved_time(json_get_plain(record, "updatedAt") ?? "") { return .None }
+    let evidence: SessionEvidence = match project_session_evidence(record) {
+        .Some { value } => value.clone(),
+        .None => return .None,
+    }
+    .Some(SavedSession { title, evidence })
+}
+
+fn search_compile(args: std.json.Value) -> std.Result<Regex, str> {
+    let pattern = arg_str(args, "pattern")
+    if pattern.is_empty() || pattern.len() > 2048u64 { return .Err("$SESSION_BAD_INPUT pattern must contain 1–2048 UTF-8 bytes") }
+    let source: str = if arg_bool(args, "literal") { grep_literal_source(pattern) } else { pattern.clone() }
+    match Regex.compile(source, arg_bool(args, "ignoreCase")) {
+        .Ok { value } => .Ok(value.clone()),
+        .Err { error } => {
+            if error.contains("not supported") || error.contains("too large") { return .Err("$SESSION_BAD_INPUT ${error.clone()}") }
+            .Err("$SESSION_BAD_INPUT pattern is not a valid JavaScript regular expression")
+        },
+    }
+}
+
+/// The saved chats under `data_dir`, searched in id order.
+pub fn run_grep_sessions_tool(data_dir: str, args: std.json.Value) -> ToolReturn needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let regex: Regex = match search_compile(args) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    let limit: u64 = arg_count(args, "limit") ?? 20u64
+    let context: u64 = arg_count(args, "context") ?? 0u64
+    if limit < 1u64 || limit > 100u64 || context > 2u64 { return fs_failed("$SESSION_BAD_INPUT limit must be 1–100 and context must be 0–2") }
+    let search = SessionSearch {
+        regex,
+        limit,
+        context,
+        deadline_ns: std.sys.Clock.now() + SESSION_DEADLINE_MS * 1_000_000u64,
+        hits: Vec.new(),
+        bytes: 0u64,
+        more_hits: false,
+        clipped_excerpts: false,
+        over_bytes: false,
+    }
+    // The size of an empty result with the widest counts is set aside.
+    search.bytes = write_json_compact(session_result(search, 9_007_199_254_740_991u64, 9_007_199_254_740_991u64, false)).len()
+
+    let chats = chats_dir(data_dir)
+    let ids: Vec<str> = Vec.new()
+    let listed: std.Result<(), str> = try {
+        let found = std.sys.Fs.stat(chats)?
+        if !(found.kind is std.sys.FileKind.Dir) { return fs_failed("Saved sessions path is not a directory") }
+        for entry in std.sys.Fs.list(chats)? {
+            if !entry.name.ends_with(".json") { continue }
+            let id: str = entry.name[0u64..(entry.name.len() - 5u64)].clone()
+            if obj_get(args, "session_id") is .Some(_) && id != arg_str(args, "session_id") { continue }
+            ids.push(id)
+        }
+        .Ok(())
+    } catch {
+        e => if e.kind is std.sys.IoKind.NotFound { .Ok(()) } else { .Err(fs_error_text(e, "scandir")) },
+    }
+    if listed is .Err(problem) { return fs_failed(problem) }
+    ids.sort()
+
+    let sessions: u64 = 0u64
+    let skipped: u64 = 0u64
+    let finished = true
+    for i in 0..ids.len() {
+        if std.tasks.scope_cancelled() { return fs_failed("Session search cancelled") }
+        if std.sys.Clock.now() > search.deadline_ns { return fs_failed(SESSION_TIMED_OUT) }
+        let id: str = ids[i].clone()
+        let saved: Option<SavedSession> = if is_session_id(id) { read_saved_session(std.path.join(chats, "$id.json"), id) } else { .None }
+        let session: SavedSession = match saved {
+            .Some { value } => value.clone(),
+            .None => {
+                skipped += 1u64
+                continue
+            },
+        }
+        sessions += 1u64
+        let title = excerpt_of(utf16_code_units(session.title), 0u64, 0u64)
+        let events: std.Result<bool, str> = scan_rows(mut search, id, title, session.evidence.events, false)
+        let more: bool = match events {
+            .Ok { value } => value,
+            .Err { error } => return fs_failed(error),
+        }
+        if more {
+            match scan_rows(mut search, id, title, session.evidence.side_messages, true) {
+                .Ok { value } => finished = value,
+                .Err { error } => return fs_failed(error),
+            }
+        } else {
+            finished = false
+        }
+        if !finished { break }
+    }
+    ToolReturn.Json { value: session_result(search, sessions, skipped, finished) }
+}

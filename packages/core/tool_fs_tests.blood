@@ -1,0 +1,155 @@
+namespace core
+
+// The fixtures and their expected outputs were recorded from the old
+// TypeScript tools by `tests/fixtures/tool-fs/gen.ts`.
+
+fn tf_fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for dir in ["tests/fixtures/tool-fs", "../../tests/fixtures/tool-fs"] {
+        let path = std.path.join(dir, name)
+        if std.sys.Fs.exists(path)? { return parse_json(std.sys.Fs.read_text(path)?) ?? std.json.Value.Null }
+    }
+    std.json.Value.Null
+}
+
+fn tf_plain(value: std.json.Value, key: str) -> str {
+    decode_internal_str(obj_get_str(value, key) ?? "")
+}
+
+fn tf_build(base: str, tree: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for entry in json_items(tree) {
+        let path = std.path.join(base, tf_plain(entry, "path"))
+        if obj_get_bool(entry, "dir") ?? false {
+            std.sys.Fs.make_dir_all(path)?
+            continue
+        }
+        ensure_parent_dir(path)?
+        if obj_get_str(entry, "link") is .Some(link) {
+            std.sys.Fs.symlink(decode_internal_str(link).replace("$$ROOT", base), path)?
+        } else if obj_get_str(entry, "base64") is .Some(data) {
+            std.sys.Fs.write(path, std.enc.base64_decode_vec(decode_internal_str(data), std.enc.Base64.Standard)?)?
+        } else {
+            let text = tf_plain(entry, "text")
+            let content: str = ""
+            for _ in 0..(obj_get_u64(entry, "repeat") ?? 1u64) { content.push(text) }
+            std.sys.write_text(path, content)?
+        }
+    }
+}
+
+fn tf_context(base: str) -> FsContext {
+    let data = std.path.join(base, "data")
+    let paths = Paths {
+        root: base.clone(),
+        settings_file: std.path.join(base, "settings/settings.json"),
+        prompts_override_dir: std.path.join(data, "prompts"),
+        themes_dir: std.path.join(data, "themes"),
+        auth_file: std.path.join(data, "auth.json"),
+        prompts_dir: std.path.join(base, "prompts"),
+        shared_data_dir: std.path.join(base, "schema-data"),
+        data,
+    }
+    FsContext { paths, home: std.path.join(base, "home") }
+}
+
+fn tf_set_policy(context: FsContext, policy: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent_dir(context.paths.settings_file)?
+    std.sys.write_text(context.paths.settings_file, "{\"agent\":{\"fileAccess\":$policy}}")?
+}
+
+fn tf_run(context: FsContext, tool: str, args: std.json.Value) -> ToolReturn needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if tool == "read" { return run_read_tool(context, true, args) }
+    if tool == "ls" { return run_ls_tool(context, args) }
+    if tool == "find" { return run_find_tool(context, args) }
+    run_grep_tool(context, args)
+}
+
+// The result in the shape `gen.ts` records.
+fn tf_record(result: ToolReturn, base: str) -> str {
+    let outcome = tool_outcome("t", result)
+    let text: str = if outcome.is_error {
+        let blocks = blocks_to_json(outcome.content)
+        let first = list_at(blocks, 0u64) ?? std.json.Value.Null
+        write_json_compact(json_object(tf_one("error", obj_get(first, "text") ?? std.json.Value.Null)))
+    } else {
+        write_json_compact(json_object(tf_one("content", blocks_to_json(outcome.content))))
+    }
+    text.replace(base, "$$ROOT")
+}
+
+fn tf_one(key: str, value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    out.push((key.clone(), value.clone()))
+    out
+}
+
+test "read, ls, find and grep answer as the old tools did" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("toolfs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let cases = tf_fixture("cases.json")?
+        let expected = tf_fixture("expected.json")?
+        tf_build(base, obj_get(cases, "tree") ?? std.json.Value.Null)?
+        let context = tf_context(base)
+        let index: u64 = 0u64
+        for entry in json_items(obj_get(cases, "cases") ?? std.json.Value.Null) {
+            let policy: str = match obj_get(entry, "policy") {
+                .Some { value } => write_json_compact(value).replace("$$ROOT", base),
+                .None => "{\"restricted\":false,\"folders\":[]}",
+            }
+            tf_set_policy(context, policy)?
+            let args_text = write_json_compact(obj_get(entry, "args") ?? std.json.Value.Null).replace("$$ROOT", base)
+            let args = parse_json(args_text) ?? std.json.Value.Null
+            let tool = tf_plain(entry, "tool")
+            let got = tf_record(tf_run(context, tool, args), base)
+            let want = write_json_compact(list_at(expected, index) ?? std.json.Value.Null)
+            std.test.assert_eq_str("case $index $tool $args_text", got, want)
+            index += 1u64
+        }
+        assert index == list_len(expected)
+    }
+}
+
+test "every file tool registers with its old declaration" {
+    let registry = ToolRegistry.new()
+    assert register_read_tool(mut registry) is .Ok(_)
+    assert register_ls_tool(mut registry) is .Ok(_)
+    assert register_find_tool(mut registry) is .Ok(_)
+    assert register_grep_tool(mut registry) is .Ok(_)
+    assert registry.has("read") && registry.has("ls") && registry.has("find") && registry.has("grep")
+}
+
+test "protected, special and hostile inputs are refused or bounded" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("toolfs-hostile")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let context = tf_context(base)
+        std.sys.Fs.make_dir_all(context.home)?
+        let many: str = ""
+        for _ in 0..5000u64 { many.push("a") }
+        std.sys.write_text(std.path.join(context.home, "a.txt"), "$many!\n")?
+        tf_set_policy(context, "{\"restricted\":false,\"folders\":[]}")?
+        for path in ["/proc/self/environ", "/dev/zero", "/sys/kernel"] {
+            let refused = tf_record(run_read_tool(context, true, tf_args("path", path)), base)
+            assert refused.contains("is a protected location")
+        }
+        let nul = tf_record(run_read_tool(context, true, tf_args("path", "a\0b")), base)
+        assert nul.contains("NUL")
+        // Exponential for a backtracking engine.
+        let slow = tf_record(run_grep_tool(context, tf_args("pattern", "^(a+)+$$")), base)
+        assert slow.contains("No matches found")
+        let huge = tf_record(run_grep_tool(context, tf_args("pattern", "(a{1000}){1000}")), base)
+        assert huge.contains("Regular expression too large")
+        let backref = tf_record(run_grep_tool(context, tf_args("pattern", "(a)\\1")), base)
+        assert backref.contains("not supported")
+        let braces: str = ""
+        for _ in 0..12u64 { braces.push("{a,b}") }
+        let expanded = tf_record(run_find_tool(context, tf_args("pattern", braces)), base)
+        assert expanded.contains("Glob pattern is too large")
+    }
+}
+
+fn tf_args(key: str, value: str) -> std.json.Value {
+    json_object(tf_one(key, json_str(value)))
+}

@@ -1,0 +1,697 @@
+namespace core
+
+// The `read`, `ls`, `find` and `grep` tools. Each has a registration function
+// and a run function taking the checked arguments of `execute_tool_call`.
+// Beyond the old server: `read` takes regular files up to 32MB, `grep` keeps
+// at most 200,000 candidate files, and patterns cannot backtrack.
+
+const FS_READ_MAX_FILE_BYTES: u64 = 33_554_432u64
+const FS_READ_MAX_LINES: u64 = 2000u64
+const FS_GREP_MAX_FILE_BYTES: u64 = 2_097_152u64
+const FS_GREP_MAX_FILES: u64 = 200_000u64
+const FS_GREP_MAX_LINE_UNITS: u64 = 500u64
+const FS_IMAGE_MAX_BASE64: u64 = 4_718_592u64
+const FS_IMAGE_MAX_SIDE: u32 = 2000u32
+
+fn register_tool(mut registry: ToolRegistry, name: str, description: str, schema: str, mode: ExecutionMode) -> std.Result<(), str> {
+    let parameters = match parse_json(schema) {
+        .Some { value } => value.clone(),
+        .None => return .Err("schema of tool \"$name\" is not JSON"),
+    }
+    let spec = ToolSpec { name: name.clone(), description: description.clone(), parameters }
+    registry.register(ToolDef { spec, mode, prepare: .None })
+}
+
+pub fn register_read_tool(mut registry: ToolRegistry) -> std.Result<(), str> {
+    register_tool(mut registry, "read", READ_TOOL_DESCRIPTION, READ_TOOL_SCHEMA, ExecutionMode.Parallel)
+}
+
+pub fn register_ls_tool(mut registry: ToolRegistry) -> std.Result<(), str> {
+    register_tool(mut registry, "ls", LS_TOOL_DESCRIPTION, LS_TOOL_SCHEMA, ExecutionMode.Parallel)
+}
+
+pub fn register_find_tool(mut registry: ToolRegistry) -> std.Result<(), str> {
+    register_tool(mut registry, "find", FIND_TOOL_DESCRIPTION, FIND_TOOL_SCHEMA, ExecutionMode.Parallel)
+}
+
+pub fn register_grep_tool(mut registry: ToolRegistry) -> std.Result<(), str> {
+    register_tool(mut registry, "grep", GREP_TOOL_DESCRIPTION, GREP_TOOL_SCHEMA, ExecutionMode.Parallel)
+}
+
+fn arg_str(args: std.json.Value, key: str) -> str {
+    decode_internal_str(obj_get_str(args, key) ?? "")
+}
+
+fn arg_bool(args: std.json.Value, key: str) -> bool {
+    obj_get_bool(args, key) ?? false
+}
+
+// A count, saturated far above any file or tree.
+fn arg_count(args: std.json.Value, key: str) -> Option<u64> {
+    let n: f64 = match obj_get_f64(args, key) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if n <= 0.0 { return .Some(0u64) }
+    if n >= 1.0e12 { return .Some(1_000_000_000_000u64) }
+    .Some(n.to_u64())
+}
+
+fn fs_failed(message: str) -> ToolReturn {
+    ToolReturn.Failed { message: message.clone() }
+}
+
+fn fs_text(text: str) -> ToolReturn {
+    ToolReturn.Text { text: text.clone() }
+}
+
+fn fs_with_notices(body: str, notices: Vec<str>) -> ToolReturn {
+    if notices.is_empty() { return fs_text(body) }
+    let listed = std.text.join(notices, ". ")
+    fs_text("$body\n\n[$listed]")
+}
+
+// --- read ---
+
+fn be32(b: [u8], at: u64) -> u32 {
+    if at + 4u64 > b.len { return 0u32 }
+    (b[at].to_u32() << 24u32) | (b[at + 1u64].to_u32() << 16u32) | (b[at + 2u64].to_u32() << 8u32) | b[at + 3u64].to_u32()
+}
+
+fn le16(b: [u8], at: u64) -> u32 {
+    if at + 2u64 > b.len { return 0u32 }
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32)
+}
+
+fn le24(b: [u8], at: u64) -> u32 {
+    if at + 3u64 > b.len { return 0u32 }
+    le16(b, at) | (b[at + 2u64].to_u32() << 16u32)
+}
+
+fn le32(b: [u8], at: u64) -> u32 {
+    if at + 4u64 > b.len { return 0u32 }
+    le16(b, at) | (le16(b, at + 2u64) << 16u32)
+}
+
+fn has_ascii(b: [u8], at: u64, text: str) -> bool {
+    if at + text.len() > b.len { return false }
+    for i in 0..text.len() {
+        if b[at + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+fn is_animated_png(b: [u8]) -> bool {
+    let at: u64 = 8u64
+    while at + 8u64 <= b.len {
+        let length = be32(b, at).to_u64()
+        if has_ascii(b, at + 4u64, "acTL") { return true }
+        if has_ascii(b, at + 4u64, "IDAT") { return false }
+        let next = at + 8u64 + length + 4u64
+        if next <= at || next > b.len { return false }
+        at = next
+    }
+    false
+}
+
+fn is_bmp(b: [u8]) -> bool {
+    if b.len < 26u64 { return false }
+    let file_size = le32(b, 2u64)
+    let pixels = le32(b, 10u64)
+    let header = le32(b, 14u64)
+    if file_size != 0u32 && file_size < 26u32 { return false }
+    if pixels.to_u64() < 14u64 + header.to_u64() { return false }
+    if file_size != 0u32 && pixels >= file_size { return false }
+    let planes: u32 = 0u32
+    let depth: u32 = 0u32
+    if header == 12u32 {
+        planes = le16(b, 22u64)
+        depth = le16(b, 24u64)
+    } else if header >= 40u32 && header <= 124u32 {
+        if b.len < 30u64 { return false }
+        planes = le16(b, 26u64)
+        depth = le16(b, 28u64)
+    } else {
+        return false
+    }
+    planes == 1u32 && (depth == 1u32 || depth == 4u32 || depth == 8u32 || depth == 16u32 || depth == 24u32 || depth == 32u32)
+}
+
+// The image type by content, from the first 4100 bytes.
+fn detect_image_mime(b: [u8]) -> Option<str> {
+    if b.len >= 3u64 && b[0u64] == 0xffu8 && b[1u64] == 0xd8u8 && b[2u64] == 0xffu8 {
+        if b.len > 3u64 && b[3u64] == 0xf7u8 { return .None }
+        return .Some("image/jpeg")
+    }
+    if b.len >= 8u64 && b[0u64] == 0x89u8 && has_ascii(b, 1u64, "PNG\r\n") && b[6u64] == 0x1au8 && b[7u64] == 0x0au8 {
+        if b.len >= 16u64 && be32(b, 8u64) == 13u32 && has_ascii(b, 12u64, "IHDR") && !is_animated_png(b) {
+            return .Some("image/png")
+        }
+        return .None
+    }
+    if has_ascii(b, 0u64, "GIF87a") || has_ascii(b, 0u64, "GIF89a") { return .Some("image/gif") }
+    if has_ascii(b, 0u64, "RIFF") && has_ascii(b, 8u64, "WEBP") { return .Some("image/webp") }
+    if has_ascii(b, 0u64, "BM") && is_bmp(b) { return .Some("image/bmp") }
+    .None
+}
+
+fn jpeg_size(b: [u8]) -> (u32, u32) {
+    let at: u64 = 2u64
+    while at + 9u64 <= b.len {
+        if b[at] != 0xffu8 { break }
+        let marker = b[at + 1u64]
+        if marker == 0xffu8 {
+            at += 1u64
+            continue
+        }
+        if marker >= 0xc0u8 && marker <= 0xcfu8 && marker != 0xc4u8 && marker != 0xc8u8 && marker != 0xccu8 {
+            let height = (b[at + 5u64].to_u32() << 8u32) | b[at + 6u64].to_u32()
+            let width = (b[at + 7u64].to_u32() << 8u32) | b[at + 8u64].to_u32()
+            return (width, height)
+        }
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd8u8) {
+            at += 2u64
+            continue
+        }
+        let length = (b[at + 2u64].to_u64() << 8u32) | b[at + 3u64].to_u64()
+        if length < 2u64 { break }
+        at += 2u64 + length
+    }
+    (0u32, 0u32)
+}
+
+// Width and height from the headers; zero when they cannot be told.
+fn image_size(b: [u8], mime: str) -> (u32, u32) {
+    if mime == "image/png" { return (be32(b, 16u64), be32(b, 20u64)) }
+    if mime == "image/gif" { return (le16(b, 6u64), le16(b, 8u64)) }
+    if mime == "image/jpeg" { return jpeg_size(b) }
+    if has_ascii(b, 12u64, "VP8 ") { return (le16(b, 26u64) & 0x3fffu32, le16(b, 28u64) & 0x3fffu32) }
+    if has_ascii(b, 12u64, "VP8L") && b.len >= 25u64 {
+        let bits = le32(b, 21u64)
+        return ((bits & 0x3fffu32) + 1u32, ((bits >> 14u32) & 0x3fffu32) + 1u32)
+    }
+    if has_ascii(b, 12u64, "VP8X") && b.len >= 30u64 { return (le24(b, 24u64) + 1u32, le24(b, 27u64) + 1u32) }
+    (0u32, 0u32)
+}
+
+// An image goes through unchanged when it needs no resizing; there is no image
+// codec here, so one that does is omitted.
+fn read_image(bytes: [u8], mime: str, model_reads_images: bool) -> ToolReturn {
+    let images: Vec<ImageData> = Vec.new()
+    let notes: Vec<str> = Vec.new()
+    let (width, height) = image_size(bytes, mime)
+    let fits = mime != "image/bmp" && width > 0u32 && height > 0u32 && width <= FS_IMAGE_MAX_SIDE && height <= FS_IMAGE_MAX_SIDE
+        && (bytes.len + 2u64) / 3u64 * 4u64 < FS_IMAGE_MAX_BASE64
+    notes.push("Read image file [$mime]")
+    if fits {
+        images.push(ImageData { data: std.enc.base64_str(bytes, std.enc.Base64.Standard), mime_type: mime.clone() })
+    } else if mime == "image/bmp" {
+        notes.push("[Image omitted: could not be converted to a supported inline image format.]")
+    } else {
+        notes.push("[Image omitted: could not be resized below the inline image size limit.]")
+    }
+    if !model_reads_images {
+        notes.push("[Current model does not support images. The image will be omitted from this request.]")
+    }
+    ToolReturn.Image { text: std.text.join(notes, "\n"), images, details: .None }
+}
+
+// Byte range of each of up to `count` lines from line `start`.
+fn line_spans(text: str, start: u64, count: u64) -> Vec<(u64, u64)> {
+    let bytes: [u8] = text
+    let out: Vec<(u64, u64)> = Vec.new()
+    let line: u64 = 0u64
+    let from: u64 = 0u64
+    let at: u64 = 0u64
+    while at <= bytes.len && out.len() < count {
+        if at == bytes.len || bytes[at] == '\n' {
+            if line >= start { out.push((from, at)) }
+            line += 1u64
+            from = at + 1u64
+        }
+        at += 1u64
+    }
+    out
+}
+
+fn read_text_slice(text: str, offset: Option<u64>, limit: Option<u64>) -> ToolReturn {
+    let bytes: [u8] = text
+    let total: u64 = 1u64
+    for i in 0..bytes.len {
+        if bytes[i] == '\n' { total += 1u64 }
+    }
+    let requested: u64 = offset ?? 0u64
+    let start: u64 = if requested > 0u64 { requested - 1u64 } else { 0u64 }
+    if start >= total { return fs_failed("Offset $requested is beyond end of file ($total lines total)") }
+    let count: u64 = total - start
+    if limit is .Some(wanted) {
+        if wanted < count { count = wanted }
+    }
+    let by_lines = count > FS_READ_MAX_LINES
+    if by_lines { count = FS_READ_MAX_LINES }
+    let spans = line_spans(text, start, count)
+    if spans.is_empty() {
+        let next = start + 1u64
+        let remaining = total - start
+        return fs_text("\n\n[$remaining more lines in file. Use offset=$next to continue.]")
+    }
+    let first: u64 = spans[0u64].0
+    let kept = spans.len()
+    while kept > 0u64 && spans[kept - 1u64].1 - first > FS_MAX_OUTPUT_BYTES { kept -= 1u64 }
+    let number = start + 1u64
+    if kept == 0u64 {
+        let line: str = text[first..spans[0u64].1].clone()
+        let head: str = line[0u64..line.floor_char_boundary(FS_MAX_OUTPUT_BYTES)].clone()
+        let next = start + 2u64
+        let continuation: str = if next <= total { " Use offset=$next to continue." } else { "" }
+        return fs_text("$head\n\n[Showing line $number of $total (truncated at 50.0KB limit; remainder of line omitted).$continuation]")
+    }
+    let body: str = text[first..spans[kept - 1u64].1].clone()
+    let end = start + kept
+    let next = end + 1u64
+    if kept == spans.len() && !by_lines {
+        let remaining = total - end
+        if remaining > 0u64 { return fs_text("$body\n\n[$remaining more lines in file. Use offset=$next to continue.]") }
+        return fs_text(body)
+    }
+    let reason: str = if kept == spans.len() { "2000 line limit" } else { "50.0KB limit" }
+    fs_text("$body\n\n[Showing lines $number-$end of $total ($reason). Use offset=$next to continue.]")
+}
+
+pub fn run_read_tool(context: FsContext, model_reads_images: bool, args: std.json.Value) -> ToolReturn needs { std.sys.Fs } {
+    let policy: FsPolicy = match resolve_fs_policy(context) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    let path: str = match resolve_source_path(context, arg_str(args, "path"), policy) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    try {
+        let found = std.sys.Fs.stat(path)?
+        if found.kind is std.sys.FileKind.Dir { return fs_failed("EISDIR: illegal operation on a directory, read") }
+        if !(found.kind is std.sys.FileKind.File) { return fs_failed("Access denied: $path is not a regular file.") }
+        if found.len > FS_READ_MAX_FILE_BYTES { return fs_failed("File is too large to read (limit 32.0MB): $path") }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, FS_READ_MAX_FILE_BYTES)?
+        let view: [u8] = bytes.view_of()
+        let head: u64 = if view.len < 4100u64 { view.len } else { 4100u64 }
+        if detect_image_mime(view[0u64..head]) is .Some(mime) { return read_image(view, mime, model_reads_images) }
+        read_text_slice(std.text.from_utf8_lossy(view), arg_count(args, "offset"), arg_count(args, "limit"))
+    } catch {
+        e => fs_failed(fs_error_text(e, "open")),
+    }
+}
+
+// --- ls ---
+
+// ICU root order of ASCII: space, punctuation, symbols, digits, letters.
+fn collation_rank(c: u32) -> u32 {
+    if c == 9u32 { return 1u32 }
+    if c == 32u32 { return 2u32 }
+    if c >= 48u32 && c <= 57u32 { return 100u32 + c }
+    if c >= 97u32 && c <= 122u32 { return 200u32 + c }
+    if c >= 128u32 { return 1000u32 + c }
+    let order = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+    for i in 0..order.len() {
+        if order.byte(i).to_u32() == c { return 10u32 + i.to_u32() }
+    }
+    c
+}
+
+struct LsName {
+    key: Vec<u32>,
+    name: str,
+}
+
+fn compare_ls_names(a: LsName, b: LsName) -> Ordering {
+    let n = if a.key.len() < b.key.len() { a.key.len() } else { b.key.len() }
+    for i in 0..n {
+        if a.key[i] < b.key[i] { return .Less }
+        if a.key[i] > b.key[i] { return .Greater }
+    }
+    if a.key.len() < b.key.len() { return .Less }
+    if a.key.len() > b.key.len() { return .Greater }
+    .Equal
+}
+
+fn ls_name(name: str) -> LsName {
+    let lower = std.text.lower(name)
+    let key: Vec<u32> = Vec.new()
+    for c in lower.chars() { key.push(collation_rank(c)) }
+    LsName { key, name: name.clone() }
+}
+
+// Whether the entry, followed, is a directory; `None` when it cannot be told.
+fn follows_to_dir(path: str) -> Option<bool> needs { std.sys.Fs } {
+    try {
+        let real = std.sys.Fs.resolve(path)?
+        let found = std.sys.Fs.stat(real)?
+        .Some(found.kind is std.sys.FileKind.Dir)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn ls_allowed_folders(context: FsContext, policy: FsPolicy, limit: u64) -> ToolReturn needs { std.sys.Fs } {
+    let found: FsRoots = match source_search_roots(context, "", policy) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    let lines: Vec<str> = Vec.new()
+    lines.push("Allowed folders:")
+    for i in 0..found.roots.len() {
+        if i >= limit { break }
+        lines.push(found.roots[i].clone())
+    }
+    let notices: Vec<str> = found.notices.clone()
+    let (content, truncated) = fs_cap_output(lines)
+    if found.roots.len() > limit { notices.push("$limit entries limit") }
+    if truncated { notices.push("50.0KB limit") }
+    fs_with_notices(content, notices)
+}
+
+pub fn run_ls_tool(context: FsContext, args: std.json.Value) -> ToolReturn needs { std.sys.Fs } {
+    let policy: FsPolicy = match resolve_fs_policy(context) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    let limit: u64 = arg_count(args, "limit") ?? 500u64
+    let requested = arg_str(args, "path")
+    if requested.is_empty() && policy.restricted { return ls_allowed_folders(context, policy, limit) }
+    let dir: str = match resolve_source_path(context, requested, policy) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    let is_dir: Option<bool> = try {
+        let found = std.sys.Fs.stat(dir)?
+        .Some(found.kind is std.sys.FileKind.Dir)
+    } catch { std.sys.IoError { .. } => .None }
+    match is_dir {
+        .Some { value } => { if !value { return fs_failed("Not a directory: $dir") } },
+        .None => return fs_failed("Path not found: $dir"),
+    }
+    let names: Vec<LsName> = Vec.new()
+    let listed: std.Result<(), str> = try {
+        for entry in std.sys.Fs.list(dir)? { names.push(ls_name(entry.name)) }
+        .Ok(())
+    } catch {
+        e => .Err(fs_error_text(e, "scandir")),
+    }
+    if listed is .Err(problem) { return fs_failed("Cannot read directory: $problem") }
+    names.sort_by(compare_ls_names)
+    let lines: Vec<str> = Vec.new()
+    let limit_reached = false
+    for i in 0..names.len() {
+        if lines.len() >= limit {
+            limit_reached = true
+            break
+        }
+        let name: str = names[i].name.clone()
+        let full = std.path.join(dir, name)
+        if policy.restricted {
+            match resolve_source_path(context, full, policy) {
+                .Ok { value } => full = value.clone(),
+                .Err(_) => continue,
+            }
+        }
+        match follows_to_dir(full) {
+            .Some { value } => lines.push(if value { "$name/" } else { name.clone() }),
+            .None => {},
+        }
+    }
+    let (content, truncated) = fs_cap_output(lines)
+    if lines.is_empty() { return fs_text("Directory is empty") }
+    let notices: Vec<str> = Vec.new()
+    if limit_reached { notices.push("$limit entries limit") }
+    if truncated { notices.push("50.0KB limit") }
+    if notices.is_empty() { return fs_text(content) }
+    let joined = std.text.join(notices, ", ")
+    fs_text("$content\n\n[Truncated: $joined]")
+}
+
+// --- find ---
+
+// `Some(true)` for a directory; `None` when nothing is there.
+fn root_is_dir(path: str) -> Option<bool> needs { std.sys.Fs } {
+    try {
+        let found = std.sys.Fs.stat(path)?
+        .Some(found.kind is std.sys.FileKind.Dir)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn run_find_tool(context: FsContext, args: std.json.Value) -> ToolReturn needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() { return fs_text("Operation aborted") }
+    let policy: FsPolicy = match resolve_fs_policy(context) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    let found: FsRoots = match source_search_roots(context, arg_str(args, "path"), policy) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    for root in found.roots {
+        match root_is_dir(root) {
+            .Some { value } => { if !value { return fs_failed("Not a directory: $root") } },
+            .None => return fs_failed("Path not found: $root"),
+        }
+    }
+    let glob: FsGlob = match FsGlob.compile(arg_str(args, "pattern")) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    let limit: u64 = arg_count(args, "limit") ?? 1000u64
+    let matches: Vec<str> = Vec.new()
+    let deadline = fs_walk_deadline()
+    let limit_reached = false
+    let timed_out = false
+    let aborted = false
+    for i in 0..found.roots.len() {
+        let root: str = found.roots[i].clone()
+        let walk: FsWalk = match FsWalk.start(context, root, policy, deadline) {
+            .Ok { value } => value.clone(),
+            .Err { error } => return fs_failed(error),
+        }
+        loop {
+            let file: str = match walk.next() {
+                .Some { value } => value.clone(),
+                .None => break,
+            }
+            let relative = fs_relative(file, root)
+            if !glob.matches(relative, deadline) { continue }
+            if matches.len() >= limit {
+                limit_reached = true
+                break
+            }
+            matches.push(if found.multi_root { file.clone() } else { relative })
+        }
+        timed_out = timed_out || walk.timed_out
+        aborted = aborted || walk.aborted
+        if timed_out || aborted || limit_reached { break }
+    }
+    let notices: Vec<str> = found.notices.clone()
+    let (content, truncated) = fs_cap_output(matches)
+    if aborted {
+        if matches.is_empty() { return fs_with_notices("Search aborted before any results.", notices) }
+        return fs_with_notices("$content\n\n[search aborted — partial results]", notices)
+    }
+    if matches.is_empty() && !limit_reached {
+        let message: str = if timed_out { "Search timed out after 10s with no matches yet. Narrow the search to a subdirectory." } else { "No files found matching pattern" }
+        return fs_with_notices(message, notices)
+    }
+    if limit_reached || matches.len() >= limit { notices.push("$limit results limit reached") }
+    if truncated { notices.push("50.0KB limit reached") }
+    if timed_out { notices.push("search timed out after 10s — partial results, narrow the directory") }
+    fs_with_notices(content, notices)
+}
+
+// --- grep ---
+
+struct GrepFile {
+    path: str,
+    /// The name matches are reported under.
+    shown: str,
+}
+
+// A line cut to 500 UTF-16 units.
+fn grep_line(line: str) -> (str, bool) {
+    let at: u64 = 0u64
+    let units: u64 = 0u64
+    while at < line.len() {
+        let d = std.text.decode_char(line, at)
+        let c: u32 = d.c
+        let width: u64 = if c > 0xffffu32 { 2u64 } else { 1u64 }
+        if units + width > FS_GREP_MAX_LINE_UNITS {
+            let head: str = line[0u64..at].clone()
+            // Half a surrogate pair cannot be written as text.
+            if units < FS_GREP_MAX_LINE_UNITS { head.push("\u{FFFD}") }
+            return ("$head… [truncated]", true)
+        }
+        units += width
+        at += d.len
+    }
+    (line.clone(), false)
+}
+
+fn grep_literal_source(pattern: str) -> str {
+    let out: str = ""
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        if regex_is_special(c) { out.push("\\") }
+        out.push_byte(c)
+    }
+    out
+}
+
+// The text of a file worth searching: a regular file up to 2MB without a NUL
+// in its first 8KB.
+fn grep_content(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, FS_GREP_MAX_FILE_BYTES)?
+        let view: [u8] = bytes.view_of()
+        let head: u64 = if view.len < 8192u64 { view.len } else { 8192u64 }
+        for i in 0..head {
+            if view[i] == 0u8 { return .None }
+        }
+        .Some(std.text.from_utf8_lossy(view).replace("\r\n", "\n").replace("\r", "\n"))
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn run_grep_tool(context: FsContext, args: std.json.Value) -> ToolReturn needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() { return fs_text("Operation aborted") }
+    let policy: FsPolicy = match resolve_fs_policy(context) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    let found: FsRoots = match source_search_roots(context, arg_str(args, "path"), policy) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    let pattern = arg_str(args, "pattern")
+    let source: str = if arg_bool(args, "literal") { grep_literal_source(pattern) } else { pattern.clone() }
+    let regex: Regex = match Regex.compile(source, arg_bool(args, "ignoreCase")) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    let around: u64 = arg_count(args, "context") ?? 0u64
+    let wanted: u64 = arg_count(args, "limit") ?? 100u64
+    let limit: u64 = if wanted == 0u64 { 1u64 } else { wanted }
+    let glob_text = arg_str(args, "glob")
+    let glob: Option<FsGlob> = if glob_text.is_empty() {
+        .None
+    } else {
+        match FsGlob.compile(glob_text) {
+            .Ok { value } => .Some(value.clone()),
+            .Err { error } => return fs_failed(error),
+        }
+    }
+
+    let files: Vec<GrepFile> = Vec.new()
+    let deadline = fs_walk_deadline()
+    let timed_out = false
+    let aborted = false
+    for i in 0..found.roots.len() {
+        let root: str = found.roots[i].clone()
+        let is_dir: bool = match root_is_dir(root) {
+            .Some { value } => value,
+            .None => return fs_failed("Path not found: $root"),
+        }
+        if !is_dir {
+            let shown: str = if found.multi_root { root.clone() } else { fs_basename(root) }
+            files.push(GrepFile { path: root.clone(), shown })
+        } else {
+            let walk: FsWalk = match FsWalk.start(context, root, policy, deadline) {
+                .Ok { value } => value.clone(),
+                .Err { error } => return fs_failed(error),
+            }
+            loop {
+                let file: str = match walk.next() {
+                    .Some { value } => value.clone(),
+                    .None => break,
+                }
+                let relative = fs_relative(file, root)
+                if glob is .Some(rule) {
+                    if !rule.matches(relative, deadline) { continue }
+                }
+                if files.len() >= FS_GREP_MAX_FILES {
+                    walk.timed_out = true
+                    break
+                }
+                files.push(GrepFile { path: file.clone(), shown: if found.multi_root { file.clone() } else { relative } })
+            }
+            timed_out = timed_out || walk.timed_out
+            aborted = aborted || walk.aborted
+        }
+        if timed_out || aborted { break }
+    }
+
+    let lines_out: Vec<str> = Vec.new()
+    let kept_bytes: u64 = 0u64
+    let matched: u64 = 0u64
+    let limit_reached = false
+    let lines_truncated = false
+    // Reading the collected files has its own budget.
+    let scan_deadline = fs_walk_deadline()
+    let scan_timed_out = false
+    for f in 0..files.len() {
+        if std.tasks.scope_cancelled() {
+            aborted = true
+            break
+        }
+        if std.sys.Clock.now() > scan_deadline {
+            scan_timed_out = true
+            break
+        }
+        if matched >= limit {
+            limit_reached = true
+            break
+        }
+        let content: str = match grep_content(files[f].path) {
+            .Some { value } => value.clone(),
+            .None => continue,
+        }
+        let lines: Vec<str> = content.split("\n")
+        for i in 0..lines.len() {
+            let hit: bool = match regex.test(lines[i], scan_deadline) {
+                .Some { value } => value,
+                .None => {
+                    scan_timed_out = true
+                    break
+                },
+            }
+            if !hit { continue }
+            if matched >= limit {
+                limit_reached = true
+                break
+            }
+            matched += 1u64
+            let number = i + 1u64
+            let first: u64 = if around >= number { 1u64 } else { number - around }
+            let last: u64 = if around >= lines.len() - number { lines.len() } else { number + around }
+            for current in first..(last + 1u64) {
+                // Past the output cap nothing more can be shown.
+                if kept_bytes > FS_MAX_OUTPUT_BYTES { break }
+                let (text, cut) = grep_line(lines[current - 1u64].clone())
+                if cut { lines_truncated = true }
+                let shown: str = files[f].shown.clone()
+                let entry: str = if current == number { "$shown:$current: $text" } else { "$shown-$current- $text" }
+                kept_bytes += entry.len() + 1u64
+                lines_out.push(entry)
+            }
+        }
+        if limit_reached || scan_timed_out { break }
+    }
+
+    let notices: Vec<str> = found.notices.clone()
+    let (content, truncated) = fs_cap_output(lines_out)
+    if aborted {
+        if lines_out.is_empty() { return fs_with_notices("Search aborted before any results.", notices) }
+        return fs_with_notices("$content\n\n[search aborted — partial results]", notices)
+    }
+    if lines_out.is_empty() {
+        let message: str = if timed_out || scan_timed_out { "Search timed out after 10s with no matches yet. Narrow the search to a subdirectory." } else { "No matches found" }
+        return fs_with_notices(message, notices)
+    }
+    if limit_reached || matched >= limit { notices.push("$limit matches limit reached") }
+    if lines_truncated { notices.push("Some lines truncated to 500 chars. Use read tool to see full lines") }
+    if truncated { notices.push("50.0KB limit reached") }
+    if timed_out || scan_timed_out { notices.push("search timed out after 10s — partial results, narrow the directory") }
+    fs_with_notices(content, notices)
+}

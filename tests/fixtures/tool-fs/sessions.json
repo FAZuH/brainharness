@@ -1,0 +1,39 @@
+{
+	"chats": [
+		{
+			"id": "chat_a", "title": "Calculus", "createdAt": "2026-01-02T03:04:05.000Z", "updatedAt": "2026-01-03T03:04:05.000Z",
+			"messages": [
+				{ "id": "m1", "role": "user", "content": "Explain the chain rule 😀 please", "timestamp": 1 },
+				{ "id": "m2", "role": "assistant", "content": [
+					{ "type": "thinking", "thinking": "chain hidden" },
+					{ "type": "text", "text": "The chain rule composes derivatives." },
+					{ "type": "toolCall", "id": "t1", "name": "quiz", "arguments": { "question": "What is the chain rule?", "details": "context chain", "options": [{ "label": "f'(g)g' chain", "value": "a" }, { "label": "other chain", "value": "b" }], "correctAnswer": "a", "explanation": "Because chain.", "type": "check", "nodeId": "n" } }
+				], "timestamp": 2 },
+				{ "id": "m3", "role": "toolResult", "toolName": "quiz", "toolCallId": "t1", "isError": false, "content": [], "details": { "kind": "quiz", "questionText": "What is the chain rule?", "answers": [{ "label": "other chain", "index": 2 }], "thinking": "I guessed chain", "correct": false, "options": [{ "label": "f'(g)g' chain", "index": 1 }] }, "timestamp": 3 },
+				{ "id": "m4", "role": "assistant", "content": [{ "type": "toolCall", "id": "t2", "name": "problem", "arguments": { "statement": "Differentiate sin(x^2) by the chain rule", "modelSolution": "2x cos chain" } }], "timestamp": 4 },
+				{ "id": "m5", "role": "toolResult", "toolName": "problem", "toolCallId": "t2", "isError": false, "content": [], "timestamp": 5 },
+				{ "id": "m6", "role": "custom", "customType": "practice-thinking", "details": { "problemCallId": "t2", "text": "outer then inner chain" }, "timestamp": 6 },
+				{ "id": "m7", "role": "assistant", "content": [{ "type": "toolCall", "id": "t3", "name": "conclude", "arguments": { "verdict": "Good chain work", "outcome": "solved" } }], "timestamp": 7 },
+				{ "id": "m8", "role": "toolResult", "toolName": "conclude", "toolCallId": "t3", "isError": false, "content": [], "timestamp": 8 },
+				{ "id": "m9", "role": "assistant", "stopReason": "aborted", "content": [{ "type": "toolCall", "id": "t4", "name": "problem", "arguments": { "statement": "aborted chain" } }], "timestamp": 9 }
+			],
+			"sideChats": [
+				{ "id": "s1", "anchor": { "messageId": "m2" }, "messages": [
+					{ "id": "s1a", "role": "user", "text": "side chain question", "at": "2026-01-02T03:04:05.000Z" },
+					{ "id": "s1b", "role": "assistant", "text": "a side answer" }
+				] }
+			]
+		},
+		{ "id": "chat_b", "title": "Long chain", "createdAt": "2026-02-02T00:00:00.000Z", "updatedAt": "2026-02-02T00:00:00.000Z",
+			"messages": [{ "id": "u", "role": "user", "content": [{ "type": "text", "text": "0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 NEEDLE 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789" }] }] },
+		{ "id": "chat_c", "title": "Broken", "createdAt": "2026-02-02T00:00:00.000Z", "updatedAt": "2026-02-02T00:00:00.000Z", "messages": [{ "role": "user", "content": "chain" }] }
+	],
+	"cases": [
+		{ "pattern": "chain" },
+		{ "pattern": "CHAIN", "ignoreCase": true, "context": 1, "limit": 4 },
+		{ "pattern": "chain", "session_id": "chat_a", "context": 2 },
+		{ "pattern": "NEEDLE" },
+		{ "pattern": "f'(g)", "literal": true },
+		{ "pattern": "(" }
+	]
+}
