@@ -29,6 +29,8 @@ struct LiveConn {
     id: http.ConnId,
     chat_id: str,
     out: str,
+    // Length of the replay still at the head of `out`, outside the cap.
+    replay: u64,
     closing: bool,
     // Stopped reading: closed without waiting for its socket to drain.
     stalled: bool,
@@ -110,9 +112,11 @@ fn live_turn_chat(mut st: LiveState, chat_id: str, turn_id: u64) -> Option<LiveC
 fn live_send(mut st: LiveState, subs: Vec<u64>, text: str) {
     for key in subs {
         if st.conns.remove(key) is .Some(conn) {
-            // The first piece always fits, however large the replay is.
-            if !conn.stalled && !conn.out.is_empty() && conn.out.len() + text.len() > LIVE_OUT_CAP {
+            // The first piece after the replay always fits.
+            let unsent: u64 = conn.out.len() - conn.replay
+            if !conn.stalled && unsent != 0u64 && unsent + text.len() > LIVE_OUT_CAP {
                 conn.out = ""
+                conn.replay = 0u64
                 conn.closing = true
                 conn.stalled = true
             }
@@ -194,7 +198,7 @@ pub fn live_attach(hub: view LiveHub, id: http.ConnId, chat_id: str) {
         let replay = ""
         for frame in chat.log { replay.push(frame) }
         chat.subs.push(key)
-        st.conns.insert(key, LiveConn { id, chat_id: chat_id.clone(), out: replay, closing: false, stalled: false })
+        st.conns.insert(key, LiveConn { id, chat_id: chat_id.clone(), replay: replay.len(), out: replay, closing: false, stalled: false })
         st.chats.insert(chat_id.clone(), chat)
     }
 }
@@ -285,6 +289,7 @@ pub fn live_write(hub: view LiveHub, mut r: http.Reactor, t: http.SocketTranspor
         } else if queued == 0u64 && !conn.out.is_empty() {
             let text: str = conn.out.clone()
             conn.out = ""
+            conn.replay = 0u64
             match r.push_sse_raw_sockets(t, conn.id, std.bytes.of_str(text).view_of(), now_ms) {
                 http.SsePush.Sent | http.SsePush.Queued => {},
                 http.SsePush.Overflow | http.SsePush.Stale | http.SsePush.Closed => {

@@ -67,3 +67,24 @@ test "a view that stops reading is emptied and marked for closing" {
     assert held.0
     assert held.1 == 0u64
 }
+
+test "an unsent replay does not count toward the stalled-view cap" {
+    let hub = live_hub_new()
+    defer live_hub_close(move hub)
+    let conn = http.ConnId { slot: 1u32, gen: 1u32 }
+
+    let big: str = "x"
+    for _ in 0u64..23u64 {
+        let twice = big.clone()
+        twice.push(big)
+        big = twice
+    }
+    live_deliver(hub, clt_chunk(1u64, big, ChunkKind.Event { frees: .None }), 0u64)
+    live_attach(hub, conn, "chat_live")
+    live_deliver(hub, clt_chunk(1u64, "{}", ChunkKind.Event { frees: .None }), 0u64)
+
+    let stalled: bool = hub.state.with { mut st =>
+        match st.conns.lookup(conn.raw()) { .Some { value } => value.stalled, .None => true }
+    }
+    assert !stalled
+}
