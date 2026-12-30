@@ -218,7 +218,9 @@ layer LiveTools(
     chat_id: str,
     move gate: core.PracticeGate,
     move plans: std.sync.Shared<PlanLink>,
-): core.AgentTools needs { std.sys.Fs } {
+    files: core.FsContext,
+    reads_images: bool,
+): core.AgentTools needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     defer turn_release_link(move plans)
 
     fn run(invocation: core.ToolInvocation) -> core.ToolReturn {
@@ -226,7 +228,10 @@ layer LiveTools(
         let found: Option<core.ToolReturn> = if invocation.tool_name == "plan_init" {
             .Some(turn_ask_plan(plans, invocation))
         } else {
-            turn_run_tool(data_dir, chat_id, gate, invocation)
+            match turn_run_source_tool(data_dir, files, reads_images, invocation) {
+                .Some(value) => .Some(value),
+                .None => turn_run_tool(data_dir, chat_id, gate, invocation),
+            }
         }
         match found {
             .Some(value) => value,
@@ -310,9 +315,23 @@ fn turn_run_tool(data_dir: str, chat_id: str, gate: view core.PracticeGate, invo
     core.run_learning_tool(context, gate, |_chat: str| {}, invocation)
 }
 
-// The tools of a turn. File, search, research and demo tools are not ported:
-// register them here when they are.
-fn turn_registry(names: Vec<str>) -> std.Result<core.ToolRegistry, str> {
+// The learner-file and saved-session tools. They only read.
+fn turn_run_source_tool(data_dir: str, files: core.FsContext, reads_images: bool, invocation: core.ToolInvocation) -> Option<core.ToolReturn> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let args = invocation.arguments.clone()
+    match invocation.tool_name {
+        "read" => .Some(core.run_read_tool(files, reads_images, args)),
+        "ls" => .Some(core.run_ls_tool(files, args)),
+        "find" => .Some(core.run_find_tool(files, args)),
+        "grep" => .Some(core.run_grep_tool(files, args)),
+        "grep_sessions" => .Some(core.run_grep_sessions_tool(data_dir, args)),
+        _ => .None,
+    }
+}
+
+// The tools of a turn. Research, demo and image tools are not ported, nor is
+// `query_sessions`: register them here when they are. `files` is false without
+// a home folder, where the protected locations under it would go unprotected.
+fn turn_registry(names: Vec<str>, files: bool) -> std.Result<core.ToolRegistry, str> {
     let registry = core.ToolRegistry.new()
     for name in names {
         match name {
@@ -325,6 +344,11 @@ fn turn_registry(names: Vec<str>) -> std.Result<core.ToolRegistry, str> {
             "plan_init" => core.register_plan_tools(mut registry)?,
             "list_sessions" => core.register_graph_tools(mut registry)?,
             "problem" => core.register_practice_tools(mut registry)?,
+            "read" => if files { core.register_read_tool(mut registry)? },
+            "ls" => if files { core.register_ls_tool(mut registry)? },
+            "find" => if files { core.register_find_tool(mut registry)? },
+            "grep" => if files { core.register_grep_tool(mut registry)? },
+            "grep_sessions" => core.register_grep_sessions_tool(mut registry)?,
             _ => {},
         }
     }
@@ -338,6 +362,8 @@ struct TurnPlan {
     kind: core.SessionKind,
     transcript: Vec<core.Message>,
     record: Vec<std.json.Value>,
+    files: core.FsContext,
+    reads_images: bool,
 }
 
 fn turn_session_kind(record: core.ChatRecord, messages: [std.json.Value]) -> core.SessionKind {
@@ -394,8 +420,16 @@ fn turn_prepare(paths: core.Paths, key_store: core.KeyStore, job: TurnJob) -> Re
         .Some { value } => value,
         .None => return .Err("The prompt grammar is missing"),
     }
-    let prompt = core.without_delivery_rule(core.compose_system_prompt(kind, turn, paths.prompts_dir, paths.prompts_override_dir, grammar))
-    let registry = match turn_registry(core.session_tool_names(kind, turn)) {
+    // The saved-evidence doctrine names both session tools, and only one is here.
+    let described = turn.clone()
+    described.tools.insert("query_sessions", false)
+    let prompt = core.without_delivery_rule(core.compose_system_prompt(kind, described, paths.prompts_dir, paths.prompts_override_dir, grammar))
+    let files = core.FsContext.from_env(paths.clone())
+    let reads_images = match target.model.input {
+        .Some(input) => input.contains("image"),
+        .None => false,
+    }
+    let registry = match turn_registry(core.session_tool_names(kind, turn), std.path.is_abs(std.sys.Env.var_non_empty("HOME") ?? "")) {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
@@ -418,6 +452,8 @@ fn turn_prepare(paths: core.Paths, key_store: core.KeyStore, job: TurnJob) -> Re
         kind,
         transcript,
         record: messages,
+        files,
+        reads_images,
     })
 }
 
@@ -485,7 +521,7 @@ fn turn_run_agent(
         provide {
             core.Llm.Live,
             LiveHost(log, rt, waker, control, job, plan.kind),
-            LiveTools(data_dir, chat, move gate, std.sync.Shared.share(plans)),
+            LiveTools(data_dir, chat, move gate, std.sync.Shared.share(plans), plan.files, plan.reads_images),
         } {
             core.run_agent(plan.config, control, mut transcript, [])
         }
