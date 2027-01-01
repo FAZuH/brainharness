@@ -473,6 +473,30 @@ test "slugify_markdown_title and unicode variant" {
     assert slugify_markdown_title("!!!") == "session"
     assert slugify_markdown_title("abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx-zzzz") == "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx"
 
+    // Expected values come from the old server's slugify (lowercase, NFKD, ASCII a-z0-9).
+    assert slugify_markdown_title("Café Notes") == "cafe-notes"
+    assert slugify_markdown_title("cafés") == "cafe-s"
+    assert slugify_markdown_title("Café résumé naïve") == "cafe-re-sume-nai-ve"
+    assert slugify_markdown_title("Über Straße") == "u-ber-stra-e"
+    assert slugify_markdown_title("İstanbul") == "i-stanbul"
+    assert slugify_markdown_title("ＡＢＣ１２３") == "abc123"
+    assert slugify_markdown_title("ﬁle ﬂow") == "file-flow"
+    assert slugify_markdown_title("½ cup") == "1-2-cup"
+    assert slugify_markdown_title("Ⅷ chapter") == "viii-chapter"
+    assert slugify_markdown_title("①②③") == "123"
+    assert slugify_markdown_title("Ångström") == "a-ngstro-m"
+    assert slugify_markdown_title("naïve café") == "nai-ve-cafe"
+    assert slugify_markdown_title("Æther") == "ther"
+    assert slugify_markdown_title("Ω omega") == "omega"
+    assert slugify_markdown_title("x² + y³") == "x2-y3"
+    assert slugify_markdown_title("日本語 café") == "cafe"
+    assert slugify_markdown_title("e\u{0301}") == "e"
+    assert slugify_markdown_title("Cafe\u{0301} Notes") == "cafe-notes"
+    let a59 = "a".repeat(59u64)
+    assert slugify_markdown_title("${a59} b") == a59
+    let a60 = "a".repeat(60u64)
+    assert slugify_markdown_title("${a60} b") == a60
+
     assert slugify_markdown_title_unicode("Café résumé naïve") == "café-résumé-naïve"
     assert slugify_markdown_title_unicode("数学入門 Linear Algebra") == "数学入門-linear-algebra"
     assert slugify_markdown_title_unicode("!!!") == "session"
