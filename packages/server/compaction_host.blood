@@ -10,7 +10,7 @@ pub enum CompactionWork {
     // A turn settled: compact now, while the learner reads.
     Kick { chat_id: str },
     // A POST that has to wait: compact, then finish the request.
-    Gate { conn: http.ConnId, request: ChatPending },
+    Gate { conn: http.ConnId, request: ChatPending, pending: Vec<std.json.Value> },
 }
 
 priv struct CompactionState {
@@ -85,9 +85,9 @@ pub fn run_compaction_worker(
         let work = try { rt.compaction.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         if stop.is_cancelled() { continue }
         match work {
-            .Kick { chat_id } => TurnRunner.compact(chat_id, true, rt, waker, stop.clone(), data_lock, key_store, bus),
-            .Gate { conn, request } => {
-                TurnRunner.compact(request.chat_id, false, rt, waker, stop.clone(), data_lock, key_store, bus)
+            .Kick { chat_id } => TurnRunner.compact(chat_id, true, Vec.new<std.json.Value>(), rt, waker, stop.clone(), data_lock, key_store, bus),
+            .Gate { conn, request, pending } => {
+                TurnRunner.compact(request.chat_id, false, pending, rt, waker, stop.clone(), data_lock, key_store, bus)
                 if stop.is_cancelled() { continue }
                 let response = post_chat_finish(paths, data_lock, key_store, bus, rt, request)
                 stt_send_reply(replies, conn, response)
@@ -102,19 +102,66 @@ pub enum ChatPostGate {
     Queued,
 }
 
+/// What the coming POST would append to the chat, for the compaction trigger:
+/// the learner's input, plus side-chat delivery entries when the snapshot has
+/// side-chat updates to publish. Empty when the input cannot be projected or a
+/// question would stay unresolved.
+priv fn chat_compaction_pending(paths: core.Paths, rt: view JobRuntime, request: ChatPending) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let chat: str = core.decode_internal_str(request.chat_id)
+    let record = match core.get_chat(paths.data, chat) {
+        .Some { value } => value,
+        .None => return Vec.new<std.json.Value>(),
+    }
+    let msgs = core.json_items(record.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
+    let now_ms: u64 = (std.time.wall_ns() / 1_000_000i64).to_u64()
+    let next = match ch_input_appends(msgs.view_of(), request.input.clone(), now_ms) {
+        .Ok { value } => value,
+        .Err { .. } => return Vec.new<std.json.Value>(),
+    }
+    let after: Vec<std.json.Value> = Vec.with_capacity(msgs.len() + next.len())
+    for m in msgs.view_of() { after.push(m.clone()) }
+    for m in next.view_of() { after.push(m.clone()) }
+    if has_unresolved_question(after.view_of()) { return Vec.new<std.json.Value>() }
+    let saved_threads = core.obj_get(record.raw, "sideChats") ?? core.json_list(Vec.new<std.json.Value>())
+    let snapshot = side_chat_snapshot(rt.side, chat, saved_threads)
+    let updates = core.side_conversation_entries(core.json_items(snapshot), after.view_of())
+    if updates.len() == 0u64 { return Vec.new<std.json.Value>() }
+    let answer_first = request.input is ChatInput.Answer { .. } || request.input is ChatInput.RetryQuestion { .. }
+    let projected: Vec<std.json.Value> = Vec.with_capacity(msgs.len() + next.len() + updates.len())
+    for m in msgs.view_of() { projected.push(m.clone()) }
+    if answer_first {
+        for m in next.view_of() { projected.push(m.clone()) }
+        for m in updates.view_of() { projected.push(m.clone()) }
+    } else {
+        for m in updates.view_of() { projected.push(m.clone()) }
+        for m in next.view_of() { projected.push(m.clone()) }
+    }
+    let omitted: std.Set<str> = if request.input is ChatInput.Retry { core.retry_drop_ids(msgs.view_of()) } else { std.Set.new<str>() }
+    let pending: Vec<std.json.Value> = Vec.new()
+    let mut_i = msgs.len()
+    while mut_i < projected.len() {
+        let m = projected[mut_i]
+        let mid = core.json_get_istr(m, "id") ?? ""
+        if !omitted.contains(mid) { pending.push(m.clone()) }
+        mut_i += 1u64
+    }
+    pending
+}
+
 /// `POST /api/chat` when the chat has to wait for a compaction, or one already
 /// runs. `.None` leaves the request to the ordinary handlers.
-pub fn chat_post_gate(paths: core.Paths, key_store: core.KeyStore, rt: view JobRuntime, conn: http.ConnId, body_bytes: [u8]) -> Option<ChatPostGate> needs { std.sys.Fs, std.sys.Env } {
+pub fn chat_post_gate(paths: core.Paths, key_store: core.KeyStore, rt: view JobRuntime, conn: http.ConnId, body_bytes: [u8]) -> Option<ChatPostGate> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let body: str = if body_bytes.len == 0u64 { "" } else { std.text.from_utf8_lossy(body_bytes) }
     let request: ChatPending = match post_chat_prepare(paths, key_store, rt, body) {
         .Ok { value } => value,
         .Err { error } => return .Some(ChatPostGate.Reply { response: error }),
     }
     let chat: str = core.decode_internal_str(request.chat_id)
-    let due: bool = compaction_running(rt.compaction, request.chat_id) || match turn_compaction_job(paths, key_store, chat) {
+    let pending = chat_compaction_pending(paths, rt, request.clone())
+    let due: bool = compaction_running(rt.compaction, request.chat_id) || match turn_compaction_job(paths, key_store, chat, pending.clone()) {
         .Some { value } => !runtime_is_turn_running(rt, request.chat_id) && core.compaction_due(paths.data, chat, value),
         .None => false,
     }
     if !due { return .None }
-    if compaction_queue(rt.compaction, CompactionWork.Gate { conn, request }) { .Some(ChatPostGate.Queued) } else { .None }
+    if compaction_queue(rt.compaction, CompactionWork.Gate { conn, request, pending }) { .Some(ChatPostGate.Queued) } else { .None }
 }

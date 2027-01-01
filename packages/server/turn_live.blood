@@ -352,9 +352,8 @@ fn turn_saved_messages(record: core.ChatRecord) -> Vec<std.json.Value> {
 const TURN_COMPACTION_POLL_NS: u64 = 10000000u64
 
 /// What a compaction of this chat would run with, `.None` when the chat or its
-/// model cannot be used. The coming input is not counted: the old server only
-/// did so when side-chat updates rode with it, and those do not run yet.
-pub fn turn_compaction_job(paths: core.Paths, key_store: core.KeyStore, chat: str) -> Option<core.CompactionJob> needs { std.sys.Fs, std.sys.Env } {
+/// model cannot be used. `pending` is what a coming POST would append.
+pub fn turn_compaction_job(paths: core.Paths, key_store: core.KeyStore, chat: str, pending: Vec<std.json.Value>) -> Option<core.CompactionJob> needs { std.sys.Fs, std.sys.Env } {
     let record = match core.get_chat(paths.data, chat) {
         .Some { value } => value,
         .None => return .None,
@@ -395,6 +394,7 @@ pub fn turn_compaction_job(paths: core.Paths, key_store: core.KeyStore, chat: st
         threshold_tokens: core.compaction_effective_threshold(.Some(effective.compaction.threshold_tokens.to_f64()), window),
         system_prompt_tokens: core.compaction_prompt_tokens(prompt),
         include_reasoning: effective.compaction.include_reasoning,
+        pending: pending.clone(),
     })
 }
 
@@ -406,10 +406,10 @@ fn turn_save_compaction(data_dir: str, data_lock: view std.sync.Mutex<()>, bus: 
 }
 
 // Runs the chat's compaction. The caller has claimed it.
-fn turn_compact_claimed(paths: core.Paths, key_store: core.KeyStore, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, waker: view std.sys.Waker, chat_id: str, cancel: std.tasks.CancelToken)
+fn turn_compact_claimed(paths: core.Paths, key_store: core.KeyStore, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, waker: view std.sys.Waker, chat_id: str, cancel: std.tasks.CancelToken, pending: Vec<std.json.Value>)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Stdio } {
     let chat: str = core.decode_internal_str(chat_id)
-    let job: core.CompactionJob = match turn_compaction_job(paths, key_store, chat) {
+    let job: core.CompactionJob = match turn_compaction_job(paths, key_store, chat, pending) {
         .Some { value } => value,
         .None => return,
     }
@@ -710,7 +710,7 @@ pub layer LiveTurnRunner(
         let chat: str = core.decode_internal_str(job.chat_id)
         // A wake passes the turn-start gate here; a POST passed it already.
         if job.work is .Wake { .. } && turn_claim_compaction(rt, data_lock, job.chat_id, cancel.clone()) {
-            turn_compact_claimed(paths, key_store, data_lock, bus, waker, job.chat_id, cancel.clone())
+            turn_compact_claimed(paths, key_store, data_lock, bus, waker, job.chat_id, cancel.clone(), Vec.new<std.json.Value>())
             compaction_end(rt.compaction, job.chat_id)
         }
         if job.work is .Wake { steers, .. } {
@@ -742,7 +742,7 @@ pub layer LiveTurnRunner(
         200i64
     }
 
-    fn compact(chat_id: str, kick: bool, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken, data_lock: view std.sync.Mutex<()>, key_store: view core.KeyStore, bus: core.EventBus) {
+    fn compact(chat_id: str, kick: bool, pending: Vec<std.json.Value>, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken, data_lock: view std.sync.Mutex<()>, key_store: view core.KeyStore, bus: core.EventBus) {
         if kick {
             // Claimed under data_lock, where turns claim the chat.
             let claimed: bool = std.sync.Mutex.with<(), bool>(data_lock, |mut _u: ()| -> bool {
@@ -754,7 +754,7 @@ pub layer LiveTurnRunner(
         }
         let chat: str = core.decode_internal_str(chat_id)
         if !chat_deletion_reserved(rt.reservations, chat) && (kick || !runtime_is_turn_running(rt, chat_id)) {
-            turn_compact_claimed(paths, key_store, data_lock, bus, waker, chat_id, cancel)
+            turn_compact_claimed(paths, key_store, data_lock, bus, waker, chat_id, cancel, pending)
         }
         compaction_end(rt.compaction, chat_id)
     }

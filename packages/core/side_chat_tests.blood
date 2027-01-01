@@ -1,0 +1,221 @@
+namespace core
+
+fn scj(text: str) -> std.json.Value {
+    match parse_json(text) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+fn sc_teacher(id: str, text: str) -> str {
+    "{\"id\":\"${id}\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"${text}\"}],\"stopReason\":\"stop\"}"
+}
+
+fn sc_user(id: str, text: str) -> str {
+    "{\"id\":\"${id}\",\"role\":\"user\",\"content\":\"${text}\"}"
+}
+
+fn sc_messages(parts: [str]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for p in parts { out.push(scj(p)) }
+    out
+}
+
+test "side model turns put lesson and passage in first turn and replay notes" {
+    let thread = scj("{\"id\":\"side_t\",\"anchor\":{\"messageId\":\"m\",\"partId\":\"m-t0\",\"blockIndex\":0,\"blockText\":\"THE-PASSAGE\"},\"open\":true,\"createdAt\":\"\",\"messages\":[{\"id\":\"1\",\"role\":\"user\",\"text\":\"first?\",\"quotes\":[\"HIGHLIGHT\"],\"at\":\"\"},{\"id\":\"2\",\"role\":\"assistant\",\"text\":\"partial\",\"stopped\":true,\"at\":\"\"},{\"id\":\"3\",\"role\":\"user\",\"text\":\"second?\",\"at\":\"\"}]}")
+    let turns = side_chat_model_turns(thread, "LESSON-DOC")
+    assert turns.len() == 3u64
+    std.test.assert_eq_str("r0", turns[0].role, "user")
+    std.test.assert_eq_str("r1", turns[1].role, "assistant")
+    std.test.assert_eq_str("r2", turns[2].role, "user")
+    assert turns[0].text.contains("<lesson>\nLESSON-DOC\n</lesson>")
+    assert turns[0].text.contains("<passage>\nTHE-PASSAGE\n</passage>")
+    assert turns[0].text.contains("<quote>\nHIGHLIGHT\n</quote>")
+    assert turns[0].text.contains("The learner highlighted:")
+    assert turns[0].text.contains("Side question: first?")
+    assert turns[1].text.contains("stopped this answer")
+    assert !turns[2].text.contains("<lesson>")
+    assert side_thread_awaits_answer(thread)
+    let answered = scj("{\"id\":\"t\",\"anchor\":{},\"messages\":[{\"id\":\"1\",\"role\":\"user\",\"text\":\"q\",\"at\":\"\"},{\"id\":\"2\",\"role\":\"assistant\",\"text\":\"\",\"error\":\"boom\",\"at\":\"\"}]}")
+    assert !side_thread_awaits_answer(answered)
+    let t2 = side_chat_model_turns(answered, "")
+    assert t2[0].text.contains("(The session has no teaching content yet.)")
+    assert t2[1].text.contains("failed before it finished")
+    std.test.assert_eq_str("note only", t2[1].text, "(This answer failed before it finished.)")
+}
+
+test "side lesson document renders prose, learner text and answered checks in full" {
+    let messages = sc_messages([
+        sc_user("u1", "I want to learn arithmetic"),
+        "{\"id\":\"msg_a0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Addition combines counts.\"},{\"type\":\"toolCall\",\"id\":\"q1\",\"name\":\"quiz\",\"arguments\":{\"type\":\"check\",\"question\":\"What is 2+2?\",\"options\":[{\"label\":\"4\",\"value\":\"4\"},{\"label\":\"3\",\"value\":\"3\"}],\"explanation\":\"SECRET-EXPLANATION\",\"correctAnswer\":\"4\"}}]}",
+        "{\"id\":\"msg_r0\",\"role\":\"toolResult\",\"toolCallId\":\"q1\",\"toolName\":\"quiz\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false,\"details\":{\"kind\":\"quiz\",\"tool\":\"quiz\",\"questionText\":\"What is 2+2?\",\"options\":[{\"index\":1,\"label\":\"3\"},{\"index\":2,\"label\":\"4\"}],\"dontKnow\":false,\"answers\":[{\"index\":1,\"label\":\"3\",\"value\":\"3\"}],\"correct\":false,\"correctIndices\":[2],\"explanation\":\"Two pairs make four.\",\"confidence\":70,\"thinking\":\"I counted wrong\"}}",
+    ])
+    let doc = side_chat_lesson_document(messages)
+    assert doc.contains("### Learner\n\nI want to learn arithmetic")
+    assert doc.contains("### Teacher\n\nAddition combines counts.")
+    assert doc.contains("### Check question (answered)")
+    assert doc.contains("- A. 3 *(chosen by the learner)*")
+    assert doc.contains("- B. 4 *(correct)*")
+    assert doc.contains("Verdict: incorrect.")
+    assert doc.contains("**Explanation shown to the learner:** Two pairs make four.")
+    assert doc.contains("The learner's stated confidence: 70%.")
+    assert doc.contains("*The learner's notes:* I counted wrong")
+}
+
+test "side lesson document hides open keys and active problem solutions" {
+    let messages = sc_messages([
+        "{\"id\":\"a1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Derivatives measure change.\"},{\"type\":\"toolCall\",\"id\":\"q2\",\"name\":\"quiz\",\"arguments\":{\"type\":\"check\",\"question\":\"Which limit defines the derivative?\",\"options\":[{\"label\":\"Difference quotient as h→0\",\"value\":\"dq\"},{\"label\":\"Area under the curve\",\"value\":\"area\"}],\"explanation\":\"SECRET-EXPLANATION the slope is the limit of secants\",\"correctAnswer\":\"dq\"}},{\"type\":\"toolCall\",\"id\":\"q3\",\"name\":\"explain\",\"arguments\":{\"type\":\"check\",\"question\":\"Explain the slope.\",\"correctAnswer\":\"SECRET-COMMITTED\"}}]}",
+    ])
+    let doc = side_chat_lesson_document(messages)
+    assert doc.contains("OPEN question")
+    assert doc.contains("Which limit defines the derivative?")
+    assert doc.contains("Difference quotient as h→0")
+    assert doc.contains("Explain the slope.")
+    assert !doc.contains("SECRET-EXPLANATION")
+    assert !doc.contains("SECRET-COMMITTED")
+    assert !doc.contains("correctAnswer")
+    assert !doc.contains("\"dq\"")
+
+    let active = sc_messages([
+        "{\"id\":\"a2\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Try this.\"},{\"type\":\"toolCall\",\"id\":\"p1\",\"name\":\"problem\",\"arguments\":{\"statement\":\"Integrate x dx.\",\"modelSolution\":\"SECRET-SOLUTION x^2/2\"}}]}",
+        "{\"id\":\"r1\",\"role\":\"toolResult\",\"toolCallId\":\"p1\",\"toolName\":\"problem\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false,\"details\":null}",
+        "{\"id\":\"t1\",\"role\":\"custom\",\"customType\":\"practice-thinking\",\"details\":{\"text\":\"maybe power rule?\"},\"content\":\"\",\"display\":false,\"timestamp\":1}",
+    ])
+    let adoc = side_chat_lesson_document(active)
+    assert adoc.contains("OPEN problem")
+    assert adoc.contains("Integrate x dx.")
+    assert adoc.contains("### Learner (notes on the problem)\n\nmaybe power rule?")
+    assert !adoc.contains("SECRET-SOLUTION")
+
+    let concluded = sc_messages([
+        "{\"id\":\"a3\",\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"p2\",\"name\":\"problem\",\"arguments\":{\"statement\":\"Integrate x dx.\",\"modelSolution\":\"REVEALED x^2/2\"}}]}",
+        "{\"id\":\"r2\",\"role\":\"toolResult\",\"toolCallId\":\"p2\",\"toolName\":\"problem\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false,\"details\":null}",
+        "{\"id\":\"a4\",\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c2\",\"name\":\"conclude\",\"arguments\":{\"outcome\":\"solved\",\"verdict\":\"Clean.\"}}]}",
+        "{\"id\":\"r3\",\"role\":\"toolResult\",\"toolCallId\":\"c2\",\"toolName\":\"conclude\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false,\"details\":null}",
+    ])
+    let cdoc = side_chat_lesson_document(concluded)
+    assert !cdoc.contains("OPEN problem")
+    assert cdoc.contains("REVEALED x^2/2")
+}
+
+test "side lesson document honors compaction cut without private summary" {
+    let messages = sc_messages([
+        sc_user("old", "OLD-CONTENT"),
+        sc_user("kept", "KEPT-CONTENT"),
+        "{\"id\":\"cut\",\"role\":\"custom\",\"customType\":\"compaction\",\"content\":\"SUMMARY-TEXT\",\"details\":{\"firstKeptMessageId\":\"kept\"},\"display\":false,\"timestamp\":1}",
+    ])
+    let doc = side_chat_lesson_document(messages)
+    assert doc.contains("private summary is not supplied")
+    assert !doc.contains("SUMMARY-TEXT")
+    assert doc.contains("KEPT-CONTENT")
+    assert !doc.contains("OLD-CONTENT")
+}
+
+test "side conversation entries record raw exchanges once with append-only suffixes" {
+    provide { std.sys.Clock.Fixed } {
+        let live = scj("{\"id\":\"side_segment\",\"anchor\":{\"messageId\":\"lesson\",\"partId\":\"lesson-t0\",\"blockIndex\":0,\"blockText\":\"Continuity.\"},\"open\":true,\"createdAt\":\"2026-11-05T00:00:00Z\",\"messages\":[{\"id\":\"question\",\"role\":\"user\",\"text\":\"Why can we take the limit?\",\"quotes\":[\"The function is continuous.\"],\"at\":\"2026-11-05T00:00:01Z\"},{\"id\":\"reply\",\"role\":\"assistant\",\"text\":\"Continuity lets us pass the limit through the function.\",\"at\":\"2026-11-05T00:00:02Z\"}]}")
+        let messages = sc_messages([
+            sc_user("start", "Explain continuity"),
+            sc_teacher("lesson", "The function is continuous."),
+        ])
+        let updates = side_conversation_entries([live.clone()], messages)
+        assert updates.len() == 2u64
+        let c0 = json_get_istr(updates[0], "content") ?? ""
+        let c1 = json_get_istr(updates[1], "content") ?? ""
+        assert c0.contains("Learner:\nWhy can we take the limit?")
+        assert c0.contains("Quoted tutor passage:\nThe function is continuous.")
+        assert c1.contains("Helper:\nContinuity lets us pass the limit through the function.")
+        std.test.assert_eq_str("id0", json_get_istr(updates[0], "id") ?? "", "exchange_side_segment_update_1")
+        std.test.assert_eq_str("id1", json_get_istr(updates[1], "id") ?? "", "exchange_side_segment_update_2")
+        std.test.assert_eq_str("role", json_get_plain(updates[0], "role") ?? "", "custom")
+        std.test.assert_eq_str("ctype", json_get_plain(updates[0], "customType") ?? "", "side-question")
+        assert !side_js_truthy(obj_get(updates[0], "display") ?? json_null())
+        let ts = json_number_f64(obj_get(updates[0], "timestamp") ?? json_null()) ?? 0.0
+        assert ts > 0.0
+
+        let after = messages.clone()
+        for u in updates { after.push(u.clone()) }
+        assert side_conversation_entries([live.clone()], after).len() == 0u64
+
+        // Partial reply continues with only the new suffix.
+        let partial = scj("{\"id\":\"side_segment\",\"anchor\":{\"messageId\":\"lesson\",\"partId\":\"lesson-t0\",\"blockIndex\":0,\"blockText\":\"Continuity.\"},\"open\":true,\"createdAt\":\"2026-11-05T00:00:00Z\",\"messages\":[{\"id\":\"question\",\"role\":\"user\",\"text\":\"Why can we take the limit?\",\"quotes\":[\"The function is continuous.\"],\"at\":\"2026-11-05T00:00:01Z\"},{\"id\":\"reply\",\"role\":\"assistant\",\"text\":\"Continuity lets\",\"pending\":true,\"at\":\"2026-11-05T00:00:02Z\"}]}")
+        let first = side_conversation_entries([partial], [])
+        let continued = scj("{\"id\":\"side_segment\",\"anchor\":{\"messageId\":\"lesson\",\"partId\":\"lesson-t0\",\"blockIndex\":0,\"blockText\":\"Continuity.\"},\"open\":true,\"createdAt\":\"2026-11-05T00:00:00Z\",\"messages\":[{\"id\":\"question\",\"role\":\"user\",\"text\":\"Why can we take the limit?\",\"quotes\":[\"The function is continuous.\"],\"at\":\"2026-11-05T00:00:01Z\"},{\"id\":\"reply\",\"role\":\"assistant\",\"text\":\"Continuity lets us pass the limit through the function.\",\"at\":\"2026-11-05T00:00:02Z\"},{\"id\":\"followup\",\"role\":\"user\",\"text\":\"A later question in the old thread\",\"at\":\"2026-11-05T00:00:03Z\"}]}")
+        let first_after = messages.clone()
+        for u in first { first_after.push(u.clone()) }
+        let next = side_conversation_entries([continued.clone()], first_after)
+        assert next.len() == 2u64
+        let n0 = json_get_istr(next[0], "content") ?? ""
+        let n1 = json_get_istr(next[1], "content") ?? ""
+        assert n0.contains("Helper (continued reply):\n us pass the limit")
+        assert n0.contains("now complete")
+        let written = write_json_compact(json_list(next.clone()))
+        assert !written.contains("Continuity lets")
+        assert n1.contains("later question in the old thread")
+
+        // Vanished pending is marked interrupted once.
+        let after_restart = scj("{\"id\":\"side_segment\",\"anchor\":{\"messageId\":\"lesson\",\"partId\":\"lesson-t0\",\"blockIndex\":0,\"blockText\":\"Continuity.\"},\"open\":true,\"createdAt\":\"2026-11-05T00:00:00Z\",\"messages\":[{\"id\":\"question\",\"role\":\"user\",\"text\":\"Why can we take the limit?\",\"quotes\":[\"The function is continuous.\"],\"at\":\"2026-11-05T00:00:01Z\"}]}")
+        let interrupted = side_conversation_entries([after_restart.clone()], first_after)
+        assert interrupted.len() == 1u64
+        let ic = json_get_istr(interrupted[0], "content") ?? ""
+        assert ic.contains("failed or was interrupted")
+        assert !ic.contains("Continuity lets")
+        let second_after = first_after.clone()
+        for u in interrupted.clone() { second_after.push(u.clone()) }
+        assert side_conversation_entries([after_restart], second_after).len() == 0u64
+
+        // Status-only completion adds no text.
+        let complete = scj("{\"id\":\"side_segment\",\"anchor\":{\"messageId\":\"lesson\",\"partId\":\"lesson-t0\",\"blockIndex\":0,\"blockText\":\"Continuity.\"},\"open\":true,\"createdAt\":\"2026-11-05T00:00:00Z\",\"messages\":[{\"id\":\"question\",\"role\":\"user\",\"text\":\"Why can we take the limit?\",\"quotes\":[\"The function is continuous.\"],\"at\":\"2026-11-05T00:00:01Z\"},{\"id\":\"reply\",\"role\":\"assistant\",\"text\":\"Continuity lets\",\"pending\":false,\"at\":\"2026-11-05T00:00:02Z\"}]}")
+        let status = side_conversation_entries([complete], first_after)
+        assert status.len() == 1u64
+        let sc = json_get_istr(status[0], "content") ?? ""
+        assert sc.contains("reply status update")
+        assert sc.contains("now complete")
+        assert !sc.contains("Continuity lets")
+    }
+}
+
+test "side conversation entries order by observed time and continue legacy snapshots" {
+    provide { std.sys.Clock.Fixed } {
+        let live = scj("{\"id\":\"side_segment\",\"anchor\":{},\"open\":true,\"createdAt\":\"\",\"messages\":[{\"id\":\"question\",\"role\":\"user\",\"text\":\"Why can we take the limit?\",\"at\":\"2026-11-05T00:00:01Z\"},{\"id\":\"reply\",\"role\":\"assistant\",\"text\":\"Continuity lets us pass the limit through the function.\",\"at\":\"2026-11-05T00:00:02Z\"}]}")
+        let initial = side_conversation_entries([live.clone()], [])
+        let later = scj("{\"id\":\"side_segment\",\"anchor\":{},\"open\":true,\"createdAt\":\"\",\"messages\":[{\"id\":\"question\",\"role\":\"user\",\"text\":\"Why can we take the limit?\",\"at\":\"2026-11-05T00:00:01Z\"},{\"id\":\"reply\",\"role\":\"assistant\",\"text\":\"Continuity lets us pass the limit through the function.\",\"at\":\"2026-11-05T00:00:02Z\"},{\"id\":\"late\",\"role\":\"user\",\"text\":\"OLD THREAD, NEW QUESTION\",\"at\":\"2026-11-05T00:00:05Z\"}]}")
+        let other = scj("{\"id\":\"side_other\",\"anchor\":{},\"open\":true,\"createdAt\":\"\",\"messages\":[{\"id\":\"other\",\"role\":\"user\",\"text\":\"NEW THREAD QUESTION\",\"at\":\"2026-11-05T00:00:04Z\"}]}")
+        let next = side_conversation_entries([later, other], initial)
+        assert next.len() == 2u64
+        assert (json_get_istr(next[0], "content") ?? "").contains("NEW THREAD QUESTION")
+        assert (json_get_istr(next[1], "content") ?? "").contains("OLD THREAD, NEW QUESTION")
+
+        let partial = scj("{\"id\":\"side_segment\",\"anchor\":{},\"open\":true,\"createdAt\":\"\",\"messages\":[{\"id\":\"question\",\"role\":\"user\",\"text\":\"Why can we take the limit?\",\"at\":\"2026-11-05T00:00:01Z\"},{\"id\":\"reply\",\"role\":\"assistant\",\"text\":\"Continuity lets\",\"pending\":true,\"at\":\"2026-11-05T00:00:02Z\"}]}")
+        let partial_msgs = json_items(obj_get(partial, "messages") ?? json_null())
+        let old = scj("{\"id\":\"exchange_side_segment\",\"role\":\"custom\",\"customType\":\"side-question\",\"content\":\"LEGACY RAW PREFIX\",\"display\":false,\"timestamp\":1,\"details\":{\"threadId\":\"side_segment\",\"snapshot\":[]}}")
+        let d = std.json.object()
+        d.push("threadId", json_istr("side_segment"))
+        d.push("snapshot", json_list(partial_msgs))
+        let old = object_set(old, "details", d.finish())
+        let legacy = object_set(live.clone(), "contextSnapshot", json_list([]))
+        let next_legacy = side_conversation_entries([legacy.clone()], [old.clone()])
+        assert next_legacy.len() == 1u64
+        assert (json_get_istr(next_legacy[0], "content") ?? "").contains("continued reply")
+        std.test.assert_eq_str("legacy content untouched", json_get_istr(old, "content") ?? "", "LEGACY RAW PREFIX")
+        let after: Vec<std.json.Value> = Vec.new()
+        after.push(old.clone())
+        for u in next_legacy.clone() { after.push(u.clone()) }
+        assert side_conversation_entries([legacy.clone()], after).len() == 0u64
+        assert side_conversation_entries([legacy], []).len() == 2u64
+    }
+}
+
+test "message_markdown renders a single message without anchors" {
+    provide { std.sys.Clock.Fixed } {
+        let messages = sc_messages([sc_teacher("m1", "Hello.")])
+        let md = message_markdown(messages, 0u64, false) ?? ""
+        assert md.contains("### Teacher\n\nHello.")
+        assert !md.contains(" · ")
+        let none_md = message_markdown(messages, 5u64, false)
+        assert none_md.is_none()
+    }
+}

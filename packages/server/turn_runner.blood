@@ -65,7 +65,7 @@ pub service TurnRunner {
 
     // Compacts the chat if it is due. `kick` gives up when a compaction or a
     // turn already runs; otherwise it waits for a running compaction first.
-    fn compact(chat_id: str, kick: bool, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken, data_lock: view std.sync.Mutex<()>, key_store: view core.KeyStore, bus: core.EventBus)
+    fn compact(chat_id: str, kick: bool, pending: Vec<std.json.Value>, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken, data_lock: view std.sync.Mutex<()>, key_store: view core.KeyStore, bus: core.EventBus)
 }
 
 pub layer NoTurnRunner: TurnRunner {
@@ -75,7 +75,7 @@ pub layer NoTurnRunner: TurnRunner {
         fail TurnFailed { message: "model turns are not available" }
     }
 
-    fn compact(_chat_id: str, _kick: bool, _rt: view JobRuntime, _waker: view std.sys.Waker, _cancel: std.tasks.CancelToken, _data_lock: view std.sync.Mutex<()>, _key_store: view core.KeyStore, _bus: core.EventBus) {}
+    fn compact(_chat_id: str, _kick: bool, _pending: Vec<std.json.Value>, _rt: view JobRuntime, _waker: view std.sys.Waker, _cancel: std.tasks.CancelToken, _data_lock: view std.sync.Mutex<()>, _key_store: view core.KeyStore, _bus: core.EventBus) {}
 }
 
 priv struct TurnTarget {

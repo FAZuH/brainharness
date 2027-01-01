@@ -292,3 +292,56 @@ test "side_chat_patch_response emits side-chats-changed and side_chat_ask_with_r
         }
     }
 }
+
+test "side_chat_snapshot appends a pending assistant message only for a running thread" {
+    let host = side_chat_host_new()
+    let saved = sc_json_val("[{\"id\":\"side_c1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}]},{\"id\":\"side_c2\",\"anchor\":{\"messageId\":\"a2\",\"partId\":\"a2-t0\",\"blockIndex\":0,\"blockText\":\"y\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q2\",\"role\":\"user\",\"text\":\"Q2\"}]}]")
+    let chat_internal = core.encode_plain_str("chat_snap")
+    let key = side_run_key(chat_internal.clone(), "side_c1")
+    let source = std.tasks.CancelSource.new()
+    let shared = source.share()
+    std.tasks.CancelSource.close(move source)
+    let thread_value = sc_json_val("{\"id\":\"side_c1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}]}")
+    assert side_run_start(host.state, key.clone(), chat_internal, core.encode_plain_str("side_c1"), core.encode_plain_str("ans1"), "custom:fake", core.encode_plain_str("2026-01-01T00:00:01.000Z"), .None, move shared, http.ConnId { slot: 1u32, gen: 1u32 }, thread_value)
+    assert side_run_update_text(host, key, "partial ", core.encode_plain_str("2026-01-01T00:00:02.000Z"))
+
+    let snap = core.json_items(side_chat_snapshot(host, "chat_snap", saved))
+    assert snap.len() == 2u64
+    let first = core.json_items(core.obj_get(snap[0], "messages") ?? core.json_list([]))
+    assert first.len() == 2u64
+    std.test.assert_eq_str("pending text", core.json_get_istr(first[1], "text") ?? "", "partial ")
+    assert core.json_get_plain(first[1], "role") == .Some("assistant")
+    assert core.obj_get_bool(first[1], "pending") == .Some(true)
+    let second = core.json_items(core.obj_get(snap[1], "messages") ?? core.json_list([]))
+    assert second.len() == 1u64
+    side_chat_host_close(move host)
+}
+
+test "chat_compaction_pending counts the input and side-chat delivery updates" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        sc_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let chat_json = "{\"version\":2,\"id\":\"chat_cmp1\",\"title\":\"C\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[{\"id\":\"m1\",\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}],\"sideChats\":[{\"id\":\"side_c1\",\"anchor\":{\"messageId\":\"m1\",\"partId\":\"m1-t0\",\"blockIndex\":0,\"blockText\":\"hello\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\",\"at\":\"2026-01-01T00:00:01.000Z\"},{\"id\":\"r1\",\"role\":\"assistant\",\"text\":\"A1\",\"at\":\"2026-01-01T00:00:02.000Z\",\"model\":\"custom:x\"}]}]}"
+            std.sys.Fs.write("/data/chats/chat_cmp1.json", std.bytes.of_str(chat_json))?
+            let paths = core.resolve_paths()
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
+            let request = ChatPending {
+                chat_id: core.encode_plain_str("chat_cmp1"),
+                input_val: core.json_null(),
+                input: ChatInput.Text { text: core.encode_plain_str("Next question"), has_images: false },
+                created_at: .None,
+                kind: .None,
+                conversation: core.EffectiveModelSpec { provider: "custom", id: "x", thinking_level: .None },
+            }
+            let pending = chat_compaction_pending(paths, rt, request)
+            assert pending.len() == 3u64
+            assert core.json_get_plain(pending[0], "role") == .Some("custom")
+            assert core.json_get_plain(pending[0], "customType") == .Some("side-question")
+            assert core.json_get_plain(pending[1], "customType") == .Some("side-question")
+            assert core.json_get_plain(pending[2], "role") == .Some("user")
+            assert core.json_get_istr(pending[2], "content") == .Some("Next question")
+        }
+    }
+}

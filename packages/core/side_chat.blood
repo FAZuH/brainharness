@@ -1,0 +1,1046 @@
+namespace core
+
+// Side-chat helpers ported from old-ts packages/util/src/side-chat.ts:
+// model turns, the spoiler-safe lesson document, and the append-only
+// conversation delivery ledger. Plugin-specific lesson branches are omitted
+// because plugin support is dropped in this port.
+
+pub struct SideModelTurn {
+    pub role: str,
+    pub text: str,
+}
+
+pub fn side_js_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => match json_number_f64(.Number { value: value.clone() }) {
+            .Some { value: x } => x != 0.0 && !std.f64.is_nan(x),
+            .None => false,
+        },
+        .Str { value } => !value.is_empty(),
+        .List { .. } | .Object { .. } => true,
+    }
+}
+
+// ─── Internal UTF-16 helpers ─────────────────────────────────────────────────
+
+priv fn side_to_utf16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    let pending_e000 = false
+    for c in std.text.chars(s) {
+        if pending_e000 {
+            pending_e000 = false
+            if c == 0xe000u32 {
+                out.push(0xe000u16)
+                continue
+            }
+            if c >= 0xe001u32 && c <= 0xe800u32 {
+                out.push((0xd800u32 + (c - 0xe001u32)).to_u16())
+                continue
+            }
+            out.push(0xe000u16)
+        }
+        if c == 0xe000u32 {
+            pending_e000 = true
+        } else if c <= 0xffffu32 {
+            out.push(c.to_u16())
+        } else {
+            let u = c - 0x10000u32
+            out.push((0xd800u32 + (u >> 10u32)).to_u16())
+            out.push((0xdc00u32 + (u & 0x3ffu32)).to_u16())
+        }
+    }
+    if pending_e000 {
+        out.push(0xe000u16)
+    }
+    out
+}
+
+priv fn side_from_utf16(units: [u16]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    let n = units.len
+    while i < n {
+        let u: u32 = units[i].to_u32()
+        if u >= 0xd800u32 && u <= 0xdbffu32 && i + 1u64 < n {
+            let u2: u32 = units[i + 1u64].to_u32()
+            if u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                let cp = 0x10000u32 + ((u - 0xd800u32) << 10u32) + (u2 - 0xdc00u32)
+                std.text.push_scalar(mut out, cp)
+                i += 2u64
+                continue
+            }
+        }
+        if u >= 0xd800u32 && u <= 0xdfffu32 {
+            std.text.push_scalar(mut out, 0xe000u32)
+            std.text.push_scalar(mut out, 0xe001u32 + (u - 0xd800u32))
+        } else if u == 0xe000u32 {
+            std.text.push_scalar(mut out, 0xe000u32)
+            std.text.push_scalar(mut out, 0xe000u32)
+        } else {
+            std.text.push_scalar(mut out, u)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn side_utf16_suffix(s: str, start_u16: u64) -> str {
+    let units = side_to_utf16(s)
+    if start_u16 >= units.len() { return "" }
+    side_from_utf16(units.view_of()[start_u16..units.len()])
+}
+
+priv fn side_date_parse_ms(s: str) -> i64 {
+    let plain = decode_internal_str(s)
+    if plain.is_empty() { return 0i64 }
+    let direct: Option<i64> = try { Option.Some { value: parse_iso_ms(plain)? } } catch { std.Malformed { .. } => Option.None }
+    match direct {
+        .Some { value: m } => if m != 0i64 { m } else { 0i64 },
+        .None => match sm_parse_iso_with_offset_ms(plain) {
+            .Some { value: m } => if m != 0i64 { m } else { 0i64 },
+            .None => 0i64,
+        },
+    }
+}
+
+// ─── Model turns ─────────────────────────────────────────────────────────────
+
+priv fn side_quote_blocks(quotes: Option<std.json.Value>) -> str {
+    let out: str = ""
+    let items = match quotes {
+        .Some { value } => json_items(value),
+        .None => Vec.new<std.json.Value>(),
+    }
+    let count = 0u64
+    for q in items {
+        match q {
+            .Str { value } => {
+                if count > 0u64 { out.push("\n\n") }
+                out.push("<quote>\n")
+                out.push(value.clone())
+                out.push("\n</quote>")
+                count += 1u64
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn side_question_text(message: std.json.Value) -> str {
+    let quotes = side_quote_blocks(obj_get(message, "quotes"))
+    let text = json_get_istr(message, "text") ?? ""
+    let out: str = ""
+    if !quotes.is_empty() {
+        out.push("The learner highlighted:\n\n")
+        out.push(quotes)
+        out.push("\n\n")
+    }
+    out.push("Side question: ")
+    out.push(text)
+    out
+}
+
+pub fn side_anchor_context(thread: std.json.Value) -> str {
+    let anchor = obj_get(thread, "anchor") ?? std.json.Value.Null
+    let block = json_get_istr(anchor, "blockText") ?? ""
+    let out: str = "The learner opened this side question on the following passage of the lesson:\n\n<passage>\n"
+    out.push(block)
+    out.push("\n</passage>")
+    out
+}
+
+pub fn side_initial_context(thread: std.json.Value, lesson_document: str) -> str {
+    let out: str = "<lesson>\n"
+    if lesson_document.is_empty() {
+        out.push("(The session has no teaching content yet.)")
+    } else {
+        out.push(lesson_document)
+    }
+    out.push("\n</lesson>\n\n")
+    out.push(side_anchor_context(thread))
+    out
+}
+
+pub fn side_chat_model_turns(thread: std.json.Value, lesson_document: str) -> Vec<SideModelTurn> {
+    let turns: Vec<SideModelTurn> = Vec.new()
+    let msgs = json_items(obj_get(thread, "messages") ?? json_null())
+    for i in 0..msgs.len() {
+        let message = msgs[i]
+        let role = json_get_plain(message, "role") ?? ""
+        if role == "user" {
+            let parts: Vec<str> = Vec.new()
+            if i == 0u64 {
+                parts.push(side_initial_context(thread, lesson_document))
+            }
+            parts.push(side_question_text(message))
+            let text: str = ""
+            for pi in 0..parts.len() {
+                if pi > 0u64 { text.push("\n\n") }
+                text.push(parts[pi])
+            }
+            turns.push(SideModelTurn { role: "user", text })
+        } else {
+            let notes: Vec<str> = Vec.new()
+            let stopped = match obj_get(message, "stopped") {
+                .Some { value } => side_js_truthy(value),
+                .None => false,
+            }
+            if stopped { notes.push("(The learner stopped this answer here.)") }
+            let error_truthy = match obj_get(message, "error") {
+                .Some { value } => side_js_truthy(value),
+                .None => false,
+            }
+            if error_truthy { notes.push("(This answer failed before it finished.)") }
+            let text_val = json_get_istr(message, "text") ?? ""
+            let body: str = ""
+            let trimmed = js_trim(text_val).clone()
+            if !trimmed.is_empty() {
+                body.push(trimmed)
+            }
+            for note in notes {
+                if !body.is_empty() { body.push("\n\n") }
+                body.push(note)
+            }
+            if body.is_empty() { body.push("(No answer was produced.)") }
+            turns.push(SideModelTurn { role: "assistant", text: body })
+        }
+    }
+    turns
+}
+
+pub fn side_thread_awaits_answer(thread: std.json.Value) -> bool {
+    let msgs = json_items(obj_get(thread, "messages") ?? json_null())
+    if msgs.len() == 0u64 { return false }
+    (json_get_plain(msgs[msgs.len() - 1u64], "role") ?? "") == "user"
+}
+
+// ─── Lesson document ─────────────────────────────────────────────────────────
+
+priv struct SideLessonBlock {
+    index: i64,
+    text: str,
+    assessment: bool,
+}
+
+priv struct SideCall {
+    name: str,
+    args: Option<std.json.Value>,
+}
+
+priv struct SideOpenQuestion {
+    blocked: bool,
+    active: bool,
+}
+
+priv struct SideDisplayOption {
+    label: str,
+    value: str,
+    position: u64,
+}
+
+priv fn side_quiz_heading(answer: std.json.Value, tool: str) -> str {
+    if tool == "probe" { return "Probe" }
+    if tool == "recall" { return "Recall question" }
+    if tool == "explain" { return "Explain question" }
+    if tool == "ask_user_question" { return "Question to the learner" }
+    if (json_get_plain(answer, "questionType") ?? "") == "predict" { "Prediction question" } else { "Check question" }
+}
+
+priv fn side_index_key(v: std.json.Value) -> Option<str> {
+    match json_number_f64(v) {
+        .Some { value: x } => {
+            if std.f64.is_nan(x) { return .None }
+            .Some { value: js_number(if x == 0.0 { 0.0 } else { x }) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn side_answer_indexes(list_val: Option<std.json.Value>) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new()
+    match list_val {
+        .Some { value } => {
+            for item in json_items(value) {
+                match obj_get(item, "index") {
+                    .Some { value: iv } => match side_index_key(iv) {
+                        .Some { value: key } => { out.insert(key) },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn side_number_set(list_val: Option<std.json.Value>) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new()
+    match list_val {
+        .Some { value } => {
+            for item in json_items(value) {
+                match side_index_key(item) {
+                    .Some { value: key } => { out.insert(key) },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn side_answered_question_markdown(result: std.json.Value, input: Option<std.json.Value>) -> Option<str> {
+    let answer = match obj_get(result, "details") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if !answer.is_object() && !answer.is_array() { return .None }
+    let question_text = match json_get_istr(answer, "questionText") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let tool = json_get_plain(result, "toolName") ?? ""
+    let lines: Vec<str> = Vec.new()
+    lines.push("### ${side_quiz_heading(answer, tool)} (answered)")
+    match json_get_istr(answer, "readingThinking") {
+        .Some { value } => {
+            let trimmed = js_trim(value).clone()
+            if !trimmed.is_empty() {
+                lines.push("*The learner's notes while reading, before this question:* ${trimmed}")
+            }
+        },
+        .None => {},
+    }
+    lines.push("**Q:** ${question_text}")
+    match input {
+        .Some { value: inp } => match json_get_istr(inp, "details") {
+            .Some { value } => {
+                let trimmed = js_trim(value).clone()
+                if !trimmed.is_empty() { lines.push(trimmed) }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let dismissed = match obj_get(answer, "dismissed") {
+        .Some { value } => side_js_truthy(value),
+        .None => false,
+    }
+    if dismissed {
+        lines.push("The learner skipped this question.")
+        return .Some { value: std.text.join(lines, "\n\n") }
+    }
+    let chosen = side_answer_indexes(obj_get(answer, "answers"))
+    let correct = side_number_set(obj_get(answer, "correctIndices"))
+    let kind = json_get_plain(answer, "kind") ?? ""
+    let is_quiz = kind == "quiz"
+    let options = match obj_get(answer, "options") {
+        .Some { value } => json_items(value),
+        .None => Vec.new<std.json.Value>(),
+    }
+    if options.len() > 0u64 {
+        let letters = answered_option_letters(answer, kind, input)
+        let rows: Vec<str> = Vec.new()
+        for opt in options {
+            let marks: Vec<str> = Vec.new()
+            let idx_key: Option<str> = match obj_get(opt, "index") {
+                .Some { value: iv } => side_index_key(iv),
+                .None => .None,
+            }
+            match idx_key {
+                .Some { value: key } => {
+                    if is_quiz && correct.contains(key.clone()) { marks.push("correct") }
+                    if chosen.contains(key.clone()) { marks.push("chosen by the learner") }
+                    let letter: Option<str> = match json_number_f64(obj_get(opt, "index") ?? json_null()) {
+                        .Some { value: x } => if x >= 1.0 && x == std.f64.floor(x) { letters.lookup(x.to_u64()) } else { .None },
+                        .None => .None,
+                    }
+                    let label = json_get_istr(opt, "label") ?? ""
+                    let row: str = "- "
+                    if letter is .Some { value: l } {
+                        row.push(l)
+                        row.push(". ")
+                    }
+                    row.push(label)
+                    if marks.len() > 0u64 {
+                        row.push(" *(")
+                        for mi in 0..marks.len() {
+                            if mi > 0u64 { row.push(", ") }
+                            row.push(marks[mi])
+                        }
+                        row.push(")*")
+                    }
+                    rows.push(row)
+                },
+                .None => {
+                    let label = json_get_istr(opt, "label") ?? ""
+                    rows.push("- ${label}")
+                },
+            }
+        }
+        lines.push(std.text.join(rows, "\n"))
+    }
+    let other = json_get_istr(answer, "other") ?? ""
+    if !other.is_empty() { lines.push("The learner wrote their own option: \"${other}\"") }
+    let text_answer = json_get_istr(answer, "text") ?? ""
+    if !text_answer.is_empty() { lines.push("The learner answered: \"${text_answer}\"") }
+    let dont_know = match obj_get(answer, "dontKnow") {
+        .Some { value } => side_js_truthy(value),
+        .None => false,
+    }
+    if dont_know { lines.push("The learner answered \"I don't know\".") }
+    if is_quiz && !dont_know {
+        match obj_get(answer, "correct") {
+            .Some { value } => match value {
+                .Bool { value: b } => {
+                    let verdict = if b { "correct" } else { "incorrect" }
+                    lines.push("Verdict: ${verdict}.")
+                },
+                _ => {},
+            },
+            .None => {},
+        }
+    }
+    match obj_get(answer, "confidence") {
+        .Some { value } => match value {
+            .Number { value: n } => lines.push("The learner's stated confidence: ${js_number_text(n.text)}%."),
+            _ => {},
+        },
+        .None => {},
+    }
+    let thinking: Option<str> = match json_get_istr(answer, "thinking") {
+        .Some { value } => .Some { value },
+        .None => json_get_istr(answer, "note"),
+    }
+    match thinking {
+        .Some { value } => {
+            let trimmed = js_trim(value).clone()
+            if !trimmed.is_empty() { lines.push("*The learner's notes:* ${trimmed}") }
+        },
+        .None => {},
+    }
+    let explanation = json_get_istr(answer, "explanation") ?? ""
+    if !explanation.is_empty() { lines.push("**Explanation shown to the learner:** ${explanation}") }
+    let committed = json_get_istr(answer, "committed") ?? ""
+    if !committed.is_empty() { lines.push("**The teacher's committed answer, shown to the learner:** ${committed}") }
+    .Some { value: std.text.join(lines, "\n\n") }
+}
+
+priv fn side_normalize_options(raw: std.json.Value) -> Vec<SideDisplayOption> {
+    let out: Vec<SideDisplayOption> = Vec.new()
+    let pairs = normalize_options_pairs(raw)
+    let pos = 1u64
+    for (label, value) in pairs {
+        out.push(SideDisplayOption { label: label.clone(), value: value.clone(), position: pos })
+        pos += 1u64
+    }
+    out
+}
+
+priv fn side_shuffle_options(options: Vec<SideDisplayOption>, seed: str) -> Vec<SideDisplayOption> {
+    let out: Vec<SideDisplayOption> = Vec.new()
+    for o in options { out.push(o.clone()) }
+    let n = out.len()
+    if n <= 1u64 { return out }
+    let rand = seeded_random(seed)
+    let i = n
+    while i > 1u64 {
+        i -= 1u64
+        let j = (rand.next() * (i + 1u64).to_f64()).floor().to_u64()
+        let a = out[i].clone()
+        let b = out[j].clone()
+        out[i] = b
+        out[j] = a
+    }
+    out
+}
+
+priv fn side_open_question_markdown(tool: str, input: std.json.Value, tool_call_id: str, blocked: bool) -> Option<str> {
+    if !input.is_object() && !input.is_array() { return .None }
+    let raw_q = json_get_istr(input, "question") ?? ""
+    let question = js_trim(raw_q).clone()
+    if question.is_empty() { return .None }
+    let lines: Vec<str> = Vec.new()
+    if blocked {
+        lines.push("### UNAVAILABLE question — native continuation is unavailable (its answer key is hidden from you)")
+    } else {
+        lines.push("### OPEN question — the learner has not answered it yet (its answer key is hidden from you)")
+    }
+    lines.push("**Q:** ${question}")
+    let details = js_trim(json_get_istr(input, "details") ?? "").clone()
+    if !details.is_empty() { lines.push(details) }
+    if tool != "explain" && tool != "recall" {
+        match parse_question_input(tool, input) {
+            .Some { value: parsed } => {
+                match obj_get(parsed, "options") {
+                    .Some { value: raw_opts } => {
+                        let normalized = side_normalize_options(raw_opts)
+                        let kind = tool_question_kind(tool)
+                        let multi = match obj_get(parsed, "multiSelect") {
+                            .Some { value } => match value {
+                                .Bool { value: b } => b,
+                                _ => false,
+                            },
+                            .None => false,
+                        }
+                        let displayed = if kind == "quiz" { side_shuffle_options(normalized, tool_call_id) } else { normalized }
+                        if displayed.len() > 0u64 {
+                            let lettered = kind != "explain" && !multi && displayed.len() <= 26u64
+                            let rows: Vec<str> = Vec.new()
+                            for i in 0..displayed.len() {
+                                let opt = displayed[i]
+                                if lettered {
+                                    let letter = option_letter_at(i + 1u64) ?? ""
+                                    rows.push("- ${letter}. ${opt.label}")
+                                } else {
+                                    rows.push("- ${i + 1u64}. ${opt.label}")
+                                }
+                            }
+                            lines.push(std.text.join(rows, "\n"))
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    .Some { value: std.text.join(lines, "\n\n") }
+}
+
+priv fn side_problem_markdown(args: Option<std.json.Value>, open: bool, blocked: bool) -> Option<str> {
+    let statement = match args {
+        .Some { value: a } => {
+            if !a.is_object() && !a.is_array() { return .None }
+            js_trim(json_get_istr(a, "statement") ?? "").clone()
+        },
+        .None => return .None,
+    }
+    if statement.is_empty() { return .None }
+    if blocked {
+        return .Some { value: "### UNAVAILABLE problem — native continuation is unavailable (its solution is hidden from you)\n\n${statement}" }
+    }
+    if open {
+        return .Some { value: "### OPEN problem — the learner is working on it now (its solution is hidden from you)\n\n${statement}" }
+    }
+    .Some { value: "### Problem\n\n${statement}" }
+}
+
+pub fn side_chat_lesson_document(messages: [std.json.Value]) -> str {
+    let blocks: Vec<SideLessonBlock> = Vec.new()
+    let start: u64 = 0u64
+    match active_compaction_index(messages) {
+        .Some { value: marker_i } => {
+            let marker = messages[marker_i]
+            match compaction_kept_index(messages, marker) {
+                .Some { value: kept } => {
+                    start = kept
+                    blocks.push(SideLessonBlock {
+                        index: -1i64,
+                        text: "### Earlier session history\n\nEarlier history is omitted after compaction; its private summary is not supplied to the helper.",
+                        assessment: false,
+                    })
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let calls: std.Map<str, SideCall> = std.Map.new()
+    let answered_by_index: std.Map<u64, std.json.Value> = std.Map.new()
+    for mi in 0..messages.len {
+        let m = messages[mi]
+        let role = json_get_plain(m, "role") ?? ""
+        if role == "assistant" {
+            let content = obj_get(m, "content") ?? json_null()
+            for block in json_items(content) {
+                if (json_get_plain(block, "type") ?? "") != "toolCall" { continue }
+                let id = json_get_istr(block, "id") ?? ""
+                let name = json_get_istr(block, "name") ?? ""
+                let args = obj_get(block, "arguments")
+                calls.insert(id, SideCall { name, args })
+            }
+        } else if role == "toolResult" {
+            let is_err = match obj_get(m, "isError") {
+                .Some { value } => side_js_truthy(value),
+                .None => false,
+            }
+            let tname = json_get_istr(m, "toolName") ?? ""
+            if !is_err && is_question_tool(tname) {
+                let tid = json_get_istr(m, "toolCallId") ?? ""
+                match calls.lookup(tid) {
+                    .Some { value: call } => {
+                        if call.name == tname {
+                            match call.args {
+                                .Some { value: a } => {
+                                    if side_js_truthy(a) { answered_by_index.insert(mi, a) }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    let open_questions: std.Map<str, SideOpenQuestion> = std.Map.new()
+    for call in question_calls_of(messages) {
+        let blocked = false
+        for mi in 0..messages.len {
+            let message = messages[mi]
+            if json_get_istr(message, "id") == .Some(call.message_id.clone()) {
+                let tail = messages[(mi + 1u64)..messages.len]
+                if native_pose_blocked(message, tail) { blocked = true; break }
+            }
+        }
+        if blocked || call.status == "answerable" {
+            let key = "${call.message_id}\u{0}${call.content_index}"
+            open_questions.insert(key, SideOpenQuestion { blocked, active: call.status == "answerable" })
+        }
+    }
+    let active_problem: Option<str> = match active_problem_of(messages, true) {
+        .Some { value: p } => .Some { value: p.tool_call_id },
+        .None => .None,
+    }
+    let blocked_problem = active_problem.is_some() && active_problem_of(messages, false).is_none()
+    let chat_msgs: Vec<ChatMessage> = Vec.with_capacity(messages.len)
+    for m in messages { chat_msgs.push(ChatMessage { raw: m.clone() }) }
+    let failed_outputs = failed_output_call_ids(chat_msgs)
+
+    // Pre-compaction retained assessment blocks.
+    for source in 0..start {
+        let m = messages[source]
+        let role = json_get_plain(m, "role") ?? ""
+        if role == "assistant" {
+            let content = obj_get(m, "content") ?? json_null()
+            let content_blocks = json_items(content)
+            let mid = json_get_istr(m, "id") ?? ""
+            for bi in 0..content_blocks.len() {
+                let block = content_blocks[bi]
+                if (json_get_plain(block, "type") ?? "") != "toolCall" { continue }
+                let key = "${mid}\u{0}${bi}"
+                match open_questions.lookup(key) {
+                    .Some { value: q } => {
+                        let bname = json_get_istr(block, "name") ?? ""
+                        let bargs = obj_get(block, "arguments") ?? json_null()
+                        let bid = json_get_istr(block, "id") ?? ""
+                        match side_open_question_markdown(bname, bargs, bid, q.blocked) {
+                            .Some { value: md } => blocks.push(SideLessonBlock { index: source.to_i64(), text: md, assessment: q.active }),
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        } else if role == "toolResult" {
+            let tname = json_get_istr(m, "toolName") ?? ""
+            let is_err = match obj_get(m, "isError") {
+                .Some { value } => side_js_truthy(value),
+                .None => false,
+            }
+            let tid = json_get_istr(m, "toolCallId") ?? ""
+            if active_problem == .Some(tid.clone()) && !is_err {
+                let args: Option<std.json.Value> = match calls.lookup(tid) {
+                    .Some { value: call } => call.args,
+                    .None => .None,
+                }
+                match side_problem_markdown(args, true, blocked_problem) {
+                    .Some { value: md } => blocks.push(SideLessonBlock { index: source.to_i64(), text: md, assessment: true }),
+                    .None => {},
+                }
+            }
+        }
+    }
+    for offset in 0..(messages.len - start) {
+        let source = start + offset
+        let m = messages[source]
+        let role = json_get_plain(m, "role") ?? ""
+        if role == "user" {
+            let content = obj_get(m, "content") ?? json_null()
+            let texts = user_facing_text_of(content, std.Set.new())
+            for t in texts {
+                let trimmed = js_trim(t).clone()
+                blocks.push(SideLessonBlock { index: source.to_i64(), text: "### Learner\n\n${trimmed}", assessment: false })
+            }
+        } else if role == "assistant" {
+            let content = obj_get(m, "content") ?? json_null()
+            let texts = user_facing_text_of(content, failed_outputs)
+            for t in texts {
+                let trimmed = js_trim(t).clone()
+                blocks.push(SideLessonBlock { index: source.to_i64(), text: "### Teacher\n\n${trimmed}", assessment: false })
+            }
+            let blocks_list = json_items(content)
+            let mid = json_get_istr(m, "id") ?? ""
+            for bi in 0..blocks_list.len() {
+                let block = blocks_list[bi]
+                if (json_get_plain(block, "type") ?? "") != "toolCall" { continue }
+                let key = "${mid}\u{0}${bi}"
+                match open_questions.lookup(key) {
+                    .Some { value: q } => {
+                        let bname = json_get_istr(block, "name") ?? ""
+                        let bargs = obj_get(block, "arguments") ?? json_null()
+                        let bid = json_get_istr(block, "id") ?? ""
+                        match side_open_question_markdown(bname, bargs, bid, q.blocked) {
+                            .Some { value: md } => blocks.push(SideLessonBlock { index: source.to_i64(), text: md, assessment: q.active }),
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        } else if role == "toolResult" {
+            let is_err = match obj_get(m, "isError") {
+                .Some { value } => side_js_truthy(value),
+                .None => false,
+            }
+            if is_err { continue }
+            let tname = json_get_plain(m, "toolName") ?? ""
+            if tname == practice_problem_tool() {
+                let tid = json_get_istr(m, "toolCallId") ?? ""
+                let active = active_problem == .Some(tid.clone())
+                let args: Option<std.json.Value> = match calls.lookup(tid) {
+                    .Some { value: call } => call.args,
+                    .None => .None,
+                }
+                match side_problem_markdown(args, active, active && blocked_problem) {
+                    .Some { value: md } => blocks.push(SideLessonBlock { index: source.to_i64(), text: md, assessment: active }),
+                    .None => {},
+                }
+            } else if is_question_tool(tname) {
+                let input = answered_by_index.lookup(source)
+                match side_answered_question_markdown(m, input) {
+                    .Some { value: md } => blocks.push(SideLessonBlock { index: source.to_i64(), text: md, assessment: false }),
+                    .None => {},
+                }
+            } else if tname == practice_conclude_tool() {
+                match message_markdown(messages, source, false) {
+                    .Some { value: md } => blocks.push(SideLessonBlock { index: source.to_i64(), text: md, assessment: false }),
+                    .None => {},
+                }
+            }
+        } else if role == "custom" {
+            let ct = json_get_plain(m, "customType") ?? ""
+            if ct == "practice-thinking" {
+                let details = obj_get(m, "details") ?? json_null()
+                match json_get_istr(details, "text") {
+                    .Some { value } => {
+                        let trimmed = js_trim(value).clone()
+                        if !trimmed.is_empty() {
+                            blocks.push(SideLessonBlock { index: source.to_i64(), text: "### Learner (notes on the problem)\n\n${trimmed}", assessment: false })
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    let joined: str = ""
+    for i in 0..blocks.len() {
+        if i > 0u64 { joined.push("\n\n") }
+        joined.push(blocks[i].text)
+    }
+    citations_to_readable_text(joined)
+}
+
+// ─── Conversation delivery ledger ────────────────────────────────────────────
+
+priv fn side_reply_state(message: std.json.Value) -> str {
+    let pending = match obj_get(message, "pending") {
+        .Some { value } => side_js_truthy(value),
+        .None => false,
+    }
+    if pending { return "pending" }
+    let stopped = match obj_get(message, "stopped") {
+        .Some { value } => side_js_truthy(value),
+        .None => false,
+    }
+    if stopped { return "stopped" }
+    if obj_get(message, "error").is_some() { return "failed" }
+    "complete"
+}
+
+struct SideChange {
+    thread_id: str,
+    message: std.json.Value,
+    previous: Option<std.json.Value>,
+    seq: u64,
+}
+
+priv fn side_ledger_updates(details: std.json.Value) -> Option<std.json.Value> {
+    match obj_get(details, "updates") {
+        .Some { value } => {
+            if value.is_null() {
+                return obj_get(details, "snapshot")
+            }
+            .Some { value }
+        },
+        .None => obj_get(details, "snapshot"),
+    }
+}
+
+pub fn side_conversation_entries(side_chats: [std.json.Value], after: [std.json.Value]) -> Vec<std.json.Value> needs { std.sys.Clock } {
+    let delivered: std.Map<str, std.Map<str, std.json.Value>> = std.Map.new()
+    let revisions: std.Map<str, u64> = std.Map.new()
+    for message in after {
+        if (json_get_plain(message, "role") ?? "") != "custom" { continue }
+        if (json_get_plain(message, "customType") ?? "") != "side-question" { continue }
+        let details = match obj_get(message, "details") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        if !details.is_object() && !details.is_array() { continue }
+        let thread_id = match json_get_istr(details, "threadId") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let updates_val = match side_ledger_updates(details) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        if !updates_val.is_array() { continue }
+        let thread: std.Map<str, std.json.Value> = delivered.remove(thread_id) ?? std.Map.new<str, std.json.Value>()
+        for update in json_items(updates_val) {
+            if !update.is_object() { continue }
+            let id = match json_get_istr(update, "id") {
+                .Some { value } => value,
+                .None => continue,
+            }
+            let text = match json_get_istr(update, "text") {
+                .Some { value } => value,
+                .None => continue,
+            }
+            let role = json_get_plain(update, "role") ?? ""
+            if role != "user" && role != "assistant" { continue }
+            let append = match obj_get(update, "append") {
+                .Some { value } => side_js_truthy(value),
+                .None => false,
+            }
+            let entry = object_without(update, "append")
+            let next_text: str = if append {
+                let prev_text = match thread.lookup(id.clone()) {
+                    .Some { value: old } => json_get_istr(old, "text") ?? "",
+                    .None => "",
+                }
+                let combined = prev_text.clone()
+                combined.push(text)
+                combined
+            } else {
+                text
+            }
+            thread.insert(id, object_set(entry, "text", json_istr(next_text)))
+        }
+        delivered.insert(thread_id.clone(), thread)
+        let rev = (revisions.lookup(thread_id.clone()) ?? 0u64) + 1u64
+        revisions.insert(thread_id, rev)
+    }
+
+    let present: std.Set<str> = std.Set.new()
+    for message in after {
+        if json_get_istr(message, "id") is .Some { value: id } {
+            present.insert(id)
+        }
+    }
+    let changes: Vec<SideChange> = Vec.new()
+    let now_iso = iso_now()
+    for thread in side_chats {
+        let thread_id = json_get_istr(thread, "id") ?? ""
+        let previous: Option<std.Map<str, std.json.Value>> = delivered.lookup(thread_id.clone())
+        let msgs = json_items(obj_get(thread, "messages") ?? json_null())
+        let current: std.Set<str> = std.Set.new()
+        for message in msgs {
+            if json_get_istr(message, "id") is .Some { value: mid } { current.insert(mid) }
+        }
+        for message in msgs {
+            let mid = json_get_istr(message, "id") ?? ""
+            let old: Option<std.json.Value> = match previous {
+                .Some { value: prev } => prev.lookup(mid),
+                .None => .None,
+            }
+            let changed = match old {
+                .Some { value: prev_msg } => {
+                    let old_text = json_get_istr(prev_msg, "text") ?? ""
+                    let new_text = json_get_istr(message, "text") ?? ""
+                    if old_text != new_text { true }
+                    else { side_reply_state(prev_msg) != side_reply_state(message) }
+                },
+                .None => true,
+            }
+            if changed {
+                changes.push(SideChange { thread_id: thread_id.clone(), message: message.clone(), previous: old, seq: changes.len() })
+            }
+        }
+        match previous {
+            .Some { value: prev } => {
+                for old_id in prev.keys_view() {
+                    match prev.lookup(old_id.clone()) {
+                        .Some { value: old_msg } => {
+                            let pending = match obj_get(old_msg, "pending") {
+                                .Some { value } => side_js_truthy(value),
+                                .None => false,
+                            }
+                            if pending && !current.contains(old_id.clone()) {
+                                let msg = object_set(old_msg, "pending", json_bool(false))
+                                let msg = object_set(msg, "error", json_istr(encode_plain_str("Reply interrupted before completion")))
+                                let msg = object_set(msg, "at", json_istr(now_iso.clone()))
+                                changes.push(SideChange { thread_id: thread_id.clone(), message: msg, previous: .Some { value: old_msg }, seq: changes.len() })
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    // Stable sort by observed message time.
+    let n = changes.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let cur = changes[i].clone()
+            let cur_ms = side_date_parse_ms(json_get_istr(cur.message, "at") ?? "")
+            let j = i
+            while j > 0u64 {
+                let prev = changes[j - 1u64].clone()
+                let prev_ms = side_date_parse_ms(json_get_istr(prev.message, "at") ?? "")
+                let swap = cur_ms < prev_ms || (cur_ms == prev_ms && cur.seq < prev.seq)
+                if !swap { break }
+                changes[j] = prev
+                j -= 1u64
+            }
+            changes[j] = cur
+            i += 1u64
+        }
+    }
+    let out: Vec<std.json.Value> = Vec.new()
+    for change in changes {
+        let thread_id = change.thread_id
+        let message = change.message
+        let previous = change.previous
+        let revision = (revisions.lookup(thread_id.clone()) ?? 0u64) + 1u64
+        let id_base = "exchange_${thread_id}_update_${revision}"
+        let id = id_base.clone()
+        let mut_rev = revision
+        while present.contains(id.clone()) {
+            mut_rev += 1u64
+            id = "exchange_${thread_id}_update_${mut_rev}"
+        }
+        present.insert(id.clone())
+        revisions.insert(thread_id.clone(), mut_rev)
+        let msg_text = json_get_istr(message, "text") ?? ""
+        let extends_previous = match previous {
+            .Some { value: prev_msg } => msg_text.starts_with(json_get_istr(prev_msg, "text") ?? ""),
+            .None => false,
+        }
+        let suffix: str = match previous {
+            .Some { value: prev_msg } => {
+                if extends_previous {
+                    let prev_text = json_get_istr(prev_msg, "text") ?? ""
+                    side_utf16_suffix(msg_text, llm_utf16_len(prev_text))
+                } else {
+                    msg_text.clone()
+                }
+            },
+            .None => msg_text.clone(),
+        }
+        let label = if (json_get_plain(message, "role") ?? "") == "user" { "Learner" } else { "Helper" }
+        let kind: str = match previous {
+            .Some { value: prev_msg } => {
+                let prev_text = json_get_istr(prev_msg, "text") ?? ""
+                if prev_text == msg_text {
+                    " (reply status update)"
+                } else if extends_previous {
+                    " (continued reply)"
+                } else {
+                    " (updated wording of the earlier reply)"
+                }
+            },
+            .None => "",
+        }
+        let quoted: str = match previous {
+            .Some { .. } => "",
+            .None => {
+                let quotes = json_items(obj_get(message, "quotes") ?? json_null())
+                let qout: str = ""
+                let qi = 0u64
+                for q in quotes {
+                    match q {
+                        .Str { value } => {
+                            if qi > 0u64 { qout.push("\n\n") }
+                            qout.push("Quoted tutor passage:\n")
+                            qout.push(value.clone())
+                            qi += 1u64
+                        },
+                        _ => {},
+                    }
+                }
+                qout
+            },
+        }
+        let pending = match obj_get(message, "pending") {
+            .Some { value } => side_js_truthy(value),
+            .None => false,
+        }
+        let stopped = match obj_get(message, "stopped") {
+            .Some { value } => side_js_truthy(value),
+            .None => false,
+        }
+        let has_error = obj_get(message, "error").is_some()
+        let prev_pending = match previous {
+            .Some { value: prev_msg } => match obj_get(prev_msg, "pending") {
+                .Some { value } => side_js_truthy(value),
+                .None => false,
+            },
+            .None => false,
+        }
+        let status: str = if pending {
+            "\n[This helper reply is still generating; later text will arrive in a subsequent update.]"
+        } else if stopped {
+            "\n[The learner stopped this helper reply; it is incomplete.]"
+        } else if has_error {
+            "\n[This helper reply failed or was interrupted; any recorded text is incomplete.]"
+        } else if prev_pending {
+            "\n[This helper reply is now complete.]"
+        } else {
+            ""
+        }
+        let content: str = "Recorded learner–helper conversation update\nConversation: "
+        content.push(thread_id.clone())
+        content.push("\n\n")
+        if !quoted.is_empty() {
+            content.push(quoted.clone())
+            content.push("\n\n")
+        }
+        content.push(label)
+        content.push(kind)
+        content.push(":\n")
+        content.push(suffix.clone())
+        content.push(status)
+        content.push("\n\nEnd of recorded learner–helper conversation update.")
+
+        let upd = object_set(message.clone(), "text", json_istr(suffix))
+        let upd = object_set(upd, "append", json_bool(extends_previous))
+        let upd_list: Vec<std.json.Value> = Vec.new()
+        upd_list.push(upd)
+        let details = std.json.object()
+        details.push("threadId", json_istr(thread_id))
+        details.push("updates", json_list(upd_list))
+        let ts_ms = side_date_parse_ms(json_get_istr(message, "at") ?? "")
+        let entry = std.json.object()
+        entry.push("id", json_istr(id))
+        entry.push("role", json_str("custom"))
+        entry.push("customType", json_str("side-question"))
+        entry.push("content", json_istr(content))
+        entry.push("details", details.finish())
+        entry.push("display", json_bool(false))
+        entry.push("timestamp", std.json.Value.from_i64(ts_ms))
+        out.push(entry.finish())
+    }
+    out
+}

@@ -132,7 +132,9 @@ pub fn seam_clear_extraction_error(_chat_id: str) {}
 
 pub fn seam_close_live_acp_session(_chat_id: str) {}
 
-pub fn seam_side_chats_stop_all(_chat_id: str) {}
+pub fn seam_side_chats_stop_all(rt: JobRuntime, chat_id: str) {
+    side_chat_stop_all_host(rt.side, chat_id)
+}
 
 // ─── Report and error shapes ─────────────────────────────────────────────────
 
@@ -529,7 +531,7 @@ pub fn delete_reserved_chat_record(
     seam_discard_chat_deliveries(job_runtime, chat_id_internal)
     seam_clear_turn_failure(chat_id)
     seam_clear_extraction_error(chat_id)
-    seam_side_chats_stop_all(chat_id)
+    seam_side_chats_stop_all(job_runtime, chat_id)
     .Ok(jobs_removed)
 }
 

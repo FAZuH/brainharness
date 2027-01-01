@@ -1,0 +1,1335 @@
+namespace server
+
+// Live side-chat answers: one worker per running answer, NDJSON frames written
+// by the server loop, and the run registry the ask/watch/stop routes share.
+
+pub const SIDE_CHAT_RUNNERS: u64 = 4u64
+const SIDE_HEAD_PREFIX: str = "HTTP/1.1 "
+const SIDE_REPLY_MAX_BYTES: u64 = 67_108_864u64
+const SIDE_OUT_CAP: u64 = 8_388_608u64
+const SIDE_STOP_POLL_MS: i64 = 20i64
+
+struct SideRun {
+    chat_id: str,
+    thread_id: str,
+    answer_id: str,
+    model: str,
+    text: str,
+    updated_at: str,
+    operation_id: Option<str>,
+    conns: Vec<u64>,
+}
+
+struct SideCancel {
+    key: str,
+    source: std.tasks.CancelSource,
+}
+
+struct SideConn {
+    id: http.ConnId,
+    out: str,
+    head_sent: bool,
+    closing: bool,
+    stalled: bool,
+}
+
+struct SideChatWork {
+    conn: http.ConnId,
+    chat_id: str,
+    body: str,
+}
+
+struct SideDone {
+    conn: http.ConnId,
+    response: http.Response,
+}
+
+struct SideHostState {
+    enabled: bool,
+    closing: bool,
+    runs: std.Map<str, SideRun>,
+    cancels: Vec<SideCancel>,
+    conns: std.Map<u64, SideConn>,
+    flushing: Vec<http.ConnId>,
+}
+
+pub struct SideChatHost {
+    jobs: std.sync.Channel<SideChatWork>,
+    done: std.sync.Channel<SideDone>,
+    state: std.sync.Mutex<SideHostState>,
+}
+
+pub fn side_chat_host_new() -> SideChatHost {
+    SideChatHost {
+        jobs: std.sync.Channel.unbounded<SideChatWork>(),
+        done: std.sync.Channel.unbounded<SideDone>(),
+        state: std.sync.Mutex.new(SideHostState {
+            enabled: false,
+            closing: false,
+            runs: std.Map.new<str, SideRun>(),
+            cancels: Vec.new<SideCancel>(),
+            conns: std.Map.new<u64, SideConn>(),
+            flushing: Vec.new<http.ConnId>(),
+        }),
+    }
+}
+
+pub fn side_chat_host_close(move host: SideChatHost) {
+    let SideChatHost { jobs, done, state } = move host
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    let st = std.sync.Mutex.into_inner(move state)
+    let SideHostState { enabled: _, closing: _, runs, cancels, conns: _, flushing: _ } = st
+    cancels.drain_with { move entry => {
+        let SideCancel { key: _, source } = move entry
+        std.tasks.CancelSource.close(move source)
+    } }
+    let _ = runs
+}
+
+pub fn side_chat_host_enable(host: view SideChatHost) {
+    host.state.with { mut st => st.enabled = true }
+}
+
+pub fn side_chat_host_enabled(host: view SideChatHost) -> bool {
+    host.state.with { mut st => st.enabled }
+}
+
+pub fn side_chat_host_closing(host: view SideChatHost) -> bool {
+    host.state.with { mut st => st.closing }
+}
+
+pub fn side_chat_host_shutdown(host: view SideChatHost) {
+    host.state.with { mut st =>
+        st.closing = true
+        for i in 0..st.cancels.len() {
+            st.cancels.view_of()[i].source.cancel()
+        }
+    }
+    std.sync.Channel.close(host.jobs)
+}
+
+pub fn side_chat_queue(host: view SideChatHost, conn: http.ConnId, chat_id: str, body: str) -> bool {
+    host.jobs.try_send(SideChatWork { conn, chat_id: chat_id.clone(), body: body.clone() }).is_ok()
+}
+
+pub fn side_chat_await_reply(mut tx: std.bytes.Bytes) -> http.StreamAction {
+    tx.push_str(SIDE_HEAD_PREFIX)
+    http.StreamAction.StartSse {
+        config: http.SseConfig { max_queue_bytes: SIDE_REPLY_MAX_BYTES, heartbeat_ms: 0u64, write_timeout_ms: 0u64 },
+    }
+}
+
+priv fn side_chat_send_reply(host: view SideChatHost, conn: http.ConnId, response: http.Response) {
+    let _ = host.done.send(SideDone { conn, response: response.clone() })
+}
+
+
+priv fn side_cancel_index(cancels: [SideCancel], key: str) -> Option<u64> {
+    for i in 0..cancels.len() {
+        if cancels[i].key == key { return .Some { value: i } }
+    }
+    .None
+}
+
+priv fn side_run_key(chat_id_internal: str, thread_id_internal: str) -> str {
+    "${chat_id_internal}\u{0}${thread_id_internal}"
+}
+
+priv fn side_frame(type_name: str, payload_key: str, payload: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("type", core.json_str(type_name))
+    o.push(payload_key, payload)
+    "${core.write_json_compact(o.finish())}\n"
+}
+
+priv fn side_thread_frame(thread: std.json.Value) -> str {
+    side_frame("thread", "thread", thread)
+}
+
+priv fn side_text_frame(text: str) -> str {
+    side_frame("text", "text", core.json_istr(text))
+}
+
+priv fn side_done_frame(thread: std.json.Value) -> str {
+    side_frame("done", "thread", thread)
+}
+
+priv fn side_error_frame(message: str) -> str {
+    side_frame("error", "error", core.json_istr(core.encode_plain_str(message)))
+}
+
+priv fn side_append_out(mut conn: SideConn, text: str) {
+    if conn.stalled { return }
+    if !text.is_empty() && conn.out.len + text.len > SIDE_OUT_CAP {
+        conn.out = ""
+        conn.closing = true
+        conn.stalled = true
+        return
+    }
+    conn.out.push(text)
+}
+
+struct SideActiveInfo {
+    operation_id: Option<str>,
+    text: str,
+    answer_id: str,
+    model: str,
+    updated_at: str,
+}
+
+priv fn side_active_info(state: view std.sync.Mutex<SideHostState>, key: str) -> Option<SideActiveInfo> {
+    state.with { mut st =>
+        match st.runs.lookup(key) {
+            .Some { value } => .Some { value: SideActiveInfo {
+                operation_id: value.operation_id.clone(),
+                text: value.text.clone(),
+                answer_id: value.answer_id.clone(),
+                model: value.model.clone(),
+                updated_at: value.updated_at.clone(),
+            } },
+            .None => .None,
+        }
+    }
+}
+
+/// Saved side threads with each answering thread's pending reply appended,
+/// the view compaction counts.
+pub fn side_chat_snapshot(host: view SideChatHost, chat_plain: str, saved: std.json.Value) -> std.json.Value {
+    let threads = core.json_items(saved)
+    let chat_internal = core.encode_plain_str(chat_plain)
+    let out: Vec<std.json.Value> = Vec.with_capacity(threads.len())
+    for thread in threads {
+        let id = core.obj_get_str(thread, "id") ?? ""
+        let key = side_run_key(chat_internal.clone(), id)
+        let msgs = side_messages_of(thread)
+        match side_active_info(host.state, key) {
+            .Some { value: run } => {
+                let o = std.json.object()
+                o.push("id", core.json_istr(run.answer_id))
+                o.push("role", core.json_str("assistant"))
+                o.push("text", core.json_istr(run.text))
+                o.push("at", core.json_istr(run.updated_at))
+                o.push("model", core.json_istr(run.model))
+                o.push("pending", core.json_bool(true))
+                msgs.push(o.finish())
+                out.push(core.object_set(thread, "messages", core.json_list(msgs)))
+            },
+            .None => out.push(thread.clone()),
+        }
+    }
+    core.json_list(out)
+}
+
+priv fn side_run_attach_existing(state: view std.sync.Mutex<SideHostState>, key: str, conn_id: http.ConnId, thread_value: std.json.Value, text: str, head_sent: bool) -> bool {
+    state.with { mut st =>
+        match st.runs.remove(key) {
+            .Some { value: run_opt } => {
+                let run = run_opt
+                let SideRun { chat_id, thread_id, answer_id, model, text: old_text, updated_at, operation_id, conns } = move run
+                let frames: str = ""
+                frames.push(side_thread_frame(thread_value))
+                frames.push(side_text_frame(text))
+                st.conns.insert(conn_id.raw(), SideConn { id: conn_id, out: frames, head_sent, closing: false, stalled: false })
+                conns.push(conn_id.raw())
+                let next = SideRun { chat_id, thread_id, answer_id, model, text: old_text, updated_at, operation_id, conns }
+                st.runs.insert(key.clone(), move next)
+                true
+            },
+            .None => false,
+        }
+    }
+}
+
+priv fn side_run_start(
+    state: view std.sync.Mutex<SideHostState>,
+    key: str,
+    chat_id_internal: str,
+    thread_id_internal: str,
+    answer_id: str,
+    model: str,
+    updated_at: str,
+    operation_id: Option<str>,
+    move cancel: std.tasks.CancelSource,
+    conn_id: http.ConnId,
+    thread_value: std.json.Value,
+) -> bool {
+    let ok: bool = state.with { mut st =>
+        if st.runs.contains(key.clone()) {
+            std.tasks.CancelSource.close(move cancel)
+            false
+        } else {
+            let frames: str = ""
+            frames.push(side_thread_frame(thread_value))
+            frames.push(side_text_frame(""))
+            st.conns.insert(conn_id.raw(), SideConn { id: conn_id, out: frames, head_sent: false, closing: false, stalled: false })
+            let conns: Vec<u64> = Vec.new()
+            conns.push(conn_id.raw())
+            let next = SideRun {
+                chat_id: chat_id_internal.clone(),
+                thread_id: thread_id_internal.clone(),
+                answer_id: answer_id.clone(),
+                model: model.clone(),
+                text: "",
+                updated_at: updated_at.clone(),
+                operation_id: operation_id.clone(),
+                conns,
+            }
+            st.runs.insert(key.clone(), move next)
+            st.cancels.push(SideCancel { key: key.clone(), source: cancel })
+            true
+        }
+    }
+    ok
+}
+
+priv fn side_run_update_text(host: view SideChatHost, key: str, text: str, updated_at: str) -> bool {
+    host.state.with { mut st =>
+        match st.runs.remove(key) {
+            .Some { value: run_opt } => {
+                let run = run_opt
+                let SideRun { chat_id, thread_id, answer_id, model, text: old_text, updated_at: old_at, operation_id, conns } = move run
+                let frame = side_text_frame(text.clone())
+                for ckey in conns.view_of() {
+                    if st.conns.remove(ckey.clone()) is .Some { value: conn_opt } {
+                        let conn = conn_opt
+                        side_append_out(mut conn, frame.clone())
+                        st.conns.insert(ckey.clone(), conn)
+                    }
+                }
+                let next = SideRun { chat_id, thread_id, answer_id, model, text: text.clone(), updated_at: updated_at.clone(), operation_id, conns }
+                st.runs.insert(key.clone(), move next)
+                true
+            },
+            .None => false,
+        }
+    }
+}
+
+// Removes the run, closes its cancel handle and hands the terminal frame to
+// every connection still attached.
+priv fn side_run_finish(state: view std.sync.Mutex<SideHostState>, key: str, frame: str) {
+    state.with { mut st =>
+        match st.runs.remove(key) {
+            .Some { value: run_opt } => {
+                let run = run_opt
+                let SideRun { chat_id: _, thread_id: _, answer_id: _, model: _, text: _, updated_at: _, operation_id: _, conns } = move run
+                match side_cancel_index(st.cancels.view_of(), key) {
+                    .Some { value: idx } => {
+                        let removed = try { st.cancels.swap_remove(idx)? } catch { std.NotFound { .. } => SideCancel { key: "", source: std.tasks.CancelSource.new() } }
+                        let SideCancel { key: _, source } = move removed
+                        std.tasks.CancelSource.close(move source)
+                    },
+                    .None => {},
+                }
+                for ckey in conns {
+                    match st.conns.remove(ckey) {
+                        .Some { value: conn_opt } => {
+                            let conn = conn_opt
+                            if !frame.is_empty() { side_append_out(mut conn, frame.clone()) }
+                            conn.closing = true
+                            st.conns.insert(ckey, conn)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn side_detach(host: view SideChatHost, raw_id: u64) {
+    host.state.with { mut st =>
+        if st.conns.remove(raw_id) is .Some { .. } {
+            // Drop the id from every run's listener list.
+            let keys: Vec<str> = Vec.new()
+            for key in st.runs.keys_view() { keys.push(key.clone()) }
+            for key in keys {
+                match st.runs.remove(key) {
+                    .Some { value: run_opt } => {
+                        let run = run_opt
+                        let SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns } = move run
+                        let rest: Vec<u64> = Vec.new()
+                        for c in conns { if c != raw_id { rest.push(c) } }
+                        let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns: rest }
+                        st.runs.insert(key.clone(), move next)
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+}
+
+priv fn side_run_stop(host: view SideChatHost, key: str) -> bool {
+    host.state.with { mut st =>
+        if !st.runs.contains(key.clone()) { return false }
+        match side_cancel_index(st.cancels.view_of(), key) {
+            .Some { value: idx } => {
+                st.cancels.view_of()[idx].source.cancel()
+                true
+            },
+            .None => false,
+        }
+    }
+}
+
+priv fn side_chat_stop_all_host(host: view SideChatHost, chat_id_plain: str) {
+    let chat_internal = core.encode_plain_str(chat_id_plain)
+    host.state.with { mut st =>
+        let keys: Vec<str> = Vec.new()
+        for key in st.runs.keys_view() {
+            match st.runs.lookup(key) {
+                .Some { value } => if value.chat_id == chat_internal { keys.push(key.clone()) },
+                .None => {},
+            }
+        }
+        for key in keys {
+            match side_cancel_index(st.cancels.view_of(), key) {
+                .Some { value: idx } => st.cancels.view_of()[idx].source.cancel(),
+                .None => {},
+            }
+        }
+    }
+}
+
+priv fn side_chat_answering_map(host: view SideChatHost, chat_id_plain: str) -> std.json.Value {
+    let chat_internal = core.encode_plain_str(chat_id_plain)
+    let o = std.json.object()
+    host.state.with { mut st =>
+        for key in st.runs.keys_view() {
+            match st.runs.lookup(key) {
+                .Some { value } => if value.chat_id == chat_internal {
+                    let tid = core.decode_internal_str(value.thread_id)
+                    o.push(tid, core.json_istr(value.text.clone()))
+                },
+                .None => {},
+            }
+        }
+    }
+    o.finish()
+}
+
+pub fn side_chats_list_response_with_runtime(paths: core.Paths, id: str, rt: view JobRuntime) -> http.Response needs { std.sys.Fs } {
+    let chat = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return error_response(404u16, "Unknown chat"),
+    }
+    let threads = match core.obj_get(chat.raw, "sideChats") {
+        .Some { value } => value,
+        .None => core.json_list(Vec.new<std.json.Value>()),
+    }
+    let o = std.json.object()
+    o.push("threads", threads)
+    o.push("answering", side_chat_answering_map(rt.side, id))
+    json_response(200u16, o.finish())
+}
+
+pub fn side_chat_stop_response_with_runtime(rt: view JobRuntime, id: str, thread_id: str) -> http.Response {
+    let key = side_run_key(core.encode_plain_str(id), core.encode_plain_str(thread_id))
+    if !side_run_stop(rt.side, key) {
+        return error_response(409u16, "No side answer is running")
+    }
+    let o = std.json.object()
+    o.push("ok", core.json_bool(true))
+    json_response(200u16, o.finish())
+}
+
+// The saved public thread when the chat and thread exist.
+priv fn side_watch_thread_value(paths: core.Paths, id: str, thread_id: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let chat = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let threads = core.json_items(core.obj_get(chat.raw, "sideChats") ?? core.json_list(Vec.new<std.json.Value>()))
+    let target_id = core.encode_plain_str(thread_id)
+    sc_find_thread_by_internal_id(threads.view_of(), target_id)
+}
+
+// Handler-side attach for GET watch on a running thread. True when attached.
+pub fn side_chat_watch_attach(rt: view JobRuntime, id: str, thread_id: str, thread_value: std.json.Value, conn: http.ConnId) -> bool {
+    let key = side_run_key(core.encode_plain_str(id), core.encode_plain_str(thread_id))
+    let active = match side_active_info(rt.side.state, key) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    side_run_attach_existing(rt.side.state, key, conn, thread_value, active.text, true)
+}
+
+pub fn side_chat_detach(host: view SideChatHost, raw_id: u64) {
+    side_detach(host, raw_id)
+}
+
+pub fn side_chat_flush(mut r: http.Reactor, t: http.SocketTransport, host: view SideChatHost, now: http.Now) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let done = match host.done.try_recv() {
+            .Ok { value } => value,
+            .Err { .. } => break,
+        }
+        if !r.is_stream_alive(done.conn) { continue }
+        let reply = std.bytes.Bytes.new()
+        http.write_response(mut reply, done.response.clone(), now.date, true, http.BodyMode.Full)
+        let all: [u8] = reply.view_of()
+        let _ = r.push_sse_raw_sockets(t, done.conn, all[SIDE_HEAD_PREFIX.len()..all.len], now.ms)
+        host.state.with { mut st => st.flushing.push(done.conn) }
+    }
+    let waiting: Vec<http.ConnId> = host.state.with { mut st => std.mem.replace(mut st.flushing, Vec.new()) }
+    for id in waiting {
+        match r.stream_queued(id) {
+            .Some { value } => if value == 0u64 {
+                let _ = r.close_stream_sockets(t, id)
+            } else {
+                host.state.with { mut st => st.flushing.push(id) }
+            },
+            .None => {},
+        }
+    }
+    let keys: Vec<u64> = host.state.with { mut st =>
+        let out: Vec<u64> = Vec.new()
+        for key in st.conns.keys_view() { out.push(key) }
+        out
+    }
+    for key in keys {
+        let taken: Option<SideConn> = host.state.with { mut st => st.conns.remove(key) }
+        let conn: SideConn = match taken {
+            .Some { value } => value,
+            .None => continue,
+        }
+        let queued: u64 = match r.stream_queued(conn.id) {
+            .Some { value } => value,
+            .None => {
+                side_detach(host, key)
+                continue
+            },
+        }
+        if conn.stalled {
+            let _ = r.close_stream_sockets(t, conn.id)
+            side_detach(host, key)
+            continue
+        }
+        let mut_conn = conn
+        let push_failed = false
+        if !mut_conn.head_sent {
+            if queued != 0u64 {
+                host.state.with { mut st => st.conns.insert(key, mut_conn) }
+                continue
+            }
+            let htx = std.bytes.Bytes.new()
+            let rw = http.begin_response_minor(mut htx, 200u16, now.date, 1u8)
+            http.push_header_lines(
+                mut htx,
+                rw,
+                "Content-Type: application/x-ndjson; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: close\r\n",
+            )
+            http.finish_headers(mut htx, move rw)
+            let hall: [u8] = htx.view_of()
+            match r.push_sse_raw_sockets(t, mut_conn.id, hall[SIDE_HEAD_PREFIX.len()..hall.len], now.ms) {
+                http.SsePush.Sent | http.SsePush.Queued => { mut_conn.head_sent = true },
+                http.SsePush.Overflow | http.SsePush.Stale | http.SsePush.Closed => { push_failed = true },
+            }
+        }
+        if push_failed {
+            side_detach(host, key)
+            continue
+        }
+        if queued == 0u64 && !mut_conn.out.is_empty() {
+            let text: str = mut_conn.out.clone()
+            mut_conn.out = ""
+            match r.push_sse_raw_sockets(t, mut_conn.id, std.bytes.of_str(text).view_of(), now.ms) {
+                http.SsePush.Sent | http.SsePush.Queued => {},
+                http.SsePush.Overflow | http.SsePush.Stale | http.SsePush.Closed => {
+                    side_detach(host, key)
+                    continue
+                },
+            }
+        } else if mut_conn.head_sent && queued == 0u64 && mut_conn.out.is_empty() && mut_conn.closing {
+            let _ = r.close_stream_sockets(t, mut_conn.id)
+            continue
+        }
+        host.state.with { mut st => st.conns.insert(key, mut_conn) }
+    }
+}
+
+pub fn side_chat_wait_ms(host: view SideChatHost) -> Option<u64> {
+    host.state.with { mut st =>
+        let pending = st.conns.len() > 0u64 || st.flushing.len() > 0u64
+        if pending { .Some(10u64) } else { .None }
+    }
+}
+
+// ─── Ask worker ──────────────────────────────────────────────────────────────
+
+enum SideOutcome {
+    Done,
+    Aborted,
+    Error,
+}
+
+struct SideStreamResult {
+    text: str,
+    outcome: SideOutcome,
+    error_message: Option<str>,
+    usage: Option<core.Usage>,
+}
+
+enum SideAskPlan {
+    Reply { response: http.Response },
+    Attached,
+    Started {
+        key: str,
+        chat_id: str,
+        thread_id: str,
+        answer_id: str,
+        model: str,
+        request_id: Option<str>,
+        target: core.TurnTarget,
+        instructions: str,
+        turns: Vec<core.SideModelTurn>,
+    },
+}
+
+priv fn side_zero_usage() -> core.Usage {
+    core.Usage {
+        input: 0.0,
+        output: 0.0,
+        cache_read: 0.0,
+        cache_write: 0.0,
+        cache_write_1h: .None,
+        reasoning: .None,
+        image_output: .None,
+        total_tokens: 0.0,
+        cost: .Some(core.UsageCost {
+            input: 0.0,
+            output: 0.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            total: 0.0,
+            total_from_provider: .None,
+            rest: core.JsonRest.new(),
+        }),
+        rest: core.JsonRest.new(),
+    }
+}
+
+priv fn side_build_messages(turns: [core.SideModelTurn], target: core.TurnTarget) -> Vec<core.Message> needs { std.sys.Clock } {
+    let now_ms: i64 = std.time.wall_ns() / 1_000_000i64
+    let now_f: f64 = now_ms.to_f64()
+    let out: Vec<core.Message> = Vec.with_capacity(turns.len)
+    for turn in turns {
+        if turn.role == "user" {
+            out.push(core.Message.User { message: core.UserMessage {
+                content: .Some(core.UserContent.Text { text: turn.text.clone() }),
+                timestamp: .Some(now_f),
+                rest: core.JsonRest.new(),
+            } })
+        } else {
+            let content: Vec<core.ContentBlock> = Vec.new()
+            content.push(core.ContentBlock.Text { block: core.TextContent {
+                text: turn.text.clone(),
+                text_signature: .None,
+                rest: core.JsonRest.new(),
+            } })
+            out.push(core.Message.Assistant { message: core.AssistantMessage {
+                content,
+                api: target.model.api.clone(),
+                provider: target.model.provider.clone(),
+                model: target.model.id.clone(),
+                response_model: .None,
+                response_id: .None,
+                provider_thinking_level: .None,
+                thinking_level: .None,
+                usage: .Some(side_zero_usage()),
+                stop_reason: .Some(core.StopReason.Stop),
+                error_message: .None,
+                raw_stop_reason: .None,
+                timestamp: .Some(now_f),
+                duration_ms: .None,
+                rest: core.JsonRest.new(),
+            } })
+        }
+    }
+    out
+}
+
+priv fn side_text_of_message(message: core.AssistantMessage) -> str {
+    let out: str = ""
+    for block in message.content {
+        if block is .Text { block: text } { out.push(text.text.clone()) }
+    }
+    out
+}
+
+priv fn side_concat_slots(slots: [str]) -> str {
+    let out: str = ""
+    for s in slots { out.push(s.clone()) }
+    out
+}
+
+priv fn side_stream_model(
+    host: view SideChatHost,
+    key: str,
+    chat_plain: str,
+    target: core.TurnTarget,
+    instructions: str,
+    turns: Vec<core.SideModelTurn>,
+    move token: std.tasks.CancelToken,
+    waker: view std.sys.Waker,
+) -> SideStreamResult needs { core.Llm, std.sys.Clock, std.tasks.Tasks } {
+    let provider = target.model.provider.clone()
+    let messages = side_build_messages(turns.view_of(), target.clone())
+    let session_id: Option<str> = if provider == "claude-code" || provider == "antigravity" {
+        .None
+    } else {
+        .Some(core.encode_plain_str(chat_plain))
+    }
+    let options = core.RequestOptions { session_id, cancel: .Some(token) }
+    let context = core.Context { system_prompt: .Some(instructions.clone()), messages, tools: Vec.new<core.ToolSpec>() }
+    let request = core.turn_request(target, context, options)
+    let stream = core.Llm.open(request)
+    let slots: Vec<str> = Vec.new()
+    let full_text: str = ""
+    let result_text: str = ""
+    let outcome: SideOutcome = SideOutcome.Done
+    let error_message: Option<str> = .None
+    let usage: Option<core.Usage> = .None
+    let got_terminal = false
+    while true {
+        let event = match core.Llm.next(mut stream) {
+            .Some { value } => value.clone(),
+            .None => break,
+        }
+        match event {
+            .TextStart { content_index } => {
+                while slots.len() <= content_index { slots.push("") }
+            },
+            .TextDelta { content_index, delta } => {
+                while slots.len() <= content_index { slots.push("") }
+                let cur = slots[content_index].clone()
+                cur.push(delta)
+                slots[content_index] = cur
+                let next = side_concat_slots(slots.view_of())
+                if next != full_text {
+                    full_text = next.clone()
+                    side_run_update_text(host, key, next, core.encode_plain_str(core.iso_now()))
+                    waker.wake()
+                }
+            },
+            .TextEnd { content_index, content } => {
+                while slots.len() <= content_index { slots.push("") }
+                slots[content_index] = content.clone()
+                let next = side_concat_slots(slots.view_of())
+                if next != full_text {
+                    full_text = next.clone()
+                    side_run_update_text(host, key, next, core.encode_plain_str(core.iso_now()))
+                    waker.wake()
+                }
+            },
+            .Done { message, .. } => {
+                got_terminal = true
+                let msg_text = side_text_of_message(message.clone())
+                result_text = if !msg_text.is_empty() { msg_text } else { full_text.clone() }
+                usage = message.usage.clone()
+                outcome = SideOutcome.Done
+            },
+            .Error { reason, message, .. } => {
+                got_terminal = true
+                let msg_text = side_text_of_message(message.clone())
+                let partial = if !msg_text.is_empty() { msg_text } else { full_text.clone() }
+                result_text = partial
+                usage = message.usage.clone()
+                if reason is core.StopReason.Aborted {
+                    outcome = SideOutcome.Aborted
+                } else {
+                    outcome = SideOutcome.Error
+                    error_message = .Some(message.error_message.clone() ?? core.encode_plain_str("The model call failed."))
+                }
+            },
+            _ => {},
+        }
+    }
+    core.Llm.close(move stream)
+    if !got_terminal {
+        outcome = SideOutcome.Error
+        result_text = full_text.clone()
+        error_message = .Some(core.encode_plain_str("The model stream ended without a result."))
+    }
+    SideStreamResult { text: result_text, outcome, error_message, usage }
+}
+
+priv fn side_stream_answer(
+    host: view SideChatHost,
+    key: str,
+    chat_plain: str,
+    target: core.TurnTarget,
+    instructions: str,
+    turns: Vec<core.SideModelTurn>,
+    move token: std.tasks.CancelToken,
+    waker: view std.sys.Waker,
+) -> SideStreamResult needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let trust_target = target.clone()
+    provide { http.Client.Reactor(core.transport_client_config(core.agent_trust(trust_target))), tls.Unaudited } {
+        provide { core.Llm.Live } { side_stream_model(host, key, chat_plain, target, instructions, turns, move token, waker) }
+    }
+}
+
+priv fn side_emit_changed(bus: core.EventBus, waker: view std.sys.Waker, chat_id_plain: str, kind: str) {
+    let ev = std.json.object()
+    ev.push("chatId", core.json_str(core.encode_plain_str(chat_id_plain)))
+    let _ = core.emit(bus, kind, core.write_json_compact(ev.finish()))
+    waker.wake()
+}
+
+priv fn side_new_question(
+    input: SideAskInput,
+    at_plain: str,
+) -> Result<std.json.Value, str> needs { std.sys.Clock, std.sys.Random } {
+    let qid: str = match input.request_id {
+        .Some { value } => value.clone(),
+        .None => {
+            let id = try { core.new_message_id()? } catch { std.os.Errno { .. } => return .Err("no random source") }
+            core.encode_plain_str(id)
+        },
+    }
+    let o = std.json.object()
+    o.push("id", core.json_istr(qid))
+    o.push("role", core.json_str("user"))
+    o.push("text", core.json_istr(input.text.clone()))
+    if input.quotes.len() > 0u64 {
+        let qs: Vec<std.json.Value> = Vec.new()
+        for q in input.quotes { qs.push(core.json_istr(q.clone())) }
+        o.push("quotes", core.json_list(qs))
+    }
+    o.push("at", core.json_str(at_plain))
+    match input.quote_citations {
+        .Some { value: links } => {
+            if links.len() > 0u64 {
+                let cs: Vec<std.json.Value> = Vec.new()
+                for link in links { cs.push(core.json_istr(link.clone())) }
+                o.push("quoteCitations", core.json_list(cs))
+            }
+        },
+        .None => {},
+    }
+    .Ok(o.finish())
+}
+
+priv fn side_messages_of(thread: std.json.Value) -> Vec<std.json.Value> {
+    core.json_items(core.obj_get(thread, "messages") ?? core.json_list(Vec.new<std.json.Value>()))
+}
+
+priv fn side_thread_last_user_index(messages: [std.json.Value]) -> i64 {
+    let i = messages.len
+    while i > 0u64 {
+        i -= 1u64
+        if (core.json_get_plain(messages[i], "role") ?? "") == "user" { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn side_retry_model_thread(target: std.json.Value) -> std.json.Value {
+    let msgs = side_messages_of(target)
+    let last_idx = side_thread_last_user_index(msgs.view_of())
+    let kept: Vec<std.json.Value> = Vec.new()
+    let count: u64 = if last_idx < 0i64 { 0u64 } else { (last_idx + 1i64).to_u64() }
+    for i in 0..count { kept.push(msgs[i].clone()) }
+    core.object_set(target, "messages", core.json_list(kept))
+}
+
+priv fn side_ask_locked(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    waker: std.sys.Waker,
+    cancel: std.tasks.CancelSource,
+    conn: http.ConnId,
+    chat_id_plain: str,
+    input: SideAskInput,
+    target_resolved: core.TurnTarget,
+    user_settings: Option<std.json.Value>,
+    defaults: core.SettingsDefaults,
+    dictation: core.DictationData,
+) -> SideAskPlan needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    std.sync.Mutex.with<(), SideAskPlan>(data_lock, |mut _u: ()| -> SideAskPlan {
+        side_ask_plan_locked(paths, key_store, bus, rt, waker, cancel, conn, chat_id_plain, input, target_resolved, user_settings, defaults, dictation)
+    })
+}
+
+priv fn side_ask_plan_locked(
+    paths: core.Paths,
+    key_store: core.KeyStore,
+    bus: core.EventBus,
+    rt: JobRuntime,
+    waker: std.sys.Waker,
+    cancel: std.tasks.CancelSource,
+    conn: http.ConnId,
+    chat_id_plain: str,
+    input: SideAskInput,
+    target_resolved: core.TurnTarget,
+    user_settings: Option<std.json.Value>,
+    defaults: core.SettingsDefaults,
+    dictation: core.DictationData,
+) -> SideAskPlan needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if chat_deletion_reserved(rt.reservations, chat_id_plain) {
+        return SideAskPlan.Reply { response: sc_deletion_pending_response() }
+    }
+    let record = match core.get_chat(paths.data, chat_id_plain) {
+        .Some { value } => value,
+        .None => return SideAskPlan.Reply { response: error_response(404u16, "Unknown chat") },
+    }
+    match seam_side_chat_session_kind_check(record) {
+        .Some { value } => return SideAskPlan.Reply { response: value },
+        .None => {},
+    }
+    let msgs = core.json_items(record.messages_json() ?? core.json_list(Vec.new<std.json.Value>()))
+    let threads = core.json_items(core.obj_get(record.raw, "sideChats") ?? core.json_list(Vec.new<std.json.Value>()))
+    let target_opt: Option<std.json.Value> = .None
+    match input.thread_id {
+        .Some { value: tid } => {
+            target_opt = sc_find_thread_by_internal_id(threads.view_of(), tid)
+            if target_opt.is_none() {
+                return SideAskPlan.Reply { response: error_response(404u16, "Unknown side conversation") }
+            }
+        },
+        .None => {},
+    }
+    if target_opt.is_none() {
+        match input.anchor {
+            .Some { value: anc } => {
+                let seg = match side_segment_id(msgs.view_of(), .Some(anc.message_id.clone())) {
+                    .Some { value } => value,
+                    .None => return SideAskPlan.Reply { response: error_response(400u16, "The source is not a teaching segment in this session") },
+                }
+                target_opt = match sc_find_thread_by_anchor_msg(threads.view_of(), seg) {
+                    .Some { value } => .Some(value),
+                    .None => {
+                        let bt = sc_block_text_for_segment(msgs.view_of(), seg)
+                        let normalized_anchor = SideChatAnchor {
+                            message_id: seg.clone(),
+                            part_id: "${seg}-t0",
+                            block_index: 0u64,
+                            block_text: bt,
+                        }
+                        .Some(new_side_thread(normalized_anchor, core.iso_now()))
+                    },
+                }
+            },
+            .None => {},
+        }
+    }
+    let target = match target_opt {
+        .Some { value } => value,
+        .None => return SideAskPlan.Reply { response: error_response(400u16, "A teaching segment or threadId is required") },
+    }
+    let target_anchor_msg = match core.obj_get_obj(target, "anchor") {
+        .Some { value: anc } => core.obj_get_str(anc, "messageId") ?? "",
+        .None => "",
+    }
+    match input.quote_citations {
+        .Some { value: links } => {
+            if links.len() != input.quotes.len() {
+                return SideAskPlan.Reply { response: error_response(400u16, "Quote sources do not match the passages") }
+            }
+            for i in 0..links.len() {
+                let link = links[i]
+                let found = core.collect_citations(core.decode_internal_str(link))
+                if found.len() != 1u64 {
+                    return SideAskPlan.Reply { response: error_response(400u16, "The quoted source is not in this teaching segment") }
+                }
+                let occ = found[0]
+                if core.encode_plain_str(occ.source) != link ||
+                   occ.citation.chat_id != chat_id_plain ||
+                   core.encode_plain_str(core.js_trim(occ.citation.text)) != input.quotes[i] {
+                    return SideAskPlan.Reply { response: error_response(400u16, "The quoted source is not in this teaching segment") }
+                }
+                let src_internal_id = core.encode_plain_str(occ.citation.message_id)
+                let src_found = false
+                for m in msgs {
+                    if core.obj_get_str(m, "id") == .Some(src_internal_id.clone()) &&
+                       core.obj_get_str(m, "role") == .Some("assistant") {
+                        src_found = true
+                        break
+                    }
+                }
+                if !src_found || side_segment_id(msgs.view_of(), .Some(src_internal_id)) != .Some(target_anchor_msg.clone()) {
+                    return SideAskPlan.Reply { response: error_response(400u16, "The quoted source is not in this teaching segment") }
+                }
+            }
+        },
+        .None => {},
+    }
+    let target_id_internal = core.obj_get_str(target, "id") ?? ""
+    let chat_internal = core.encode_plain_str(chat_id_plain)
+    let key = side_run_key(chat_internal.clone(), target_id_internal.clone())
+    let active = side_active_info(rt.side.state, key.clone())
+    match input.request_id {
+        .Some { value: req_id } => {
+            let active_matches = match active {
+                .Some { value: run } => run.operation_id == .Some(req_id.clone()),
+                .None => false,
+            }
+            if active_matches || sc_thread_has_request_id(target, req_id) {
+                match active {
+                    .Some { value: run } => {
+                        if side_run_attach_existing(rt.side.state, key, conn, target.clone(), run.text, false) {
+                            return SideAskPlan.Attached
+                        }
+                        return SideAskPlan.Reply { response: side_chat_idle_ndjson(target) }
+                    },
+                    .None => return SideAskPlan.Reply { response: side_chat_idle_ndjson(target) },
+                }
+            }
+        },
+        .None => {},
+    }
+    if active.is_some() {
+        return SideAskPlan.Reply { response: error_response(409u16, "This side conversation is still being answered") }
+    }
+    let thread: std.json.Value = target.clone()
+    let model_thread: std.json.Value = target.clone()
+    if input.retry {
+        let public_msgs = side_messages_of(target)
+        let last_has_error = sc_thread_last_has_error(target)
+        if last_has_error {
+            model_thread = side_retry_model_thread(target)
+        } else if !side_thread_awaits_answer(target) {
+            return SideAskPlan.Reply { response: error_response(409u16, "Nothing to retry") }
+        }
+    } else {
+        let question = match side_new_question(input.clone(), core.iso_now()) {
+            .Ok { value } => value,
+            .Err { .. } => return SideAskPlan.Reply { response: error_response(500u16, "Failed to start the side answer") },
+        }
+        let existing_msgs = side_messages_of(target)
+        existing_msgs.push(question)
+        let next_thread = core.object_set(target, "open", core.json_bool(true))
+        let next_thread = core.object_set(next_thread, "messages", core.json_list(existing_msgs))
+        thread = next_thread.clone()
+        model_thread = next_thread
+    }
+    let lesson = core.side_chat_lesson_document(msgs.view_of())
+    let turns = core.side_chat_model_turns(model_thread, lesson)
+    let working_trimmed: Option<str> = match input.working {
+        .Some { value } => {
+            let t = core.js_trim(value).clone()
+            if t.is_empty() { .None } else { .Some { value: t } }
+        },
+        .None => .None,
+    }
+    match working_trimmed {
+        .Some { value: w } => {
+            if turns.len() > 0u64 {
+                let last_i = turns.len() - 1u64
+                let last_turn = turns[last_i].clone()
+                let text = last_turn.text.clone()
+                text.push("\n\nLearner's current working (not submitted):\n")
+                text.push(w)
+                turns[last_i] = core.SideModelTurn { role: last_turn.role.clone(), text }
+            }
+        },
+        .None => {},
+    }
+    let grammar = match core.load_prompt_grammar(paths.shared_data_dir) {
+        .Some { value } => value,
+        .None => fallback_grammar(),
+    }
+    let effective = core.resolve_settings(user_settings, defaults, dictation)
+    let turn_info = core.SessionTurn {
+        model_provider: target_resolved.model.provider.clone(),
+        model_id: target_resolved.model.id.clone(),
+        switches: effective.agent.prompts.clone(),
+        tools: effective.agent.tools.clone(),
+        graph_tools: false,
+    }
+    let instructions = core.compose_system_prompt(core.SessionKind.SideChat, turn_info, paths.prompts_dir, paths.prompts_override_dir, grammar)
+    let total_u16: u64 = sc_utf16_len(instructions)
+    let turns_u16: u64 = 0u64
+    for turn in turns.view_of() { turns_u16 += sc_utf16_len(turn.text) }
+    let estimated: f64 = std.f64.ceil((total_u16 + turns_u16).to_f64() / 4.0)
+    if target_resolved.model.provider != "antigravity" && target_resolved.model.context_window > 0.0 {
+        let limit = std.f64.max(1.0, target_resolved.model.context_window - std.f64.min(16384.0, target_resolved.model.max_tokens))
+        if estimated > limit {
+            return SideAskPlan.Reply { response: error_response(400u16, "This side conversation and lesson exceed the selected model's context window. Select a model with a larger context window.") }
+        }
+    }
+    let thread_id_internal = core.obj_get_str(thread, "id") ?? ""
+    let stored: Result<Option<Vec<core.SideChatThread>>, str> = core.update_side_chats(paths.data, chat_id_plain, |current: Vec<core.SideChatThread>| -> Vec<core.SideChatThread> {
+        let out: Vec<core.SideChatThread> = Vec.with_capacity(current.len() + 1u64)
+        let found = false
+        for entry in current {
+            if core.obj_get_str(entry.raw, "id") == .Some(thread_id_internal.clone()) {
+                out.push(core.SideChatThread { raw: thread.clone() })
+                found = true
+            } else {
+                out.push(entry.clone())
+            }
+        }
+        if !found { out.push(core.SideChatThread { raw: thread.clone() }) }
+        out
+    }, false)
+    match stored {
+        .Err { .. } => return SideAskPlan.Reply { response: error_response(500u16, "Failed to start the side answer") },
+        .Ok { value: .None } => return SideAskPlan.Reply { response: error_response(404u16, "Unknown chat") },
+        .Ok { value: .Some { .. } } => {},
+    }
+    let raw_answer_id = try { core.new_message_id()? } catch { std.os.Errno { .. } => return SideAskPlan.Reply { response: error_response(500u16, "Failed to start the side answer") } }
+    let answer_id = core.encode_plain_str(raw_answer_id)
+    let model = "${target_resolved.model.provider}:${target_resolved.model.id}"
+    let updated_at = core.encode_plain_str(core.iso_now())
+    let shared = cancel.share()
+    if !side_run_start(rt.side.state, key.clone(), chat_internal, thread_id_internal.clone(), answer_id.clone(), model.clone(), updated_at, input.request_id.clone(), move shared, conn, thread.clone()) {
+        return SideAskPlan.Reply { response: error_response(409u16, "This side conversation is still being answered") }
+    }
+    SideAskPlan.Started {
+        key,
+        chat_id: chat_id_plain.clone(),
+        thread_id: thread_id_internal,
+        answer_id,
+        model,
+        request_id: input.request_id.clone(),
+        target: target_resolved.clone(),
+        instructions,
+        turns,
+    }
+}
+
+priv fn side_answer_value(
+    answer_id: str,
+    text: str,
+    at_plain: str,
+    model: str,
+    request_id: Option<str>,
+    outcome: SideOutcome,
+    error_message: Option<str>,
+) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", core.json_istr(answer_id))
+    o.push("role", core.json_str("assistant"))
+    o.push("text", core.json_istr(text))
+    o.push("at", core.json_str(at_plain))
+    o.push("model", core.json_istr(model))
+    match request_id {
+        .Some { value } => o.push("requestId", core.json_istr(value)),
+        .None => {},
+    }
+    if outcome is SideOutcome.Aborted { o.push("stopped", core.json_bool(true)) }
+    if outcome is SideOutcome.Error {
+        let message = match error_message {
+            .Some { value } => value,
+            .None => core.encode_plain_str("The model call failed."),
+        }
+        o.push("error", core.json_istr(message))
+    }
+    o.finish()
+}
+
+priv fn side_settle_locked(
+    paths: core.Paths,
+    chat_plain: str,
+    thread_id: str,
+    answer: std.json.Value,
+    usage: Option<core.Usage>,
+    answer_id: str,
+    at_plain: str,
+    model: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let saved_thread: Option<std.json.Value> = .None
+    let stored = core.update_side_chats(paths.data, chat_plain, |current: Vec<core.SideChatThread>| -> Vec<core.SideChatThread> {
+        let out: Vec<core.SideChatThread> = Vec.with_capacity(current.len())
+        for entry in current {
+            if core.obj_get_str(entry.raw, "id") == .Some(thread_id.clone()) {
+                let msgs = core.json_items(core.obj_get(entry.raw, "messages") ?? core.json_list(Vec.new<std.json.Value>()))
+                msgs.push(answer.clone())
+                let updated = core.object_set(entry.raw, "messages", core.json_list(msgs))
+                saved_thread = .Some(updated.clone())
+                out.push(core.SideChatThread { raw: updated })
+            } else {
+                out.push(entry.clone())
+            }
+        }
+        out
+    }, false)
+    let frame: str = match stored {
+        .Err { .. } => side_error_frame("The side answer could not be saved."),
+        .Ok { value: .None } => side_error_frame("The session is gone."),
+        .Ok { value: .Some { .. } } => {
+            match saved_thread {
+                .Some { value } => side_done_frame(value),
+                .None => side_error_frame("The session is gone."),
+            }
+        },
+    }
+    match usage {
+        .Some { value: used } => {
+            let steps: Vec<core.CallUsage> = Vec.new()
+            steps.push(core.CallUsage {
+                input_tokens: .Some(used.input),
+                output_tokens: .Some(used.output),
+                cache_read_tokens: .Some(used.cache_read),
+                cache_write_tokens: .Some(used.cache_write),
+                cache_write1h_tokens: .Some(used.cache_write_1h ?? 0.0),
+                cache_write1h_present: true,
+                reasoning_tokens: .Some(used.reasoning ?? 0.0),
+            })
+            let answer_plain = core.decode_internal_str(answer_id)
+            let _ = core.append_turn_usage(paths.data, chat_plain, core.TurnUsage {
+                id: answer_plain.clone(),
+                message_id: answer_plain.clone(),
+                at: at_plain.clone(),
+                model: core.decode_internal_str(model),
+                steps,
+            }, false)
+        },
+        .None => {},
+    }
+    frame
+}
+
+priv fn side_settle(
+    host: view SideChatHost,
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    key: str,
+    chat_plain: str,
+    thread_id: str,
+    answer: std.json.Value,
+    usage: Option<core.Usage>,
+    answer_id: str,
+    at_plain: str,
+    model: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let frame = std.sync.Mutex.with<(), str>(data_lock, |mut _u: ()| -> str {
+        side_settle_locked(paths.clone(), chat_plain, thread_id, answer.clone(), usage.clone(), answer_id, at_plain, model)
+    })
+    side_run_finish(host.state, key, frame)
+}
+
+priv fn side_ask_worker(
+    host: view SideChatHost,
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: view JobRuntime,
+    key_store: view core.KeyStore,
+    waker: view std.sys.Waker,
+    work: SideChatWork,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let parsed = core.parse_json(work.body) ?? std.json.Value.Null
+    let input = match parse_side_ask_input(parsed) {
+        .Ok { value } => value,
+        .Err { error } => {
+            side_chat_send_reply(host, work.conn, error_response_raw(400u16, error))
+            waker.wake()
+            return
+        },
+    }
+    let chat_id_plain = work.chat_id.clone()
+    let chat_internal = core.encode_plain_str(chat_id_plain)
+    if chat_deletion_reserved(rt.reservations, chat_id_plain) {
+        side_chat_send_reply(host, work.conn, sc_deletion_pending_response())
+        waker.wake()
+        return
+    }
+    // Wait for a running compaction of this chat.
+    while compaction_running(rt.compaction, chat_internal) {
+        if side_chat_host_closing(host) { return }
+        try { std.tasks.sleep(std.time.millis(SIDE_STOP_POLL_MS))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+    if chat_deletion_reserved(rt.reservations, chat_id_plain) {
+        side_chat_send_reply(host, work.conn, sc_deletion_pending_response())
+        waker.wake()
+        return
+    }
+    let initial = match core.get_chat(paths.data, chat_id_plain) {
+        .Some { value } => value,
+        .None => {
+            side_chat_send_reply(host, work.conn, error_response(404u16, "Unknown chat"))
+            waker.wake()
+            return
+        },
+    }
+    match seam_side_chat_session_kind_check(initial) {
+        .Some { value } => {
+            side_chat_send_reply(host, work.conn, value)
+            waker.wake()
+            return
+        },
+        .None => {},
+    }
+    let dictation = load_dictation_or_empty(paths.shared_data_dir)
+    let user_settings = core.read_settings(paths, dictation)
+    let spec = match core.resolve_side_question_spec(initial.settings(), user_settings) {
+        .Some { value } => value,
+        .None => {
+            side_chat_send_reply(host, work.conn, models_not_configured_strong_response())
+            waker.wake()
+            return
+        },
+    }
+    match seam_side_chat_provider_key_check(key_store, paths, user_settings, spec.provider) {
+        .Some { value } => {
+            side_chat_send_reply(host, work.conn, value)
+            waker.wake()
+            return
+        },
+        .None => {},
+    }
+    let defaults = load_defaults_or_empty(paths.shared_data_dir)
+    let target = match core.resolve_turn(paths, key_store, user_settings, defaults.clone(), dictation.clone(), Vec.new<core.Model>(), core.TurnRequest.SideQuestion { chat_settings: initial.settings() }) {
+        .Ok { value } => value,
+        .Err { .. } => {
+            let o = std.json.object()
+            o.push("error", core.json_str("The selected model is unavailable."))
+            side_chat_send_reply(host, work.conn, json_response(503u16, o.finish()))
+            waker.wake()
+            return
+        },
+    }
+    if chat_deletion_reserved(rt.reservations, chat_id_plain) {
+        side_chat_send_reply(host, work.conn, sc_deletion_pending_response())
+        waker.wake()
+        return
+    }
+    let cancel = std.tasks.CancelSource.new()
+    let token = cancel.token()
+    let plan = side_ask_locked(paths, data_lock, key_store, bus, rt, waker, cancel, work.conn, chat_id_plain, input, target, user_settings, defaults, dictation)
+    match plan {
+        SideAskPlan.Reply { response } => {
+            std.tasks.CancelSource.close(move cancel)
+            side_chat_send_reply(host, work.conn, response)
+            waker.wake()
+        },
+        SideAskPlan.Attached => {
+            std.tasks.CancelSource.close(move cancel)
+            waker.wake()
+        },
+        SideAskPlan.Started { key, chat_id, thread_id, answer_id, model, request_id, target, instructions, turns } => {
+            side_emit_changed(bus, waker, chat_id, core.EVENT_SIDE_CHATS_CHANGED)
+            let result = side_stream_answer(host, key.clone(), chat_id, target, instructions, turns, move token, waker)
+            let at_plain = core.iso_now()
+            let answer = side_answer_value(answer_id.clone(), result.text.clone(), at_plain.clone(), model.clone(), request_id, result.outcome, result.error_message)
+            side_settle(host, paths, data_lock, key, chat_id, thread_id, answer, result.usage, answer_id, at_plain, model)
+            side_emit_changed(bus, waker, chat_id, core.EVENT_SIDE_CHATS_CHANGED)
+            side_emit_changed(bus, waker, chat_id, core.EVENT_RECORD_CHANGED)
+            std.tasks.CancelSource.close(move cancel)
+        },
+    }
+}
+
+pub fn run_side_chat_worker(
+    host: view SideChatHost,
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: view JobRuntime,
+    key_store: view core.KeyStore,
+    waker: view std.sys.Waker,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    while true {
+        let work = try { host.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if side_chat_host_closing(host) { continue }
+        side_ask_worker(host, paths.clone(), data_lock, bus, rt, key_store, waker, work)
+    }
+}
