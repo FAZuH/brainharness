@@ -48,7 +48,7 @@ priv fn adapter_drain(request: LlmRequest, source: std.tasks.CancelSource) -> st
 
 test "a scripted adapter replays its events once" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let script: Vec<StreamEvent> = [StreamEvent.Start, StreamEvent.TextDelta { content_index: 0, delta: "hi" }]
             let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
             let request: LlmRequest = turn_request(adapter_target("http://127.0.0.1:1/v1"), adapter_context(), RequestOptions {})
@@ -61,7 +61,7 @@ test "a scripted adapter replays its events once" {
 
 test "cancelling during a blocked read ends the reply as aborted and keeps the text" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
             defer std.sys.Net.close_quiet(move listener)
             let port: u16 = std.sys.Net.local_port(listener)?
@@ -90,7 +90,7 @@ test "cancelling during a blocked read ends the reply as aborted and keeps the t
 
 test "a request cancelled before it starts is never sent" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
             source.cancel()
             // Nothing listens on port 1: an attempt would report a connection error.
@@ -145,7 +145,7 @@ priv fn serve_and_hold(listener: std.os.Fd, body: str) -> bool needs { std.sys.N
 
 test "keys from auth headers are redacted from an error inside the stream" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
             defer std.sys.Net.close_quiet(move listener)
             let port: u16 = std.sys.Net.local_port(listener)?

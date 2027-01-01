@@ -158,7 +158,7 @@ priv fn stt_upload_arm(work: SttWork, host: view SttHost) needs { std.sys.Random
 
 pub fn run_stt_worker(host: view SttHost, waker: view std.sys.Waker) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { http.DnsLookup, http.ClientFetch(config) } {
+    provide { http.DnsLookup, http.ClientFetch(config), tls.Unaudited } {
         while true {
             let work = try { host.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
             let raw_id: u64 = work.id.raw()

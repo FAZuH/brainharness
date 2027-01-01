@@ -496,7 +496,7 @@ fn trt_drive_server(
 // chunks are drained, and a signal stops the server with a turn in flight.
 test "the server answers requests during a turn and stops with it in flight" {
     provide { std.sys.Host } {
-        provide { std.tasks.PoolTasks, std.sys.Signals.Test, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        provide { std.tasks.PoolTasks, std.sys.Signals.Test, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         let keys = core.key_store_new()?
         defer core.key_store_close(move keys)
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("turn_serve")?

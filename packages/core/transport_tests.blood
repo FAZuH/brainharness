@@ -211,7 +211,7 @@ test "retry delays read the server headers and otherwise back off" {
 
 test "streams events from a fake server across split writes" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let reply = FakeReply {
                 parts: [
                     fake_head("200 OK", "Content-Type: text/event-stream\r\n", "da"),
@@ -241,7 +241,7 @@ test "streams events from a fake server across split writes" {
 
 test "upstream errors are bounded values without credentials" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let echoed = fake_reply(fake_head("401 Unauthorized", "", "bad key sk-test-secret; sent Bearer sk-test-secret"))
             let (got, _) = exchange([echoed], TransportOptions {})?
             std.test.assert_eq_str("redacted", got.error, "401: bad key [redacted]; sent [redacted]")
@@ -260,7 +260,7 @@ test "upstream errors are bounded values without credentials" {
 
 test "retries only as configured" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let busy: str = fake_head("429 Too Many Requests", "retry-after-ms: 1\r\n", "slow down")
             let fine: str = fake_head("200 OK", "", "data: ok\n\n")
             let (got, requests) = exchange([fake_reply(busy.clone()), fake_reply(fine)], TransportOptions { max_retries: 1 })?
@@ -289,7 +289,7 @@ test "huge server delays are clamped with the limit removed" {
     assert delay(.None, .Some("1e306")) == TRANSPORT_MAX_DELAY_MS
     assert delay(.Some("-1e300"), .None) == 0.0
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             for header in ["retry-after-ms: 1e300\r\n", "retry-after: 99999999999999999999\r\n"] {
                 let busy = fake_reply(fake_head("429 Too Many Requests", header, ""))
                 let waited: bool = try {
@@ -314,7 +314,7 @@ test "a cut-off key is redacted at the end of an error body" {
     std.test.assert_eq_str("echoes", transport_redact("sk-test-secretsk-test-secretBearer sk-test-secret sk-t", secrets), "[redacted][redacted][redacted] [redacted]")
     std.test.assert_eq_str("too short to matter", transport_redact("ask", secrets), "ask")
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             // Redaction shrinks the echoes, which pulls the cut key inside the bound.
             let text: str = ""
             for _ in 0..40 { text.push("sk-test-secret;") }
@@ -328,7 +328,7 @@ test "a cut-off key is redacted at the end of an error body" {
 
 test "a trickling error body is cut off" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let parts: Vec<str> = [fake_head("500 Internal Server Error", "", "start")]
             for _ in 0..200 { parts.push(".") }
             let before: u64 = std.sys.Clock.now()
@@ -342,7 +342,7 @@ test "a trickling error body is cut off" {
 
 test "header and idle timeouts end a silent stream" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let mute = FakeReply { parts: [], hold: true }
             let (header, _) = exchange([mute], TransportOptions { headers_ms: 200 })?
             std.test.assert_eq_str("header", header.error, "Request timed out (response headers)")
@@ -357,7 +357,7 @@ test "header and idle timeouts end a silent stream" {
 
 test "another task aborts a blocked stream" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
             defer std.sys.Net.close_quiet(move listener)
             let port: u16 = std.sys.Net.local_port(listener)?
@@ -417,7 +417,7 @@ test "another task aborts a blocked stream" {
 
 test "an abort ends a retry wait" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let busy = fake_reply(fake_head("429 Too Many Requests", "retry-after: 30\r\n", ""))
             let before: u64 = std.sys.Clock.now()
             let finished: bool = try {
@@ -436,7 +436,7 @@ test "an abort ends a retry wait" {
 
 test "two streams run at once on one client" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
             defer std.sys.Net.close_quiet(move listener)
             let port: u16 = std.sys.Net.local_port(listener)?

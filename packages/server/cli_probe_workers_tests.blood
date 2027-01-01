@@ -97,7 +97,7 @@ fn cpw_drive(dir: str, port: u16, host: view SttHost) needs { std.sys.Net, std.s
 @timeout(ms: 30000)
 test "a slow CLI probe leaves the server serving, is shared, and is killed on stop" {
     provide { std.sys.Host } {
-        provide { std.tasks.PoolTasks, std.sys.Signals.Test, std.sys.Env.Test, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        provide { std.tasks.PoolTasks, std.sys.Signals.Test, std.sys.Env.Test, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "cli_probe")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir: str = std.r#test.TempDir.path(tmp)

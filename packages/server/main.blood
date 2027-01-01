@@ -1429,7 +1429,7 @@ priv fn run_server(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
     fails { std.sys.IoError }
 {
     let fetch_config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { http.DnsLookup, http.ClientFetch(fetch_config), ServerStreamApp(move url_host, move static_config, streams, state, key_store) } {
+    provide { http.DnsLookup, http.ClientFetch(fetch_config), ServerStreamApp(move url_host, move static_config, streams, state, key_store), tls.Unaudited } {
         serve_loop(listener, watcher, addr, streams, state, key_store, key_store.clis)?
     }
 }
@@ -1500,6 +1500,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.tasks.PoolTasks,
         http.DnsLookup,
         http.Client.Reactor(turn_client),
+        tls.Unaudited,
     } {
         try {
             run_live_server(bound.listener, watcher, bound.addr, move bound.url_host, move static_config, streams, state, key_store)?

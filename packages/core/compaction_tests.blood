@@ -202,7 +202,7 @@ fn cmp_run(dir: str, script: Vec<StreamEvent>) -> (CompactionOutcome, bool) need
 
 test "a summary adds one marker and records its usage" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
         let (outcome, same) = cmp_run("/data", cmp_reply("SUM", StopReason.Stop))?
         assert outcome is .Done
         assert !same
@@ -217,7 +217,7 @@ test "a summary adds one marker and records its usage" {
 
 test "a failed, cut off or empty summary leaves the chat unchanged" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
         let (cut_off, same_a) = cmp_run("/a", cmp_reply("half", StopReason.Length))?
         assert cut_off is .Failed
         assert same_a

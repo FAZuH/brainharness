@@ -84,7 +84,7 @@ fn sttw_drive(port: u16, fake_port: u16, listener: std.os.Fd, host: view SttHost
 
 test "a waiting upload leaves the server serving, and is cancelled by disconnect and stop" {
     provide { std.sys.Host } {
-        provide { std.tasks.PoolTasks, std.sys.Signals.Test, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        provide { std.tasks.PoolTasks, std.sys.Signals.Test, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("stt_serve")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir: str = std.r#test.TempDir.path(tmp)

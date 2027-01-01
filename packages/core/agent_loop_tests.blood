@@ -254,7 +254,7 @@ priv fn al_kinds(events: Vec<str>) -> str {
 
 test "events and saved messages match the old library on the same replies" {
     provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let fixture = al_script(std.sys.Fs.read_text("tests/fixtures/agent-loop/trace.json")?)
             let count: u64 = 0
             for entry in object_entries(fixture) {
@@ -278,7 +278,7 @@ test "events and saved messages match the old library on the same replies" {
 
 test "the narration guard refuses a question twice, then lets it through" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let reply = "{\"content\":[{\"type\":\"thinking\",\"signature\":\"EhBuYXJyYXRpb24=\"},{\"type\":\"toolCall\",\"id\":\"c\",\"name\":\"quiz\",\"args\":\"{\\\"q\\\":\\\"a\\\"}\"}],\"stop\":\"toolUse\"}"
             let got: AlRun = al_run(al_script("{\"guard\":\"on\",\"replies\":[$reply,$reply,$reply]}"), [al_user("hi")], [])
             assert got.requests == 3
@@ -295,7 +295,7 @@ test "the narration guard refuses a question twice, then lets it through" {
 
 test "an empty reply cut off by the output limit is a failed one" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let got: AlRun = al_run(al_script("{\"replies\":[{\"content\":[{\"type\":\"text\",\"chunks\":[\" \"]}],\"stop\":\"length\"}]}"), [al_user("hi")], [])
             let saved = al_script(got.messages[1])
             assert al_str(saved, "stopReason") == "error"
@@ -306,7 +306,7 @@ test "an empty reply cut off by the output limit is a failed one" {
 
 test "finish_turn can end the turn or ask for one more request" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let scenario = al_script("{\"replies\":[{\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"echo\",\"args\":\"{\\\"q\\\":\\\"a\\\"}\"}],\"stop\":\"toolUse\"},{\"content\":[],\"stop\":\"stop\"}]}")
             let ended: AlRun = al_run(scenario, [al_user("hi")], [TurnDecision.End])
             assert ended.requests == 1
@@ -319,7 +319,7 @@ test "finish_turn can end the turn or ask for one more request" {
 
 test "a refused request and a transcript with nothing to answer are reported" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let refused: AlRun = al_run(al_script("{\"refuse\":\"too big\"}"), [al_user("hi")], [])
             std.test.assert_eq_str("kinds", al_kinds(refused.events), "agent_start turn_start message_start message_end turn_end agent_end")
             assert al_str(al_script(refused.messages[1]), "errorMessage") == "too big"
@@ -331,7 +331,7 @@ test "a refused request and a transcript with nothing to answer are reported" {
 
 test "argument text that is too deep or broken is refused, never run empty" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
             let deep: str = "{\"q\":"
             for _ in 0..100000 { deep.push("[") }
             for raw in [deep, "{\"q\" 1}"] {

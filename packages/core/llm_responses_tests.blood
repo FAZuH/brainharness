@@ -6,7 +6,7 @@ namespace core
 
 test "responses: reasoning, replayed history and a full reply matches the old library" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
     let case = Golden {
         model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000,"compat":{"supportsStrictMode":true,"supportsMidConvoSystemMessages":true}}"##,
         system: .Some(r##"Be brief."##),
@@ -98,7 +98,7 @@ done toolUse {"role":"assistant","content":[{"type":"thinking","thinking":"Th\n\
 
 test "responses: inline tools, mid-conversation effort and a length stop matches the old library" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
     let case = Golden {
         model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000,"compat":{"supportsStrictMode":true,"supportsMidConvoSystemMessages":true,"supportsAdditionalTools":true,"supportsExplicitPromptCacheMode":true,"supportsMidConvoEffort":true},"thinkingLevelMap":{"xhigh":"xhigh"}}"##,
         system: .Some(r##"S"##),
@@ -130,7 +130,7 @@ done length {"role":"assistant","content":[{"type":"text","text":"cut"}],"api":"
 
 test "responses: no reasoning, no cache and a stream cut inside a tool call matches the old library" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
     let case = Golden {
         model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000,"compat":{"supportsExplicitPromptCacheMode":true}}"##,
         system: .None,
@@ -162,7 +162,7 @@ error error {"role":"assistant","content":[{"type":"toolCall","id":"call_1|fc_1"
 
 test "responses: a completed reply with an unfinished tool call matches the old library" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
     let case = Golden {
         model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":false,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000}"##,
         system: .Some(r##"S"##),
@@ -197,7 +197,7 @@ error error {"role":"assistant","content":[{"type":"toolCall","id":"call_1|fc_1"
 
 test "responses: a failed response matches the old library" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
     let case = Golden {
         model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000,"thinkingLevelMap":{"off":null}}"##,
         system: .None,
@@ -221,7 +221,7 @@ error error {"role":"assistant","content":[],"api":"openai-responses","provider"
 
 test "responses: a content filter stop matches the old library" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
     let case = Golden {
         model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000}"##,
         system: .None,
@@ -245,7 +245,7 @@ error error {"role":"assistant","content":[],"api":"openai-responses","provider"
 
 test "responses: an error event matches the old library" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
     let case = Golden {
         model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000}"##,
         system: .None,
@@ -269,7 +269,7 @@ error error {"role":"assistant","content":[],"api":"openai-responses","provider"
 
 test "responses: a refused request matches the old library" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)) } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
     let case = Golden {
         model: r##"{"id":"m1","name":"m1","api":"openai-responses","provider":"openai","baseUrl":"@BASE@","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":8,"cacheRead":1,"cacheWrite":4},"contextWindow":200000,"maxTokens":32000}"##,
         system: .None,
