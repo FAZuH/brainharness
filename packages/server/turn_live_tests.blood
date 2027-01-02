@@ -51,3 +51,50 @@ test "compaction refuses a claude-code chat until the CLI provider is opted in" 
         }
     }
 }
+
+priv fn tl_find_spec(registry: core.ToolRegistry, name: str) -> Option<core.ToolSpec> {
+    for spec in registry.specs() {
+        if spec.name == name { return .Some(spec.clone()) }
+    }
+    .None
+}
+
+priv fn tl_must_registry(res: Result<core.ToolRegistry, str>) -> core.ToolRegistry {
+    match res {
+        .Ok { value } => value.clone(),
+        .Err { .. } => {
+            assert false
+            core.ToolRegistry.new()
+        },
+    }
+}
+
+test "turn_registry registers show_image only for teacher, practice, and free with expected annotation wording" {
+    let turn = core.SessionTurn {
+        model_provider: "openai",
+        model_id: "gpt-4o",
+        switches: std.Map.new<str, bool>(),
+        tools: std.Map.new<str, bool>(),
+        graph_tools: false,
+    }
+    let prober = tl_must_registry(turn_registry(core.session_tool_names(core.SessionKind.Prober, turn), true, false))
+    assert !prober.has("show_image")
+
+    let teacher = tl_must_registry(turn_registry(core.session_tool_names(core.SessionKind.Teacher, turn), true, true))
+    match tl_find_spec(teacher, "show_image") {
+        .Some { value } => assert value.description.contains("call visual with its path instead"),
+        .None => assert false,
+    }
+
+    let practice = tl_must_registry(turn_registry(core.session_tool_names(core.SessionKind.Practice, turn), true, false))
+    match tl_find_spec(practice, "show_image") {
+        .Some { value } => assert !value.description.contains("call visual with its path instead"),
+        .None => assert false,
+    }
+
+    let free = tl_must_registry(turn_registry(core.session_tool_names(core.SessionKind.Free, turn), true, true))
+    assert free.has("show_image")
+
+    let no_files = tl_must_registry(turn_registry(core.session_tool_names(core.SessionKind.Teacher, turn), false, true))
+    assert !no_files.has("show_image")
+}

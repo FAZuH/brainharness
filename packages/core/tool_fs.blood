@@ -14,6 +14,12 @@ const FS_GREP_MAX_PATTERN_BYTES: u64 = 2048u64
 const FS_GREP_MAX_LINE_UNITS: u64 = 500u64
 const FS_IMAGE_MAX_BASE64: u64 = 4_718_592u64
 const FS_IMAGE_MAX_SIDE: u32 = 2000u32
+const SHOW_IMAGE_MAX_BYTES: u64 = 26_214_400u64
+const SHOW_IMAGE_MAX_PIXELS: u64 = 16_000_000u64
+const SHOW_IMAGE_MAX_SIDE: u32 = 8192u32
+const SHOW_IMAGE_STORE_MAX_BYTES: u64 = 1_048_576u64
+const SHOW_IMAGE_STORE_MAX_SIDE: u32 = 1600u32
+const SHOW_IMAGE_TOOL_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Path to the learner's image file (relative or absolute)\"},\"caption\":{\"type\":\"string\",\"description\":\"One short line shown under the image\"}}}"
 
 fn register_tool(mut registry: ToolRegistry, name: str, description: str, schema: str, mode: ExecutionMode) -> std.Result<(), str> {
     let parameters = match parse_json(schema) {
@@ -38,6 +44,19 @@ pub fn register_find_tool(mut registry: ToolRegistry) -> std.Result<(), str> {
 
 pub fn register_grep_tool(mut registry: ToolRegistry) -> std.Result<(), str> {
     register_tool(mut registry, "grep", GREP_TOOL_DESCRIPTION, GREP_TOOL_SCHEMA, ExecutionMode.Parallel)
+}
+
+fn show_image_description(can_annotate: bool) -> str {
+    let middle: str = if can_annotate {
+        "To draw marks on the image, call visual with its path instead. Visual results display automatically: do not repeat a newly delivered result. "
+    } else {
+        ""
+    }
+    "Show one of the learner's image files (jpg, png, gif, webp, bmp) in the lesson as-is, with an optional caption. Instant. The result only confirms what was shown — the image is not sent back to you; use read to look at it. ${middle}Show a picture again only when resurfacing it meaningfully helps the current explanation. Local paths follow File access settings; use ls to discover allowed folders."
+}
+
+pub fn register_show_image_tool(mut registry: ToolRegistry, can_annotate: bool) -> std.Result<(), str> {
+    register_tool(mut registry, "show_image", show_image_description(can_annotate), SHOW_IMAGE_TOOL_SCHEMA, ExecutionMode.Parallel)
 }
 
 fn arg_str(args: std.json.Value, key: str) -> str {
@@ -216,6 +235,137 @@ fn read_image(bytes: [u8], mime: str, model_reads_images: bool) -> ToolReturn {
         notes.push("[Current model does not support images. The image will be omitted from this request.]")
     }
     ToolReturn.Image { text: std.text.join(notes, "\n"), images, details: .None }
+}
+
+// --- show_image ---
+
+pub struct LoadedLearnerImage {
+    pub path: str,
+    pub snapshot_id: str,
+    pub image: ImageSnapshot,
+}
+
+fn bounded_image_dims(width: u32, height: u32) -> std.Result<(u32, u32), str> {
+    if width == 0u32 || height == 0u32 {
+        return .Err("Invalid image dimensions")
+    }
+    if width > SHOW_IMAGE_MAX_SIDE || height > SHOW_IMAGE_MAX_SIDE || width.to_u64() * height.to_u64() > SHOW_IMAGE_MAX_PIXELS {
+        return .Err("Image exceeds 16 megapixels or 8192 pixels per side; provide a smaller image")
+    }
+    .Ok((width, height))
+}
+
+fn abs_i32_u32(bits: u32) -> u32 {
+    if (bits & 0x80000000u32) != 0u32 {
+        (0u32 - bits)
+    } else {
+        bits
+    }
+}
+
+fn check_image_dimensions(b: [u8], mime: str) -> std.Result<(u32, u32), str> {
+    if mime == "image/png" {
+        if b.len < 24u64 { return .Err("Incomplete image header") }
+        return bounded_image_dims(be32(b, 16u64), be32(b, 20u64))
+    }
+    if mime == "image/bmp" {
+        if b.len < 26u64 { return .Err("Incomplete image header") }
+        let dib = le32(b, 14u64)
+        if dib == 12u32 {
+            return bounded_image_dims(le16(b, 18u64), le16(b, 20u64))
+        }
+        let w = le32(b, 18u64)
+        if (w & 0x80000000u32) != 0u32 { return .Err("Invalid image dimensions") }
+        return bounded_image_dims(w, abs_i32_u32(le32(b, 22u64)))
+    }
+    if mime == "image/gif" {
+        if b.len < 10u64 { return .Err("Incomplete image header") }
+        return bounded_image_dims(le16(b, 6u64), le16(b, 8u64))
+    }
+    if mime == "image/jpeg" {
+        let (w, h) = jpeg_size(b)
+        if w == 0u32 || h == 0u32 { return .Err("Could not read valid image dimensions") }
+        return bounded_image_dims(w, h)
+    }
+    if mime == "image/webp" {
+        let (w, h) = image_size(b, mime)
+        if w == 0u32 || h == 0u32 { return .Err("Could not read valid image dimensions") }
+        return bounded_image_dims(w, h)
+    }
+    .Err("Could not read valid image dimensions")
+}
+
+pub fn load_learner_image(context: FsContext, raw_path: str) -> std.Result<LoadedLearnerImage, str> needs { std.sys.Fs } {
+    let policy: FsPolicy = match resolve_fs_policy(context) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return .Err(error),
+    }
+    let absolute: str = match resolve_source_path(context, raw_path, policy) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return .Err(error),
+    }
+    let bytes = try {
+        let found = std.sys.Fs.stat(absolute)?
+        if !(found.kind is std.sys.FileKind.File) { return .Err("Cannot open image $absolute: it is not a regular file") }
+        if found.len > SHOW_IMAGE_MAX_BYTES { return .Err("Cannot open image $absolute: image exceeds 25 MiB; provide a smaller image") }
+        std.sys.Fs.read_regular_bounded_nofollow(absolute, SHOW_IMAGE_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let reason: str = if kind is std.sys.IoKind.NotFound { "no such file" } else { std.sys.IoKind.message(kind) }
+            return .Err("Cannot open image $absolute: $reason")
+        },
+    }
+    let view: [u8] = bytes.view_of()
+    let head: u64 = if view.len < 4100u64 { view.len } else { 4100u64 }
+    let mime: str = match detect_image_mime(view[0u64..head]) {
+        .Some { value } => value,
+        .None => return .Err("Cannot open image $absolute: not a supported image (jpg, png, gif, webp, or bmp)"),
+    }
+    let (width, height) = match check_image_dimensions(view, mime) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    if (mime != "image/png" && mime != "image/jpeg") || width > SHOW_IMAGE_STORE_MAX_SIDE || height > SHOW_IMAGE_STORE_MAX_SIDE || view.len > SHOW_IMAGE_STORE_MAX_BYTES {
+        return .Err("Cannot open image $absolute: image requires conversion or resizing (unsupported without image codec)")
+    }
+    let data: str = std.enc.base64_str(view, std.enc.Base64.Standard)
+    let snapshot_id: str = image_snapshot_id(data)
+    .Ok(LoadedLearnerImage {
+        path: absolute,
+        snapshot_id,
+        image: ImageSnapshot { mime_type: mime, data, width: width.to_f64(), height: height.to_f64() },
+    })
+}
+
+pub fn show_image_return(loaded: LoadedLearnerImage, args: std.json.Value) -> ToolReturn {
+    let trimmed: str = arg_str(args, "caption").trim()
+    let w: u64 = loaded.image.width.to_u64()
+    let h: u64 = loaded.image.height.to_u64()
+    let o = std.json.object()
+    o.push("path", json_str(encode_plain_str(loaded.path)))
+    if !trimmed.is_empty() {
+        o.push("caption", json_str(encode_plain_str(trimmed)))
+    }
+    o.push("mimeType", json_str(encode_plain_str(loaded.image.mime_type)))
+    o.push("snapshotId", json_str(encode_plain_str(loaded.snapshot_id)))
+    o.push("width", json_f64(loaded.image.width))
+    o.push("height", json_f64(loaded.image.height))
+    ToolReturn.Image {
+        text: "Shown to the learner: ${loaded.path} (${w}×${h}).",
+        images: Vec.new<ImageData>(),
+        details: .Some(o.finish()),
+    }
+}
+
+pub fn run_show_image_tool(context: FsContext, data_dir: str, chat_id: str, args: std.json.Value) -> ToolReturn needs { std.sys.Fs } {
+    let loaded = match load_learner_image(context, arg_str(args, "path")) {
+        .Ok { value } => value,
+        .Err { error } => return fs_failed(error),
+    }
+    match save_image_snapshot(data_dir, chat_id, loaded.snapshot_id, loaded.image) {
+        .Ok { .. } => show_image_return(loaded, args),
+        .Err { error } => fs_failed(error),
+    }
 }
 
 // Byte range of each of up to `count` lines from line `start`.

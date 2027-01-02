@@ -471,6 +471,24 @@ test "fallback dirs serve files and still reject traversal" {
         std.test.assert_eq_str("body", body_text(res), "from-fallback")
         let bad = must_response(handle(get("/..%2f..%2fetc%2fpasswd"), config, test_boot()))
         std.test.assert_eq("traversal status", bad.status, 400u16)
+        std.test.assert_eq_str("traversal body", body_text(bad), "Bad Request")
+        for hostile in [
+            "/assets/%2e%2e%2f%2e%2e%2fetc%2fpasswd",
+            "/assets/..%2F..%2Fetc%2Fpasswd",
+            "/assets/..%5C..%5Cetc%5Cpasswd",
+            "/assets/..%252f..%252fetc%252fpasswd",
+        ] {
+            let res = must_response(handle(get(hostile), config, test_boot()))
+            assert res.status == 400u16 || res.status == 404u16
+            assert !body_text(res).contains("root:")
+            if res.status == 400u16 {
+                std.test.assert_eq_str("hostile body", body_text(res), "Bad Request")
+            }
+        }
+        let double_enc_spa = must_response(handle(get("/%252e%252e/%252e%252e/etc/passwd"), config, test_boot()))
+        std.test.assert_eq("double enc spa status", double_enc_spa.status, 200u16)
+        assert body_text(double_enc_spa).contains("<body>fixture</body>")
+        assert !body_text(double_enc_spa).contains("root:")
     }
 }
 

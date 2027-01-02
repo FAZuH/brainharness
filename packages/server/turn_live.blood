@@ -191,9 +191,11 @@ layer LiveTools(
     defer turn_release_link(move plans)
 
     fn run(invocation: core.ToolInvocation) -> core.ToolReturn {
-        // plan_init writes the chat file, so it runs where data_lock can be taken.
+        // plan_init and show_image write the chat file, so they take data_lock via PlanLink.
         let found: Option<core.ToolReturn> = if invocation.tool_name == "plan_init" {
-            .Some(turn_ask_plan(plans, invocation))
+            .Some(turn_ask_lock_tool(plans, LockToolRequest.Plan { invocation: invocation.clone() }))
+        } else if invocation.tool_name == "show_image" {
+            .Some(turn_run_show_image(plans, files, invocation.arguments.clone()))
         } else {
             match turn_run_source_tool(data_dir, files, reads_images, invocation, busy) {
                 .Some(value) => .Some(value),
@@ -207,8 +209,13 @@ layer LiveTools(
     }
 }
 
+enum LockToolRequest {
+    Plan { invocation: core.ToolInvocation },
+    SaveImage { snapshot_id: str, image: core.ImageSnapshot },
+}
+
 struct PlanLink {
-    requests: std.sync.Channel<core.ToolInvocation>,
+    requests: std.sync.Channel<LockToolRequest>,
     replies: std.sync.Channel<core.ToolReturn>,
 }
 
@@ -235,19 +242,31 @@ fn turn_recv_reply(link: view PlanLink) -> Option<core.ToolReturn> {
     try { .Some(link.replies.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
 }
 
-fn turn_recv_request(link: view PlanLink) -> Option<core.ToolInvocation> {
+fn turn_recv_request(link: view PlanLink) -> Option<LockToolRequest> {
     try { .Some(link.requests.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
 }
 
-fn turn_ask_plan(link: view std.sync.Shared<PlanLink>, invocation: core.ToolInvocation) -> core.ToolReturn {
-    let asked: core.ToolInvocation = invocation.clone()
-    let sent: bool = std.sync.Shared.with(link) { value => value.requests.send(asked.clone()).is_ok() }
+fn turn_ask_lock_tool(link: view std.sync.Shared<PlanLink>, req: LockToolRequest) -> core.ToolReturn {
+    let sent: bool = std.sync.Shared.with(link) { value => value.requests.send(req.clone()).is_ok() }
     let reply: Option<core.ToolReturn> = if sent {
         std.sync.Shared.with(link) { value => turn_recv_reply(value) }
     } else {
         .None
     }
     reply ?? core.ToolReturn.Failed { message: "Operation aborted" }
+}
+
+fn turn_run_show_image(link: view std.sync.Shared<PlanLink>, files: core.FsContext, args: std.json.Value) -> core.ToolReturn needs { std.sys.Fs } {
+    let raw_path: str = core.decode_internal_str(core.obj_get_str(args, "path") ?? "")
+    let loaded = match core.load_learner_image(files, raw_path) {
+        .Ok { value } => value,
+        .Err { error } => return core.ToolReturn.Failed { message: error },
+    }
+    let saved = turn_ask_lock_tool(link, LockToolRequest.SaveImage { snapshot_id: loaded.snapshot_id.clone(), image: loaded.image.clone() })
+    match saved {
+        core.ToolReturn.Text { .. } => core.show_image_return(loaded, args),
+        other => other,
+    }
 }
 
 fn turn_send_reply(link: view PlanLink, reply: core.ToolReturn) {
@@ -261,7 +280,16 @@ fn turn_run_tool_locked(data_lock: view std.sync.Mutex<()>, data_dir: str, chat_
     })
 }
 
-// Answers plan_init calls until the link's requests are closed.
+fn turn_save_image_locked(data_lock: view std.sync.Mutex<()>, data_dir: str, chat_id: str, snapshot_id: str, image: core.ImageSnapshot) -> core.ToolReturn needs { std.sys.Fs } {
+    std.sync.Mutex.with<(), core.ToolReturn>(data_lock, |mut _u: ()| -> core.ToolReturn {
+        match core.save_image_snapshot(data_dir, chat_id, snapshot_id, image) {
+            .Ok { .. } => core.ToolReturn.Text { text: "" },
+            .Err { error } => core.ToolReturn.Failed { message: error },
+        }
+    })
+}
+
+// Answers plan_init and show_image snapshot writes until the link's requests are closed.
 fn turn_serve_plans(
     link: view std.sync.Shared<PlanLink>,
     data_dir: str,
@@ -269,13 +297,19 @@ fn turn_serve_plans(
     data_lock: view std.sync.Mutex<()>,
 ) needs { std.sys.Fs } {
     loop {
-        let asked: Option<core.ToolInvocation> = std.sync.Shared.with(link) { value => turn_recv_request(value) }
-        let invocation: core.ToolInvocation = match asked {
+        let asked: Option<LockToolRequest> = std.sync.Shared.with(link) { value => turn_recv_request(value) }
+        let req: LockToolRequest = match asked {
             .Some(value) => value,
             .None => break,
         }
-        let found: Option<core.ToolReturn> = turn_run_tool_locked(data_lock, data_dir, chat_id, invocation)
-        let reply: core.ToolReturn = found ?? core.ToolReturn.Failed { message: "Tool not found" }
+        let reply: core.ToolReturn = match req {
+            LockToolRequest.Plan { invocation } => {
+                turn_run_tool_locked(data_lock, data_dir, chat_id, invocation) ?? core.ToolReturn.Failed { message: "Tool not found" }
+            },
+            LockToolRequest.SaveImage { snapshot_id, image } => {
+                turn_save_image_locked(data_lock, data_dir, chat_id, snapshot_id, image)
+            },
+        }
         std.sync.Shared.with(link) { value => turn_send_reply(value, reply) }
     }
 }
@@ -301,10 +335,10 @@ fn turn_run_source_tool(data_dir: str, files: core.FsContext, reads_images: bool
     }
 }
 
-// The tools of a turn. Research, demo and image tools are not ported.
+// The tools of a turn. Research and demo tools are not ported.
 // `files` is false without a home folder, where the protected locations under
 // it would go unprotected.
-fn turn_registry(names: Vec<str>, files: bool) -> std.Result<core.ToolRegistry, str> {
+fn turn_registry(names: Vec<str>, files: bool, can_annotate: bool) -> std.Result<core.ToolRegistry, str> {
     let registry = core.ToolRegistry.new()
     for name in names {
         match name {
@@ -321,6 +355,7 @@ fn turn_registry(names: Vec<str>, files: bool) -> std.Result<core.ToolRegistry, 
             "ls" => if files { core.register_ls_tool(mut registry)? },
             "find" => if files { core.register_find_tool(mut registry)? },
             "grep" => if files { core.register_grep_tool(mut registry)? },
+            "show_image" => if files { core.register_show_image_tool(mut registry, can_annotate)? },
             "grep_sessions" => core.register_grep_sessions_tool(mut registry)?,
             "query_sessions" => core.register_query_sessions_tool(mut registry)?,
             "send_to_user" => core.register_send_to_user_tool(mut registry)?,
@@ -509,7 +544,13 @@ fn turn_prepare(paths: core.Paths, key_store: core.KeyStore, job: TurnJob) -> Re
         .Some(input) => input.contains("image"),
         .None => false,
     }
-    let registry = match turn_registry(core.session_tool_names(kind, turn), std.path.is_abs(std.sys.Env.var_non_empty("HOME") ?? "")) {
+    let can_annotate = match kind {
+        core.SessionKind.Teacher => true,
+        core.SessionKind.Practice => false,
+        core.SessionKind.Free => turn.tools.lookup("visual") ?? true,
+        _ => false,
+    }
+    let registry = match turn_registry(core.session_tool_names(kind, turn), std.path.is_abs(std.sys.Env.var_non_empty("HOME") ?? ""), can_annotate) {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }

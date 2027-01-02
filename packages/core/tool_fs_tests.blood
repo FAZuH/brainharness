@@ -220,3 +220,88 @@ test "repeats of an atom that matches nothing are accepted" {
     }
     assert tf_compile_error("(?i:a)").ends_with("Group modifiers are not supported")
 }
+
+fn tf_find_spec(registry: ToolRegistry, name: str) -> Option<ToolSpec> {
+    for spec in registry.specs() {
+        if spec.name == name { return .Some(spec.clone()) }
+    }
+    .None
+}
+
+test "show_image registers annotation wording and saves bounded png snapshots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let reg_teacher = ToolRegistry.new()
+        assert register_show_image_tool(mut reg_teacher, true).is_ok()
+        match tf_find_spec(reg_teacher, "show_image") {
+            .Some { value } => assert value.description.contains("call visual with its path instead"),
+            .None => assert false,
+        }
+        let reg_practice = ToolRegistry.new()
+        assert register_show_image_tool(mut reg_practice, false).is_ok()
+        match tf_find_spec(reg_practice, "show_image") {
+            .Some { value } => assert !value.description.contains("call visual with its path instead"),
+            .None => assert false,
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("toolfs-show-image")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let context = tf_context(base)
+        std.sys.Fs.make_dir_all(context.home)?
+        std.sys.Fs.make_dir_all(chats_dir(context.paths.data))?
+        tf_set_policy(context, "{\"restricted\":false,\"folders\":[]}")?
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        let img_path = std.path.join(context.home, "pixel.png")
+        std.sys.Fs.write(img_path, std.enc.base64_decode_vec(png_b64, std.enc.Base64.Standard)?)?
+        let txt_path = std.path.join(context.home, "note.txt")
+        std.sys.write_text(txt_path, "not an image")?
+        let gif_path = std.path.join(context.home, "tiny.gif")
+        std.sys.Fs.write(gif_path, b"GIF89a\x01\x00\x01\x00\x00\x00\x00;")?
+        std.sys.write_text("${context.paths.data}/chats/c1.json", "{\"id\":\"c1\",\"kind\":\"practice\",\"title\":\"Img\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":[]}")?
+
+        let args_obj = std.json.object()
+        args_obj.push("path", json_str(encode_plain_str(img_path)))
+        args_obj.push("caption", json_str(encode_plain_str("  One pixel  ")))
+        let shown = tool_outcome("show_image", run_show_image_tool(context, context.paths.data, "c1", args_obj.finish()))
+        assert !shown.is_error
+        assert shown.content.len() == 1u64
+        std.test.assert_eq_str("caption", obj_get_str(shown.details, "caption") ?? "", "One pixel")
+        std.test.assert_eq_str("mime", obj_get_str(shown.details, "mimeType") ?? "", "image/png")
+        std.test.assert_eq_str("path", obj_get_str(shown.details, "path") ?? "", img_path)
+        assert (obj_get_f64(shown.details, "width") ?? 0.0) == 1.0
+        assert (obj_get_f64(shown.details, "height") ?? 0.0) == 1.0
+        let sid = obj_get_str(shown.details, "snapshotId") ?? ""
+        std.test.assert_eq_str("sid", sid, image_snapshot_id(png_b64))
+        let chat = match get_chat(context.paths.data, "c1") {
+            .Some { value } => value,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert obj_get(chat.image_snapshots() ?? std.json.Value.Null, sid).is_some()
+
+        let blank_obj = std.json.object()
+        blank_obj.push("path", json_str(encode_plain_str(img_path)))
+        blank_obj.push("caption", json_str(encode_plain_str("   ")))
+        let blank_shown = tool_outcome("show_image", run_show_image_tool(context, context.paths.data, "c1", blank_obj.finish()))
+        assert !blank_shown.is_error
+        assert obj_get(blank_shown.details, "caption").is_none()
+
+        let missing = tool_outcome("show_image", run_show_image_tool(context, context.paths.data, "c1", tf_args("path", std.path.join(context.home, "missing.png"))))
+        assert missing.is_error
+        assert write_json_compact(blocks_to_json(missing.content)).contains("no such file")
+
+        let dir_err = tool_outcome("show_image", run_show_image_tool(context, context.paths.data, "c1", tf_args("path", context.home)))
+        assert dir_err.is_error
+        assert write_json_compact(blocks_to_json(dir_err.content)).contains("not a regular file")
+
+        let text_err = tool_outcome("show_image", run_show_image_tool(context, context.paths.data, "c1", tf_args("path", txt_path)))
+        assert text_err.is_error
+        assert write_json_compact(blocks_to_json(text_err.content)).contains("not a supported image")
+
+        let gif_err = tool_outcome("show_image", run_show_image_tool(context, context.paths.data, "c1", tf_args("path", gif_path)))
+        assert gif_err.is_error
+        assert write_json_compact(blocks_to_json(gif_err.content)).contains("conversion or resizing")
+    }
+}

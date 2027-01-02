@@ -114,6 +114,16 @@ test "write routes decode percent-encoded path segments" {
             let invalid = respond(paths, lock, bus, price_catalog, static_config, "localhost", "http", "/api/settings/prompts/..%2f..%2fetc%2fpasswd", http.Method.Put, [], "{\"text\":\"x\"}", .None)
             assert invalid.status == 400u16
             assert std.text.from_utf8_lossy(http.Body.as_bytes(invalid.body)) == "{\"error\":\"invalid segment path\"}"
+            for hostile in [
+                "/api/settings/prompts/%2e%2e%2f%2e%2e%2fetc%2fpasswd",
+                "/api/settings/prompts/..%5c..%5cetc%5cpasswd",
+                "/api/settings/prompts/..%252f..%252fetc%252fpasswd",
+                "/api/settings/prompts/%252e%252e%252fshared%252f10-voice.md",
+            ] {
+                let res = respond(paths, lock, bus, price_catalog, static_config, "localhost", "http", hostile, http.Method.Put, [], "{\"text\":\"x\"}", .None)
+                assert res.status == 400u16
+                assert std.text.from_utf8_lossy(http.Body.as_bytes(res.body)) == "{\"error\":\"invalid segment path\"}"
+            }
             let encoded = respond(paths, lock, bus, price_catalog, static_config, "localhost", "http", "/api/settings/prompts/shared%2F10-voice.md", http.Method.Put, [], "{\"text\":\"encoded\"}", .None)
             assert encoded.status == 200u16
             assert std.text.from_utf8_lossy(http.Body.as_bytes(encoded.body)) == "{\"path\":\"shared/10-voice.md\",\"text\":\"encoded\"}"
