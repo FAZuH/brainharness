@@ -3122,6 +3122,9 @@ fn claude_step_impl(
         },
     }
     let session = session
+    // A continued turn picks up any calls the parked CLI was still waiting to
+    // admit after the previous slice (old continueTurn called flushAdmissions).
+    claude_session_flush_admissions(host, mut session, mut turn, mut reply)
     let start_events = reply.events.len()
     loop {
         if claude_cancelled(cancel) {

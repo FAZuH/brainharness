@@ -125,21 +125,31 @@ test "claude version probe returns although a grandchild holds the output pipe" 
     }
 }
 
-test "child environment drops the desktop capability and managed keys" {
+test "child environment drops the desktop capability and auth-file keys only" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/data")?
+        let paths = clip_paths("/data")
+        let auth = std.json.object()
+        auth.push("DEEPSEEK_API_KEY", json_str("file-only-key"))
+        let _ = std.sys.Fs.write(paths.auth_file.clone(), std.bytes.of_str(write_json_compact(auth.finish())))?
         std.sys.Env.Test.set("LH_DESKTOP_API_SECRET", "secret")
         std.sys.Env.Test.set("LH_DESKTOP_SERVER", "1")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
         std.sys.Env.Test.set("OPENAI_API_KEY", "sk-synthetic")
         std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", "/cfg")
 
-        let env = cli_child_env(clip_paths("/data"), true)
+        let env = cli_child_env(paths.clone(), true)
 
         assert !env.contains("LH_DESKTOP_API_SECRET=secret")
         assert !env.contains("LH_DESKTOP_SERVER=1")
-        assert !env.contains("OPENAI_API_KEY=sk-synthetic")
+        assert !env.contains("DEEPSEEK_API_KEY=file-only-key")
+        assert env.contains("OPENAI_API_KEY=sk-synthetic")
         assert env.contains("CLAUDE_CONFIG_DIR=/cfg")
         assert env.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+        std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
+        let env2 = cli_child_env(paths.clone(), true)
+        assert !env2.contains("DEEPSEEK_API_KEY=file-only-key")
+        assert env2.contains("OPENAI_API_KEY=sk-synthetic")
     }
 }
 

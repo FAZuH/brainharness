@@ -141,11 +141,13 @@ pub fn cli_child_env(paths: Paths, agy: bool) -> Vec<str> needs { std.sys.Env, s
     let _ = hidden.insert("LH_DESKTOP_API_SECRET")
     let _ = hidden.insert("LH_DESKTOP_SERVER")
     if agy { let _ = hidden.insert("AGY_CLI_DISABLE_AUTO_UPDATE") }
-    if env_keys_ignored() {
-        for name in read_auth_vars(paths).keys_view() { let _ = hidden.insert(name.clone()) }
-        for info in auth_keys() { let _ = hidden.insert(info.id.clone()) }
-        for name in auth_provider_env_vars() { let _ = hidden.insert(name.clone()) }
-        let _ = hidden.insert(CUSTOM_PROVIDER_ENV_VAR.clone())
+    // Only keys the key store reflected from the auth file are hidden; launch
+    // environment credentials belong to the external CLI (old externalCliEnv).
+    let ignored = env_keys_ignored()
+    let file_vars = read_auth_vars(paths)
+    for name in file_vars.keys_view() {
+        if name == CUSTOM_AUTH_BINDING { continue }
+        if ignored || std.sys.Env.var(name).is_none() { let _ = hidden.insert(name.clone()) }
     }
     let out: Vec<str> = Vec.new()
     let server_dir = cli_server_dir()

@@ -13,6 +13,12 @@
  *   {"fake":"start-call",...}                        start the call without waiting
  *   {"fake":"reply"}                                 stream every finished result
  *   {"fake":"tool-turn","id":"...","name":"...","arguments":{...}}  stream a tool call, call MCP, then stream the result
+ *   {"fake":"tool-batch","calls":[{"id":"...","name":"...","arguments":{...}}]}  stream one message with several tool calls
+ *   {"fake":"cancel-call","id":"..."}                send notifications/cancelled for a pending call
+ *   {"fake":"checkpoint"}                            write FAKE_CLAUDE_CHECKPOINT when set
+ *   {"fake":"probe-auth","authorization":"..."}      POST to the bridge with the given (or no) Authorization and record the status
+ *   {"fake":"abandoned"}                             stream an abandoned attempt the CLI retries
+ *   {"fake":"refusal","category":"...","explanation":"..."}  stream a refusal message with stop details
  *   {"fake":"hold"}                                  stay alive
  *   {"fake":"exit","code":1,"stderr":"..."}
  *   {"fake":"ignore-term"}
@@ -66,17 +72,10 @@ async function writeTextReply(text) {
 	await streamEvent({ type: "message_stop" });
 }
 
-function mcpCall(directive) {
-	const body = JSON.stringify({
-		jsonrpc: "2.0",
-		id: 1,
-		method: "tools/call",
-		params: {
-			name: directive.name,
-			arguments: directive.arguments ?? {},
-			_meta: { "claudecode/toolUseId": directive.id },
-		},
-	});
+let nextRpcId = 1;
+
+function mcpPost(payload, headers, onRequest) {
+	const body = JSON.stringify(payload);
 	return new Promise((resolve, reject) => {
 		const url = new URL(mcpConfig.url);
 		const req = http.request({
@@ -85,7 +84,7 @@ function mcpCall(directive) {
 			path: url.pathname,
 			method: "POST",
 			headers: {
-				...mcpConfig.headers,
+				...headers,
 				"content-type": "application/json",
 				"content-length": Buffer.byteLength(body),
 			},
@@ -93,25 +92,56 @@ function mcpCall(directive) {
 			let data = "";
 			res.on("data", (chunk) => { data += chunk; });
 			res.on("end", () => {
-				try {
-					const parsed = JSON.parse(data);
-					const content = parsed.result?.content ?? [];
-					resolve(content.map((block) => block.text ?? "").join(""));
-				} catch {
-					resolve("");
-				}
+				resolve({ status: res.statusCode, data });
 			});
 		});
 		req.on("error", reject);
 		req.end(body);
+		if (onRequest) onRequest(req);
 	});
 }
 
+function mcpCallStart(directive) {
+	const rpcId = nextRpcId++;
+	const promise = mcpPost({
+		jsonrpc: "2.0",
+		id: rpcId,
+		method: "tools/call",
+		params: {
+			name: directive.name,
+			arguments: directive.arguments ?? {},
+			_meta: { "claudecode/toolUseId": directive.id },
+		},
+	}, mcpConfig.headers).then(({ data }) => {
+		try {
+			const parsed = JSON.parse(data);
+			const content = parsed.result?.content ?? [];
+			return content.map((block) => block.text ?? "").join("");
+		} catch {
+			return "";
+		}
+	});
+	return { rpcId, promise };
+}
+
+function mcpCall(directive) {
+	return mcpCallStart(directive).promise;
+}
+
 async function streamToolUse(directive) {
+	await streamToolBatch([directive]);
+}
+
+async function streamToolBatch(calls) {
 	await streamEvent({ type: "message_start", message: { usage: {} } });
-	await streamEvent({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: directive.id, name: directive.name, input: {} } });
-	await streamEvent({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(directive.arguments ?? {}) } });
-	await streamEvent({ type: "content_block_stop", index: 0 });
+	let index = 0;
+	for (const call of calls) {
+		const name = call.streamName ?? call.name;
+		await streamEvent({ type: "content_block_start", index, content_block: { type: "tool_use", id: call.id, name, input: {} } });
+		await streamEvent({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(call.arguments ?? {}) } });
+		await streamEvent({ type: "content_block_stop", index });
+		index++;
+	}
 	await streamEvent({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} });
 	await streamEvent({ type: "message_stop" });
 }
@@ -147,9 +177,65 @@ await userReceived;
 
 const results = [];
 const pending = [];
+const pendingIds = new Map();
 const lines = readFileSync(process.env.FAKE_CLAUDE_SCENARIO, "utf8").split("\n").filter(Boolean);
 for (const line of lines) {
 	const directive = JSON.parse(line);
+	if (directive.fake === "checkpoint") {
+		if (process.env.FAKE_CLAUDE_CHECKPOINT) writeFileSync(process.env.FAKE_CLAUDE_CHECKPOINT, "1");
+		continue;
+	}
+	if (directive.fake === "probe-auth") {
+		const headers = { ...mcpConfig.headers };
+		if (directive.authorization === undefined) delete headers.Authorization;
+		else headers.Authorization = directive.authorization;
+		const res = await mcpPost({ jsonrpc: "2.0", id: nextRpcId++, method: "tools/list", params: {} }, headers);
+		if (process.env.FAKE_CLAUDE_AUTH_OUT) appendFileSync(process.env.FAKE_CLAUDE_AUTH_OUT, `${res.status}\n`);
+		continue;
+	}
+	if (directive.fake === "abandoned") {
+		await streamEvent({ type: "message_start", message: { usage: { output_tokens: 8 } } });
+		let index = 0;
+		if (directive.call) {
+			await streamEvent({ type: "content_block_start", index, content_block: { type: "tool_use", id: directive.call.id, name: "mcp__learnharness__" + directive.call.name, input: {} } });
+			await streamEvent({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(directive.call.arguments ?? {}) } });
+			await streamEvent({ type: "content_block_stop", index });
+			index++;
+		}
+		await streamEvent({ type: "content_block_start", index, content_block: { type: "thinking", thinking: "" } });
+		await streamEvent({ type: "content_block_stop", index });
+		await writeLine({ type: "stream_event", event: { type: "message_stop" }, abandoned_blocks: { api_message_id: "msg_abandoned", from_block_index: 0 } });
+		await writeLine({ type: "system", subtype: "api_retry", attempt: 1, error: "unknown" });
+		continue;
+	}
+	if (directive.fake === "refusal") {
+		await streamEvent({ type: "message_start", message: { usage: {} } });
+		const delta = { stop_reason: "refusal" };
+		const details = {};
+		if (directive.category !== undefined) details.category = directive.category;
+		if (directive.explanation !== undefined) details.explanation = directive.explanation;
+		if (Object.keys(details).length > 0) delta.stop_details = details;
+		await streamEvent({ type: "message_delta", delta, usage: {} });
+		await streamEvent({ type: "message_stop" });
+		continue;
+	}
+	if (directive.fake === "tool-batch") {
+		const calls = (directive.calls ?? []).map((call) => ({
+			...call,
+			streamName: call.streamName ?? (call.bare ? call.name : "mcp__learnharness__" + call.name),
+		}));
+		await streamToolBatch(calls);
+		continue;
+	}
+	if (directive.fake === "cancel-call") {
+		const rpcId = pendingIds.get(directive.id);
+		if (rpcId !== undefined) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			mcpPost({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: rpcId } }, mcpConfig.headers).catch(() => {});
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+		continue;
+	}
 	if (directive.fake === "text") {
 		await writeTextReply(directive.text ?? "");
 		continue;
@@ -179,7 +265,10 @@ for (const line of lines) {
 		continue;
 	}
 	if (directive.fake === "start-call") {
-		pending.push(mcpCall(directive));
+		const started = mcpCallStart(directive);
+		pending.push(started.promise);
+		pendingIds.set(directive.id, started.rpcId);
+		await new Promise((resolve) => setTimeout(resolve, 5));
 		continue;
 	}
 	if (directive.fake === "reply") {

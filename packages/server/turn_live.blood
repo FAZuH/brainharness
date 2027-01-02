@@ -372,6 +372,8 @@ pub fn turn_compaction_job(paths: core.Paths, key_store: core.KeyStore, chat: st
         .Ok { value } => value,
         .Err { .. } => return .None,
     }
+    let provider: str = target.model.provider.clone()
+    if !core.key_store_provider_key_present(key_store, paths.clone(), user_settings.clone(), provider) { return .None }
     let effective = core.resolve_settings(user_settings, defaults, dictation)
     let grammar = match core.load_prompt_grammar(paths.shared_data_dir) {
         .Some { value } => value,
