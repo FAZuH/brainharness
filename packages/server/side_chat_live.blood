@@ -100,7 +100,7 @@ pub struct SideChatHost {
 
 pub fn side_chat_host_new() -> SideChatHost {
     SideChatHost {
-        wake: std.sync.Channel.unbounded<()>(),
+        wake: std.sync.Channel.new<()>(1u64),
         done: std.sync.Channel.unbounded<SideDone>(),
         state: std.sync.Mutex.new(SideHostState {
             enabled: false,
@@ -142,7 +142,8 @@ pub fn side_chat_host_closing(host: view SideChatHost) -> bool {
 }
 
 pub fn side_chat_host_shutdown(host: view SideChatHost) {
-    host.state.with { mut st =>
+    let dropped: Vec<http.ConnId> = host.state.with { mut st =>
+        let conns: Vec<http.ConnId> = Vec.new()
         st.closing = true
         for i in 0..st.cancels.len() {
             st.cancels.view_of()[i].source.cancel()
@@ -152,11 +153,15 @@ pub fn side_chat_host_shutdown(host: view SideChatHost) {
             if st.waiting > 0u64 { st.waiting -= 1u64 }
             match work {
                 SideChatWork.Run { key, run_id, .. } => side_run_finish_locked(mut st, key, run_id, ""),
-                SideChatWork.Deferred { .. } => {},
+                SideChatWork.Deferred { conn, .. } => conns.push(conn),
             }
         }
+        conns
     }
     std.sync.Channel.close(host.wake)
+    for conn in dropped {
+        side_chat_send_reply(host, conn, error_response(503u16, "The server is shutting down."))
+    }
 }
 
 enum SideQueueSlot {
@@ -215,14 +220,17 @@ priv fn side_remove_queued_run_locked(mut st: SideHostState, key: str, run_id: u
 }
 
 pub fn side_chat_defer(host: view SideChatHost, conn: http.ConnId, chat_id: str, input: SideAskInput) -> SideChatDeferResult {
-    host.state.with { mut st =>
+    let res: SideChatDeferResult = host.state.with { mut st =>
         if st.closing { return SideChatDeferResult.Closing }
         if st.waiting >= SIDE_CHAT_QUEUE_CAPACITY { return SideChatDeferResult.Full }
         st.waiting += 1u64
         st.queue.push(SideChatWork.Deferred { conn, chat_id: chat_id.clone(), input: input.clone() })
-        let _ = host.wake.try_send(())
         SideChatDeferResult.Queued
     }
+    if res is SideChatDeferResult.Queued {
+        let _ = host.wake.try_send(())
+    }
+    res
 }
 
 /// Queues a registered run. On failure rolls the registration back and returns
@@ -544,7 +552,7 @@ enum SideStopResult {
 }
 
 priv fn side_run_claim_queued_stop(host: view SideChatHost, key: str) -> SideStopResult {
-    let (res, removed): (SideStopResult, bool) = host.state.with { mut st =>
+    host.state.with { mut st =>
         match st.runs.remove(key.clone()) {
             .Some { value: run_opt } => {
                 let run = run_opt
@@ -553,14 +561,14 @@ priv fn side_run_claim_queued_stop(host: view SideChatHost, key: str) -> SideSto
                     let res = if stop_requested { SideStopResult.Signaled } else { SideStopResult.NotRunning }
                     let next = SideRun { run_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested }
                     st.runs.insert(key.clone(), move next)
-                    return (res, false)
+                    return res
                 }
                 match side_cancel_index(st.cancels.view_of(), key, run_id) {
                     .Some { value: idx } => st.cancels.view_of()[idx].source.cancel(),
                     .None => {},
                 }
                 if (phase is SideRunPhase.Queued) && !stop_requested && !st.closing {
-                    let did_remove = side_remove_queued_run_locked(mut st, key, run_id)
+                    let _ = side_remove_queued_run_locked(mut st, key, run_id)
                     let res = SideStopResult.Queued {
                         run_id,
                         chat_id: chat_id.clone(),
@@ -572,19 +580,15 @@ priv fn side_run_claim_queued_stop(host: view SideChatHost, key: str) -> SideSto
                     }
                     let next = SideRun { run_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase: SideRunPhase.Settling, stop_requested: true }
                     st.runs.insert(key.clone(), move next)
-                    return (res, did_remove)
+                    return res
                 }
                 let next = SideRun { run_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested: true }
                 st.runs.insert(key.clone(), move next)
-                (SideStopResult.Signaled, false)
+                SideStopResult.Signaled
             },
-            .None => (SideStopResult.NotRunning, false),
+            .None => SideStopResult.NotRunning,
         }
     }
-    if removed {
-        let _ = host.wake.try_recv()
-    }
-    res
 }
 
 priv fn side_chat_stop_all_host(host: view SideChatHost, chat_id_plain: str) {
@@ -1880,15 +1884,22 @@ priv fn side_ask_deferred_worker(
     }
 }
 
-priv fn side_pop_work(host: view SideChatHost) -> Option<SideChatWork> {
-    host.state.with { mut st =>
+struct SidePopResult {
+    work: Option<SideChatWork>,
+    more: bool,
+    dropped_deferred: Vec<http.ConnId>,
+}
+
+priv fn side_pop_work(host: view SideChatHost) -> SidePopResult {
+    let popped: SidePopResult = host.state.with { mut st =>
+        let dropped: Vec<http.ConnId> = Vec.new()
         while st.queue.len() > 0u64 {
-            let work = try { st.queue.remove(0u64)? } catch { std.NotFound { .. } => return .None }
+            let work = try { st.queue.remove(0u64)? } catch { std.NotFound { .. } => return SidePopResult { work: .None, more: false, dropped_deferred: dropped } }
             if st.waiting > 0u64 { st.waiting -= 1u64 }
             if st.closing {
                 match work {
                     SideChatWork.Run { key, run_id, .. } => side_run_finish_locked(mut st, key, run_id, ""),
-                    SideChatWork.Deferred { .. } => {},
+                    SideChatWork.Deferred { conn, .. } => dropped.push(conn),
                 }
                 continue
             }
@@ -1902,10 +1913,14 @@ priv fn side_pop_work(host: view SideChatHost) -> Option<SideChatWork> {
                 },
                 SideChatWork.Deferred { .. } => {},
             }
-            return .Some(work)
+            return SidePopResult { work: .Some(work), more: st.queue.len() > 0u64, dropped_deferred: dropped }
         }
-        .None
+        SidePopResult { work: .None, more: false, dropped_deferred: dropped }
     }
+    for conn in popped.dropped_deferred.view_of() {
+        side_chat_send_reply(host, conn, error_response(503u16, "The server is shutting down."))
+    }
+    popped
 }
 
 pub fn run_side_chat_worker(
@@ -1918,8 +1933,12 @@ pub fn run_side_chat_worker(
     waker: view std.sys.Waker,
 ) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, core.ClaudeHost } {
     while true {
-        let work = match side_pop_work(host) {
-            .Some { value } => value,
+        let popped = side_pop_work(host)
+        let work = match popped.work {
+            .Some { value } => {
+                if popped.more { let _ = host.wake.try_send(()) }
+                value
+            },
             .None => {
                 try { host.wake.recv()? } catch { std.sync.ChannelClosed { .. } => return }
                 continue
@@ -1928,7 +1947,10 @@ pub fn run_side_chat_worker(
         if side_chat_host_closing(host) {
             match work {
                 SideChatWork.Run { key, run_id, .. } => side_run_finish(host.state, key, run_id, ""),
-                SideChatWork.Deferred { .. } => {},
+                SideChatWork.Deferred { conn, .. } => {
+                    side_chat_send_reply(host, conn, error_response(503u16, "The server is shutting down."))
+                    waker.wake()
+                },
             }
             continue
         }

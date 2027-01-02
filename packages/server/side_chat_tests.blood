@@ -630,7 +630,7 @@ test "stale queued stop cannot hijack a subsequent ask on the same thread" {
             let (qlen_after_stop, w_after_stop): (u64, u64) = rt.side.state.with { mut st => (st.queue.len(), st.waiting) }
             assert qlen_after_stop == 0u64
             assert w_after_stop == 0u64
-            assert rt.side.wake.len() == 0u64
+            assert rt.side.wake.len() <= 1u64
 
             // Enqueue ask #2 on the exact same (chat, thread).
             assert side_reserve_waiting(rt.side) is SideQueueSlot.Reserved
@@ -672,7 +672,7 @@ test "stale queued stop cannot hijack a subsequent ask on the same thread" {
                 for item in st.queue.view_of() { old_first.push(item.clone()) }
                 st.queue = old_first
             }
-            let popped = match side_pop_work(rt.side) {
+            let popped = match side_pop_work(rt.side).work {
                 .Some { value } => value,
                 .None => { assert false; return },
             }
@@ -773,7 +773,7 @@ test "repeated stop-then-ask cycles preserve the 64-slot queue and waiting count
             let (qlen_full, w_full): (u64, u64) = rt.side.state.with { mut st => (st.queue.len(), st.waiting) }
             assert qlen_full == SIDE_CHAT_QUEUE_CAPACITY
             assert w_full == SIDE_CHAT_QUEUE_CAPACITY
-            assert rt.side.wake.len() == SIDE_CHAT_QUEUE_CAPACITY
+            assert rt.side.wake.len() == 1u64
             assert side_chat_defer(rt.side, http.ConnId { slot: 999u32, gen: 1u32 }, "chat_cyc", dummy_input) is SideChatDeferResult.Full
             let t0_info = match side_active_info(rt.side.state, side_run_key(chat_internal.clone(), "side_c0")) {
                 .Some { value } => value,
@@ -788,7 +788,8 @@ test "repeated stop-then-ask cycles preserve the 64-slot queue and waiting count
             }
             assert t0_has_latest
 
-            // Stopping all 64 queued runs returns every counter to zero.
+            // Stopping all 64 queued runs returns queue/waiting/runs/cancels to zero.
+            // Wake is a coalesced capacity-1 channel and is never drained by stop.
             for i in 0..SIDE_CHAT_QUEUE_CAPACITY {
                 let stopped = side_chat_stop_response_with_runtime(paths, data_lock, bus, rt, "chat_cyc", "side_c${i}")
                 assert stopped.status == 200u16
@@ -798,7 +799,82 @@ test "repeated stop-then-ask cycles preserve the 64-slot queue and waiting count
             assert w_end == 0u64
             assert r_end == 0u64
             assert c_end == 0u64
-            assert rt.side.wake.len() == 0u64
+            assert rt.side.wake.len() <= 1u64
+        }
+    }
+}
+
+test "stop never drains a newer enqueue wake token and shutdown replies 503 for deferred items" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        sc_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let thread_json = "{\"id\":\"side_wk\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}]}"
+            let chat_json = "{\"version\":2,\"id\":\"chat_wk\",\"title\":\"W\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[],\"sideChats\":[${thread_json}]}"
+            std.sys.Fs.write("/data/chats/chat_wk.json", std.bytes.of_str(chat_json))?
+            let paths = core.resolve_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner<()>(move data_lock) }
+            let bus = core.new(8u64)
+            defer core.close(move bus)
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
+
+            let chat_internal = core.encode_plain_str("chat_wk")
+            let key = side_run_key(chat_internal.clone(), "side_wk")
+            let dummy_thread = sc_json_val(thread_json)
+
+            // Exact race: enqueue R1, stop R1 (removing it from queue), worker consumes R1's token
+            // and sees empty queue, enqueue R2 (setting wake token). Stop never drained wake,
+            // so R2's wake token is still present when a worker waits.
+            assert side_reserve_waiting(rt.side) is SideQueueSlot.Reserved
+            let c1 = std.tasks.CancelSource.new()
+            let s1 = c1.share()
+            std.tasks.CancelSource.close(move c1)
+            let r1 = match side_run_start(rt.side.state, key.clone(), chat_internal.clone(), "side_wk", "ans_w1", "openai:m", "2026-01-01T00:00:01.000Z", .None, move s1, http.ConnId { slot: 20u32, gen: 1u32 }, dummy_thread.clone()) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
+            assert side_chat_enqueue(rt.side, key.clone(), r1, sc_make_work(key.clone(), r1, "chat_wk", "side_wk", "ans_w1", .None)).is_none()
+            // Worker consumes R1's wake token before stop finishes.
+            assert rt.side.wake.try_recv().is_ok()
+            let stopped = side_chat_stop_response_with_runtime(paths, data_lock, bus, rt, "chat_wk", "side_wk")
+            assert stopped.status == 200u16
+            // Worker sees empty queue.
+            assert side_pop_work(rt.side).work.is_none()
+            // Enqueue R2: must leave a wake token available and never be drained by R1's stop.
+            assert side_reserve_waiting(rt.side) is SideQueueSlot.Reserved
+            let c2 = std.tasks.CancelSource.new()
+            let s2 = c2.share()
+            std.tasks.CancelSource.close(move c2)
+            let r2 = match side_run_start(rt.side.state, key.clone(), chat_internal, "side_wk", "ans_w2", "openai:m", "2026-01-01T00:00:02.000Z", .None, move s2, http.ConnId { slot: 21u32, gen: 1u32 }, dummy_thread) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
+            assert side_chat_enqueue(rt.side, key.clone(), r2, sc_make_work(key.clone(), r2, "chat_wk", "side_wk", "ans_w2", .None)).is_none()
+            assert rt.side.wake.len() == 1u64
+            // Queue a Deferred item behind R2; popping R2 reports more=true so the next worker wakes.
+            let deferred_conn = http.ConnId { slot: 22u32, gen: 1u32 }
+            let dummy_input = match parse_side_ask_input(sc_json_val("{\"threadId\":\"side_wk\",\"text\":\"hi\"}")) {
+                .Ok { value } => value,
+                .Err { .. } => { assert false; return },
+            }
+            assert side_chat_defer(rt.side, deferred_conn, "chat_wk", dummy_input) is SideChatDeferResult.Queued
+            let popped = side_pop_work(rt.side)
+            assert popped.more
+            assert popped.work.is_some()
+            side_run_finish(rt.side.state, key, r2, "")
+
+            // Shutdown drains the remaining Deferred item and replies 503 on host.done.
+            side_chat_host_shutdown(rt.side)
+            let reply = match rt.side.done.try_recv() {
+                .Ok { value } => value,
+                .Err { .. } => { assert false; return },
+            }
+            assert reply.conn.raw() == deferred_conn.raw()
+            assert reply.response.status == 503u16
+            std.test.assert_eq_str("shutdown 503", ce_resp_text(reply.response), "{\"error\":\"The server is shutting down.\"}")
+            assert rt.side.done.try_recv().is_err()
         }
     }
 }
