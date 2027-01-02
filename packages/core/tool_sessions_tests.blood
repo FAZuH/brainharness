@@ -380,7 +380,7 @@ test "query_sessions rejects blocked names and functions in any position or alia
         let worker = ts_build_worker(base)?
         let busy = sq_busy_new()
         defer sq_busy_close(move busy)
-        let blocked = ["sqlite_master", "sqlite_schema", "sqlite_temp_master", "dbstat", "pragma_table_info", "pragma_nope"]
+        let blocked = ["sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema", "dbstat", "pragma_table_info"]
         let forms = ["@N@", "\"@N@\"", "[@N@]", "`@N@`", "'@N@'"]
         let positions = [
             "SELECT * FROM @N@",
@@ -411,23 +411,50 @@ test "query_sessions rejects blocked names and functions in any position or alia
             }
         }
         let functions = ["sqlite_version", "load_extension", "jsonb", "jsonb_object", "json_group_array", "json_pretty", "match"]
-        let function_positions = [
+        let function_forms = ["@N@", "\"@N@\"", "[@N@]", "`@N@`"]
+        let call_positions = [
             "SELECT @F@() FROM events",
-            "SELECT 1 AS @F@ FROM events",
-            "SELECT 'a' FROM events WHERE text @F@ 'a'",
-            "WITH @F@ AS (SELECT 1 AS x) SELECT * FROM @F@",
-            "SELECT @F@ FROM events",
-            "SELECT \"@F@\"() FROM events",
+            "SELECT @F@ /* c */ ( ) FROM events",
+            "WITH @F@ AS (SELECT 1 AS x) SELECT @F@() FROM events",
+            "SELECT 1 WHERE @F@(1) = 1",
         ]
         for name in functions {
-            for form in forms {
-                for position in function_positions {
+            for form in function_forms {
+                for position in call_positions {
                     let sql = position.replace("@F@", form.replace("@N@", name))
                     let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker))
                     if message == "" { std.test.assert_eq_str(sql, message, "expected an error") }
                     assert message != "Tool not found"
                 }
             }
+        }
+        for operator in ["match", "regexp"] {
+            let sql = "SELECT text FROM events WHERE text ${operator} 'chain'"
+            let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker))
+            if message == "" { std.test.assert_eq_str(sql, message, "expected an error") }
+        }
+        let allowed_aliases = ["snippet", "changes", "highlight", "offsets", "sqlite_version", "load_extension", "jsonb", "jsonb_object", "json_group_array", "json_pretty", "match"]
+        for name in allowed_aliases {
+            for form in function_forms {
+                let sql = "SELECT 1 AS ${form.replace("@N@", name)} FROM events"
+                let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker))
+                if message != "" { std.test.assert_eq_str(sql, message, "expected allowed") }
+            }
+            let literal = "SELECT text FROM events WHERE text = '${name}'"
+            let literal_message = ts_error(run_query_sessions_tool(base, tf_args("sql", literal), busy, worker))
+            if literal_message != "" { std.test.assert_eq_str(literal, literal_message, "expected allowed") }
+        }
+        for pattern in ["sqlite_%", "pragma_%", "jsonb_%", "sqlite_master%", "%sqlite_master%"] {
+            for position in ["SELECT text FROM events WHERE text LIKE '@P@'", "SELECT text FROM events WHERE text = '@P@'"] {
+                let sql = position.replace("@P@", pattern)
+                let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker))
+                if message != "" { std.test.assert_eq_str(sql, message, "expected allowed") }
+            }
+        }
+        for parameter in ["SELECT ? AS v", "SELECT ?1 AS v", "SELECT :name AS v", "SELECT $$name AS v", "SELECT @name AS v"] {
+            let result = run_query_sessions_tool(base, tf_args("sql", parameter), busy, worker)
+            if ts_error(result) != "" { std.test.assert_eq_str(parameter, ts_text(result), "expected allowed") }
+            assert ts_text(result).contains("\"rows\":[[null]]")
         }
     }
 }
@@ -455,8 +482,10 @@ test "query_sessions refuses tokens it cannot tokenise like SQLite" {
             "SELECT \u{000b} 1",
             "SELECT * FROM [sqlite_master]]",
             "SELECT * FROM \"sqlite\"\"_master\"",
-            "SELECT ?",
-            "SELECT :name",
+            "SELECT 1 /* unterminated",
+            "SELECT :a::b",
+            "SELECT :a[b]",
+            "SELECT $$a(b)",
         ] {
             let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker))
             assert message != ""

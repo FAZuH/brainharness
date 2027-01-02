@@ -69,7 +69,7 @@ const SQ_KEYWORDS: str = "|select|from|where|group|by|having|order|limit|offset|
 const SQ_BASE_COLUMNS: str = "|session_id|title|kind|created_at|updated_at|message_index|part_index|message_id|at_ms|text|context|tool|call_id|node_id|question_type|pose_message_index|pose_part_index|options_json|choices_json|other_text|thinking|reading_thinking|correct|dont_know|dismissed|confidence|reveal_text|outcome|rung|miss_class|thread_id|role|anchor_message_id|anchor_part_id|anchor_block_index|key|value|type|atom|id|parent|fullkey|path|json|root|"
 
 @derive(Copy, std.Eq)
-enum SqKind { Word, String, Number, Punct, Other }
+enum SqKind { Word, String, Number, Punct, Other, Param }
 
 struct SqToken {
     kind: SqKind,
@@ -259,6 +259,24 @@ fn sq_tokenize(sql: str) -> Option<Vec<SqToken>> {
             i += 1u64
             while i < n && sq_word_continue(sql.byte(i)) { i += 1u64 }
             sq_push_token(mut out, SqKind.Word, sql[start..i].clone(), false, start, i)
+            continue
+        }
+        if b == 63u8 {
+            i += 1u64
+            while i < n && sq_digit(sql.byte(i)) { i += 1u64 }
+            sq_push_token(mut out, SqKind.Param, sql[start..i].clone(), false, start, i)
+            continue
+        }
+        if b == 58u8 || b == 64u8 || b == 36u8 {
+            i += 1u64
+            let name_start: u64 = i
+            while i < n && sq_word_continue(sql.byte(i)) { i += 1u64 }
+            if i == name_start { return .None }
+            if i < n {
+                let next_b: u8 = sql.byte(i)
+                if next_b == 58u8 || next_b == 40u8 || next_b == 91u8 { return .None }
+            }
+            sq_push_token(mut out, SqKind.Param, sql[start..i].clone(), false, start, i)
             continue
         }
         if b == 40u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 46u8 || b == 42u8
@@ -770,26 +788,37 @@ fn sq_screen_functions(tokens: Vec<SqToken>) -> Option<str> {
     .None
 }
 
+fn sq_blocked_function_name(lower: str) -> bool {
+    lower == "jsonb" || lower.starts_with("jsonb_") || sq_name_in(SQ_DENIED_KNOWN, lower) || sq_name_in(SQ_UNSUPPORTED_WHITELIST, lower)
+}
+
+fn sq_blocked_table_exact(lower: str) -> bool {
+    if lower == "sqlite_master" || lower == "sqlite_schema" || lower == "sqlite_temp_master" || lower == "sqlite_temp_schema" || lower == "dbstat" {
+        return true
+    }
+    match sq_pragma_first_col(lower) {
+        .Some { value: _first } => true,
+        .None => false,
+    }
+}
+
 fn sq_screen_tokens(tokens: Vec<SqToken>) -> Option<str> {
     let i: u64 = 0u64
     while i < tokens.len() {
         let t = tokens[i]
-        if t.kind is SqKind.Word || t.kind is SqKind.String {
+        if t.kind is SqKind.Word {
             let lower = sq_lower(t.text)
-            if lower == "jsonb" || lower.starts_with("jsonb_") {
-                return .Some("not authorized to use function: ${t.text}")
-            }
-            if sq_name_in(SQ_DENIED_KNOWN, lower) {
-                return .Some("not authorized to use function: ${t.text}")
-            }
-            if sq_name_in(SQ_UNSUPPORTED_WHITELIST, lower) {
+            let next_call: bool = i + 1u64 < tokens.len() && sq_is_punct(tokens[i + 1u64], "(")
+            if next_call && sq_blocked_function_name(lower) {
+                if lower == "jsonb" || lower.starts_with("jsonb_") || sq_name_in(SQ_DENIED_KNOWN, lower) {
+                    return .Some("not authorized to use function: ${t.text}")
+                }
                 return .Some("Function ${t.text} is not supported by this SQLite engine; use group_concat, json_object or json_array instead")
             }
-            if lower.starts_with("sqlite_") || lower.starts_with("pragma_") || lower == "dbstat" {
+            if !sq_blocked_function_name(lower) && (lower.starts_with("sqlite_") || lower.starts_with("pragma_") || lower == "dbstat") {
                 return .Some(sq_blocked_table_error(tokens.clone(), i, t.text.clone()))
             }
-            if t.kind is SqKind.Word && (lower == "json_each" || lower == "json_tree") {
-                let next_call: bool = i + 1u64 < tokens.len() && sq_is_punct(tokens[i + 1u64], "(")
+            if lower == "json_each" || lower == "json_tree" {
                 if !next_call {
                     let is_alias: bool = i > 0u64 && sq_is_word(tokens[i - 1u64], "AS")
                     if !is_alias {
@@ -798,6 +827,11 @@ fn sq_screen_tokens(tokens: Vec<SqToken>) -> Option<str> {
                 } else if i > 0u64 && sq_is_punct(tokens[i - 1u64], ".") {
                     return .Some("Schema-qualified json_each/json_tree table functions are not supported by this SQLite engine; write ${lower}(...) without a schema")
                 }
+            }
+        } else if t.kind is SqKind.String {
+            let lower = sq_lower(t.text)
+            if !sq_blocked_function_name(lower) && sq_blocked_table_exact(lower) {
+                return .Some(sq_blocked_table_error(tokens.clone(), i, t.text.clone()))
             }
         }
         i += 1u64
