@@ -1,0 +1,3274 @@
+namespace core
+
+// The Claude Code CLI provider (`claude-code` / API `claude-code-cli`).
+// Behaviour follows the old server's `agent/claude-code` implementation: the
+// CLI is spawned with stream-json on stdin/stdout, harness tools reach it over
+// a loopback MCP bridge, and a parked child is reused for the next turn's tool
+// results when the request still matches what that child was started with.
+
+pub const CLAUDE_MCP_PREFIX: str = "mcp__learnharness__"
+pub const CLAUDE_BRIDGE_SERVER: str = "learnharness"
+pub const CLAUDE_MCP_IDENTITY_ERROR: str = "claude CLI compatibility error: MCP calls must include a unique claudecode/toolUseId"
+pub const CLAUDE_LIVE_IDLE_NS: u64 = 600_000_000_000u64
+const CLAUDE_MCP_TOOL_TIMEOUT_MS: str = "1800000"
+const CLAUDE_PRIVATE_FILE_MODE: u32 = 384u32
+const CLAUDE_PRIVATE_DIR_MODE: u32 = 448u32
+const CLAUDE_INITIALIZE_TIMEOUT_NS: u64 = 5_000_000_000u64
+const CLAUDE_PROBE_SLICE_NS: u64 = 50_000_000u64
+const CLAUDE_VERSION_LIMIT: u64 = 4096u64
+const CLAUDE_POLL_NS: u64 = 5_000_000u64
+const CLAUDE_HTTP_HEADER_LIMIT: u64 = 65536u64
+const CLAUDE_HTTP_BODY_LIMIT: u64 = 8_388_608u64
+const CLAUDE_STDERR_LIMIT: u64 = 65536u64
+
+const CLAUDE_ABORT_MESSAGE: str = "Request was aborted"
+const CLAUDE_START_FAILED: str = "claude CLI failed to start"
+const CLAUDE_NOT_FOUND: str = "claude CLI not found"
+const CLAUDE_NO_STOP_REASON: str = "claude CLI ended the message without a stop reason"
+const CLAUDE_NOT_STREAMED: str = "claude CLI finished without streaming its response"
+const CLAUDE_REFUSAL: str = "The model refused to complete the request"
+const CLAUDE_NOT_SIGNED_IN_ERROR: str = "authentication_failed"
+const CLAUDE_NOT_SIGNED_IN: str = "not signed in"
+const CLAUDE_MALFORMED: str = "claude CLI emitted malformed stream output"
+
+struct ClaudeUsage {
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
+}
+
+struct ClaudeStopDetails {
+    category: Option<str>,
+    explanation: Option<str>,
+}
+
+enum ClaudeBlock {
+    Text { text: Option<str> },
+    Thinking { thinking: Option<str> },
+    ToolUse { id: str, name: str },
+}
+
+enum ClaudeEvent {
+    MessageStart { usage: ClaudeUsage },
+    BlockStart { index: u64, block: ClaudeBlock },
+    TextDelta { index: u64, text: str },
+    ThinkingDelta { index: u64, thinking: str },
+    ToolInputDelta { index: u64, partial_json: str },
+    BlockStop { index: u64 },
+    MessageDelta { stop_reason: Option<str>, stop_details: Option<ClaudeStopDetails>, usage: ClaudeUsage },
+    MessageStop,
+    MessageAbandoned,
+    AssistantError { error: str, text: str },
+    AssistantRefusal { stop_details: Option<ClaudeStopDetails> },
+    ResultError { text: str },
+    ResultSuccess,
+    ToolResults { ids: Vec<str> },
+}
+
+enum ClaudeParsed {
+    Ignored,
+    Malformed,
+    Event { event: ClaudeEvent },
+}
+
+fn claude_empty_usage() -> ClaudeUsage {
+    ClaudeUsage { input: .None, output: .None, cache_read: .None, cache_write: .None }
+}
+
+fn claude_json_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { .. } => {
+            let x = value_number_f64(v) ?? 0.0
+            !(x == 0.0 || std.f64.is_nan(x))
+        },
+        .Str { value } => value.len() > 0u64,
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+fn claude_value_text_internal(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { .. } => encode_plain_str(json_js_string(v)),
+        .List { .. } => encode_plain_str(json_js_string(v)),
+        .Object { .. } => "[object Object]",
+    }
+}
+
+fn claude_usage_number(v: std.json.Value, key: str) -> Option<f64> {
+    if obj_get(v, key) is .Some { value: field } {
+        return value_number_f64(field)
+    }
+    .None
+}
+
+fn claude_to_usage(raw: Option<std.json.Value>) -> ClaudeUsage {
+    let usage = claude_empty_usage()
+    if raw is .Some { value: v } {
+        if v.is_object() {
+            usage.input = claude_usage_number(v, "input_tokens")
+            usage.output = claude_usage_number(v, "output_tokens")
+            usage.cache_read = claude_usage_number(v, "cache_read_input_tokens")
+            usage.cache_write = claude_usage_number(v, "cache_creation_input_tokens")
+        }
+    }
+    usage
+}
+
+fn claude_to_stop_details(raw: Option<std.json.Value>) -> Option<ClaudeStopDetails> {
+    let obj = match raw {
+        .Some { value: v } => if v.is_object() { v } else { return .None },
+        .None => return .None,
+    }
+    let category: str = ""
+    if obj_get_str(obj, "category") is .Some { value: s } { category = js_trim(s).clone() }
+    let explanation: str = ""
+    if obj_get_str(obj, "explanation") is .Some { value: s } { explanation = js_trim(s).clone() }
+    if category.is_empty() && explanation.is_empty() { return .None }
+    .Some(ClaudeStopDetails {
+        category: if category.is_empty() { .None } else { .Some(category.clone()) },
+        explanation: if explanation.is_empty() { .None } else { .Some(explanation.clone()) },
+    })
+}
+
+fn claude_merge_stop_details(base: Option<ClaudeStopDetails>, add: Option<ClaudeStopDetails>) -> Option<ClaudeStopDetails> {
+    let result = base.clone()
+    if add is .Some { value: incoming } {
+        let existing = result ?? ClaudeStopDetails { category: .None, explanation: .None }
+        if incoming.category is .Some { value: c } { existing.category = .Some(c.clone()) }
+        if incoming.explanation is .Some { value: e } { existing.explanation = .Some(e.clone()) }
+        result = .Some(existing)
+    }
+    result
+}
+
+fn claude_format_refusal(details: Option<ClaudeStopDetails>) -> str {
+    let category: str = ""
+    let explanation: str = ""
+    match details {
+        .Some { value: d } => {
+            if d.category is .Some { value: c } { category = js_trim(c) }
+            if d.explanation is .Some { value: e } { explanation = js_trim(e) }
+        },
+        .None => {},
+    }
+    let label: str = if category.len() > 0u64 { "$CLAUDE_REFUSAL ($category)" } else { CLAUDE_REFUSAL.clone() }
+    if explanation.len() > 0u64 { "$label: $explanation" } else { label }
+}
+
+fn claude_assistant_error_message(error: str, text: str) -> str {
+    if error == CLAUDE_NOT_SIGNED_IN_ERROR { return CLAUDE_NOT_SIGNED_IN.clone() }
+    if text.len() > 0u64 { text.clone() } else { error.clone() }
+}
+
+fn claude_diagnostic_identifier(value: str) -> str {
+    if value.len() == 0u64 || value.len() > 128u64 { return "unknown" }
+    let bytes: [u8] = value
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) ||
+            b == 95u8 || b == 46u8 || b == 58u8 || b == 45u8
+        if !ok { return "unknown" }
+    }
+    value.clone()
+}
+
+fn claude_effort(model: Model, level: Option<ThinkingLevel>) -> str {
+    match level {
+        .None => "medium",
+        .Some { value: wanted } => {
+            let clamped = llm_clamp_thinking(model, wanted)
+            match clamped {
+                .Minimal | .Low => "low",
+                .Medium => "medium",
+                .High => "high",
+                .Xhigh => "xhigh",
+                .Max => "max",
+                .Off => "medium",
+            }
+        },
+    }
+}
+
+fn claude_args(model_id_plain: str, effort: str, system_prompt_file: str, mcp_config_file: str, allowed_tools: str) -> Vec<str> {
+    let settings: str = "{\"disableAllHooks\":true,\"outputStyle\":\"default\",\"env\":{\"CLAUDE_CODE_DISABLE_CLAUDE_MDS\":\"1\"}}"
+    let args: Vec<str> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--model",
+        model_id_plain.clone(),
+        "--effort",
+        effort.clone(),
+        "--system-prompt-file",
+        system_prompt_file.clone(),
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+        mcp_config_file.clone(),
+        "--setting-sources",
+        "user",
+        "--settings",
+        settings,
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--permission-mode",
+        "default",
+        "--permission-prompts",
+        "none",
+    ]
+    if allowed_tools.len() > 0u64 {
+        args.push("--allowedTools")
+        args.push(allowed_tools.clone())
+    }
+    args
+}
+
+// ─── CLI line parser ─────────────────────────────────────────────────────────
+
+fn claude_get_text(line: std.json.Value) -> Option<str> {
+    let message = match obj_get_obj(line, "message") {
+        .Some { value: v } => v,
+        .None => return .Some(""),
+    }
+    let blocks = match obj_get_list(message, "content") {
+        .Some { value: v } => json_items(v),
+        .None => return .Some(""),
+    }
+    let texts: Vec<str> = Vec.new()
+    for block in blocks {
+        match block {
+            .Null => return .None,
+            .Object { .. } => {
+                if obj_get_str(block, "type") is .Some { value: kind } && kind == "text" {
+                    if obj_get(block, "text") is .Some { value: text } && claude_json_truthy(text) {
+                        texts.push(claude_value_text_internal(text))
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let out: str = ""
+    for i in 0..texts.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(texts[i].clone())
+    }
+    .Some(out)
+}
+
+fn claude_result_error_text(line: std.json.Value) -> Option<str> {
+    if obj_get(line, "result") is .Some { value: result } {
+        if claude_json_truthy(result) { return .Some(claude_value_text_internal(result)) }
+    }
+    if obj_get(line, "errors") is .Some { value: errors } {
+        match errors {
+            .List { items } => {
+                if items.len() > 0u64 {
+                    let out: str = ""
+                    for i in 0..items.len() {
+                        if i > 0u64 { out.push("\n") }
+                        let item = items.get(i)
+                        match item {
+                            .Null => {},
+                            .Str { value: s } => out.push(s.clone()),
+                            _ => out.push(claude_value_text_internal(item.clone())),
+                        }
+                    }
+                    return .Some(out)
+                }
+            },
+            .Str { value: s } => if s.len() > 0u64 { return .None },
+            .Object { .. } => {
+                if obj_get(errors, "length") is .Some { value: l } && claude_json_truthy(l) { return .None }
+            },
+            _ => {},
+        }
+    }
+    let subtype: str = match obj_get_str(line, "subtype") {
+        .Some { value: s } => s,
+        .None => match obj_get(line, "subtype") {
+            .Some { value: v } => if claude_json_truthy(v) { claude_value_text_internal(v) } else { "unknown error" },
+            .None => "unknown error",
+        },
+    }
+    .Some("claude CLI failed: $subtype")
+}
+
+fn claude_parse_block_event(index: u64, event: std.json.Value) -> ClaudeParsed {
+    let kind = obj_get_str(event, "type") ?? ""
+    if kind == "content_block_start" {
+        let block_val = match obj_get(event, "content_block") {
+            .Some { value: v } => v,
+            .None => return ClaudeParsed.Ignored,
+        }
+        if !claude_json_truthy(block_val) { return ClaudeParsed.Ignored }
+        if !block_val.is_object() { return ClaudeParsed.Ignored }
+        let block_type = obj_get_str(block_val, "type") ?? ""
+        if block_type == "text" {
+            let text: Option<str> = match obj_get_str(block_val, "text") {
+                .Some { value: s } => if s.len() > 0u64 { .Some(s) } else { .None },
+                .None => .None,
+            }
+            return ClaudeParsed.Event { event: ClaudeEvent.BlockStart { index, block: ClaudeBlock.Text { text } } }
+        }
+        if block_type == "thinking" {
+            let thinking: Option<str> = match obj_get_str(block_val, "thinking") {
+                .Some { value: s } => if s.len() > 0u64 { .Some(s) } else { .None },
+                .None => .None,
+            }
+            return ClaudeParsed.Event { event: ClaudeEvent.BlockStart { index, block: ClaudeBlock.Thinking { thinking } } }
+        }
+        if block_type == "tool_use" {
+            let id = match obj_get_str(block_val, "id") {
+                .Some { value: s } => s,
+                .None => return ClaudeParsed.Ignored,
+            }
+            let name = match obj_get_str(block_val, "name") {
+                .Some { value: s } => s,
+                .None => return ClaudeParsed.Ignored,
+            }
+            return ClaudeParsed.Event { event: ClaudeEvent.BlockStart { index, block: ClaudeBlock.ToolUse { id, name } } }
+        }
+        return ClaudeParsed.Ignored
+    }
+    if kind == "content_block_delta" {
+        let delta_val = match obj_get(event, "delta") {
+            .Some { value: v } => v,
+            .None => return ClaudeParsed.Ignored,
+        }
+        if !claude_json_truthy(delta_val) { return ClaudeParsed.Ignored }
+        if !delta_val.is_object() { return ClaudeParsed.Ignored }
+        let delta_type = obj_get_str(delta_val, "type") ?? ""
+        if delta_type == "text_delta" {
+            if obj_get_str(delta_val, "text") is .Some { value: text } {
+                return ClaudeParsed.Event { event: ClaudeEvent.TextDelta { index, text } }
+            }
+            return ClaudeParsed.Ignored
+        }
+        if delta_type == "thinking_delta" {
+            if obj_get_str(delta_val, "thinking") is .Some { value: thinking } {
+                return ClaudeParsed.Event { event: ClaudeEvent.ThinkingDelta { index, thinking } }
+            }
+            return ClaudeParsed.Ignored
+        }
+        if delta_type == "input_json_delta" {
+            if obj_get_str(delta_val, "partial_json") is .Some { value: partial } {
+                return ClaudeParsed.Event { event: ClaudeEvent.ToolInputDelta { index, partial_json: partial } }
+            }
+            return ClaudeParsed.Ignored
+        }
+        return ClaudeParsed.Ignored
+    }
+    if kind == "content_block_stop" {
+        return ClaudeParsed.Event { event: ClaudeEvent.BlockStop { index } }
+    }
+    ClaudeParsed.Ignored
+}
+
+fn claude_parse_stream_event(event: std.json.Value) -> ClaudeParsed {
+    let kind = obj_get_str(event, "type") ?? ""
+    if kind == "message_start" {
+        let usage = match obj_get_obj(event, "message") {
+            .Some { value: message } => claude_to_usage(obj_get(message, "usage")),
+            .None => claude_to_usage(.None),
+        }
+        return ClaudeParsed.Event { event: ClaudeEvent.MessageStart { usage } }
+    }
+    if kind == "message_delta" {
+        let stop_reason: Option<str> = .None
+        let stop_details: Option<ClaudeStopDetails> = .None
+        if obj_get_obj(event, "delta") is .Some { value: delta } {
+            if obj_get(delta, "stop_reason") is .Some { value: v } {
+                if claude_json_truthy(v) { stop_reason = .Some(claude_value_text_internal(v)) }
+            }
+            stop_details = claude_to_stop_details(obj_get(delta, "stop_details"))
+        }
+        let usage = claude_to_usage(obj_get(event, "usage"))
+        return ClaudeParsed.Event { event: ClaudeEvent.MessageDelta { stop_reason, stop_details, usage } }
+    }
+    if kind == "message_stop" {
+        return ClaudeParsed.Event { event: ClaudeEvent.MessageStop }
+    }
+    let index = match obj_get(event, "index") {
+        .Some { value: v } => match json_safe_int(v) {
+            .Some { value: n } => if n >= 0i64 { n.to_u64() } else { return ClaudeParsed.Ignored },
+            .None => return ClaudeParsed.Ignored,
+        },
+        .None => return ClaudeParsed.Ignored,
+    }
+    claude_parse_block_event(index, event)
+}
+
+fn claude_parse_line_value(line: std.json.Value) -> ClaudeParsed {
+    if !line.is_object() { return ClaudeParsed.Ignored }
+    let kind = obj_get_str(line, "type") ?? ""
+    if kind == "stream_event" {
+        let event = match obj_get(line, "event") {
+            .Some { value: v } => v,
+            .None => return ClaudeParsed.Ignored,
+        }
+        if !claude_json_truthy(event) { return ClaudeParsed.Ignored }
+        if !event.is_object() { return ClaudeParsed.Ignored }
+        if obj_get_str(event, "type") == .Some("message_stop".clone()) {
+            if obj_get(line, "abandoned_blocks") is .Some { value: ab } && claude_json_truthy(ab) {
+                return ClaudeParsed.Event { event: ClaudeEvent.MessageAbandoned }
+            }
+        }
+        return claude_parse_stream_event(event)
+    }
+    if kind == "assistant" {
+        if obj_get_str(line, "error") is .Some { value: error } {
+            let text = match claude_get_text(line) {
+                .Some { value: t } => t,
+                .None => return ClaudeParsed.Malformed,
+            }
+            return ClaudeParsed.Event { event: ClaudeEvent.AssistantError { error, text } }
+        }
+        let message = match obj_get_obj(line, "message") {
+            .Some { value: v } => v,
+            .None => return ClaudeParsed.Ignored,
+        }
+        if obj_get_str(message, "stop_reason") != .Some("refusal".clone()) { return ClaudeParsed.Ignored }
+        let details = claude_to_stop_details(obj_get(message, "stop_details"))
+        return ClaudeParsed.Event { event: ClaudeEvent.AssistantRefusal { stop_details: details } }
+    }
+    if kind == "user" {
+        let ids: Vec<str> = Vec.new()
+        let message = match obj_get_obj(line, "message") {
+            .Some { value: v } => v,
+            .None => return ClaudeParsed.Ignored,
+        }
+        let blocks = match obj_get_list(message, "content") {
+            .Some { value: v } => json_items(v),
+            .None => return ClaudeParsed.Ignored,
+        }
+        for block in blocks {
+            match block {
+                .Null => return ClaudeParsed.Malformed,
+                .Object { .. } => {
+                    if obj_get_str(block, "type") == .Some("tool_result".clone()) {
+                        if obj_get_str(block, "tool_use_id") is .Some { value: id } { ids.push(id) }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if ids.len() == 0u64 { return ClaudeParsed.Ignored }
+        return ClaudeParsed.Event { event: ClaudeEvent.ToolResults { ids } }
+    }
+    if kind == "result" {
+        let is_error = obj_get_bool(line, "is_error") ?? false
+        if !is_error { return ClaudeParsed.Event { event: ClaudeEvent.ResultSuccess } }
+        let text = match claude_result_error_text(line) {
+            .Some { value: t } => t,
+            .None => return ClaudeParsed.Malformed,
+        }
+        return ClaudeParsed.Event { event: ClaudeEvent.ResultError { text } }
+    }
+    ClaudeParsed.Ignored
+}
+
+// ─── Transcript conversion ───────────────────────────────────────────────────
+
+enum ClaudeInputBlock {
+    Text { text: str },
+    Image { mime_type: str, data: str },
+}
+
+struct ClaudeTranscriptInput {
+    system_prompt: str,
+    tools: Vec<ToolSpec>,
+    user_content: Vec<ClaudeInputBlock>,
+}
+
+struct ClaudeReplayName {
+    message_index: u64,
+    raw: str,
+    mcp: str,
+}
+
+enum ClaudeReplayPart {
+    Text { text: str },
+    Image { mime_type: str, data: str },
+}
+
+fn claude_tool_name_to_mcp(name: str) -> str {
+    "$CLAUDE_MCP_PREFIX$name"
+}
+
+fn claude_tool_name_from_mcp(name: str) -> str {
+    if name.starts_with(CLAUDE_MCP_PREFIX) {
+        return name[CLAUDE_MCP_PREFIX.len()..name.len()].clone()
+    }
+    name.clone()
+}
+
+fn claude_is_system_message(m: Message) -> bool {
+    if m is .Other { raw } {
+        return (json_get_istr(raw, "role") ?? "") == "system"
+    }
+    false
+}
+
+fn claude_replay_names(conversation: Vec<Message>, tools: Vec<ToolSpec>) -> std.Map<str, ClaudeReplayName> {
+    let exposed: std.Map<str, str> = std.Map.new<str, str>()
+    for tool in tools {
+        exposed.insert(tool.name.clone(), claude_tool_name_to_mcp(tool.name.clone()))
+    }
+    let original_names: std.Set<str> = std.Set.new<str>()
+    let seen_ids: std.Set<str> = std.Set.new<str>()
+    let names: std.Map<str, ClaudeReplayName> = std.Map.new<str, ClaudeReplayName>()
+    for index in 0..conversation.len() {
+        let message = conversation[index].clone()
+        match message {
+            .ToolResult { message: result } => { let _ = original_names.insert(result.tool_name.clone()) },
+            .Assistant { message: assistant } => {
+                let from_claude = assistant.api is .Some(.ClaudeCodeCli) && assistant.provider == "claude-code"
+                for block in assistant.content {
+                    if block is .ToolCall { call } {
+                        let _ = original_names.insert(call.name.clone())
+                        if call.id.len() == 0u64 || js_trim(call.id.clone()).len() == 0u64 { continue }
+                        if seen_ids.contains(call.id.clone()) {
+                            let _ = names.remove(call.id.clone())
+                            continue
+                        }
+                        let _ = seen_ids.insert(call.id.clone())
+                        if !from_claude || call.name.starts_with("mcp__") { continue }
+                        if exposed.lookup(call.name.clone()) is .Some { value: mcp } {
+                            names.insert(call.id.clone(), ClaudeReplayName {
+                                message_index: index,
+                                raw: call.name.clone(),
+                                mcp,
+                            })
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let drop_ids: Vec<str> = Vec.new()
+    for id in names.keys() {
+        if names.lookup(id.clone()) is .Some { value: entry } {
+            if original_names.contains(entry.mcp.clone()) { drop_ids.push(id.clone()) }
+        }
+    }
+    for id in drop_ids {
+        let _ = names.remove(id)
+    }
+    names
+}
+
+fn claude_labelled_parts(label: str, blocks: Vec<ContentBlock>) -> Vec<ClaudeReplayPart> {
+    let text: str = ""
+    let images: Vec<ClaudeReplayPart> = Vec.new()
+    let first = true
+    for block in blocks {
+        if block is .Text { block: t } {
+            if !first { text.push("\n") }
+            first = false
+            text.push(t.text.clone())
+        }
+        if block is .Image { block: image } {
+            images.push(ClaudeReplayPart.Image { mime_type: image.mime_type.clone(), data: image.data.clone() })
+        }
+    }
+    let parts: Vec<ClaudeReplayPart> = Vec.new()
+    if text.len() > 0u64 {
+        parts.push(ClaudeReplayPart.Text { text: "$label\n$text" })
+    } else {
+        parts.push(ClaudeReplayPart.Text { text: label.clone() })
+    }
+    for image in images { parts.push(image.clone()) }
+    parts
+}
+
+fn claude_replay_parts(message: Message, message_index: u64, names: std.Map<str, ClaudeReplayName>) -> Vec<ClaudeReplayPart> {
+    let parts: Vec<ClaudeReplayPart> = Vec.new()
+    match message {
+        .User { message: user } => {
+            match user.content {
+                .None => parts.push(ClaudeReplayPart.Text { text: "[user]" }),
+                .Some { value: content } => match content {
+                    .Text { text } => parts.push(ClaudeReplayPart.Text { text: "[user]\n$text" }),
+                    .Blocks { blocks } => {
+                        for part in claude_labelled_parts("[user]", blocks) { parts.push(part.clone()) }
+                    },
+                },
+            }
+        },
+        .Assistant { message: assistant } => {
+            for block in assistant.content {
+                if block is .Text { block: t } {
+                    parts.push(ClaudeReplayPart.Text { text: "[assistant]\n${t.text}" })
+                }
+                if block is .ToolCall { call } {
+                    let name: str = match names.lookup(call.id.clone()) {
+                        .Some { value: entry } => entry.mcp,
+                        .None => call.name.clone(),
+                    }
+                    let args = write_json_compact(call.arguments)
+                    parts.push(ClaudeReplayPart.Text { text: "[tool call $name] $args" })
+                }
+            }
+        },
+        .ToolResult { message: result } => {
+            let tool_name: str = match names.lookup(result.tool_call_id.clone()) {
+                .Some { value: entry } => if entry.message_index < message_index && entry.raw == result.tool_name {
+                    entry.mcp
+                } else {
+                    result.tool_name.clone()
+                },
+                .None => result.tool_name.clone(),
+            }
+            let label: str = if result.is_error == .Some(true) {
+                "[tool result $tool_name error]"
+            } else {
+                "[tool result $tool_name]"
+            }
+            for part in claude_labelled_parts(label, result.content) { parts.push(part.clone()) }
+        },
+        _ => {},
+    }
+    parts
+}
+
+fn claude_to_content_blocks(parts: Vec<ClaudeReplayPart>) -> Vec<ClaudeInputBlock> {
+    let blocks: Vec<ClaudeInputBlock> = Vec.new()
+    let pending: Vec<str> = Vec.new()
+    for part in parts {
+        match part {
+            .Text { text } => pending.push(text.clone()),
+            .Image { mime_type, data } => {
+                if pending.len() > 0u64 {
+                    let joined: str = ""
+                    for i in 0..pending.len() {
+                        if i > 0u64 { joined.push("\n\n") }
+                        joined.push(pending[i].clone())
+                    }
+                    blocks.push(ClaudeInputBlock.Text { text: joined })
+                    pending.clear()
+                }
+                blocks.push(ClaudeInputBlock.Image { mime_type: mime_type.clone(), data: data.clone() })
+            },
+        }
+    }
+    if pending.len() > 0u64 {
+        let joined: str = ""
+        for i in 0..pending.len() {
+            if i > 0u64 { joined.push("\n\n") }
+            joined.push(pending[i].clone())
+        }
+        blocks.push(ClaudeInputBlock.Text { text: joined })
+    }
+    blocks
+}
+
+fn claude_unlabelled_blocks(content: Option<UserContent>) -> Vec<ClaudeInputBlock> {
+    let blocks: Vec<ClaudeInputBlock> = Vec.new()
+    match content {
+        .None => {},
+        .Some { value: c } => match c {
+            .Text { text } => blocks.push(ClaudeInputBlock.Text { text: text.clone() }),
+            .Blocks { blocks: inner } => {
+                for block in inner {
+                    if block is .Text { block: t } {
+                        blocks.push(ClaudeInputBlock.Text { text: t.text.clone() })
+                    }
+                    if block is .Image { block: image } {
+                        blocks.push(ClaudeInputBlock.Image { mime_type: image.mime_type.clone(), data: image.data.clone() })
+                    }
+                }
+            },
+        },
+    }
+    blocks
+}
+
+fn claude_transcript_input(system_prompt: Option<str>, tools: Vec<ToolSpec>, messages: Vec<Message>) -> ClaudeTranscriptInput {
+    let conversation: Vec<Message> = Vec.new()
+    for m in messages.clone() {
+        if !claude_is_system_message(m.clone()) { conversation.push(m.clone()) }
+    }
+    let user_content: Vec<ClaudeInputBlock> = Vec.new()
+    let single = conversation.len() == 1u64 && (conversation[0] is .User { .. })
+    if single {
+        if conversation[0] is .User { message: user } {
+            for block in claude_unlabelled_blocks(user.content.clone()) { user_content.push(block.clone()) }
+        }
+    } else {
+        let names = claude_replay_names(conversation.clone(), tools.clone())
+        let parts: Vec<ClaudeReplayPart> = Vec.new()
+        for index in 0..conversation.len() {
+            let message = conversation[index].clone()
+            for part in claude_replay_parts(message, index, names.clone()) { parts.push(part.clone()) }
+        }
+        for block in claude_to_content_blocks(parts) { user_content.push(block.clone()) }
+    }
+    ClaudeTranscriptInput {
+        system_prompt: (system_prompt ?? "").clone(),
+        tools: tools.clone(),
+        user_content,
+    }
+}
+
+fn claude_block_json(block: ContentBlock) -> std.json.Value {
+    match block {
+        .Text { block: t } => {
+            let o = std.json.object()
+            o.push("type", json_str("text"))
+            o.push("text", json_istr(t.text.clone()))
+            o.finish()
+        },
+        .Thinking { block: t } => {
+            let o = std.json.object()
+            o.push("type", json_str("thinking"))
+            o.push("thinking", json_istr(t.thinking.clone()))
+            o.finish()
+        },
+        .Image { block: image } => {
+            let o = std.json.object()
+            o.push("type", json_str("image"))
+            o.push("data", json_istr(image.data.clone()))
+            o.push("mimeType", json_istr(image.mime_type.clone()))
+            o.finish()
+        },
+        .ToolCall { call } => {
+            let o = std.json.object()
+            o.push("type", json_str("toolCall"))
+            o.push("id", json_istr(call.id.clone()))
+            o.push("name", json_istr(call.name.clone()))
+            o.push("arguments", call.arguments.clone())
+            o.finish()
+        },
+        .Unknown { raw } => raw.clone(),
+    }
+}
+
+fn claude_content_blocks_json(blocks: Vec<ContentBlock>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for block in blocks { items.push(claude_block_json(block.clone())) }
+    json_list(items)
+}
+
+fn claude_user_content_json(content: Option<UserContent>) -> std.json.Value {
+    match content {
+        .None => std.json.Value.Null,
+        .Some { value: c } => match c {
+            .Text { text } => json_istr(text),
+            .Blocks { blocks } => claude_content_blocks_json(blocks),
+        },
+    }
+}
+
+fn claude_conversation(messages: Vec<Message>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for message in messages {
+        match message {
+            .User { message: user } => {
+                let o = std.json.object()
+                o.push("role", json_str("user"))
+                o.push("content", claude_user_content_json(user.content.clone()))
+                out.push(o.finish())
+            },
+            .Assistant { message: assistant } => {
+                let o = std.json.object()
+                o.push("role", json_str("assistant"))
+                o.push("content", claude_content_blocks_json(assistant.content.clone()))
+                out.push(o.finish())
+            },
+            .ToolResult { message: result } => {
+                let o = std.json.object()
+                o.push("role", json_str("toolResult"))
+                o.push("toolCallId", json_istr(result.tool_call_id.clone()))
+                o.push("toolName", json_istr(result.tool_name.clone()))
+                o.push("content", claude_content_blocks_json(result.content.clone()))
+                o.push("isError", json_bool(result.is_error ?? false))
+                out.push(o.finish())
+            },
+            .Other { raw } => {
+                if (json_get_istr(raw.clone(), "role") ?? "") == "system" { continue }
+                out.push(std.json.Value.Null)
+            },
+        }
+    }
+    out
+}
+
+fn claude_conversation_entries(conversation: Vec<Message>) -> Vec<std.json.Value> {
+    claude_conversation(conversation)
+}
+
+fn claude_input_blocks_json(blocks: Vec<ClaudeInputBlock>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    for block in blocks {
+        match block {
+            .Text { text } => {
+                let o = std.json.object()
+                o.push("type", json_str("text"))
+                o.push("text", json_istr(text))
+                items.push(o.finish())
+            },
+            .Image { mime_type, data } => {
+                let source = std.json.object()
+                source.push("type", json_str("base64"))
+                source.push("media_type", json_istr(mime_type))
+                source.push("data", json_istr(data))
+                let o = std.json.object()
+                o.push("type", json_str("image"))
+                o.push("source", source.finish())
+                items.push(o.finish())
+            },
+        }
+    }
+    json_list(items)
+}
+
+fn claude_stream_json_line(blocks: Vec<ClaudeInputBlock>) -> str {
+    let message = std.json.object()
+    message.push("role", json_str("user"))
+    message.push("content", claude_input_blocks_json(blocks))
+    let root = std.json.object()
+    root.push("type", json_str("user"))
+    root.push("message", message.finish())
+    write_json_compact(root.finish())
+}
+
+// ─── Turn state ──────────────────────────────────────────────────────────────
+
+struct ClaudeMessageStart {
+    content_len: u64,
+    intents_len: u64,
+    stop_reason: StopReason,
+    rejected: Option<RejectedSendToUser>,
+}
+
+struct ClaudeTurnState {
+    harness_tool_names: std.Set<str>,
+    session_id: Option<str>,
+    content_indexes: std.Map<u64, u64>,
+    partial_json: std.Map<u64, str>,
+    tool_blocks: std.Map<u64, ToolCall>,
+    intents: Vec<ToolCall>,
+    message_start: ClaudeMessageStart,
+    rejected: Option<RejectedSendToUser>,
+    refusal_details: Option<ClaudeStopDetails>,
+    context_window: Option<f64>,
+    message_open: bool,
+    assistant_refused: bool,
+    skipped_bare_call: bool,
+    skipped_unparsed_call: bool,
+    awaiting_retry: bool,
+    started: bool,
+    finished: bool,
+}
+
+fn claude_turn_new(tools: Vec<ToolSpec>, session_id: Option<str>) -> ClaudeTurnState {
+    let names: std.Set<str> = std.Set.new<str>()
+    for tool in tools { let _ = names.insert(tool.name.clone()) }
+    ClaudeTurnState {
+        harness_tool_names: names,
+        session_id: session_id.clone(),
+        content_indexes: std.Map.new<u64, u64>(),
+        partial_json: std.Map.new<u64, str>(),
+        tool_blocks: std.Map.new<u64, ToolCall>(),
+        intents: Vec.new<ToolCall>(),
+        message_start: ClaudeMessageStart {
+            content_len: 0u64,
+            intents_len: 0u64,
+            stop_reason: StopReason.Pending,
+            rejected: .None,
+        },
+        rejected: .None,
+        refusal_details: .None,
+        context_window: .None,
+        message_open: false,
+        assistant_refused: false,
+        skipped_bare_call: false,
+        skipped_unparsed_call: false,
+        awaiting_retry: false,
+        started: false,
+        finished: false,
+    }
+}
+
+fn claude_turn_update_usage(mut reply: Reply, usage: ClaudeUsage) {
+    if usage.input is .Some { value: v } { reply.usage.input = v }
+    if usage.output is .Some { value: v } { reply.usage.output = v }
+    if usage.cache_read is .Some { value: v } { reply.usage.cache_read = v }
+    if usage.cache_write is .Some { value: v } { reply.usage.cache_write = v }
+    reply.usage.total_tokens = reply.usage.input + reply.usage.output + reply.usage.cache_read + reply.usage.cache_write
+}
+
+fn claude_turn_fail(mut turn: ClaudeTurnState, mut reply: Reply, message: str, reason: StopReason) {
+    if turn.finished { return }
+    turn.finished = true
+    reply_fail(mut reply, reason, message, .None)
+}
+
+fn claude_turn_start(mut turn: ClaudeTurnState, mut reply: Reply) {
+    if turn.started { return }
+    turn.started = true
+    reply_start(mut reply)
+}
+
+fn claude_turn_set_context_window(mut turn: ClaudeTurnState, mut reply: Reply, tokens: f64) {
+    turn.context_window = .Some(tokens)
+    if !turn.finished {
+        reply.cli_context_window = .Some(tokens)
+        reply_note(mut reply, "cliContextWindow")
+    }
+}
+
+fn claude_turn_apply_context_window(mut turn: ClaudeTurnState, mut reply: Reply) {
+    if !turn.finished {
+        if turn.context_window is .Some { value: tokens } {
+            if reply.cli_context_window is .None {
+                reply.cli_context_window = .Some(tokens)
+                reply_note(mut reply, "cliContextWindow")
+            }
+        }
+    }
+}
+
+fn claude_turn_finish(mut turn: ClaudeTurnState, mut reply: Reply) {
+    if turn.finished { return }
+    if turn.assistant_refused {
+        let message = claude_format_refusal(turn.refusal_details.clone())
+        claude_turn_fail(mut turn, mut reply, message, StopReason.Error)
+        return
+    }
+    if reply.stop_reason is .Error {
+        let message: str = match reply.error_message {
+            .Some { value: m } => m.clone(),
+            .None => claude_format_refusal(turn.refusal_details.clone()),
+        }
+        claude_turn_fail(mut turn, mut reply, message, StopReason.Error)
+        return
+    }
+    if reply.stop_reason is .Pending || reply.stop_reason is .Aborted {
+        let message: str = match reply.error_message {
+            .Some { value: m } => m.clone(),
+            .None => CLAUDE_NO_STOP_REASON.clone(),
+        }
+        claude_turn_fail(mut turn, mut reply, message, StopReason.Error)
+        return
+    }
+    turn.finished = true
+    reply_done(mut reply)
+}
+
+fn claude_turn_set_stop_reason(mut reply: Reply, raw: str) {
+    if raw == "end_turn" || raw == "pause_turn" || raw == "stop_sequence" {
+        reply.stop_reason = StopReason.Stop
+        return
+    }
+    if raw == "max_tokens" {
+        reply.stop_reason = StopReason.Length
+        return
+    }
+    if raw == "tool_use" {
+        reply.stop_reason = StopReason.ToolUse
+        return
+    }
+    if raw == "refusal" {
+        reply.stop_reason = StopReason.Error
+        return
+    }
+    reply.stop_reason = StopReason.Error
+    reply_note(mut reply, "errorMessage")
+    reply.error_message = .Some("Unhandled stop reason: $raw")
+}
+
+fn claude_turn_waiting(turn: ClaudeTurnState, reply: Reply) -> bool {
+    !turn.finished && reply.stop_reason is .ToolUse
+}
+
+fn claude_turn_end_on_close(mut turn: ClaudeTurnState, mut reply: Reply, message: str) {
+    if turn.assistant_refused {
+        claude_turn_finish(mut turn, mut reply)
+    } else {
+        claude_turn_fail(mut turn, mut reply, message, StopReason.Error)
+    }
+}
+
+fn claude_turn_admit(mut turn: ClaudeTurnState, mut reply: Reply, calls: Vec<ToolCall>) {
+    claude_turn_start(mut turn, mut reply)
+    for call in calls {
+        let at = reply.blocks.len()
+        reply.blocks.push(ReplyBlock {
+            kind: ReplyKind.ToolCall,
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: .Some(call.arguments.clone()),
+            arguments_error: call.arguments_error.clone(),
+        })
+        reply.events.push(StreamEvent.ToolCallStart { content_index: at, id: call.id.clone(), name: call.name.clone() })
+        reply.events.push(StreamEvent.ToolCallEnd { content_index: at, tool_call: call.clone() })
+    }
+    reply.stop_reason = StopReason.ToolUse
+    if turn.rejected is .Some { value: reason } {
+        reply.rejected_send_to_user = .Some(reason)
+    }
+    claude_turn_finish(mut turn, mut reply)
+}
+
+fn claude_turn_remove_order(mut order: Vec<str>, key: str) {
+    let out: Vec<str> = Vec.new()
+    for k in order {
+        if k != key { out.push(k.clone()) }
+    }
+    order = out
+}
+
+fn claude_turn_abandon(mut turn: ClaudeTurnState, mut reply: Reply) {
+    turn.message_open = false
+    reply.blocks.truncate(turn.message_start.content_len)
+    turn.intents.truncate(turn.message_start.intents_len)
+    reply.stop_reason = turn.message_start.stop_reason
+    turn.rejected = turn.message_start.rejected
+    reply.error_message = .None
+    claude_turn_remove_order(mut reply.order, "errorMessage")
+    turn.refusal_details = .None
+    turn.content_indexes.clear()
+    turn.partial_json.clear()
+    turn.tool_blocks.clear()
+    turn.awaiting_retry = true
+}
+
+fn claude_turn_found_content(turn: ClaudeTurnState, index: u64) -> Option<u64> {
+    if turn.tool_blocks.contains(index) { return .None }
+    if turn.content_indexes.lookup(index) is .Some { value: at } {
+        return .Some(at)
+    }
+    .None
+}
+
+fn claude_turn_start_block(mut turn: ClaudeTurnState, mut reply: Reply, index: u64, block: ClaudeBlock) needs { std.sys.Stdio } {
+    let content_index = reply.blocks.len()
+    turn.content_indexes.insert(index, content_index)
+    match block {
+        .Text { text } => {
+            let at = reply_open(mut reply, ReplyBlock { kind: ReplyKind.Text, body: "" })
+            match text {
+                .Some { value: initial } => if initial.len() > 0u64 { reply_delta(mut reply, at, initial) },
+                .None => {},
+            }
+        },
+        .Thinking { thinking } => {
+            let at = reply_open(mut reply, ReplyBlock { kind: ReplyKind.Thinking, body: "" })
+            match thinking {
+                .Some { value: initial } => if initial.len() > 0u64 { reply_delta(mut reply, at, initial) },
+                .None => {},
+            }
+        },
+        .ToolUse { id, name } => {
+            if !name.starts_with(CLAUDE_MCP_PREFIX) {
+                if turn.harness_tool_names.contains(name.clone()) {
+                    turn.skipped_bare_call = true
+                    if name == "send_to_user" { turn.rejected = .Some(RejectedSendToUser.BareName) }
+                    let session = claude_diagnostic_identifier(turn.session_id.clone() ?? "")
+                    let tool_diag = claude_diagnostic_identifier(name.clone())
+                    std.sys.Stdio.eprintln("claude CLI skipped bare harness tool call $tool_diag (session $session)")
+                    return
+                }
+                claude_turn_fail(mut turn, mut reply, "claude CLI emitted an unsupported native tool call", StopReason.Error)
+                return
+            }
+            let stripped = claude_tool_name_from_mcp(name.clone())
+            turn.tool_blocks.insert(index, ToolCall {
+                id: id.clone(),
+                name: stripped,
+                arguments: json_object(Vec.new<(str, std.json.Value)>()),
+                thought_signature: .None,
+                namespace_name: .None,
+                arguments_error: .None,
+                rest: JsonRest.new(),
+            })
+        },
+    }
+}
+
+fn claude_turn_stop_block(mut turn: ClaudeTurnState, mut reply: Reply, index: u64) {
+    let content_at: Option<u64> = if turn.tool_blocks.contains(index) {
+        .None
+    } else {
+        match turn.content_indexes.lookup(index) {
+            .Some { value: at } => if at < reply.blocks.len() { .Some(at) } else { .None },
+            .None => .None,
+        }
+    }
+    let _ = turn.content_indexes.remove(index)
+    if content_at is .Some { value: at } {
+        let kind = reply.blocks[at].kind
+        match kind {
+            .Text => reply_finish_block(mut reply, at),
+            .Thinking => reply_finish_block(mut reply, at),
+            .ToolCall => {},
+        }
+        return
+    }
+    if !turn.tool_blocks.contains(index) { return }
+    let call_opt = turn.tool_blocks.remove(index)
+    let json: str = match turn.partial_json.remove(index) {
+        .Some { value: s } => s,
+        .None => "",
+    }
+    let call = match call_opt {
+        .Some { value: c } => c,
+        .None => return,
+    }
+    let parsable = json.len() == 0u64 || parse_json(json.clone()).is_some()
+    if !parsable {
+        turn.skipped_unparsed_call = true
+        if call.name == "send_to_user" {
+            if turn.rejected is .None { turn.rejected = .Some(RejectedSendToUser.InvalidJson) }
+        }
+        return
+    }
+    let (arguments, problem) = llm_tool_arguments(json)
+    let finished_call = call
+    finished_call.arguments = arguments
+    finished_call.arguments_error = problem
+    turn.intents.push(finished_call)
+}
+
+fn claude_turn_handle(mut turn: ClaudeTurnState, mut reply: Reply, event: ClaudeEvent) needs { std.sys.Stdio } {
+    if turn.finished { return }
+    let terminal_guard: bool = turn.assistant_refused && match event {
+        .MessageStart { .. } => true,
+        .MessageAbandoned => true,
+        .ResultError { .. } => true,
+        .ResultSuccess => true,
+        _ => false,
+    }
+    if terminal_guard {
+        claude_turn_finish(mut turn, mut reply)
+        return
+    }
+    match event {
+        .MessageStart { usage } => {
+            turn.message_open = true
+            turn.skipped_bare_call = false
+            turn.skipped_unparsed_call = false
+            turn.awaiting_retry = false
+            turn.refusal_details = .None
+            turn.message_start = ClaudeMessageStart {
+                content_len: reply.blocks.len(),
+                intents_len: turn.intents.len(),
+                stop_reason: reply.stop_reason,
+                rejected: turn.rejected,
+            }
+            claude_turn_update_usage(mut reply, usage)
+            claude_turn_start(mut turn, mut reply)
+        },
+        .BlockStart { index, block } => claude_turn_start_block(mut turn, mut reply, index, block),
+        .TextDelta { index, text } => {
+            match claude_turn_found_content(turn, index) {
+                .Some { value: at } => if reply.blocks[at].kind is .Text { reply_delta(mut reply, at, text) },
+                .None => {},
+            }
+        },
+        .ThinkingDelta { index, thinking } => {
+            match claude_turn_found_content(turn, index) {
+                .Some { value: at } => if reply.blocks[at].kind is .Thinking { reply_delta(mut reply, at, thinking) },
+                .None => {},
+            }
+        },
+        .ToolInputDelta { index, partial_json } => {
+            if turn.tool_blocks.contains(index) {
+                let prev = turn.partial_json.lookup(index) ?? ""
+                turn.partial_json.insert(index, "$prev$partial_json")
+            }
+        },
+        .BlockStop { index } => claude_turn_stop_block(mut turn, mut reply, index),
+        .MessageDelta { stop_reason, stop_details, usage } => {
+            claude_turn_update_usage(mut reply, usage)
+            if stop_details is .Some { .. } {
+                turn.refusal_details = claude_merge_stop_details(turn.refusal_details.clone(), stop_details)
+            }
+            if stop_reason is .Some { value: raw } && !turn.assistant_refused {
+                if raw.len() > 0u64 { claude_turn_set_stop_reason(mut reply, raw) }
+            }
+        },
+        .MessageStop => {
+            turn.message_open = false
+            if !(reply.stop_reason is .ToolUse) { claude_turn_finish(mut turn, mut reply) }
+        },
+        .MessageAbandoned => claude_turn_abandon(mut turn, mut reply),
+        .AssistantError { error, text } => {
+            let message = claude_assistant_error_message(error, text)
+            claude_turn_fail(mut turn, mut reply, message, StopReason.Error)
+        },
+        .AssistantRefusal { stop_details } => {
+            if stop_details is .Some { .. } {
+                turn.refusal_details = claude_merge_stop_details(turn.refusal_details.clone(), stop_details)
+            }
+            turn.assistant_refused = true
+            reply.stop_reason = StopReason.Error
+            if !turn.message_open { claude_turn_finish(mut turn, mut reply) }
+        },
+        .ResultError { text } => claude_turn_fail(mut turn, mut reply, text, StopReason.Error),
+        .ResultSuccess => claude_turn_fail(mut turn, mut reply, CLAUDE_NOT_STREAMED.clone(), StopReason.Error),
+        .ToolResults { .. } => {},
+    }
+}
+
+// ─── Context window probe ────────────────────────────────────────────────────
+
+struct ClaudeProbe {
+    initialize_id: str,
+    summary_id: Option<str>,
+    initialized: bool,
+    ready: bool,
+    closed: bool,
+    deadline_ns: u64,
+}
+
+struct ClaudeProbeAction {
+    handled: bool,
+    lines: Vec<str>,
+    send_prompt: bool,
+    window: Option<f64>,
+    random_failed: bool,
+}
+
+fn claude_probe_empty(handled: bool) -> ClaudeProbeAction {
+    ClaudeProbeAction { handled, lines: Vec.new<str>(), send_prompt: false, window: .None, random_failed: false }
+}
+
+fn claude_control_request(id: str, subtype: str, detail: Option<str>) -> str {
+    let request = std.json.object()
+    request.push("subtype", json_str(subtype))
+    match detail {
+        .Some { value: d } => request.push("detail", json_str(d)),
+        .None => {},
+    }
+    let root = std.json.object()
+    root.push("type", json_str("control_request"))
+    root.push("request_id", json_str(id))
+    root.push("request", request.finish())
+    write_json_compact(root.finish())
+}
+
+fn claude_probe_new(initialize_id: str) -> ClaudeProbe {
+    ClaudeProbe {
+        initialize_id: initialize_id.clone(),
+        summary_id: .None,
+        initialized: false,
+        ready: false,
+        closed: false,
+        deadline_ns: 0u64,
+    }
+}
+
+fn claude_probe_refresh(mut probe: ClaudeProbe) -> (Option<str>, bool) needs { std.sys.Random } {
+    if !probe.initialized || probe.closed { return (.None, false) }
+    let id = try { uuid_v4()? } catch { std.os.Errno { .. } => return (.None, true) }
+    probe.summary_id = .Some(id.clone())
+    let line = claude_control_request(id, "get_context_usage", .Some("summary"))
+    (.Some(line), false)
+}
+
+fn claude_probe_proceed(mut probe: ClaudeProbe, query: bool) -> ClaudeProbeAction needs { std.sys.Random } {
+    if probe.ready || probe.closed { return claude_probe_empty(true) }
+    probe.ready = true
+    probe.deadline_ns = 0u64
+    probe.initialized = query
+    let action = claude_probe_empty(true)
+    if query {
+        let (line, failed) = claude_probe_refresh(mut probe)
+        if failed {
+            action.random_failed = true
+            return action
+        }
+        if line is .Some { value: text } { action.lines.push(text) }
+    }
+    action.send_prompt = true
+    action
+}
+
+fn claude_probe_handle(mut probe: ClaudeProbe, value: std.json.Value) -> ClaudeProbeAction needs { std.sys.Random } {
+    if !value.is_object() { return claude_probe_empty(false) }
+    if (obj_get_str(value, "type") ?? "") != "control_response" { return claude_probe_empty(false) }
+    if probe.closed { return claude_probe_empty(true) }
+    let response = match obj_get_obj(value, "response") {
+        .Some { value: v } => v,
+        .None => return claude_probe_empty(true),
+    }
+    let request_id = obj_get_str(response, "request_id") ?? ""
+    if request_id == probe.initialize_id {
+        return claude_probe_proceed(mut probe, (obj_get_str(response, "subtype") ?? "") == "success")
+    }
+    if probe.summary_id is .Some { value: sid } && request_id == sid {
+        probe.summary_id = .None
+        if (obj_get_str(response, "subtype") ?? "") != "success" { return claude_probe_empty(true) }
+        let action = claude_probe_empty(true)
+        if obj_get_obj(response, "response") is .Some { value: body } {
+            if obj_get(body, "maxTokens") is .Some { value: tokens } {
+                if json_safe_int(tokens) is .Some { value: n } {
+                    if n > 0i64 { action.window = .Some(n.to_f64()) }
+                }
+            }
+        }
+        return action
+    }
+    claude_probe_empty(true)
+}
+
+fn claude_probe_timeout(mut probe: ClaudeProbe, now: u64) -> ClaudeProbeAction needs { std.sys.Random } {
+    if probe.ready || probe.closed || probe.deadline_ns == 0u64 { return claude_probe_empty(false) }
+    if now >= probe.deadline_ns { return claude_probe_proceed(mut probe, false) }
+    claude_probe_empty(false)
+}
+
+// ─── MCP bridge (raw loopback HTTP) ──────────────────────────────────────────
+
+struct ClaudePendingCall {
+    id: str,
+    name: str,
+    arguments: std.json.Value,
+}
+
+struct ClaudeHttpRequest {
+    method: str,
+    path: str,
+    authorization: Option<str>,
+    body: str,
+}
+
+enum ClaudeHttpParse {
+    NeedMore,
+    Bad,
+    Complete { request: ClaudeHttpRequest },
+}
+
+struct ClaudeConn {
+    fd: std.os.Fd,
+    state: ClaudeConnState,
+}
+
+enum ClaudeConnState {
+    Reading { buf: std.bytes.Bytes },
+    Pending { request_id: std.json.Value, call: ClaudePendingCall },
+}
+
+fn claude_ascii_lower(s: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out
+}
+
+fn claude_header_value(line: str) -> Option<(str, str)> {
+    let at: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+    let pos = match at {
+        .Some { value: n } => n,
+        .None => return .None,
+    }
+    let name = js_trim(line[0..pos].clone()).clone()
+    let value = js_trim(line[pos + 1u64..line.len()].clone()).clone()
+    .Some((name, value))
+}
+
+fn claude_http_parse(buf: std.bytes.Bytes) -> ClaudeHttpParse {
+    let bytes = buf.view_of()
+    let header_end: Option<u64> = .None
+    let i: u64 = 0u64
+    while i + 4u64 <= bytes.len {
+        if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 && bytes[i + 2u64] == 13u8 && bytes[i + 3u64] == 10u8 {
+            header_end = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let he = match header_end {
+        .Some { value: n } => n,
+        .None => if bytes.len > CLAUDE_HTTP_HEADER_LIMIT { return ClaudeHttpParse.Bad } else { return ClaudeHttpParse.NeedMore },
+    }
+    if he > CLAUDE_HTTP_HEADER_LIMIT { return ClaudeHttpParse.Bad }
+    let header_text = std.text.from_utf8_lossy(bytes[0..he])
+    let lines = std.text.split(header_text, "\r\n")
+    if lines.len() == 0u64 { return ClaudeHttpParse.Bad }
+    let request_line = lines.get_cloned(0u64) ?? ""
+    let parts = std.text.split(request_line, " ")
+    let method = parts.get_cloned(0u64) ?? ""
+    let path = parts.get_cloned(1u64) ?? ""
+    let authorization: Option<str> = .None
+    let content_length: u64 = 0u64
+    for li in 1u64..lines.len() {
+        let line = lines.get_cloned(li) ?? ""
+        if line.len() == 0u64 { continue }
+        match claude_header_value(line) {
+            .Some { value: pair } => {
+                let lower = claude_ascii_lower(pair.0.clone())
+                if lower == "authorization" { authorization = .Some(pair.1.clone()) }
+                if lower == "content-length" {
+                    content_length = try { std.num.parse_u64(pair.1.clone())? } catch {
+                        std.Malformed { .. } => return ClaudeHttpParse.Bad,
+                        std.Overflow { .. } => return ClaudeHttpParse.Bad,
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if content_length > CLAUDE_HTTP_BODY_LIMIT { return ClaudeHttpParse.Bad }
+    let body_start = he + 4u64
+    if bytes.len < body_start + content_length { return ClaudeHttpParse.NeedMore }
+    let body = std.text.from_utf8_lossy(bytes[body_start..body_start + content_length])
+    ClaudeHttpParse.Complete { request: ClaudeHttpRequest { method, path, authorization, body } }
+}
+
+fn claude_http_response(status: str, extra: Vec<(str, str)>, body: str) -> str {
+    let out = "HTTP/1.1 $status\r\n"
+    if body.len() > 0u64 {
+        out.push("Content-Type: application/json\r\n")
+    }
+    out.push("Content-Length: ${body.len()}\r\n")
+    out.push("Connection: close\r\n")
+    for header in extra {
+        out.push("${header.0}: ${header.1}\r\n")
+    }
+    out.push("\r\n")
+    if body.len() > 0u64 { out.push(body.clone()) }
+    out
+}
+
+fn claude_fd_send(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    if text.len() == 0u64 { return true }
+    let _ = try { std.sys.Net.set_nonblocking(fd, false)? } catch { std.sys.IoError { .. } => {} }
+    let bytes = std.bytes.of_str(text)
+    let ok = try { std.sys.Net.send(fd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)? } catch { std.sys.IoError { .. } => {} }
+    ok
+}
+
+fn claude_auth_equal(actual: str, expected: str) -> bool {
+    let a: [u8] = actual
+    let e: [u8] = expected
+    if a.len != e.len { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len { diff = diff | (a[i] ^ e[i]) }
+    diff == 0u8
+}
+
+fn claude_fd_recv(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    try {
+        .Some(std.sys.Net.recv_upto(fd, mut into, 4096u64)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.WouldBlock { .None } else { .Some(0u64) },
+    }
+}
+
+fn claude_fd_probe_eof(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let tmp = std.bytes.Bytes.with_capacity(1u64)
+    match claude_fd_recv(fd, mut tmp) {
+        .Some { value: n } => n == 0u64,
+        .None => false,
+    }
+}
+
+fn claude_mcp_error_result_response(request_id: std.json.Value, text: str) -> str {
+    let block = std.json.object()
+    block.push("type", json_str("text"))
+    block.push("text", json_str(text))
+    let content = json_list([block.finish()])
+    let result = std.json.object()
+    result.push("content", content)
+    result.push("isError", json_bool(true))
+    let root = std.json.object()
+    root.push("jsonrpc", json_str("2.0"))
+    root.push("id", request_id)
+    root.push("result", result.finish())
+    write_json_compact(root.finish())
+}
+
+fn claude_mcp_tool_result_response(request_id: std.json.Value, result: ToolResultMessage) -> str {
+    let items: Vec<std.json.Value> = Vec.new()
+    for block in result.content {
+        if block is .Text { block: t } {
+            let o = std.json.object()
+            o.push("type", json_str("text"))
+            o.push("text", json_istr(t.text.clone()))
+            items.push(o.finish())
+        }
+        if block is .Image { block: image } {
+            let o = std.json.object()
+            o.push("type", json_str("image"))
+            o.push("data", json_istr(image.data.clone()))
+            o.push("mimeType", json_istr(image.mime_type.clone()))
+            items.push(o.finish())
+        }
+    }
+    let body = std.json.object()
+    body.push("content", json_list(items))
+    body.push("isError", json_bool(result.is_error ?? false))
+    let root = std.json.object()
+    root.push("jsonrpc", json_str("2.0"))
+    root.push("id", request_id)
+    root.push("result", body.finish())
+    write_json_compact(root.finish())
+}
+
+fn claude_mcp_error_response(request_id: std.json.Value, code: i64, message: str) -> str {
+    let error = std.json.object()
+    error.push("code", json_f64(code.to_f64()))
+    error.push("message", json_str(message))
+    let root = std.json.object()
+    root.push("jsonrpc", json_str("2.0"))
+    root.push("id", request_id)
+    root.push("error", error.finish())
+    write_json_compact(root.finish())
+}
+
+fn claude_mcp_config(port: u16, authorization: str) -> str {
+    let headers = std.json.object()
+    headers.push("Authorization", json_str(authorization))
+    let server = std.json.object()
+    server.push("type", json_str("http"))
+    server.push("url", json_str("http://127.0.0.1:$port/mcp"))
+    server.push("headers", headers.finish())
+    let servers = std.json.object()
+    servers.push(CLAUDE_BRIDGE_SERVER, server.finish())
+    let root = std.json.object()
+    root.push("mcpServers", servers.finish())
+    write_json_compact(root.finish())
+}
+
+fn claude_allowed_tools(tools: Vec<ToolSpec>) -> str {
+    let out: str = ""
+    let first = true
+    for tool in tools {
+        if !first { out.push(",") }
+        first = false
+        out.push(claude_tool_name_to_mcp(decode_internal_str(tool.name.clone())))
+    }
+    out
+}
+
+fn claude_conn_close_fd(move c: ClaudeConn) needs { std.sys.Net } {
+    let ClaudeConn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn claude_conn_pending_id(state: ClaudeConnState) -> Option<std.json.Value> {
+    match state {
+        .Pending { request_id, .. } => .Some(request_id.clone()),
+        .Reading { .. } => .None,
+    }
+}
+
+fn claude_conn_pending_call_id(state: ClaudeConnState) -> Option<str> {
+    match state {
+        .Pending { call, .. } => .Some(call.id.clone()),
+        .Reading { .. } => .None,
+    }
+}
+
+// ─── Host state and session ──────────────────────────────────────────────────
+
+pub struct ClaudeHostState {
+    paths: Paths,
+    sessions: std.sync.Mutex<Vec<ClaudeSession>>,
+    next_id: std.sync.Mutex<u64>,
+    stopping: std.sync.Mutex<bool>,
+    idle_timeout_ns: std.sync.Mutex<u64>,
+}
+
+pub fn claude_host_new(paths: Paths) -> ClaudeHostState {
+    ClaudeHostState {
+        paths: paths.clone(),
+        sessions: std.sync.Mutex.new(Vec.new<ClaudeSession>()),
+        next_id: std.sync.Mutex.new(1u64),
+        stopping: std.sync.Mutex.new(false),
+        idle_timeout_ns: std.sync.Mutex.new(CLAUDE_LIVE_IDLE_NS),
+    }
+}
+
+pub fn claude_host_set_idle_timeout(host: view ClaudeHostState, ns: u64) needs { std.sys.Clock } {
+    std.sync.Mutex.with<u64, ()>(host.idle_timeout_ns, |mut v: u64| -> () { v = ns })
+}
+
+fn claude_host_idle_timeout(host: view ClaudeHostState) -> u64 needs { std.sys.Clock } {
+    std.sync.Mutex.with<u64, u64>(host.idle_timeout_ns, |mut v: u64| -> u64 { v })
+}
+
+fn claude_host_next_id(host: view ClaudeHostState) -> u64 needs { std.sys.Clock } {
+    std.sync.Mutex.with<u64, u64>(host.next_id, |mut v: u64| -> u64 {
+        let old = v
+        v = old + 1u64
+        old
+    })
+}
+
+fn claude_host_stopping(host: view ClaudeHostState) -> bool {
+    std.sync.Mutex.with<bool, bool>(host.stopping, |mut v: bool| -> bool { v })
+}
+
+fn claude_host_stop(host: view ClaudeHostState) {
+    std.sync.Mutex.with<bool, ()>(host.stopping, |mut v: bool| -> () { v = true })
+}
+
+struct ClaudeSession {
+    id: u64,
+    child: Option<std.sys.IoChild>,
+    listener: Option<std.os.Fd>,
+    conns: Vec<ClaudeConn>,
+    cwd: str,
+    private_dir: str,
+    token_header: str,
+    tools: Vec<ToolSpec>,
+    seen_ids: std.Set<str>,
+    stderr: std.bytes.Bytes,
+    stdout_buf: std.bytes.Bytes,
+    stdout_eof: bool,
+    closed: bool,
+    stopping: bool,
+    source_calls: Vec<ToolCall>,
+    source_complete: bool,
+    admitted: Vec<ClaudePendingCall>,
+    cancelled_ids: std.Set<str>,
+    pending_error: Option<str>,
+    context_window: Option<f64>,
+    probe: ClaudeProbe,
+    prompt_line: str,
+    session_id: Option<str>,
+    configuration: std.json.Value,
+    conversation: Vec<std.json.Value>,
+    tool_call_ids: Vec<str>,
+    deadline_ns: u64,
+    parked: bool,
+    cleaned: bool,
+}
+
+fn claude_session_cleanup(mut s: ClaudeSession) needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
+    if s.cleaned { return }
+    s.cleaned = true
+    s.probe.closed = true
+    let old_child = move s.child
+    match move old_child {
+        .Some { value: c } => c.abort(),
+        .None => {},
+    }
+    s.child = .None
+    let old_listener = move s.listener
+    match move old_listener {
+        .Some { value: fd } => std.sys.Net.close_quiet(move fd),
+        .None => {},
+    }
+    s.listener = .None
+    let old_conns = move s.conns
+    s.conns = Vec.new<ClaudeConn>()
+    let conns = old_conns
+    while conns.len() > 0u64 {
+        let conn = try { conns.remove(0u64)? } catch { std.NotFound { .. } => break }
+        let ClaudeConn { fd, state } = move conn
+        let response: str = match move state {
+            .Pending { request_id, .. } => claude_mcp_error_result_response(request_id, "MCP bridge closed"),
+            .Reading { .. } => "",
+        }
+        if response.len() > 0u64 { let _ = claude_fd_send(fd, claude_http_response("200 OK", Vec.new<(str, str)>(), response)) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    conns.drain_with { move c => claude_conn_close_fd(move c) }
+    try { std.sys.Fs.remove_tree(s.cwd.clone())? } catch { std.sys.IoError { .. } => {} }
+    try { std.sys.Fs.remove_tree(s.private_dir.clone())? } catch { std.sys.IoError { .. } => {} }
+    s.stopping = true
+    s.closed = true
+}
+
+fn claude_session_dispose(move s: ClaudeSession) needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
+    let ClaudeSession { child, listener, conns, cwd, private_dir, cleaned, .. } = move s
+    match move child {
+        .Some { value: c } => c.abort(),
+        .None => {},
+    }
+    match move listener {
+        .Some { value: fd } => std.sys.Net.close_quiet(move fd),
+        .None => {},
+    }
+    let cs = conns
+    while cs.len() > 0u64 {
+        let conn = try { cs.remove(0u64)? } catch { std.NotFound { .. } => break }
+        claude_conn_close_fd(move conn)
+    }
+    cs.drain_with { move c => claude_conn_close_fd(move c) }
+    if !cleaned {
+        try { std.sys.Fs.remove_tree(cwd.clone())? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.remove_tree(private_dir.clone())? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+fn claude_session_write(mut s: ClaudeSession, text: str) needs { std.sys.Process } {
+    let old = move s.child
+    match move old {
+        .Some { value: child } => {
+            let mut_line = text.clone()
+            mut_line.push("\n")
+            let _ = try { child.write_all(mut_line)?; true } catch { std.sys.IoError { .. } => false }
+            s.child = .Some { value: child }
+        },
+        .None => { s.child = .None },
+    }
+}
+
+fn claude_session_send_probe_action(mut s: ClaudeSession, action: ClaudeProbeAction) needs { std.sys.Process } {
+    for line in action.lines { claude_session_write(mut s, line.clone()) }
+    if action.send_prompt { claude_session_write(mut s, s.prompt_line.clone()) }
+}
+
+fn claude_session_fail(host: view ClaudeHostState, mut s: ClaudeSession, mut turn: ClaudeTurnState, mut reply: Reply, message: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if s.stopping || s.closed { return }
+    let session_truthy = match s.session_id {
+        .Some { value: id } => id.len() > 0u64,
+        .None => false,
+    }
+    if session_truthy && turn.finished && s.tool_call_ids.len() > 0u64 {
+        s.pending_error = .Some(message.clone())
+        claude_turn_fail(mut turn, mut reply, message, StopReason.Error)
+        claude_session_cleanup(mut s)
+        s.parked = true
+        s.deadline_ns = std.sys.Clock.now() + claude_host_idle_timeout(host)
+        return
+    }
+    claude_turn_fail(mut turn, mut reply, message, StopReason.Error)
+    s.stopping = true
+}
+
+fn claude_session_cancel_call(mut s: ClaudeSession, call: ClaudePendingCall) {
+    let _ = s.cancelled_ids.insert(call.id.clone())
+    let old = move s.source_calls
+    s.source_calls = Vec.new<ToolCall>()
+    for intent in old {
+        if intent.id != call.id { s.source_calls.push(intent.clone()) }
+    }
+}
+
+fn claude_bridge_cancel_pending(mut s: ClaudeSession, request_id: std.json.Value) -> bool needs { std.sys.Net } {
+    let found: Option<u64> = .None
+    for i in 0..s.conns.len() {
+        match claude_conn_pending_id(s.conns[i].state) {
+            .Some { value: rid } => if json_values_equal(rid, request_id.clone()) { found = .Some(i); break },
+            .None => {},
+        }
+    }
+    let at = match found {
+        .Some { value: i } => i,
+        .None => return false,
+    }
+    let conn = try { s.conns.remove(at)? } catch { std.NotFound { .. } => return false }
+    let ClaudeConn { fd, state } = move conn
+    match move state {
+        .Pending { request_id: rid, call } => {
+            let body = claude_mcp_error_result_response(rid, "MCP request cancelled")
+            let _ = claude_fd_send(fd, claude_http_response("200 OK", Vec.new<(str, str)>(), body))
+            std.sys.Net.close_quiet(move fd)
+            claude_session_cancel_call(mut s, call)
+            true
+        },
+        .Reading { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            false
+        },
+    }
+}
+
+fn claude_bridge_resolve(mut s: ClaudeSession, call: ClaudePendingCall, result: ToolResultMessage) -> bool needs { std.sys.Net } {
+    let found: Option<u64> = .None
+    for i in 0..s.conns.len() {
+        match claude_conn_pending_call_id(s.conns[i].state) {
+            .Some { value: id } => if id == call.id { found = .Some(i); break },
+            .None => {},
+        }
+    }
+    let at = match found {
+        .Some { value: i } => i,
+        .None => return false,
+    }
+    let conn = try { s.conns.remove(at)? } catch { std.NotFound { .. } => return false }
+    let ClaudeConn { fd, state } = move conn
+    match move state {
+        .Pending { request_id, .. } => {
+            let body = claude_mcp_tool_result_response(request_id, result)
+            let _ = claude_fd_send(fd, claude_http_response("200 OK", Vec.new<(str, str)>(), body))
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .Reading { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            false
+        },
+    }
+}
+
+fn claude_bridge_pending_calls(s: ClaudeSession) -> Vec<ClaudePendingCall> {
+    let out: Vec<ClaudePendingCall> = Vec.new()
+    for i in 0..s.conns.len() {
+        match s.conns[i].state {
+            .Pending { call, .. } => out.push(call.clone()),
+            .Reading { .. } => {},
+        }
+    }
+    out
+}
+
+fn claude_bridge_handle_request(
+    host: view ClaudeHostState,
+    mut s: ClaudeSession,
+    mut turn: ClaudeTurnState,
+    mut reply: Reply,
+    fd: std.os.Fd,
+    req: ClaudeHttpRequest,
+) -> Option<ClaudeConnState> needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let authorized = match req.authorization {
+        .Some { value: actual } => claude_auth_equal(actual, s.token_header.clone()),
+        .None => false,
+    }
+    if !authorized {
+        let _ = claude_fd_send(fd, claude_http_response("401 Unauthorized", Vec.new<(str, str)>(), ""))
+        return .None
+    }
+    if req.path != "/mcp" {
+        let _ = claude_fd_send(fd, claude_http_response("404 Not Found", Vec.new<(str, str)>(), ""))
+        return .None
+    }
+    if req.method == "GET" {
+        let _ = claude_fd_send(fd, claude_http_response("405 Method Not Allowed", Vec.new<(str, str)>(), ""))
+        return .None
+    }
+    if req.method == "DELETE" {
+        let _ = claude_fd_send(fd, claude_http_response("200 OK", Vec.new<(str, str)>(), ""))
+        return .None
+    }
+    if req.method != "POST" {
+        let _ = claude_fd_send(fd, claude_http_response("405 Method Not Allowed", Vec.new<(str, str)>(), ""))
+        return .None
+    }
+    let body = match parse_json(req.body.clone()) {
+        .Some { value: v } => v,
+        .None => {
+            let _ = claude_fd_send(fd, claude_http_response("400 Bad Request", Vec.new<(str, str)>(), ""))
+            return .None
+        },
+    }
+    if !body.is_object() {
+        let _ = claude_fd_send(fd, claude_http_response("400 Bad Request", Vec.new<(str, str)>(), ""))
+        return .None
+    }
+    let method = obj_get_str(body.clone(), "method") ?? ""
+    let id_opt = obj_get(body.clone(), "id")
+    if id_opt is .None {
+        if method == "notifications/cancelled" {
+            if obj_get_obj(body.clone(), "params") is .Some { value: params } {
+                if obj_get(params, "requestId") is .Some { value: rid } {
+                    let _ = claude_bridge_cancel_pending(mut s, rid)
+                }
+            }
+        }
+        let _ = claude_fd_send(fd, claude_http_response("202 Accepted", Vec.new<(str, str)>(), ""))
+        return .None
+    }
+    let id = match id_opt {
+        .Some { value: v } => v,
+        .None => std.json.Value.Null,
+    }
+    if method == "initialize" {
+        let protocol: str = match obj_get_obj(body.clone(), "params") {
+            .Some { value: params } => obj_get_str(params, "protocolVersion") ?? "2025-11-25",
+            .None => "2025-11-25",
+        }
+        let caps = std.json.object()
+        caps.push("tools", std.json.object().finish())
+        let info = std.json.object()
+        info.push("name", json_str(CLAUDE_BRIDGE_SERVER))
+        info.push("version", json_str("1.0.0"))
+        let result = std.json.object()
+        result.push("protocolVersion", json_str(protocol))
+        result.push("capabilities", caps.finish())
+        result.push("serverInfo", info.finish())
+        let root = std.json.object()
+        root.push("jsonrpc", json_str("2.0"))
+        root.push("id", id)
+        root.push("result", result.finish())
+        let sid: str = try { random_hex(16u64)? } catch { std.os.Errno { .. } => "" }
+        let extra: Vec<(str, str)> = Vec.new()
+        extra.push(("mcp-session-id", sid))
+        let _ = claude_fd_send(fd, claude_http_response("200 OK", extra, write_json_compact(root.finish())))
+        return .None
+    }
+    if method == "tools/list" {
+        let tool_items: Vec<std.json.Value> = Vec.new()
+        for tool in s.tools.clone() {
+            let o = std.json.object()
+            o.push("name", json_istr(tool.name.clone()))
+            o.push("description", json_istr(tool.description.clone()))
+            o.push("inputSchema", tool.parameters.clone())
+            tool_items.push(o.finish())
+        }
+        let result = std.json.object()
+        result.push("tools", json_list(tool_items))
+        let root = std.json.object()
+        root.push("jsonrpc", json_str("2.0"))
+        root.push("id", id)
+        root.push("result", result.finish())
+        let _ = claude_fd_send(fd, claude_http_response("200 OK", Vec.new<(str, str)>(), write_json_compact(root.finish())))
+        return .None
+    }
+    if method == "tools/call" {
+        let params = match obj_get_obj(body.clone(), "params") {
+            .Some { value: v } => v,
+            .None => json_object(Vec.new<(str, std.json.Value)>()),
+        }
+        let name = obj_get_str(params.clone(), "name") ?? ""
+        let args = match obj_get_obj(params.clone(), "arguments") {
+            .Some { value: v } => v,
+            .None => json_object(Vec.new<(str, std.json.Value)>()),
+        }
+        let tool_use_id: Option<str> = match obj_get_obj(params.clone(), "_meta") {
+            .Some { value: meta } => obj_get_str(meta, "claudecode/toolUseId"),
+            .None => .None,
+        }
+        let valid_id = match tool_use_id.clone() {
+            .Some { value: id } => js_trim(id.clone()).len() > 0u64 && !s.seen_ids.contains(id),
+            .None => false,
+        }
+        if !valid_id {
+            let msg = CLAUDE_MCP_IDENTITY_ERROR.clone()
+            let resp = claude_mcp_error_response(id.clone(), -32602i64, msg.clone())
+            let _ = claude_fd_send(fd, claude_http_response("200 OK", Vec.new<(str, str)>(), resp))
+            claude_session_fail(host, mut s, mut turn, mut reply, msg)
+            return .None
+        }
+        let declared = false
+        for tool in s.tools.clone() {
+            if tool.name == name { declared = true }
+        }
+        if !declared {
+            let msg = "claude CLI requested an undeclared harness tool"
+            let resp = claude_mcp_error_response(id.clone(), -32602i64, msg.clone())
+            let _ = claude_fd_send(fd, claude_http_response("200 OK", Vec.new<(str, str)>(), resp))
+            claude_session_fail(host, mut s, mut turn, mut reply, msg)
+            return .None
+        }
+        let id_text = match tool_use_id {
+            .Some { value: v } => v,
+            .None => "",
+        }
+        let _ = s.seen_ids.insert(id_text.clone())
+        let call = ClaudePendingCall { id: id_text, name, arguments: args }
+        return .Some(ClaudeConnState.Pending { request_id: id, call })
+    }
+    let resp = claude_mcp_error_response(id, -32601i64, "Method not found")
+    let _ = claude_fd_send(fd, claude_http_response("200 OK", Vec.new<(str, str)>(), resp))
+    .None
+}
+
+fn claude_bridge_poll(
+    host: view ClaudeHostState,
+    mut s: ClaudeSession,
+    mut turn: ClaudeTurnState,
+    mut reply: Reply,
+) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let progress = false
+    // Accept every waiting connection.
+    if s.listener is .Some { value: listener } {
+        while true {
+            let accepted: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match move accepted {
+                .Some { value: fd } => {
+                    s.conns.push_linear(ClaudeConn {
+                        fd,
+                        state: ClaudeConnState.Reading { buf: std.bytes.Bytes.with_capacity(1024u64) },
+                    })
+                    progress = true
+                },
+                .None => break,
+            }
+        }
+    }
+    let old = move s.conns
+    s.conns = Vec.new<ClaudeConn>()
+    let conns = old
+    while conns.len() > 0u64 {
+        let conn = try { conns.remove(0u64)? } catch { std.NotFound { .. } => break }
+        let ClaudeConn { fd, state } = move conn
+        match move state {
+            .Pending { request_id, call } => {
+                if claude_fd_probe_eof(fd) {
+                    let body = claude_mcp_error_result_response(request_id, "MCP request cancelled")
+                    let _ = claude_fd_send(fd, claude_http_response("200 OK", Vec.new<(str, str)>(), body))
+                    std.sys.Net.close_quiet(move fd)
+                    claude_session_cancel_call(mut s, call)
+                    progress = true
+                } else {
+                    s.conns.push_linear(ClaudeConn {
+                        fd,
+                        state: ClaudeConnState.Pending { request_id, call },
+                    })
+                }
+            },
+            .Reading { buf } => {
+                let buffer = buf
+                let closed = false
+                while true {
+                    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+                    match claude_fd_recv(fd, mut chunk) {
+                        .Some { value: n } => {
+                            if n == 0u64 {
+                                closed = true
+                                break
+                            }
+                            buffer.push_bytes(chunk.view_of())
+                            progress = true
+                            if buffer.len() > CLAUDE_HTTP_BODY_LIMIT + CLAUDE_HTTP_HEADER_LIMIT + 16u64 {
+                                closed = true
+                                break
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+                match claude_http_parse(buffer.clone()) {
+                    .NeedMore => {
+                        if closed {
+                            std.sys.Net.close_quiet(move fd)
+                            progress = true
+                        } else {
+                            s.conns.push_linear(ClaudeConn { fd, state: ClaudeConnState.Reading { buf: buffer } })
+                        }
+                    },
+                    .Bad => {
+                        let _ = claude_fd_send(fd, claude_http_response("400 Bad Request", Vec.new<(str, str)>(), ""))
+                        std.sys.Net.close_quiet(move fd)
+                        progress = true
+                    },
+                    .Complete { request } => {
+                        progress = true
+                        let kept = claude_bridge_handle_request(host, mut s, mut turn, mut reply, fd, request)
+                        match kept {
+                            .Some { value: new_state } => {
+                                s.conns.push_linear(ClaudeConn { fd, state: new_state })
+                                claude_session_flush_admissions(host, mut s, mut turn, mut reply)
+                            },
+                            .None => {
+                                std.sys.Net.close_quiet(move fd)
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+    conns.drain_with { move c => claude_conn_close_fd(move c) }
+    progress
+}
+
+// ─── Session line handling and polling ───────────────────────────────────────
+
+fn claude_session_flush_admissions(
+    host: view ClaudeHostState,
+    mut s: ClaudeSession,
+    mut turn: ClaudeTurnState,
+    mut reply: Reply,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if s.stopping || turn.finished { return }
+    let pending = claude_bridge_pending_calls(s)
+    if turn.awaiting_retry && pending.len() > 0u64 {
+        claude_session_fail(host, mut s, mut turn, mut reply, "claude CLI called a tool from a response it did not stream")
+        return
+    }
+    if !s.source_complete { return }
+    if pending.len() == 0u64 { return }
+    let calls: Vec<ToolCall> = Vec.new()
+    for call in pending.clone() {
+        let found: Option<ToolCall> = .None
+        for intent in s.source_calls.clone() {
+            if intent.id == call.id { found = .Some(intent.clone()); break }
+        }
+        match found {
+            .Some { value: intent } => {
+                if intent.name != call.name || !json_values_equal(intent.arguments.clone(), call.arguments.clone()) {
+                    claude_session_fail(host, mut s, mut turn, mut reply, "claude CLI compatibility error: MCP call does not match its streamed tool intent")
+                    return
+                }
+                calls.push(intent)
+            },
+            .None => {
+                claude_session_fail(host, mut s, mut turn, mut reply, "claude CLI compatibility error: MCP call does not match its streamed tool intent")
+                return
+            },
+        }
+    }
+    let old_source = move s.source_calls
+    s.source_calls = Vec.new<ToolCall>()
+    for intent in old_source {
+        let still_pending = false
+        for call in pending.clone() {
+            if call.id == intent.id { still_pending = true; break }
+        }
+        if !still_pending { s.source_calls.push(intent.clone()) }
+    }
+    s.admitted = pending.clone()
+    let ids: Vec<str> = Vec.new()
+    for call in pending { ids.push(call.id.clone()) }
+    s.tool_call_ids = ids
+    claude_turn_admit(mut turn, mut reply, calls)
+    let assistant = reply_message(reply)
+    for entry in claude_conversation([Message.Assistant { message: assistant.clone() }]) {
+        s.conversation.push(entry.clone())
+    }
+    let session_truthy = match s.session_id {
+        .Some { value: id } => id.len() > 0u64,
+        .None => false,
+    }
+    if session_truthy {
+        s.parked = true
+        s.deadline_ns = std.sys.Clock.now() + claude_host_idle_timeout(host)
+    } else {
+        s.stopping = true
+    }
+}
+
+fn claude_session_handle_line(
+    host: view ClaudeHostState,
+    mut s: ClaudeSession,
+    mut turn: ClaudeTurnState,
+    mut reply: Reply,
+    line: str,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if s.stopping || s.closed { return }
+    if js_trim(line.clone()).len() == 0u64 { return }
+    let parsed = match parse_json(line) {
+        .Some { value: v } => v,
+        .None => {
+            claude_session_fail(host, mut s, mut turn, mut reply, CLAUDE_MALFORMED.clone())
+            return
+        },
+    }
+    let probe_action = claude_probe_handle(mut s.probe, parsed.clone())
+    if probe_action.handled {
+        if probe_action.random_failed {
+            claude_session_fail(host, mut s, mut turn, mut reply, CLAUDE_MALFORMED.clone())
+            return
+        }
+        if probe_action.window is .Some { value: tokens } {
+            s.context_window = .Some(tokens)
+            claude_turn_set_context_window(mut turn, mut reply, tokens)
+        }
+        claude_session_send_probe_action(mut s, probe_action)
+        return
+    }
+    match claude_parse_line_value(parsed) {
+        .Malformed => {
+            claude_session_fail(host, mut s, mut turn, mut reply, CLAUDE_MALFORMED.clone())
+            return
+        },
+        .Ignored => return,
+        .Event { event } => {
+            match event.clone() {
+                .ToolResults { ids } => {
+                    let refused = false
+                    for id in ids {
+                        for call in s.source_calls.clone() {
+                            if call.id == id { refused = true; break }
+                        }
+                    }
+                    if refused {
+                        claude_session_fail(host, mut s, mut turn, mut reply, "claude CLI refused a harness tool call before MCP admission")
+                    }
+                    return
+                },
+                _ => {},
+            }
+            if turn.finished {
+                claude_session_fail(host, mut s, mut turn, mut reply, "claude CLI moved on while harness tool calls were waiting for results")
+                return
+            }
+            let is_message_start = event is .MessageStart { .. }
+            if is_message_start && s.source_complete && s.source_calls.len() > 0u64 {
+                claude_session_fail(host, mut s, mut turn, mut reply, "claude CLI moved on without admitting its harness tool calls")
+                return
+            }
+            if is_message_start {
+                let (line_opt, failed) = claude_probe_refresh(mut s.probe)
+                if failed {
+                    claude_session_fail(host, mut s, mut turn, mut reply, CLAUDE_MALFORMED.clone())
+                    return
+                }
+                if line_opt is .Some { value: text } { claude_session_write(mut s, text) }
+            }
+            let is_message_stop = event is .MessageStop
+            claude_turn_handle(mut turn, mut reply, event)
+            if turn.finished {
+                s.stopping = true
+                return
+            }
+            if is_message_stop && claude_turn_waiting(turn.clone(), reply.clone()) {
+                let intents = turn.intents.clone()
+                if intents.len() == 0u64 && (turn.skipped_bare_call || turn.skipped_unparsed_call) { return }
+                let duplicate = false
+                let seen: std.Set<str> = std.Set.new<str>()
+                for call in intents.clone() {
+                    if !seen.insert(call.id.clone()) { duplicate = true }
+                }
+                if intents.len() == 0u64 || duplicate {
+                    claude_session_fail(host, mut s, mut turn, mut reply, "claude CLI emitted an invalid tool batch")
+                    return
+                }
+                let source: Vec<ToolCall> = Vec.new()
+                for call in intents {
+                    if !s.cancelled_ids.contains(call.id.clone()) { source.push(call.clone()) }
+                }
+                s.source_calls = source
+                s.source_complete = true
+                claude_session_flush_admissions(host, mut s, mut turn, mut reply)
+            }
+        },
+    }
+}
+
+fn claude_exit_message(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "claude CLI exited with code $code",
+        .Signal { .. } => "claude CLI exited with code null",
+        .Unknown => "claude CLI exited with code null",
+    }
+}
+
+fn claude_session_handle_close(
+    host: view ClaudeHostState,
+    mut s: ClaudeSession,
+    mut turn: ClaudeTurnState,
+    mut reply: Reply,
+    message: str,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if s.closed { return }
+    s.closed = true
+    s.probe.closed = true
+    if s.pending_error is .Some { .. } {
+        s.parked = true
+        s.deadline_ns = std.sys.Clock.now() + claude_host_idle_timeout(host)
+    } else {
+        s.parked = false
+    }
+    let stderr_text = std.text.from_utf8_lossy(s.stderr.view_of())
+    let trimmed = js_trim(stderr_text)
+    if trimmed.len() > 0u64 { std.sys.Stdio.eprintln("claude CLI stderr: $trimmed") }
+    claude_turn_end_on_close(mut turn, mut reply, message)
+    claude_session_cleanup(mut s)
+}
+
+fn claude_child_read_stdout(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, wait_ns: u64) -> Option<u64> {
+    try {
+        .Some(child.read_stdout_within(mut into, wait_ns)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut { .None } else { .Some(0u64) },
+    }
+}
+
+fn claude_child_read_stderr(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, wait_ns: u64) -> Option<u64> {
+    try {
+        .Some(child.read_stderr_within(mut into, wait_ns)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut { .None } else { .Some(0u64) },
+    }
+}
+
+enum ClaudePollOutcome {
+    Active,
+    Parked,
+    FailureParked,
+    Ended,
+    Gone,
+}
+
+struct ClaudePoll {
+    outcome: ClaudePollOutcome,
+    progress: bool,
+}
+
+fn claude_session_poll(
+    host: view ClaudeHostState,
+    mut s: ClaudeSession,
+    mut turn: ClaudeTurnState,
+    mut reply: Reply,
+    wait_ns: u64,
+) -> ClaudePoll needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let progress = false
+    if claude_bridge_poll(host, mut s, mut turn, mut reply) { progress = true }
+
+    let exit_opt: Option<std.sys.Exit> = .None
+    if !s.closed && !s.stopping {
+        let old_child = move s.child
+        match move old_child {
+            .Some { value: child } => {
+                let child = child
+                let exit = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+                match exit {
+                    .Some { value: e } => exit_opt = .Some(e),
+                    .None => {},
+                }
+                s.child = .Some { value: child }
+            },
+            .None => { s.child = .None },
+        }
+    }
+
+    if !s.closed && !s.stopping {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let err_chunk = std.bytes.Bytes.with_capacity(1024u64)
+        let old_child = move s.child
+        match move old_child {
+            .Some { value: child } => {
+                let child = child
+                if !s.stdout_eof {
+                    let first = true
+                    while true {
+                        let part = std.bytes.Bytes.with_capacity(4096u64)
+                        let wait: u64 = if first { wait_ns } else { 0u64 }
+                        first = false
+                        match claude_child_read_stdout(mut child, mut part, wait) {
+                            .Some { value: n } => {
+                                if n == 0u64 {
+                                    s.stdout_eof = true
+                                    break
+                                }
+                                chunk.push_bytes(part.view_of())
+                                progress = true
+                            },
+                            .None => break,
+                        }
+                    }
+                }
+                while true {
+                    let part = std.bytes.Bytes.with_capacity(4096u64)
+                    match claude_child_read_stderr(mut child, mut part, 0u64) {
+                        .Some { value: n } => {
+                            if n == 0u64 { break }
+                            err_chunk.push_bytes(part.view_of())
+                            progress = true
+                        },
+                        .None => break,
+                    }
+                }
+                s.child = .Some { value: child }
+            },
+            .None => { s.child = .None },
+        }
+        if err_chunk.len() > 0u64 {
+            s.stderr.push_bytes(err_chunk.view_of())
+            if s.stderr.len() > CLAUDE_STDERR_LIMIT {
+                let old = move s.stderr
+                let drop: u64 = old.len() - CLAUDE_STDERR_LIMIT
+                let trimmed = std.bytes.Bytes.with_capacity(CLAUDE_STDERR_LIMIT)
+                trimmed.push_bytes(old.view_of()[drop..old.len()])
+                s.stderr = trimmed
+            }
+        }
+        let prev = move s.stdout_buf
+        s.stdout_buf = std.bytes.Bytes.new()
+        prev.push_bytes(chunk.view_of())
+        let data = prev.view_of()
+        let start: u64 = 0u64
+        let scan: u64 = 0u64
+        while scan < data.len {
+            if data[scan] == 10u8 {
+                let line_end = scan
+                if line_end > start && data[line_end - 1u64] == 13u8 { line_end = line_end - 1u64 }
+                let line = std.text.from_utf8_lossy(data[start..line_end])
+                start = scan + 1u64
+                progress = true
+                claude_session_handle_line(host, mut s, mut turn, mut reply, line)
+                if s.stopping { break }
+            }
+            scan += 1u64
+        }
+        if start < data.len {
+            let rest = std.bytes.Bytes.with_capacity(data.len - start)
+            rest.push_bytes(data[start..data.len])
+            s.stdout_buf = rest
+        }
+    }
+
+    if exit_opt is .None && !s.closed && !s.stopping {
+        let action = claude_probe_timeout(mut s.probe, std.sys.Clock.now())
+        if action.handled {
+            progress = true
+            if action.random_failed {
+                claude_session_fail(host, mut s, mut turn, mut reply, CLAUDE_MALFORMED.clone())
+            } else {
+                claude_session_send_probe_action(mut s, action)
+            }
+        }
+    }
+
+    if exit_opt is .Some { value: exit } {
+        let message = claude_exit_message(exit)
+        claude_session_handle_close(host, mut s, mut turn, mut reply, message)
+        progress = true
+    }
+
+    let outcome = ClaudePollOutcome.Active
+    if s.pending_error is .Some { .. } && s.parked {
+        outcome = ClaudePollOutcome.FailureParked
+    } else if s.closed {
+        outcome = ClaudePollOutcome.Gone
+    } else if s.stopping {
+        outcome = ClaudePollOutcome.Ended
+    } else if s.parked {
+        outcome = ClaudePollOutcome.Parked
+    } else if turn.finished {
+        outcome = ClaudePollOutcome.Ended
+    }
+    ClaudePoll { outcome, progress }
+}
+
+// ─── Version resolution ──────────────────────────────────────────────────────
+
+enum ClaudeResolve {
+    Aborted,
+    NotFound,
+    Unchecked,
+    UpdateRequired { version: str },
+    Ready { binary: str },
+}
+
+enum ClaudeProbeVersion {
+    Ok { output: str },
+    Failed,
+    Aborted,
+}
+
+fn claude_compare_parts(a: (u64, u64, u64), b: (u64, u64, u64)) -> i64 {
+    if a.0 != b.0 { return if a.0 > b.0 { 1i64 } else { -1i64 } }
+    if a.1 != b.1 { return if a.1 > b.1 { 1i64 } else { -1i64 } }
+    if a.2 != b.2 { return if a.2 > b.2 { 1i64 } else { -1i64 } }
+    0i64
+}
+
+fn claude_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match cancel {
+        .Some { value: token } => token.is_cancelled(),
+        .None => false,
+    }
+}
+
+fn claude_temp_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some { value: v } => if v.len() > 0u64 { v.clone() } else { "/tmp" },
+        .None => "/tmp",
+    }
+}
+
+fn claude_probe_version(binary: str, env: Vec<str>, temp_dir: str, cancel: Option<std.tasks.CancelToken>) -> ClaudeProbeVersion
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if claude_cancelled(cancel) { return ClaudeProbeVersion.Aborted }
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "--version")
+    std.sys.in_dir(mut cmd, temp_dir.clone())
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, options)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let child = match child_opt {
+        .Some { value: c } => c,
+        .None => if claude_cancelled(cancel) { return ClaudeProbeVersion.Aborted } else { return ClaudeProbeVersion.Failed },
+    }
+    child.close_stdin()
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let failed = false
+    let aborted = false
+    while true {
+        if claude_cancelled(cancel) { aborted = true; break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { failed = true; break }
+        let slice = std.num.min<u64>(deadline - now, CLAUDE_PROBE_SLICE_NS)
+        let part = std.bytes.Bytes.with_capacity(256u64)
+        let got: Option<u64> = try { .Some(child.read_stdout_within(mut part, slice)?) } catch {
+            std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut { .None } else { .Some(0u64) },
+        }
+        match got {
+            .Some { value: n } => {
+                if n == 0u64 { break }
+                out.push_bytes(part.view_of())
+                if out.len() > CLAUDE_VERSION_LIMIT { failed = true; break }
+            },
+            .None => {},
+        }
+    }
+    if !failed && !aborted {
+        if claude_cancelled(cancel) { aborted = true }
+    }
+    if !failed && !aborted {
+        let now = std.sys.Clock.now()
+        let left: u64 = if now < deadline { deadline - now } else { 0u64 }
+        let exit = try { child.wait_within(left)? } catch { std.sys.IoError { .. } => .None }
+        match exit {
+            .Some { value: e } => match e {
+                .Code { code } => if code != 0u8 { failed = true },
+                _ => failed = true,
+            },
+            .None => failed = true,
+        }
+    }
+    if !failed && !aborted && claude_cancelled(cancel) { aborted = true }
+    child.abort()
+    if aborted { return ClaudeProbeVersion.Aborted }
+    if failed { return ClaudeProbeVersion.Failed }
+    ClaudeProbeVersion.Ok { output: std.text.from_utf8_lossy(out.view_of()) }
+}
+
+fn claude_resolve_binary(candidates: Vec<str>, env: Vec<str>, temp_dir: str, cancel: Option<std.tasks.CancelToken>) -> ClaudeResolve
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if claude_cancelled(cancel) { return ClaudeResolve.Aborted }
+    if candidates.len() == 0u64 { return ClaudeResolve.NotFound }
+    let minimum: (u64, u64, u64) = (2u64, 1u64, 259u64)
+    let best_parts: Option<(u64, u64, u64)> = .None
+    let best_version: str = ""
+    let best_binary: str = ""
+    for binary in candidates {
+        if claude_cancelled(cancel) { return ClaudeResolve.Aborted }
+        match claude_probe_version(binary.clone(), env.clone(), temp_dir.clone(), cancel) {
+            .Aborted => return ClaudeResolve.Aborted,
+            .Failed => continue,
+            .Ok { output } => {
+                if claude_cancelled(cancel) { return ClaudeResolve.Aborted }
+                let parts = match claude_version_parts(output) {
+                    .Some { value: p } => p,
+                    .None => continue,
+                }
+                let version = "${parts.0}.${parts.1}.${parts.2}"
+                if claude_compare_parts(parts, minimum) >= 0i64 {
+                    return ClaudeResolve.Ready { binary: binary.clone() }
+                }
+                let newer = match best_parts {
+                    .Some { value: p } => claude_compare_parts(parts, p) > 0i64,
+                    .None => true,
+                }
+                if newer {
+                    best_parts = .Some(parts)
+                    best_version = version
+                    best_binary = binary.clone()
+                }
+            },
+        }
+    }
+    if claude_cancelled(cancel) { return ClaudeResolve.Aborted }
+    match best_parts {
+        .Some { .. } => ClaudeResolve.UpdateRequired { version: best_version },
+        .None => ClaudeResolve.Unchecked,
+    }
+}
+
+// ─── Turn environment and configuration ──────────────────────────────────────
+
+fn claude_env_name(entry: str) -> str {
+    let at: Option<u64> = try { .Some(entry.find("=")?) } catch { std.NotFound { .. } => .None }
+    match at {
+        .Some { value: n } => entry[0..n].clone(),
+        .None => entry.clone(),
+    }
+}
+
+fn claude_turn_env(base: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for entry in base {
+        let name = claude_env_name(entry.clone())
+        if name == "MCP_TOOL_TIMEOUT" || name == "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT" || name == "CLAUDE_CODE_DISABLE_CLAUDE_MDS" {
+            continue
+        }
+        out.push(entry.clone())
+    }
+    out.push("MCP_TOOL_TIMEOUT=$CLAUDE_MCP_TOOL_TIMEOUT_MS")
+    out.push("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=$CLAUDE_MCP_TOOL_TIMEOUT_MS")
+    out.push("CLAUDE_CODE_DISABLE_CLAUDE_MDS=1")
+    out
+}
+
+fn claude_configuration(model: Model, effort: str, system_prompt: Option<str>, tools: Vec<ToolSpec>, env: Vec<str>) -> std.json.Value {
+    let request = std.json.object()
+    request.push("model", Model.to_json(model))
+    request.push("effort", json_str(effort))
+    request.push("systemPrompt", json_istr(system_prompt ?? ""))
+    let tool_items: Vec<std.json.Value> = Vec.new()
+    for tool in tools { tool_items.push(ToolSpec.to_json(tool)) }
+    request.push("tools", json_list(tool_items))
+    let env_obj = std.json.object()
+    for entry in env {
+        let at: Option<u64> = try { .Some(entry.find("=")?) } catch { std.NotFound { .. } => .None }
+        match at {
+            .Some { value: pos } => {
+                let key = entry[0..pos].clone()
+                let value = entry[pos + 1u64..entry.len()].clone()
+                env_obj.push(encode_internal_str(key), json_str(value))
+            },
+            .None => {},
+        }
+    }
+    let root = std.json.object()
+    root.push("request", request.finish())
+    root.push("env", env_obj.finish())
+    root.finish()
+}
+
+// ─── Open and continuation ───────────────────────────────────────────────────
+
+pub struct ClaudeHandle {
+    pub id: u64,
+    turn: ClaudeTurnState,
+}
+
+pub struct ClaudeStep {
+    pub reply: Reply,
+    pub handle: Option<ClaudeHandle>,
+}
+
+pub enum ClaudeOpen {
+    Failed { reason: StopReason, message: str },
+    Ready { handle: ClaudeHandle },
+}
+
+pub service ClaudeHost {
+    fn open(request: LlmRequest) -> ClaudeOpen
+    fn step(move handle: ClaudeHandle, move reply: Reply, cancel: Option<std.tasks.CancelToken>) -> ClaudeStep
+    fn close(move handle: ClaudeHandle)
+    fn reap()
+    fn shutdown()
+}
+
+fn claude_host_put(host: view ClaudeHostState, move s: ClaudeSession) {
+    std.sync.Mutex.with<Vec<ClaudeSession>, ()>(host.sessions, |mut st: Vec<ClaudeSession>| -> () {
+        st.push_linear(move s)
+    })
+}
+
+fn claude_host_take(host: view ClaudeHostState, id: u64) -> Option<ClaudeSession> {
+    std.sync.Mutex.with<Vec<ClaudeSession>, Option<ClaudeSession>>(host.sessions, |mut st: Vec<ClaudeSession>| -> Option<ClaudeSession> {
+        for i in 0..st.len() {
+            if st[i].id == id {
+                let got = try { st.remove(i)? } catch { std.NotFound { .. } => return .None }
+                return .Some { value: got }
+            }
+        }
+        .None
+    })
+}
+
+fn claude_last_assistant(messages: Vec<Message>) -> Option<(u64, Vec<str>)> {
+    let idx: Option<u64> = .None
+    let i = messages.len()
+    while i > 0u64 {
+        i -= 1u64
+        if messages[i] is .Assistant { .. } {
+            idx = .Some(i)
+            break
+        }
+    }
+    let at = match idx {
+        .Some { value: n } => n,
+        .None => return .None,
+    }
+    let ids: Vec<str> = Vec.new()
+    match messages[at].clone() {
+        .Assistant { message: assistant } => {
+            for block in assistant.content {
+                if block is .ToolCall { call } { ids.push(call.id.clone()) }
+            }
+        },
+        _ => {},
+    }
+    .Some((at, ids))
+}
+
+fn claude_same_ids(ids: Vec<str>, other: Vec<str>) -> bool {
+    if ids.len() != other.len() { return false }
+    let unique: std.Set<str> = std.Set.new<str>()
+    for id in other.clone() { let _ = unique.insert(id.clone()) }
+    if unique.len() != other.len() { return false }
+    for id in ids {
+        if !unique.contains(id) { return false }
+    }
+    true
+}
+
+fn claude_take_parked(host: view ClaudeHostState, session_id: Option<str>, ids: Vec<str>) -> Option<ClaudeSession> {
+    let sid = match session_id {
+        .Some { value: v } => v,
+        .None => return .None,
+    }
+    if sid.len() == 0u64 || ids.len() == 0u64 { return .None }
+    std.sync.Mutex.with<Vec<ClaudeSession>, Option<ClaudeSession>>(host.sessions, |mut st: Vec<ClaudeSession>| -> Option<ClaudeSession> {
+        for i in 0..st.len() {
+            if !st[i].parked { continue }
+            let same_session = match st[i].session_id {
+                .Some { value: existing } => existing == sid,
+                .None => false,
+            }
+            if same_session && claude_same_ids(ids.clone(), st[i].tool_call_ids.clone()) {
+                let got = try { st.remove(i)? } catch { std.NotFound { .. } => return .None }
+                return .Some { value: got }
+            }
+        }
+        .None
+    })
+}
+
+fn claude_trailing_results(messages: Vec<Message>, assistant_index: u64) -> Option<Vec<ToolResultMessage>> {
+    let results: Vec<ToolResultMessage> = Vec.new()
+    let i = assistant_index + 1u64
+    while i < messages.len() {
+        match messages[i].clone() {
+            .ToolResult { message: result } => results.push(result),
+            _ => return .None,
+        }
+        i += 1u64
+    }
+    .Some(results)
+}
+
+fn claude_can_continue(
+    s: ClaudeSession,
+    session_id: Option<str>,
+    configuration: std.json.Value,
+    conversation: Vec<std.json.Value>,
+    results: Vec<ToolResultMessage>,
+) -> bool {
+    if s.stopping || s.closed { return false }
+    let same_session = match s.session_id {
+        .Some { value: existing } => match session_id {
+            .Some { value: wanted } => wanted.len() > 0u64 && existing == wanted,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !same_session { return false }
+    if !json_values_equal(s.configuration.clone(), configuration) { return false }
+    if conversation.len() != s.conversation.len() + s.admitted.len() { return false }
+    for i in 0..s.conversation.len() {
+        if !json_values_equal(s.conversation[i].clone(), conversation[i].clone()) { return false }
+    }
+    if results.len() != s.admitted.len() { return false }
+    let unique: std.Set<str> = std.Set.new<str>()
+    for result in results.clone() { let _ = unique.insert(result.tool_call_id.clone()) }
+    if unique.len() != results.len() { return false }
+    for call in s.admitted.clone() {
+        let matched = false
+        for result in results.clone() {
+            if result.tool_call_id == call.id && result.tool_name == call.name { matched = true; break }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+enum ClaudeParkedProbe {
+    Live,
+    Error { message: str },
+    Gone,
+}
+
+fn claude_pre_poll_parked(host: view ClaudeHostState, mut s: ClaudeSession, model: Model, tools: Vec<ToolSpec>) -> ClaudeParkedProbe
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let dummy_turn = claude_turn_new(tools.clone(), s.session_id.clone())
+    dummy_turn.finished = true
+    let dummy_reply = reply_new(model, 0.0)
+    let mut_turn = dummy_turn
+    let mut_reply = dummy_reply
+    loop {
+        let poll = claude_session_poll(host, mut s, mut mut_turn, mut mut_reply, 0u64)
+        match poll.outcome {
+            .Active => if poll.progress { continue } else { return ClaudeParkedProbe.Live },
+            .Parked => if poll.progress { continue } else { return ClaudeParkedProbe.Live },
+            .FailureParked => {
+                let message = s.pending_error.clone() ?? CLAUDE_START_FAILED.clone()
+                return ClaudeParkedProbe.Error { message }
+            },
+            .Gone => return ClaudeParkedProbe.Gone,
+            .Ended => return ClaudeParkedProbe.Gone,
+        }
+    }
+}
+
+struct ClaudeStartRes {
+    child: Option<std.sys.IoChild>,
+    listener: Option<std.os.Fd>,
+    cwd: str,
+    private_dir: str,
+    dirs_created: bool,
+}
+
+fn claude_start_set_listener(mut res: ClaudeStartRes, move fd: std.os.Fd) needs { std.sys.Net } {
+    let old = move res.listener
+    match move old {
+        .Some { value: f } => std.sys.Net.close_quiet(move f),
+        .None => {},
+    }
+    res.listener = .Some { value: fd }
+}
+
+fn claude_start_dispose(move res: ClaudeStartRes) needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
+    let ClaudeStartRes { child, listener, cwd, private_dir, dirs_created } = move res
+    match move child {
+        .Some { value: c } => c.abort(),
+        .None => {},
+    }
+    match move listener {
+        .Some { value: fd } => std.sys.Net.close_quiet(move fd),
+        .None => {},
+    }
+    if dirs_created {
+        try { std.sys.Fs.remove_tree(cwd.clone())? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.remove_tree(private_dir.clone())? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+fn claude_write_private(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, CLAUDE_PRIVATE_FILE_MODE)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fd = match fd_opt {
+        .Some { value: f } => f,
+        .None => return false,
+    }
+    let bytes = std.bytes.of_str(content)
+    let wrote = try { std.sys.Fs.write_all(fd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    wrote && closed
+}
+
+fn claude_fresh_start(
+    host: view ClaudeHostState,
+    model: Model,
+    system_prompt: Option<str>,
+    tools: Vec<ToolSpec>,
+    messages: Vec<Message>,
+    session_id: Option<str>,
+    effort: str,
+    env: Vec<str>,
+    base_env: Vec<str>,
+    configuration: std.json.Value,
+    conversation: Vec<std.json.Value>,
+    cancel: Option<std.tasks.CancelToken>,
+) -> ClaudeOpen needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    if claude_cancelled(cancel) { return ClaudeOpen.Failed { reason: StopReason.Aborted, message: CLAUDE_ABORT_MESSAGE.clone() } }
+    let input = claude_transcript_input(system_prompt, tools.clone(), messages)
+    let candidates = cli_claude_candidates(cli_system(host.paths.clone(), false))
+    let temp_dir = claude_temp_dir()
+    match claude_resolve_binary(candidates, base_env.clone(), temp_dir.clone(), cancel) {
+        .Aborted => return ClaudeOpen.Failed { reason: StopReason.Aborted, message: CLAUDE_ABORT_MESSAGE.clone() },
+        .NotFound => return ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_NOT_FOUND.clone() },
+        .Unchecked => return ClaudeOpen.Failed { reason: StopReason.Error, message: "Claude Code's version could not be checked. Check your installation outside LearnHarness and try again.".clone() },
+        .UpdateRequired { version } => {
+            let message = "Claude Code $version requires an update. LearnHarness requires at least $CLAUDE_CODE_MINIMUM_VERSION; update Claude Code outside LearnHarness."
+            return ClaudeOpen.Failed { reason: StopReason.Error, message }
+        },
+        .Ready { binary } => {
+            if claude_cancelled(cancel) { return ClaudeOpen.Failed { reason: StopReason.Aborted, message: CLAUDE_ABORT_MESSAGE.clone() } }
+            let token_hex = try { random_hex(32u64)? } catch { std.os.Errno { .. } => return ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_START_FAILED.clone() } }
+            let token_header = "Bearer $token_hex"
+            let listener_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let listener = match listener_opt {
+                .Some { value: fd } => fd,
+                .None => return ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_START_FAILED.clone() },
+            }
+            let nb = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+            if !nb {
+                std.sys.Net.close_quiet(move listener)
+                return ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_START_FAILED.clone() }
+            }
+            let port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => 0u16 }
+            if port == 0u16 {
+                std.sys.Net.close_quiet(move listener)
+                return ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_START_FAILED.clone() }
+            }
+            let res = ClaudeStartRes { child: .None, listener: .None, cwd: "", private_dir: "", dirs_created: false }
+            let res = res
+            claude_start_set_listener(mut res, move listener)
+            let mcp_config = claude_mcp_config(port, token_header.clone())
+            let allowed_tools = claude_allowed_tools(tools.clone())
+            let suffix = try { random_hex(8u64)? } catch { std.os.Errno { .. } => {
+                claude_start_dispose(move res)
+                return ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_START_FAILED.clone() }
+            } }
+            let cwd = std.path.join(temp_dir.clone(), "claude-code-cwd-$suffix")
+            let private_dir = std.path.join(temp_dir.clone(), "claude-code-private-$suffix")
+            let made_cwd = try { std.sys.Fs.create_dir_mode(cwd.clone(), CLAUDE_PRIVATE_DIR_MODE)?; true } catch { std.sys.IoError { .. } => false }
+            if !made_cwd {
+                claude_start_dispose(move res)
+                return ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_START_FAILED.clone() }
+            }
+            let made_private = try { std.sys.Fs.create_dir_mode(private_dir.clone(), CLAUDE_PRIVATE_DIR_MODE)?; true } catch { std.sys.IoError { .. } => false }
+            if !made_private {
+                try { std.sys.Fs.remove_tree(cwd.clone())? } catch { std.sys.IoError { .. } => {} }
+                claude_start_dispose(move res)
+                return ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_START_FAILED.clone() }
+            }
+            res.cwd = cwd.clone()
+            res.private_dir = private_dir.clone()
+            res.dirs_created = true
+            let system_prompt_file = std.path.join(private_dir.clone(), "system-prompt.md")
+            let mcp_config_file = std.path.join(private_dir.clone(), "mcp.json")
+            let prompt_ok = claude_write_private(system_prompt_file.clone(), decode_internal_str(input.system_prompt.clone()))
+            let config_ok = prompt_ok && claude_write_private(mcp_config_file.clone(), mcp_config.clone())
+            if !config_ok {
+                claude_start_dispose(move res)
+                return ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_START_FAILED.clone() }
+            }
+            let args = claude_args(decode_internal_str(model.id.clone()), effort, system_prompt_file, mcp_config_file, allowed_tools)
+            let cmd = std.sys.command(binary)
+            for arg in args { std.sys.arg(mut cmd, arg.clone()) }
+            std.sys.in_dir(mut cmd, cwd.clone())
+            cmd.env = .Some(env.clone())
+            let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+            let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, options)?) } catch { std.sys.IoError { .. } => .None }
+            let child = match child_opt {
+                .Some { value: c } => c,
+                .None => {
+                    claude_start_dispose(move res)
+                    return ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_START_FAILED.clone() }
+                },
+            }
+            let old_child = move res.child
+            match move old_child {
+                .Some { value: c } => c.abort(),
+                .None => {},
+            }
+            res.child = .Some { value: child }
+            if claude_cancelled(cancel) {
+                claude_start_dispose(move res)
+                return ClaudeOpen.Failed { reason: StopReason.Aborted, message: CLAUDE_ABORT_MESSAGE.clone() }
+            }
+            let prompt_line = claude_stream_json_line(input.user_content.clone())
+            let init_id = try { uuid_v4()? } catch { std.os.Errno { .. } => {
+                claude_start_dispose(move res)
+                return ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_START_FAILED.clone() }
+            } }
+            let new_id = claude_host_next_id(host)
+            let probe = claude_probe_new(init_id.clone())
+            probe.deadline_ns = std.sys.Clock.now() + CLAUDE_INITIALIZE_TIMEOUT_NS
+            let child_field = move res.child
+            res.child = .None
+            let listener_field = move res.listener
+            res.listener = .None
+            res.dirs_created = false
+            claude_start_dispose(move res)
+            let session = ClaudeSession {
+                id: new_id,
+                child: child_field,
+                listener: listener_field,
+                conns: Vec.new<ClaudeConn>(),
+                cwd,
+                private_dir,
+                token_header,
+                tools: tools.clone(),
+                seen_ids: std.Set.new<str>(),
+                stderr: std.bytes.Bytes.with_capacity(1024u64),
+                stdout_buf: std.bytes.Bytes.new(),
+                stdout_eof: false,
+                closed: false,
+                stopping: false,
+                source_calls: Vec.new<ToolCall>(),
+                source_complete: false,
+                admitted: Vec.new<ClaudePendingCall>(),
+                cancelled_ids: std.Set.new<str>(),
+                pending_error: .None,
+                context_window: .None,
+                probe,
+                prompt_line,
+                session_id: session_id.clone(),
+                configuration: configuration.clone(),
+                conversation: conversation.clone(),
+                tool_call_ids: Vec.new<str>(),
+                deadline_ns: 0u64,
+                parked: false,
+                cleaned: false,
+            }
+            let session = session
+            let init_line = claude_control_request(init_id, "initialize", .None)
+            claude_session_write(mut session, init_line)
+            claude_host_put(host, move session)
+            let turn = claude_turn_new(tools, session_id)
+            return ClaudeOpen.Ready { handle: ClaudeHandle { id: new_id, turn } }
+        },
+    }
+}
+
+fn claude_open(host: view ClaudeHostState, request: LlmRequest) -> ClaudeOpen
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let cancel = request.options.cancel
+    let model = request.model.clone()
+    let system_prompt = request.context.system_prompt.clone()
+    let messages = request.context.messages.clone()
+    let tools = request.context.tools.clone()
+    let session_id = request.options.session_id.clone()
+    let effort = claude_effort(model.clone(), request.options.thinking_level)
+    let base_env = cli_child_env(host.paths.clone(), false)
+    let env = claude_turn_env(base_env.clone())
+    let configuration = claude_configuration(model.clone(), effort.clone(), system_prompt.clone(), tools.clone(), env.clone())
+    let conversation = claude_conversation(messages.clone())
+    if session_id is .Some { value: sid } && sid.len() > 0u64 {
+        if claude_last_assistant(messages.clone()) is .Some { value: found } {
+            let (assistant_index, ids) = found
+            if ids.len() > 0u64 {
+                if claude_take_parked(host, session_id.clone(), ids.clone()) is .Some { value: session_taken } {
+                    let session = session_taken
+                    match claude_pre_poll_parked(host, mut session, model.clone(), tools.clone()) {
+                        .Error { message } => {
+                            claude_session_cleanup(mut session)
+                            claude_session_dispose(move session)
+                            return ClaudeOpen.Failed { reason: StopReason.Error, message }
+                        },
+                        .Gone => {
+                            claude_session_cleanup(mut session)
+                            claude_session_dispose(move session)
+                        },
+                        .Live => {
+                            let trailing = claude_trailing_results(messages.clone(), assistant_index)
+                            let can = match trailing.clone() {
+                                .Some { value: results } => claude_can_continue(session, session_id.clone(), configuration.clone(), conversation.clone(), results),
+                                .None => false,
+                            }
+                            if can {
+                                if claude_cancelled(cancel) {
+                                    claude_session_cleanup(mut session)
+                                    claude_session_dispose(move session)
+                                    return ClaudeOpen.Failed { reason: StopReason.Aborted, message: CLAUDE_ABORT_MESSAGE.clone() }
+                                }
+                                let results = match trailing {
+                                    .Some { value: v } => v,
+                                    .None => Vec.new<ToolResultMessage>(),
+                                }
+                                let admitted = session.admitted.clone()
+                                session.admitted = Vec.new<ClaudePendingCall>()
+                                session.conversation = conversation.clone()
+                                session.source_complete = session.source_calls.len() > 0u64
+                                session.parked = false
+                                session.deadline_ns = 0u64
+                                session.pending_error = .None
+                                for call in admitted {
+                                    let matched: Option<ToolResultMessage> = .None
+                                    for result in results.clone() {
+                                        if result.tool_call_id == call.id { matched = .Some(result.clone()); break }
+                                    }
+                                    if matched is .Some { value: result } {
+                                        let _ = claude_bridge_resolve(mut session, call, result)
+                                    }
+                                }
+                                let new_id = claude_host_next_id(host)
+                                session.id = new_id
+                                let ctx_window = session.context_window
+                                claude_host_put(host, move session)
+                                let turn = claude_turn_new(tools.clone(), session_id.clone())
+                                turn.context_window = ctx_window
+                                return ClaudeOpen.Ready { handle: ClaudeHandle { id: new_id, turn } }
+                            } else {
+                                claude_session_cleanup(mut session)
+                                claude_session_dispose(move session)
+                            }
+                        },
+                    }
+                }
+            }
+        }
+    }
+    claude_fresh_start(host, model, system_prompt, tools, messages, session_id, effort, env, base_env, configuration, conversation, cancel)
+}
+
+fn claude_step_impl(
+    host: view ClaudeHostState,
+    move handle: ClaudeHandle,
+    move reply: Reply,
+    cancel: Option<std.tasks.CancelToken>,
+) -> ClaudeStep needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let ClaudeHandle { id, turn } = move handle
+    let turn = turn
+    let reply = reply
+    claude_turn_apply_context_window(mut turn, mut reply)
+    let taken = claude_host_take(host, id)
+    let session = match taken {
+        .Some { value: s } => s,
+        .None => {
+            reply_fail(mut reply, StopReason.Error, CLAUDE_START_FAILED.clone(), .None)
+            return ClaudeStep { reply, handle: .None }
+        },
+    }
+    let session = session
+    let start_events = reply.events.len()
+    loop {
+        if claude_cancelled(cancel) {
+            claude_turn_fail(mut turn, mut reply, CLAUDE_ABORT_MESSAGE.clone(), StopReason.Aborted)
+            claude_session_cleanup(mut session)
+            claude_session_dispose(move session)
+            return ClaudeStep { reply, handle: .None }
+        }
+        let poll = claude_session_poll(host, mut session, mut turn, mut reply, CLAUDE_POLL_NS)
+        match poll.outcome {
+            .Active => {
+                if reply.events.len() > start_events {
+                    claude_host_put(host, move session)
+                    return ClaudeStep { reply, handle: .Some { value: ClaudeHandle { id, turn } } }
+                }
+                continue
+            },
+            .Parked => {
+                claude_host_put(host, move session)
+                return ClaudeStep { reply, handle: .None }
+            },
+            .FailureParked => {
+                claude_host_put(host, move session)
+                return ClaudeStep { reply, handle: .None }
+            },
+            .Ended => {
+                claude_session_cleanup(mut session)
+                claude_session_dispose(move session)
+                return ClaudeStep { reply, handle: .None }
+            },
+            .Gone => {
+                claude_session_cleanup(mut session)
+                claude_session_dispose(move session)
+                return ClaudeStep { reply, handle: .None }
+            },
+        }
+    }
+}
+
+fn claude_close_handle(host: view ClaudeHostState, move handle: ClaudeHandle) needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
+    let ClaudeHandle { id, .. } = move handle
+    let taken = claude_host_take(host, id)
+    match taken {
+        .Some { value: s } => {
+            let session = s
+            claude_session_cleanup(mut session)
+            claude_session_dispose(move session)
+        },
+        .None => {},
+    }
+}
+
+pub fn claude_handle_drop(move handle: ClaudeHandle) {
+    let ClaudeHandle { id, turn } = move handle
+    let _ = id
+    let _ = turn
+}
+
+fn claude_reap_once(host: view ClaudeHostState) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Net } {
+    let now = std.sys.Clock.now()
+    let expired = std.sync.Mutex.with<Vec<ClaudeSession>, Vec<ClaudeSession>>(host.sessions, |mut st: Vec<ClaudeSession>| -> Vec<ClaudeSession> {
+        let out = Vec.new<ClaudeSession>()
+        let i = 0u64
+        while i < st.len() {
+            let due = st[i].parked && st[i].deadline_ns != 0u64 && now >= st[i].deadline_ns
+            if due {
+                let s = try { st.remove(i)? } catch { std.NotFound { .. } => break }
+                out.push_linear(move s)
+            } else {
+                i += 1u64
+            }
+        }
+        out
+    })
+    let list = expired
+    while list.len() > 0u64 {
+        let s = try { list.remove(0u64)? } catch { std.NotFound { .. } => break }
+        let session = s
+        claude_session_cleanup(mut session)
+        claude_session_dispose(move session)
+    }
+    list.drain_with { move s => claude_session_dispose(move s) }
+}
+
+pub fn claude_host_reap(host: view ClaudeHostState) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Net } {
+    while !claude_host_stopping(host) {
+        claude_reap_once(host)
+        try { std.tasks.sleep(std.time.millis(50))? } catch { std.tasks.Cancelled { .. } => break }
+    }
+}
+
+pub fn claude_host_shutdown(host: view ClaudeHostState) needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
+    claude_host_stop(host)
+    let all = std.sync.Mutex.with<Vec<ClaudeSession>, Vec<ClaudeSession>>(host.sessions, |mut st: Vec<ClaudeSession>| -> Vec<ClaudeSession> {
+        let out = Vec.new<ClaudeSession>()
+        while st.len() > 0u64 {
+            let s = try { st.remove(0u64)? } catch { std.NotFound { .. } => break }
+            out.push_linear(move s)
+        }
+        out
+    })
+    let list = all
+    while list.len() > 0u64 {
+        let s = try { list.remove(0u64)? } catch { std.NotFound { .. } => break }
+        let session = s
+        claude_session_cleanup(mut session)
+        claude_session_dispose(move session)
+    }
+    list.drain_with { move s => claude_session_dispose(move s) }
+}
+
+pub fn claude_host_close(move host: ClaudeHostState) needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
+    let ClaudeHostState { paths, sessions, next_id, stopping, idle_timeout_ns } = move host
+    let _ = paths
+    let list = std.sync.Mutex.into_inner(move sessions)
+    let sessions_left = list
+    while sessions_left.len() > 0u64 {
+        let s = try { sessions_left.remove(0u64)? } catch { std.NotFound { .. } => break }
+        let session = s
+        claude_session_cleanup(mut session)
+        claude_session_dispose(move session)
+    }
+    sessions_left.drain_with { move s => claude_session_dispose(move s) }
+    let _ = std.sync.Mutex.into_inner(move next_id)
+    let _ = std.sync.Mutex.into_inner(move stopping)
+    let _ = std.sync.Mutex.into_inner(move idle_timeout_ns)
+}
+
+pub layer ClaudeHost.Live(move host: ClaudeHostState): ClaudeHost needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    defer claude_host_close(move host)
+    fn open(request: LlmRequest) -> ClaudeOpen { claude_open(host, request) }
+    fn step(move handle: ClaudeHandle, move reply: Reply, cancel: Option<std.tasks.CancelToken>) -> ClaudeStep { claude_step_impl(host, move handle, move reply, cancel) }
+    fn close(move handle: ClaudeHandle) { claude_close_handle(host, move handle) }
+    fn reap() { claude_host_reap(host) }
+    fn shutdown() { claude_host_shutdown(host) }
+}
+
+pub layer ClaudeHost.Unavailable: ClaudeHost needs {} {
+    fn open(_request: LlmRequest) -> ClaudeOpen {
+        ClaudeOpen.Failed { reason: StopReason.Error, message: CLAUDE_NOT_FOUND.clone() }
+    }
+    fn step(move handle: ClaudeHandle, move reply: Reply, cancel: Option<std.tasks.CancelToken>) -> ClaudeStep {
+        claude_handle_drop(move handle)
+        let _ = cancel
+        ClaudeStep { reply, handle: .None }
+    }
+    fn close(move handle: ClaudeHandle) { claude_handle_drop(move handle) }
+    fn reap() {}
+    fn shutdown() {}
+}

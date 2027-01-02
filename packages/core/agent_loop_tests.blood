@@ -69,6 +69,8 @@ priv fn al_reply(model: Model, script: std.json.Value) -> Reply {
         reply.stop_reason = parse_stop_reason(al_str(script, "stop")) ?? StopReason.Stop
         reply_done(mut reply)
     }
+    if al_str(script, "rejected") == "bare-name" { reply.rejected_send_to_user = .Some(RejectedSendToUser.BareName) }
+    if al_str(script, "rejected") == "invalid-json" { reply.rejected_send_to_user = .Some(RejectedSendToUser.InvalidJson) }
     reply
 }
 
@@ -114,7 +116,7 @@ priv layer Llm.Replay(move replies: Vec<std.json.Value>): Llm needs { http.Clien
         stream.at += 1
         .Some(event)
     }
-    fn close(move stream: LlmStream) { llm_close(move stream) }
+    fn close(move stream: LlmStream) { llm_close_plain(move stream) }
 }
 
 priv layer AgentHost.Replay(
@@ -289,6 +291,22 @@ test "the narration guard refuses a question twice, then lets it through" {
                 assert al_str(al_list(refused, "content")[0], "text") == NARRATION_BLOCK_REASON
             }
             assert obj_get_bool(al_script(got.messages[6]), "isError") == .Some(false)
+        }
+    }
+}
+
+test "a rejected send_to_user reaches the narration guard" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            for reason in ["bare-name", "invalid-json"] {
+                let reply = "{\"content\":[{\"type\":\"toolCall\",\"id\":\"c\",\"name\":\"quiz\",\"args\":\"{\\\"q\\\":\\\"a\\\"}\"}],\"stop\":\"toolUse\",\"rejected\":\"$reason\"}"
+                let got: AlRun = al_run(al_script("{\"guard\":\"on\",\"replies\":[$reply,{\"content\":[],\"stop\":\"stop\"}]}"), [al_user("hi")], [])
+                assert got.requests == 2
+                let refused = al_script(got.messages[2])
+                assert obj_get_bool(refused, "isError") == .Some(true)
+                let want: str = if reason == "bare-name" { BARE_SEND_TO_USER_BLOCK_REASON } else { INVALID_JSON_SEND_TO_USER_BLOCK_REASON }
+                std.test.assert_eq_str("reason", al_str(al_list(refused, "content")[0], "text"), want)
+            }
         }
     }
 }

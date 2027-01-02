@@ -1048,7 +1048,7 @@ priv fn side_stream_answer(
     turns: Vec<core.SideModelTurn>,
     move token: std.tasks.CancelToken,
     waker: view std.sys.Waker,
-) -> SideStreamResult needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+) -> SideStreamResult needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, core.ClaudeHost } {
     let trust_target = target.clone()
     provide { http.Client.Reactor(core.transport_client_config(core.agent_trust(trust_target))), tls.Unaudited } {
         provide { core.Llm.Live } { side_stream_model(host, key, chat_plain, target, instructions, turns, move token, waker) }
@@ -1176,7 +1176,7 @@ priv fn side_ask_start_locked(
         .None => {},
     }
     let defaults = load_defaults_or_empty(paths.shared_data_dir)
-    let target = match core.resolve_turn(paths, key_store, user_settings, defaults.clone(), dictation.clone(), Vec.new<core.Model>(), core.TurnRequest.SideQuestion { chat_settings: initial.settings() }) {
+    let target = match core.resolve_turn(paths, key_store, user_settings, defaults.clone(), dictation.clone(), core.antigravity_models(key_store.clis), core.TurnRequest.SideQuestion { chat_settings: initial.settings() }) {
         .Ok { value } => value,
         .Err { .. } => {
             let o = std.json.object()
@@ -1626,7 +1626,7 @@ priv fn side_run_execute(
     target: core.TurnTarget,
     instructions: str,
     turns: Vec<core.SideModelTurn>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, core.ClaudeHost } {
     let cancel_share = match side_run_take_cancel(host, key.clone()) {
         .Some { value } => value,
         .None => return,
@@ -1663,7 +1663,7 @@ priv fn side_ask_deferred_worker(
     conn: http.ConnId,
     chat_id_plain: str,
     input: SideAskInput,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, core.ClaudeHost } {
     let chat_internal = core.encode_plain_str(chat_id_plain)
     if chat_deletion_reserved(rt.reservations, chat_id_plain) {
         side_chat_send_reply(host, conn, sc_deletion_pending_response())
@@ -1707,7 +1707,7 @@ pub fn run_side_chat_worker(
     rt: view JobRuntime,
     key_store: view core.KeyStore,
     waker: view std.sys.Waker,
-) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, core.ClaudeHost } {
     while true {
         let work = try { host.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         side_release_waiting(host)

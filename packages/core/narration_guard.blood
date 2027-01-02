@@ -12,8 +12,8 @@ pub const BARE_SEND_TO_USER_BLOCK_REASON: str = "Your `send_to_user` call used t
 
 pub const INVALID_JSON_SEND_TO_USER_BLOCK_REASON: str = "Your `send_to_user` call had invalid JSON input, so the learner has not seen that message. Resend it through `send_to_user` (exposed as `mcp__learnharness__send_to_user`) with valid JSON input, then retry this question."
 
-/// A `send_to_user` call the Claude Code CLI threw away. Seam: nothing reports
-/// one until that provider exists.
+/// A `send_to_user` call the Claude Code CLI threw away.
+@derive(Copy)
 pub enum RejectedSendToUser {
     BareName,
     InvalidJson,

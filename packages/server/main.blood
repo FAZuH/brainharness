@@ -1440,7 +1440,7 @@ priv fn bind_server() -> Result<Bound, str> needs { std.sys.Env, std.sys.Net, st
 const TURN_CHUNKS_PER_STEP: u64 = 256u64
 
 priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32, streams: EventStreams, state: view ServerState, key_store: view core.KeyStore, clis: view core.CliCatalog) -> Result<u8, str>
-    needs { std.sys.Host, http.StreamApp, TurnRunner, std.tasks.Tasks, http.HostLookup }
+    needs { std.sys.Host, http.StreamApp, TurnRunner, std.tasks.Tasks, http.HostLookup, core.ClaudeHost }
     fails { std.sys.IoError }
 {
     let router = try { http.compile_stream_app()? } catch {
@@ -1552,7 +1552,7 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
 }
 
 priv fn run_server(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u32, move url_host: str, move static_config: StaticConfig, streams: view EventStreams, state: view ServerState, key_store: view core.KeyStore) -> Result<u8, str>
-    needs { std.sys.Host, TurnRunner, std.tasks.Tasks, http.HostLookup }
+    needs { std.sys.Host, TurnRunner, std.tasks.Tasks, http.HostLookup, core.ClaudeHost }
     fails { std.sys.IoError }
 {
     let fetch_config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
@@ -1567,8 +1567,18 @@ priv fn run_live_server(listener: std.os.Fd, watcher: std.sys.SignalWatcher, add
     fails { std.sys.IoError }
 {
     // Workers read the environment too, so they get an immutable copy of it.
-    provide { std.sys.Env.Snapshot, LiveTurnRunner(state.paths.clone(), std.sync.Shared.share(state.session_query_busy)) } {
-        run_server(listener, watcher, addr, move url_host, move static_config, streams, state, key_store)?
+    let host = core.claude_host_new(state.paths.clone())
+    provide { std.sys.Env.Snapshot, LiveTurnRunner(state.paths.clone(), std.sync.Shared.share(state.session_query_busy)), core.ClaudeHost.Live(host) } {
+        scope {
+            let reaper = fork {
+                core.ClaudeHost.reap()
+            }
+            defer {
+                core.ClaudeHost.shutdown()
+                std.tasks.Task.join_ok<()>(move reaper)
+            }
+            run_server(listener, watcher, addr, move url_host, move static_config, streams, state, key_store)?
+        }
     }
 }
 

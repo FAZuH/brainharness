@@ -519,7 +519,7 @@ test "the server answers requests during a turn and stops with it in flight" {
         fake.with_mutex { mut st =>
             let _ = st.flooding.insert("chat_a")
         }
-        provide { std.sys.Env.Snapshot, TrtRunner(fake.share()) } {
+        provide { std.sys.Env.Snapshot, TrtRunner(fake.share()), core.ClaudeHost.Unavailable } {
             scope {
                 let client = fork { trt_drive_server(port, state.paths.data, state.data_lock, streams.events.bus, state.job_runtime, fake)? }
                 let served: Result<u8, str> = try {

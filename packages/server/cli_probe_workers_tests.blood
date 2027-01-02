@@ -119,7 +119,7 @@ test "a slow CLI probe leaves the server serving, is shared, and is killed on st
         defer event_streams_close(move streams)
         let fake = trt_fake_new()
         defer std.sync.Shared.release_mutex(move fake)
-        provide { TrtRunner(fake.share()) } {
+        provide { TrtRunner(fake.share()), core.ClaudeHost.Unavailable } {
             scope {
                 let client = fork { cpw_drive(dir, port, state.stt)? }
                 let served: Result<u8, str> = try {

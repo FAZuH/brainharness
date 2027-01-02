@@ -1095,12 +1095,30 @@ pub fn key_store_persist_custom_auth(store: KeyStore, paths: Paths, binding: Opt
     key_store_persist_custom_auth_now(store, paths, binding, file_key)?
 }
 
+priv fn cli_section_enabled(record: Option<std.json.Value>, section: str) -> bool {
+    let rec = match record {
+        .Some { value } => value.clone(),
+        .None => return false,
+    }
+    let sec = match obj_get_obj(rec, section) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    match obj_get_bool(sec, "enabled") {
+        .Some { value } => value,
+        .None => false,
+    }
+}
+
 pub fn key_store_provider_key_present(store: KeyStore, paths: Paths, record: Option<std.json.Value>, provider: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if provider == CUSTOM_PROVIDER_ID {
         return custom_provider_available(paths, record)
     }
-    if provider == "claude-code" || provider == "antigravity" {
-        return false
+    if provider == "claude-code" {
+        return cli_section_enabled(record, "claudeCode") && claude_binaries().len() > 0u64
+    }
+    if provider == "antigravity" {
+        return cli_section_enabled(record, "antigravity") && antigravity_models(store.clis).len() > 0u64
     }
     let info = match find_provider_key(provider) {
         .Some { value } => value,

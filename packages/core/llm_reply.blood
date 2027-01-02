@@ -42,6 +42,10 @@ pub struct Reply {
     pub raw_stop_reason: Option<str> = .None
     pub provider_thinking_level: Option<str> = .None
     pub error_message: Option<str> = .None
+    // A `send_to_user` call the Claude Code CLI threw away.
+    pub rejected_send_to_user: Option<RejectedSendToUser> = .None
+    // The Claude Code CLI's reported context window, when known.
+    pub cli_context_window: Option<f64> = .None
     // The order the optional fields above were first set, kept in the JSON.
     pub order: Vec<str> = []
 }
@@ -62,6 +66,27 @@ pub fn reply_new(model: Model, timestamp: f64) -> Reply {
         rest: JsonRest.new(),
     })
     Reply { api, provider: model.provider.clone(), model: model.id.clone(), timestamp, usage }
+}
+
+pub fn reply_blank() -> Reply {
+    Reply {
+        api: Api.Other { name: "" },
+        provider: "",
+        model: "",
+        timestamp: 0.0,
+        usage: Usage {
+            input: 0.0,
+            output: 0.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            cache_write_1h: .None,
+            reasoning: .None,
+            image_output: .None,
+            total_tokens: 0.0,
+            cost: .None,
+            rest: JsonRest.new(),
+        },
+    }
 }
 
 pub fn reply_note(mut r: Reply, key: str) {
@@ -152,13 +177,22 @@ pub fn reply_message(r: Reply) -> AssistantMessage {
     let content: Vec<ContentBlock> = []
     for b in r.blocks { content.push(reply_block(b)) }
     let order: Vec<str> = ["role", "content", "api", "provider", "model", "usage", "stopReason", "timestamp"]
-    for key in r.order { order.push(key.clone()) }
+    let noted_window = false
+    for key in r.order {
+        if key == "cliContextWindow" { noted_window = true }
+        order.push(key.clone())
+    }
     // Responses replies are created with this already set, ahead of `usage`.
     if r.api is .OpenAIResponses && r.provider_thinking_level is .Some(_) {
         order = ["role", "content", "api", "provider", "model", "providerThinkingLevel", "usage", "stopReason", "timestamp"]
         for key in r.order {
             if key != "providerThinkingLevel" { order.push(key.clone()) }
         }
+    }
+    let extra: Vec<(str, std.json.Value)> = []
+    if r.cli_context_window is .Some { value } {
+        if !noted_window { order.push("cliContextWindow") }
+        extra.push(("cliContextWindow", json_f64(value)))
     }
     AssistantMessage {
         content,
@@ -175,7 +209,7 @@ pub fn reply_message(r: Reply) -> AssistantMessage {
         raw_stop_reason: r.raw_stop_reason.clone(),
         timestamp: .Some(r.timestamp),
         duration_ms: .None,
-        rest: JsonRest { order, extra: [] },
+        rest: JsonRest { order, extra },
     }
 }
 

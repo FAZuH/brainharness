@@ -43,6 +43,7 @@ pub enum LlmDecoder {
 pub enum LlmWire {
     Closed,
     Open { http: ProviderStream, decoder: LlmDecoder },
+    Claude { handle: ClaudeHandle },
 }
 
 pub linear struct LlmStream {
@@ -61,7 +62,7 @@ pub service Llm {
     fn close(move stream: LlmStream)
 }
 
-pub layer Llm.Live: Llm needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+pub layer Llm.Live: Llm needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ClaudeHost } {
     fn open(request: LlmRequest) -> LlmStream { llm_open(request) }
     fn next(mut stream: LlmStream) -> Option<StreamEvent> { llm_next(mut stream) }
     fn close(move stream: LlmStream) { llm_close(move stream) }
@@ -75,7 +76,7 @@ pub layer Llm.Scripted(script: Vec<StreamEvent>): Llm needs { http.Client } {
         LlmStream { reply, wire: LlmWire.Closed, cancel: .None }
     }
     fn next(mut stream: LlmStream) -> Option<StreamEvent> { llm_take(mut stream) }
-    fn close(move stream: LlmStream) { llm_close(move stream) }
+    fn close(move stream: LlmStream) { llm_close_plain(move stream) }
 }
 
 priv fn llm_take(mut s: LlmStream) -> Option<StreamEvent> {
@@ -198,7 +199,7 @@ priv fn llm_secrets(outgoing: ProviderRequest, auth: Auth) -> Vec<str> {
 }
 
 priv fn llm_open(request: LlmRequest) -> LlmStream
-    needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ClaudeHost } {
     let started: u64 = std.sys.Clock.now()
     let now: f64 = (std.sys.Clock.wall().ns / 1000000).to_f64()
     let reply = reply_new(request.model, now)
@@ -210,6 +211,17 @@ priv fn llm_open(request: LlmRequest) -> LlmStream
     let anthropic: bool = api == "anthropic-messages"
     let responses: bool = api == "openai-responses"
     let google: bool = api == "google-generative-ai"
+    if api == "claude-code-cli" {
+        match ClaudeHost.open(request) {
+            .Ready { handle } => {
+                return LlmStream { reply, wire: LlmWire.Claude { handle }, cancel, started_ns: started }
+            },
+            .Failed { reason, message } => {
+                reply_fail(mut reply, reason, message, .None)
+                return llm_failed(reply, cancel, started)
+            },
+        }
+    }
     if responses {
         if responses_reply_effort(request) is .Some(effort) {
             reply_note(mut reply, "providerThinkingLevel")
@@ -282,12 +294,24 @@ priv fn llm_open(request: LlmRequest) -> LlmStream
     }
 }
 
-priv fn llm_next(mut s: LlmStream) -> Option<StreamEvent> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+priv fn llm_next(mut s: LlmStream) -> Option<StreamEvent> needs { http.Client, std.sys.Clock, std.tasks.Tasks, ClaudeHost } {
     while true {
         if llm_take(mut s) is .Some(event) { return .Some(event) }
         let wire: LlmWire = std.mem.replace(mut s.wire, LlmWire.Closed)
         match move wire {
             .Closed => return .None,
+            .Claude { handle } => {
+                let old_reply: Reply = std.mem.replace(mut s.reply, reply_blank())
+                let stepped: ClaudeStep = ClaudeHost.step(move handle, old_reply, s.cancel)
+                s.reply = stepped.reply
+                match stepped.handle {
+                    .Some { value: kept } => {
+                        let old: LlmWire = std.mem.replace(mut s.wire, LlmWire.Claude { handle: kept })
+                        llm_drop_wire(move old)
+                    },
+                    .None => { llm_stamp(mut s.reply, s.started_ns) },
+                }
+            },
             .Open { http, decoder } => {
                 let http_stream: ProviderStream = move http
                 let state: LlmDecoder = move decoder
@@ -393,10 +417,20 @@ priv fn llm_drop_wire(move wire: LlmWire) needs { http.Client } {
     match move wire {
         .Closed => {},
         .Open { http, .. } => provider_close(move http),
+        .Claude { handle } => claude_handle_drop(move handle),
     }
 }
 
-priv fn llm_close(move s: LlmStream) needs { http.Client } {
+priv fn llm_close_plain(move s: LlmStream) needs { http.Client } {
     let LlmStream { wire, .. } = move s
     llm_drop_wire(move wire)
+}
+
+priv fn llm_close(move s: LlmStream) needs { http.Client, ClaudeHost } {
+    let LlmStream { wire, .. } = move s
+    match move wire {
+        .Closed => {},
+        .Open { http, .. } => provider_close(move http),
+        .Claude { handle } => ClaudeHost.close(move handle),
+    }
 }

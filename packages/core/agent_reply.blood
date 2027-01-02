@@ -27,6 +27,7 @@ priv fn agent_partial(template: Reply, blocks: Vec<ReplyBlock>) -> AssistantMess
         response_id: template.response_id.clone(),
         response_model: template.response_model.clone(),
         provider_thinking_level: template.provider_thinking_level.clone(),
+        cli_context_window: template.cli_context_window,
         order: template.order.clone(),
     }
     reply_message(reply)
@@ -87,8 +88,13 @@ priv fn agent_guard_length(config: AgentConfig, mut message: AssistantMessage) {
     message.error_message = .Some(encode_plain_str("The model hit an output limit before this response produced a reply. Lower the thinking level if supported.$custom If Retry isn't available, send a new message to continue."))
 }
 
+priv struct AgentReply {
+    message: AssistantMessage,
+    rejected: Option<RejectedSendToUser>,
+}
+
 // Streams one reply, emitting its message events.
-priv fn agent_reply(config: AgentConfig, control: AgentControl, transcript: Vec<Message>) -> AssistantMessage
+priv fn agent_reply(config: AgentConfig, control: AgentControl, transcript: Vec<Message>) -> AgentReply
     needs { Llm, AgentHost, std.sys.Clock } {
     let options: RequestOptions = RequestOptions { session_id: .Some(encode_plain_str(config.session_id)) }
     let request: LlmRequest = turn_request(config.target, agent_context(config, transcript), options)
@@ -130,6 +136,7 @@ priv fn agent_reply(config: AgentConfig, control: AgentControl, transcript: Vec<
             broken
         },
     }
+    let rejected: Option<RejectedSendToUser> = stream.reply.rejected_send_to_user.clone()
     Llm.close(move stream)
     agent_guard_length(config, mut message)
     message.thinking_level = .Some(level.as_str())
@@ -138,5 +145,5 @@ priv fn agent_reply(config: AgentConfig, control: AgentControl, transcript: Vec<
         AgentHost.emit(AgentEvent.MessageStart { message: Message.Assistant { message: message.clone() } })
     }
     AgentHost.emit(AgentEvent.MessageEnd { message: Message.Assistant { message: message.clone() } })
-    message
+    AgentReply { message, rejected }
 }

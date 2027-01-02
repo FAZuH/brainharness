@@ -98,6 +98,7 @@ priv fn agent_sequential(
     calls: Vec<ToolCall>,
     reply: AssistantMessage,
     mut guard: NarrationGuard,
+    rejected: Option<RejectedSendToUser>,
 ) -> AgentBatch
     needs { AgentHost, AgentTools, std.tasks.Tasks, std.sys.Clock } {
     let executions: Vec<ToolExecution> = []
@@ -109,7 +110,7 @@ priv fn agent_sequential(
         let execution: ToolExecution = match agent_prepare(config, control.cancel.token(), call) {
             .Refused { execution: refusal } => refusal.clone(),
             .Ready { call: ready } => {
-                match guard.refusal(reply.content, ready.name, delivered, .None) {
+                match guard.refusal(reply.content, ready.name, delivered, rejected) {
                     .Some { value: reason } => agent_error_execution(call, reason),
                     .None => {
                         let (elapsed_ms, outcome) = agent_run_body(ready.name, ready.invocation, config.tool_timeout_ms, control.cancel.token())

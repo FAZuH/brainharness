@@ -78,7 +78,7 @@ test "cancelling during a blocked read ends the reply as aborted and keeps the t
                         std.sys.IoError { .. } => false
                     }
                 }
-                let got: str = provide { Llm.Live } { adapter_drain(request, source) }
+                let got: str = provide { Llm.Live, ClaudeHost.Unavailable } { adapter_drain(request, source) }
                 std.test.assert_eq_str("events", got, "start;text_start;text_delta par;text_end par;error aborted Request was aborted blocks=1")
                 assert std.tasks.Task.join_ok<bool>(move server)
             }
@@ -96,7 +96,7 @@ test "a request cancelled before it starts is never sent" {
             // Nothing listens on port 1: an attempt would report a connection error.
             let request: LlmRequest = turn_request(adapter_target("http://127.0.0.1:1/v1"), adapter_context(), RequestOptions {})
             request.options.cancel = .Some(source.token())
-            let got: str = provide { Llm.Live } { adapter_drain(request, source) }
+            let got: str = provide { Llm.Live, ClaudeHost.Unavailable } { adapter_drain(request, source) }
             std.tasks.CancelSource.close(move source)
             std.test.assert_eq_str("events", got, "error aborted Request was aborted blocks=0")
         }
@@ -161,7 +161,7 @@ test "keys from auth headers are redacted from an error inside the stream" {
                         std.sys.IoError { .. } => false
                     }
                 }
-                let got: str = provide { Llm.Live } { adapter_drain(request, source) }
+                let got: str = provide { Llm.Live, ClaudeHost.Unavailable } { adapter_drain(request, source) }
                 std.test.assert_eq_str("events", got, "start;error error bad [redacted] and [redacted] blocks=0")
                 assert std.tasks.Task.join_ok<bool>(move server)
             }

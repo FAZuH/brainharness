@@ -268,7 +268,9 @@ pub fn run_agent(
                 agent_fail(config, control, problem, mut transcript, mut added)
                 return agent_end(config, transcript, added)
             }
-            let reply: AssistantMessage = agent_reply(config, control, transcript)
+            let answered: AgentReply = agent_reply(config, control, transcript)
+            let reply: AssistantMessage = answered.message.clone()
+            let rejected: Option<RejectedSendToUser> = answered.rejected
             transcript.push(Message.Assistant { message: reply.clone() })
             added.push(Message.Assistant { message: reply.clone() })
             let stop: StopReason = reply.stop_reason ?? StopReason.Error
@@ -288,7 +290,7 @@ pub fn run_agent(
                 let batch: AgentBatch = if stop == StopReason.Length {
                     agent_fail_truncated(calls)
                 } else if config.registry.batch_is_sequential(calls) {
-                    agent_sequential(config, control, calls, reply, mut guard)
+                    agent_sequential(config, control, calls, reply, mut guard, rejected)
                 } else {
                     agent_parallel(config, control, calls)
                 }

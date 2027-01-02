@@ -54,7 +54,7 @@ priv fn run_google(case: Golden, move options: RequestOptions) -> Ran
         let server = fork {
             try { golden_serve(listener, case.status, case.reply)? } catch { std.sys.IoError { .. } => "the fake server failed" }
         }
-        let events: str = provide { Llm.Live } { golden_drain(request) }
+        let events: str = provide { Llm.Live, ClaudeHost.Unavailable } { golden_drain(request) }
         let seen: str = std.tasks.Task.join_ok<str>(move server)
         let (head, body): (str, str) = match golden_split(seen) {
             .Some(parts) => (parts.0.clone(), parts.1.clone()),

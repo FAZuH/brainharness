@@ -1,0 +1,569 @@
+namespace core
+
+// The Claude Code CLI is the Node fixture tests/fixtures/claude-code/fake-claude-raw.mjs,
+// wrapped in a `claude` shell script in a temporary directory.
+
+priv fn cc_script(dir: str, name: str, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 493u32)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())
+    std.sys.Fs.close(move fd)?
+    assert written.is_ok()
+    path
+}
+
+priv fn cc_write(dir: str, name: str, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    std.sys.Fs.write(path.clone(), std.bytes.of_str(content))?
+    path
+}
+
+priv fn cc_claude_wrapper(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fixture = std.path.resolve("tests/fixtures/claude-code/fake-claude-raw.mjs")?
+    let body = "#!/bin/sh\nexec /usr/bin/node \"$fixture\" \"$$@\"\n"
+    cc_script(dir, "claude", body)?
+}
+
+priv fn cc_paths(dir: str) -> Paths {
+    Paths {
+        root: dir.clone(),
+        data: dir.clone(),
+        settings_file: "$dir/settings.json",
+        prompts_override_dir: "$dir/prompts",
+        themes_dir: "$dir/themes",
+        auth_file: "$dir/auth.json",
+        prompts_dir: "$dir/prompts",
+        shared_data_dir: "$dir/schema",
+    }
+}
+
+priv fn cc_env(dir: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", dir)
+    std.sys.Env.Test.set("TMPDIR", dir)
+    std.sys.Env.Test.set("PATH", dir)
+}
+
+priv fn cc_scenario(dir: str, name: str, lines: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    for line in lines {
+        text.push(line.clone())
+        text.push("\n")
+    }
+    cc_write(dir, name, text)?
+}
+
+priv fn cc_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn cc_read(dir: str, name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    parse_json(std.sys.Fs.read_text(std.path.join(dir, name))?) ?? std.json.Value.Null
+}
+
+priv fn cc_model() -> Model {
+    match claude_code_model("sonnet") {
+        .Some { value: m } => m,
+        .None => blank_model("claude-code", "sonnet"),
+    }
+}
+
+priv fn cc_request(model: Model, messages: Vec<Message>, tools: Vec<ToolSpec>, session_id: Option<str>, cancel: Option<std.tasks.CancelToken>) -> LlmRequest {
+    LlmRequest {
+        model: model.clone(),
+        context: Context { system_prompt: .Some("You are a tutor."), messages: messages.clone(), tools: tools.clone() },
+        options: RequestOptions { thinking_level: .Some(ThinkingLevel.High), session_id: session_id.clone(), cancel },
+        auth: Auth { api_key: .None, headers: [], base_url: .None },
+    }
+}
+
+priv fn cc_user(text: str) -> Message {
+    let root = std.json.object()
+    root.push("role", json_str("user"))
+    root.push("content", json_str(text))
+    root.push("timestamp", json_f64(1.0))
+    parse_message(root.finish())
+}
+
+priv fn cc_assistant_call(id: str, name: str, arguments_json: str) -> Message {
+    let args = parse_json(arguments_json) ?? std.json.Value.Null
+    let call = std.json.object()
+    call.push("type", json_str("toolCall"))
+    call.push("id", json_str(id))
+    call.push("name", json_str(name))
+    call.push("arguments", args)
+    let content = std.json.object()
+    content.push("role", json_str("assistant"))
+    content.push("content", json_list([call.finish()]))
+    content.push("api", json_str("claude-code-cli"))
+    content.push("provider", json_str("claude-code"))
+    content.push("model", json_str("sonnet"))
+    content.push("stopReason", json_str("toolUse"))
+    content.push("timestamp", json_f64(2.0))
+    parse_message(content.finish())
+}
+
+priv fn cc_tool_result(id: str, name: str, text: str) -> Message {
+    let block = std.json.object()
+    block.push("type", json_str("text"))
+    block.push("text", json_str(text))
+    let root = std.json.object()
+    root.push("role", json_str("toolResult"))
+    root.push("toolCallId", json_str(id))
+    root.push("toolName", json_str(name))
+    root.push("content", json_list([block.finish()]))
+    root.push("isError", json_bool(false))
+    root.push("timestamp", json_f64(3.0))
+    parse_message(root.finish())
+}
+
+priv fn cc_kind(event: StreamEvent) -> str {
+    match event {
+        .Start => "start",
+        .TextStart { .. } => "text_start",
+        .TextDelta { delta, .. } => "text_delta $delta",
+        .TextEnd { content, .. } => "text_end $content",
+        .ThinkingStart { .. } => "thinking_start",
+        .ThinkingDelta { delta, .. } => "thinking_delta $delta",
+        .ThinkingEnd { content, .. } => "thinking_end $content",
+        .ToolCallStart { id, name, .. } => "toolcall_start $name $id",
+        .ToolCallDelta { delta, .. } => "toolcall_delta $delta",
+        .ToolCallEnd { tool_call, .. } => "toolcall_end ${tool_call.name} ${tool_call.id}",
+        .Done { reason, message } => "done ${reason.as_str()} ${message.content.len()}",
+        .Error { reason, message, .. } => "error ${reason.as_str()} ${message.error_message ?? ""} blocks=${message.content.len()}",
+    }
+}
+
+priv fn cc_drain(request: LlmRequest) -> (str, Reply, Option<RejectedSendToUser>) needs { Llm } {
+    let stream = Llm.open(request)
+    let out: Vec<str> = []
+    while Llm.next(mut stream) is .Some(event) {
+        out.push(cc_kind(event))
+    }
+    let reply: Reply = stream.reply.clone()
+    let rejected = stream.reply.rejected_send_to_user
+    Llm.close(move stream)
+    (std.text.join(out, ";"), reply, rejected)
+}
+
+priv fn cc_tool(name: str, description: str, schema: str) -> ToolSpec {
+    ToolSpec { name: name.clone(), description: description.clone(), parameters: parse_json(schema) ?? std.json.Value.Null }
+}
+
+test "claude code streams a text reply and launches with the expected arguments and environment" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let _ = cc_claude_wrapper(dir)?
+            let _ = cc_scenario(dir, "scenario.jsonl", ["{\"fake\":\"text\",\"text\":\"hello there\"}"])?
+            std.sys.Env.Test.set("FAKE_CLAUDE_SCENARIO", "$dir/scenario.jsonl")
+            std.sys.Env.Test.set("FAKE_CLAUDE_ARGS_OUT", "$dir/args.json")
+            std.sys.Env.Test.set("FAKE_CLAUDE_WINDOW", "200000")
+            let host = claude_host_new(cc_paths(dir))
+            let tools: Vec<ToolSpec> = [cc_tool("read", "Read a file", "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}")]
+            let request = cc_request(cc_model(), [cc_user("hi")], tools, .None, .None)
+            let (events, reply, _) = provide { Llm.Live, ClaudeHost.Live(host) } { cc_drain(request) }
+            std.test.assert_eq_str("events", events, "start;text_start;text_delta hello there;text_end hello there;done stop 1")
+            assert reply.stop_reason is StopReason.Stop
+            assert reply.cli_context_window == .Some { value: 200000.0 }
+
+            let args = cc_read(dir, "args.json")?
+            let argv = write_json_compact(obj_get(args.clone(), "argv") ?? std.json.Value.Null)
+            assert argv.contains("\"-p\",\"--input-format\",\"stream-json\",\"--output-format\",\"stream-json\",\"--verbose\",\"--include-partial-messages\",\"--model\",\"sonnet\",\"--effort\",\"high\"")
+            assert argv.contains("\"--tools\",\"\",\"--strict-mcp-config\",\"--mcp-config\"")
+            assert argv.contains("\"--setting-sources\",\"user\",\"--settings\",\"{\\\"disableAllHooks\\\":true,\\\"outputStyle\\\":\\\"default\\\",\\\"env\\\":{\\\"CLAUDE_CODE_DISABLE_CLAUDE_MDS\\\":\\\"1\\\"}}\"")
+            assert argv.contains("\"--disable-slash-commands\",\"--no-session-persistence\",\"--permission-mode\",\"default\",\"--permission-prompts\",\"none\"")
+            assert argv.contains("\"--allowedTools\",\"mcp__learnharness__read\"")
+            let env = match obj_get_obj(args.clone(), "env") {
+                .Some { value: v } => v,
+                .None => std.json.Value.Null,
+            }
+            assert (json_get_plain(env.clone(), "MCP_TOOL_TIMEOUT") ?? "") == "1800000"
+            assert (json_get_plain(env.clone(), "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT") ?? "") == "1800000"
+            assert (json_get_plain(env.clone(), "CLAUDE_CODE_DISABLE_CLAUDE_MDS") ?? "") == "1"
+            assert (json_get_plain(args.clone(), "systemPrompt") ?? "") == "You are a tutor."
+            let cwd = json_get_plain(args.clone(), "cwd") ?? ""
+            assert cwd.starts_with("$dir/claude-code-cwd-")
+            let url = json_get_plain(args.clone(), "mcpUrl") ?? ""
+            assert url.starts_with("http://127.0.0.1:") && url.ends_with("/mcp")
+            assert !cc_exists(cwd)
+        }
+    }
+}
+
+test "claude code reports a missing CLI" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let host = claude_host_new(cc_paths(dir))
+            let request = cc_request(cc_model(), [cc_user("hi")], [], .None, .None)
+            let (events, _, _) = provide { Llm.Live, ClaudeHost.Live(host) } { cc_drain(request) }
+            std.test.assert_eq_str("events", events, "error error claude CLI not found blocks=0")
+        }
+    }
+}
+
+test "claude code reports an outdated CLI" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let _ = cc_claude_wrapper(dir)?
+            std.sys.Env.Test.set("FAKE_CLAUDE_VERSION", "2.1.258")
+            let host = claude_host_new(cc_paths(dir))
+            let request = cc_request(cc_model(), [cc_user("hi")], [], .None, .None)
+            let (events, _, _) = provide { Llm.Live, ClaudeHost.Live(host) } { cc_drain(request) }
+            std.test.assert_eq_str("events", events, "error error Claude Code 2.1.258 requires an update. LearnHarness requires at least 2.1.259; update Claude Code outside LearnHarness. blocks=0")
+        }
+    }
+}
+
+test "claude code reports a CLI whose version cannot be checked" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let _ = cc_claude_wrapper(dir)?
+            std.sys.Env.Test.set("FAKE_CLAUDE_VERSION", "not a version")
+            let host = claude_host_new(cc_paths(dir))
+            let request = cc_request(cc_model(), [cc_user("hi")], [], .None, .None)
+            let (events, _, _) = provide { Llm.Live, ClaudeHost.Live(host) } { cc_drain(request) }
+            std.test.assert_eq_str("events", events, "error error Claude Code's version could not be checked. Check your installation outside LearnHarness and try again. blocks=0")
+        }
+    }
+}
+
+test "claude code reports malformed stream output" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let _ = cc_claude_wrapper(dir)?
+            let _ = cc_scenario(dir, "scenario.jsonl", ["{\"fake\":\"raw\",\"line\":\"{not json\"}"])?
+            std.sys.Env.Test.set("FAKE_CLAUDE_SCENARIO", "$dir/scenario.jsonl")
+            let host = claude_host_new(cc_paths(dir))
+            let request = cc_request(cc_model(), [cc_user("hi")], [], .None, .None)
+            let (events, _, _) = provide { Llm.Live, ClaudeHost.Live(host) } { cc_drain(request) }
+            std.test.assert_eq_str("events", events, "error error claude CLI emitted malformed stream output blocks=0")
+        }
+    }
+}
+
+priv fn cc_pids(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, "pids.txt"))?
+    let out: Vec<str> = Vec.new()
+    for line in std.text.split(text, "\n") {
+        let t = js_trim(line.clone()).clone()
+        if t.len() > 0u64 { out.push(t) }
+    }
+    out
+}
+
+test "claude code reports a bare send_to_user rejection when the retry is admitted" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let _ = cc_claude_wrapper(dir)?
+            let _ = cc_scenario(dir, "scenario.jsonl", [
+                "{\"fake\":\"tool-use\",\"id\":\"toolu_bare\",\"name\":\"send_to_user\",\"arguments\":{\"message\":\"hi\"}}",
+                "{\"fake\":\"tool-turn\",\"id\":\"toolu_ok\",\"name\":\"send_to_user\",\"arguments\":{\"message\":\"hello\"}}",
+            ])?
+            std.sys.Env.Test.set("FAKE_CLAUDE_SCENARIO", "$dir/scenario.jsonl")
+            let host = claude_host_new(cc_paths(dir))
+            let tools: Vec<ToolSpec> = [cc_tool("send_to_user", "Send a message", "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}}}")]
+            let request = cc_request(cc_model(), [cc_user("hi")], tools, .None, .None)
+            let (events, reply, rejected) = provide { Llm.Live, ClaudeHost.Live(host) } { cc_drain(request) }
+            assert events.contains("toolcall_start send_to_user toolu_ok")
+            assert events.contains("toolcall_end send_to_user toolu_ok")
+            assert events.ends_with("done toolUse 1")
+            assert reply.stop_reason is StopReason.ToolUse
+            assert reply.blocks.len() == 1u64
+            assert reply.blocks[0].kind is ReplyKind.ToolCall
+            assert reply.blocks[0].name == "send_to_user"
+            let arguments = reply.blocks[0].arguments ?? std.json.Value.Null
+            assert (json_get_plain(arguments, "message") ?? "") == "hello"
+            match rejected {
+                .Some { value: reason } => assert reason is RejectedSendToUser.BareName,
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "claude code reuses a parked process after its tool result returns" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let _ = cc_claude_wrapper(dir)?
+            let _ = cc_scenario(dir, "scenario.jsonl", [
+                "{\"fake\":\"tool-turn\",\"id\":\"toolu_1\",\"name\":\"read\",\"arguments\":{\"q\":\"x\"}}",
+            ])?
+            std.sys.Env.Test.set("FAKE_CLAUDE_SCENARIO", "$dir/scenario.jsonl")
+            std.sys.Env.Test.set("FAKE_CLAUDE_PIDS", "$dir/pids.txt")
+            let host = claude_host_new(cc_paths(dir))
+            let tools: Vec<ToolSpec> = [cc_tool("read", "Read a file", "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}")]
+            let first = cc_request(cc_model(), [cc_user("hi")], tools.clone(), .Some("sess-1"), .None)
+            let second = cc_request(cc_model(), [
+                cc_user("hi"),
+                cc_assistant_call("toolu_1", "read", "{\"q\":\"x\"}"),
+                cc_tool_result("toolu_1", "read", "result text"),
+            ], tools.clone(), .Some("sess-1"), .None)
+            provide { Llm.Live, ClaudeHost.Live(host) } {
+                let (events1, reply1, _) = cc_drain(first)
+                assert events1.contains("toolcall_start read toolu_1")
+                assert events1.ends_with("done toolUse 1")
+                assert reply1.stop_reason is StopReason.ToolUse
+                let (events2, reply2, _) = cc_drain(second)
+                std.test.assert_eq_str("events", events2, "start;text_start;text_delta result text;text_end result text;done stop 1")
+                assert reply2.stop_reason is StopReason.Stop
+                assert reply2.blocks.len() == 1u64
+                assert reply2.blocks[0].body == "result text"
+            }
+            let pids = cc_pids(dir)?
+            assert pids.len() == 1u64
+        }
+    }
+}
+
+test "claude code aborts a running turn and cleans up its child and folders" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let _ = cc_claude_wrapper(dir)?
+            let _ = cc_scenario(dir, "scenario.jsonl", [
+                "{\"fake\":\"raw\",\"line\":\"{\\\"type\\\":\\\"stream_event\\\",\\\"event\\\":{\\\"type\\\":\\\"message_start\\\",\\\"message\\\":{\\\"usage\\\":{}}}}\"}",
+                "{\"fake\":\"raw\",\"line\":\"{\\\"type\\\":\\\"stream_event\\\",\\\"event\\\":{\\\"type\\\":\\\"content_block_start\\\",\\\"index\\\":0,\\\"content_block\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"\\\"}}}\"}",
+                "{\"fake\":\"raw\",\"line\":\"{\\\"type\\\":\\\"stream_event\\\",\\\"event\\\":{\\\"type\\\":\\\"content_block_delta\\\",\\\"index\\\":0,\\\"delta\\\":{\\\"type\\\":\\\"text_delta\\\",\\\"text\\\":\\\"par\\\"}}}\"}",
+                "{\"fake\":\"hold\"}",
+            ])?
+            std.sys.Env.Test.set("FAKE_CLAUDE_SCENARIO", "$dir/scenario.jsonl")
+            std.sys.Env.Test.set("FAKE_CLAUDE_ARGS_OUT", "$dir/args.json")
+            std.sys.Env.Test.set("FAKE_CLAUDE_PIDS", "$dir/pids.txt")
+            let host = claude_host_new(cc_paths(dir))
+            let source: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            let request = cc_request(cc_model(), [cc_user("hi")], [], .None, .Some(source.token()))
+            let events = ""
+            let reply_blocks = 0u64
+            let reply_stop = StopReason.Pending
+            provide { Llm.Live, ClaudeHost.Live(host) } {
+                let stream = Llm.open(request)
+                let out: Vec<str> = []
+                while Llm.next(mut stream) is .Some(event) {
+                    let line = cc_kind(event)
+                    out.push(line.clone())
+                    if line.starts_with("text_delta") { source.cancel() }
+                }
+                reply_blocks = stream.reply.blocks.len()
+                reply_stop = stream.reply.stop_reason
+                if stream.reply.blocks.len() > 0u64 { events = stream.reply.blocks[0].body.clone() }
+                Llm.close(move stream)
+            }
+            std.tasks.CancelSource.close(move source)
+            assert reply_blocks == 1u64
+            assert reply_stop is StopReason.Aborted
+            assert events == "par"
+            let args = cc_read(dir, "args.json")?
+            let cwd = json_get_plain(args.clone(), "cwd") ?? ""
+            assert cwd.len() > 0u64
+            assert !cc_exists(cwd)
+            let private_dir = cwd.replace("/claude-code-cwd-", "/claude-code-private-")
+            assert !cc_exists(private_dir)
+            let pids = cc_pids(dir)?
+            assert pids.len() == 1u64
+            assert !cc_exists("/proc/${pids[0]}")
+        }
+    }
+}
+
+test "side chats without a session id each start a fresh claude process" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let _ = cc_claude_wrapper(dir)?
+            let _ = cc_scenario(dir, "scenario.jsonl", ["{\"fake\":\"text\",\"text\":\"ok\"}"])?
+            std.sys.Env.Test.set("FAKE_CLAUDE_SCENARIO", "$dir/scenario.jsonl")
+            std.sys.Env.Test.set("FAKE_CLAUDE_PIDS", "$dir/pids.txt")
+            let host = claude_host_new(cc_paths(dir))
+            let first = cc_request(cc_model(), [cc_user("hi")], [], .None, .None)
+            let second = cc_request(cc_model(), [cc_user("hi")], [], .None, .None)
+            provide { Llm.Live, ClaudeHost.Live(host) } {
+                let (events1, _, _) = cc_drain(first)
+                std.test.assert_eq_str("events", events1, "start;text_start;text_delta ok;text_end ok;done stop 1")
+                let (events2, _, _) = cc_drain(second)
+                std.test.assert_eq_str("events", events2, "start;text_start;text_delta ok;text_end ok;done stop 1")
+            }
+            let pids = cc_pids(dir)?
+            assert pids.len() == 2u64
+            assert pids[0] != pids[1]
+            assert !cc_exists("/proc/${pids[0]}")
+            assert !cc_exists("/proc/${pids[1]}")
+        }
+    }
+}
+
+test "claude code counts as configured when it is enabled and its CLI is installed" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        cc_env(dir)
+        let _ = cc_claude_wrapper(dir)?
+        let store = key_store_new()?
+        let enabled: Option<std.json.Value> = parse_json("{\"claudeCode\":{\"enabled\":true},\"antigravity\":{\"enabled\":true}}")
+        let disabled: Option<std.json.Value> = parse_json("{\"claudeCode\":{\"enabled\":false},\"antigravity\":{\"enabled\":false}}")
+        let paths = cc_paths(dir)
+        assert key_store_provider_key_present(store, paths.clone(), enabled.clone(), "claude-code")
+        assert !key_store_provider_key_present(store, paths.clone(), disabled.clone(), "claude-code")
+        assert !key_store_provider_key_present(store, paths.clone(), enabled.clone(), "antigravity")
+        std.sys.Env.Test.set("PATH", std.path.join(dir, "empty"))
+        assert !key_store_provider_key_present(store, paths.clone(), enabled.clone(), "claude-code")
+        key_store_close(move store)
+    }
+}
+
+priv fn cc_raw(line: str) -> str {
+    "{\"fake\":\"raw\",\"line\":${write_json_string(line)}}"
+}
+
+priv fn cc_prompt_text(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let stdin = std.sys.Fs.read_text(std.path.join(dir, "stdin.txt"))?
+    for line in std.text.split(stdin, "\n") {
+        let t = js_trim(line.clone()).clone()
+        if t.len() == 0u64 { continue }
+        let v = parse_json(t) ?? std.json.Value.Null
+        if (json_get_istr(v.clone(), "type") ?? "") == "user" {
+            let message = obj_get(v, "message") ?? std.json.Value.Null
+            let content = obj_get(message, "content") ?? std.json.Value.Null
+            let items = json_items(content)
+            let first = items[0u64]
+            return decode_internal_str(json_get_istr(first, "text") ?? "")
+        }
+    }
+    ""
+}
+
+test "claude code merges streamed usage into the reply" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let _ = cc_claude_wrapper(dir)?
+            let _ = cc_scenario(dir, "scenario.jsonl", [
+                cc_raw("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":4}}}}"),
+                cc_raw("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}}"),
+                cc_raw("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}}"),
+                cc_raw("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_stop\",\"index\":0}}"),
+                cc_raw("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}}"),
+                cc_raw("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"}}"),
+            ])?
+            std.sys.Env.Test.set("FAKE_CLAUDE_SCENARIO", "$dir/scenario.jsonl")
+            let host = claude_host_new(cc_paths(dir))
+            let request = cc_request(cc_model(), [cc_user("hi")], [], .None, .None)
+            let (events, reply, _) = provide { Llm.Live, ClaudeHost.Live(host) } { cc_drain(request) }
+            std.test.assert_eq_str("events", events, "start;text_start;text_delta ok;text_end ok;done stop 1")
+            assert reply.usage.input.to_u64() == 10u64
+            assert reply.usage.output.to_u64() == 20u64
+            assert reply.usage.cache_read.to_u64() == 3u64
+            assert reply.usage.cache_write.to_u64() == 4u64
+            assert reply.usage.total_tokens.to_u64() == 37u64
+        }
+    }
+}
+
+test "claude code reports a signed-out CLI and a refusal with its details" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let _ = cc_claude_wrapper(dir)?
+            let _ = cc_scenario(dir, "signed-out.jsonl", [
+                cc_raw("{\"type\":\"assistant\",\"error\":\"authentication_failed\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Not logged in\"}]}}"),
+            ])?
+            let _ = cc_scenario(dir, "refusal.jsonl", [
+                cc_raw("{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":\"cyber\",\"explanation\":\"policy\"}}}"),
+            ])?
+            let host = claude_host_new(cc_paths(dir))
+            std.sys.Env.Test.set("FAKE_CLAUDE_SCENARIO", "$dir/signed-out.jsonl")
+            let request = cc_request(cc_model(), [cc_user("hi")], [], .None, .None)
+            let request2 = cc_request(cc_model(), [cc_user("hi")], [], .None, .None)
+            provide { Llm.Live, ClaudeHost.Live(host) } {
+                let (events, _, _) = cc_drain(request)
+                std.test.assert_eq_str("signed out", events, "error error not signed in blocks=0")
+                std.sys.Env.Test.set("FAKE_CLAUDE_SCENARIO", "$dir/refusal.jsonl")
+                let (events2, _, _) = cc_drain(request2)
+                std.test.assert_eq_str("refusal", events2, "error error The model refused to complete the request (cyber): policy blocks=0")
+            }
+        }
+    }
+}
+
+test "claude code replays a conversation with labelled parts and rewritten tool names" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir)
+            let _ = cc_claude_wrapper(dir)?
+            let _ = cc_scenario(dir, "scenario.jsonl", ["{\"fake\":\"text\",\"text\":\"ok\"}"])?
+            std.sys.Env.Test.set("FAKE_CLAUDE_SCENARIO", "$dir/scenario.jsonl")
+            std.sys.Env.Test.set("FAKE_CLAUDE_STDIN", "$dir/stdin.txt")
+            let host = claude_host_new(cc_paths(dir))
+            let text_block = std.json.object()
+            text_block.push("type", json_str("text"))
+            text_block.push("text", json_str("answer"))
+            let call_block = std.json.object()
+            call_block.push("type", json_str("toolCall"))
+            call_block.push("id", json_str("call_1"))
+            call_block.push("name", json_str("read"))
+            call_block.push("arguments", parse_json("{\"q\":\"x\"}") ?? std.json.Value.Null)
+            let assistant = std.json.object()
+            assistant.push("role", json_str("assistant"))
+            assistant.push("content", json_list([text_block.finish(), call_block.finish()]))
+            assistant.push("api", json_str("claude-code-cli"))
+            assistant.push("provider", json_str("claude-code"))
+            assistant.push("model", json_str("sonnet"))
+            assistant.push("stopReason", json_str("toolUse"))
+            assistant.push("timestamp", json_f64(2.0))
+            let messages: Vec<Message> = [
+                cc_user("question"),
+                parse_message(assistant.finish()),
+                cc_tool_result("call_1", "read", "data"),
+                cc_user("next"),
+            ]
+            let tools: Vec<ToolSpec> = [cc_tool("read", "Read a file", "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}")]
+            let request = cc_request(cc_model(), messages, tools, .None, .None)
+            let (events, _, _) = provide { Llm.Live, ClaudeHost.Live(host) } { cc_drain(request) }
+            std.test.assert_eq_str("events", events, "start;text_start;text_delta ok;text_end ok;done stop 1")
+            let prompt = cc_prompt_text(dir)?
+            std.test.assert_eq_str("prompt", prompt, "[user]\nquestion\n\n[assistant]\nanswer\n\n[tool call mcp__learnharness__read] {\"q\":\"x\"}\n\n[tool result mcp__learnharness__read]\ndata\n\n[user]\nnext")
+        }
+    }
+}

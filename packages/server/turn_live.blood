@@ -368,7 +368,7 @@ pub fn turn_compaction_job(paths: core.Paths, key_store: core.KeyStore, chat: st
     let dictation = load_dictation_or_empty(paths.shared_data_dir)
     let defaults = load_defaults_or_empty(paths.shared_data_dir)
     let user_settings = core.read_settings(paths, dictation)
-    let target = match core.resolve_turn(paths, key_store, user_settings, defaults, dictation, Vec.new<core.Model>(), core.TurnRequest.Conversation { chat_settings: record.settings() }) {
+    let target = match core.resolve_turn(paths, key_store, user_settings, defaults, dictation, core.antigravity_models(key_store.clis), core.TurnRequest.Conversation { chat_settings: record.settings() }) {
         .Ok { value } => value,
         .Err { .. } => return .None,
     }
@@ -414,7 +414,7 @@ fn turn_save_compaction(data_dir: str, data_lock: view std.sync.Mutex<()>, bus: 
 
 // Runs the chat's compaction. The caller has claimed it.
 fn turn_compact_claimed(paths: core.Paths, key_store: core.KeyStore, data_lock: view std.sync.Mutex<()>, bus: core.EventBus, waker: view std.sys.Waker, chat_id: str, cancel: std.tasks.CancelToken, pending: Vec<std.json.Value>)
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Stdio } {
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Stdio, core.ClaudeHost } {
     let chat: str = core.decode_internal_str(chat_id)
     let job: core.CompactionJob = match turn_compaction_job(paths, key_store, chat, pending) {
         .Some { value } => value,
@@ -484,7 +484,7 @@ fn turn_prepare(paths: core.Paths, key_store: core.KeyStore, job: TurnJob) -> Re
     let dictation = load_dictation_or_empty(paths.shared_data_dir)
     let defaults = load_defaults_or_empty(paths.shared_data_dir)
     let user_settings = core.read_settings(paths, dictation)
-    let target = match core.resolve_turn(paths, key_store, user_settings, defaults, dictation, Vec.new<core.Model>(), core.TurnRequest.Conversation { chat_settings: record.settings() }) {
+    let target = match core.resolve_turn(paths, key_store, user_settings, defaults, dictation, core.antigravity_models(key_store.clis), core.TurnRequest.Conversation { chat_settings: record.settings() }) {
         .Ok { value } => value,
         .Err { .. } => return .Err("The selected model is unavailable."),
     }
@@ -556,7 +556,7 @@ fn turn_run_loop(
     stop: std.tasks.CancelToken,
     log: view std.sync.Mutex<TurnLog>,
     busy: std.sync.Shared<std.sync.Atomic<u32>>,
-) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Process } {
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Process, core.ClaudeHost } {
     let chat: str = core.decode_internal_str(job.chat_id)
     let gate = core.create_practice_gate(data_dir, chat)
     let control = core.AgentControl.new()
@@ -595,7 +595,7 @@ fn turn_run_agent(
     plans: view std.sync.Shared<PlanLink>,
     log: view std.sync.Mutex<TurnLog>,
     busy: std.sync.Shared<std.sync.Atomic<u32>>,
-) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Process } {
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Process, core.ClaudeHost } {
     let chat: str = core.decode_internal_str(job.chat_id)
     let transcript: Vec<core.Message> = plan.transcript.clone()
     provide { http.Client.Reactor(core.transport_client_config(core.agent_trust(plan.config.target))), tls.Unaudited } {
@@ -706,7 +706,7 @@ fn turn_settle(
 pub layer LiveTurnRunner(
     move paths: core.Paths,
     move busy: std.sync.Shared<std.sync.Atomic<u32>>,
-): TurnRunner needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Stdio, std.sys.Process } {
+): TurnRunner needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Stdio, std.sys.Process, core.ClaudeHost } {
     defer turn_release_busy(move busy)
     fn ready() -> bool { true }
 
