@@ -131,10 +131,12 @@ fn sttw_sample_job() -> SttUploadJob {
     let pcm: Vec<u8> = Vec.new()
     pcm.push_bytes(std.bytes.of_str("abcd").view_of())
     SttUploadJob {
+        engine: "custom",
         endpoint: "http://127.0.0.1:1/v1/audio/transcriptions",
         model: "whisper-1",
         language_hint: .None,
         api_key: .None,
+        trust: core.EndpointTrust.Configured,
         pcm,
     }
 }
@@ -302,6 +304,213 @@ test "a disconnected queued upload frees its slot for a new upload" {
             provide { std.sys.Env.Snapshot, TrtRunner(fake.share()), core.ClaudeHost.Unavailable } {
                 scope {
                     let client = fork { sttw_drive_queue_release(port, fake_port, endpoint, state.stt)? }
+                    let served: Result<u8, str> = try {
+                        run_server(listener, watcher, local, "127.0.0.1:${port}", resolve_config(dir), streams, state, key_store)?
+                    } catch {
+                        std.sys.IoError { .. } => .Err("io"),
+                    }
+                    std.tasks.Task.join(move client)?
+                    assert served is .Ok(_)
+                }
+            }
+        }
+    }
+}
+
+fn sttw_http_reply(status_line: str, body: str) -> str {
+    "HTTP/1.1 $status_line\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+fn sttw_accept_json(listener: std.os.Fd) -> (std.os.Fd, str) from {} needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError } {
+    let peer: std.os.Fd = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move peer)
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).ends_with("}") {
+        if std.sys.Net.recv(peer, mut got)? == 0 { std.test.fail_msg("json request ended early") }
+    }
+    (peer, std.text.from_utf8_lossy(got.view_of()))
+}
+
+fn sttw_accept_multipart(listener: std.os.Fd) -> (std.os.Fd, str) from {} needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError } {
+    let peer: std.os.Fd = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move peer)
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).ends_with("--\r\n") {
+        if std.sys.Net.recv(peer, mut got)? == 0 { std.test.fail_msg("multipart request ended early") }
+    }
+    (peer, std.text.from_utf8_lossy(got.view_of()))
+}
+
+fn sttw_send_raw(port: u16, req: str) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, std.bytes.of_str(req).view_of())?
+    client
+}
+
+fn sttw_abandon_get(port: u16, listener: std.os.Fd) -> std.os.Fd from {} needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError } {
+    let client = sttw_send_raw(port, "GET /api/stt/token HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")?
+    defer std.sys.Net.close_quiet(move client)
+    let (peer, _) = sttw_accept_json(listener)?
+    peer
+}
+
+fn sttw_drive_cloud(dir: str, port: u16, listener: std.os.Fd, host: view SttHost) needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, std.test.Asserts, http.Client, std.sys.Signals.TestControl } fails { std.sys.IoError } {
+    for _ in 0u64..2000u64 {
+        if stt_host_enabled(host) { break }
+        try { std.tasks.sleep(std.time.millis(2i64))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+
+    // 1. GET /api/stt/token runs off the server loop and sends expected request shape.
+    let c_dg = sttw_send_raw(port, "GET /api/stt/token HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")?
+    defer std.sys.Net.close_quiet(move c_dg)
+    let (p_dg, req_dg) = sttw_accept_json(listener)?
+    defer std.sys.Net.close_quiet(move p_dg)
+    assert req_dg.starts_with("POST /v1/auth/grant HTTP/1.1\r\n")
+    assert std.text.lower(req_dg).contains("\r\nauthorization: token dg-fake-secret-9999\r\n")
+    assert std.text.lower(req_dg).contains("\r\ncontent-type: application/json\r\n")
+    assert req_dg.ends_with("\r\n\r\n{\"ttl_seconds\":300}")
+    let jobs_during_dg: u16 = try { http.Client.get("http://127.0.0.1:${port}/api/jobs?chatId=chat_a")?.status } catch { _ => 0u16 }
+    std.test.assert_eq("answered during dg token", jobs_during_dg, 200u16)
+    std.sys.Net.send(p_dg, std.bytes.of_str(sttw_http_reply("200 OK", "{\"access_token\":\"tok-123\"}")).view_of())?
+    let rep_dg = sttw_read_to_end(c_dg)?
+    assert rep_dg.starts_with("HTTP/1.1 200 ")
+    assert !std.text.lower(rep_dg).contains("cache-control: no-store")
+    assert rep_dg.ends_with("\r\n\r\n{\"token\":\"tok-123\"}")
+
+    // 2. HEAD /api/stt/token with key present refuses cleanly without hanging or blocking.
+    let c_head = sttw_send_raw(port, "HEAD /api/stt/token HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")?
+    defer std.sys.Net.close_quiet(move c_head)
+    let rep_head = sttw_read_to_end(c_head)?
+    assert rep_head.starts_with("HTTP/1.1 405 ")
+    assert std.text.lower(rep_head).contains("\r\nallow: get\r\n")
+    assert rep_head.ends_with("\r\n\r\n")
+
+    // 3. Deepgram 500 redacts key; 403 gives role hint; client disconnect cancels outbound call.
+    let c_dg500 = sttw_send_raw(port, "GET /api/stt/token HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")?
+    defer std.sys.Net.close_quiet(move c_dg500)
+    let (p_dg500, _) = sttw_accept_json(listener)?
+    defer std.sys.Net.close_quiet(move p_dg500)
+    std.sys.Net.send(p_dg500, std.bytes.of_str(sttw_http_reply("500 Internal Server Error", "echo Token dg-fake-secret-9999")).view_of())?
+    let rep_dg500 = sttw_read_to_end(c_dg500)?
+    assert rep_dg500.starts_with("HTTP/1.1 502 ")
+    assert !rep_dg500.contains("dg-fake-secret-9999")
+    assert rep_dg500.ends_with("\r\n\r\n{\"message\":\"Deepgram token grant failed (500): echo [redacted]\"}")
+
+    let c_dg403 = sttw_send_raw(port, "GET /api/stt/token HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")?
+    defer std.sys.Net.close_quiet(move c_dg403)
+    let (p_dg403, _) = sttw_accept_json(listener)?
+    defer std.sys.Net.close_quiet(move p_dg403)
+    std.sys.Net.send(p_dg403, std.bytes.of_str(sttw_http_reply("403 Forbidden", "bad dg-fake-secret-9999")).view_of())?
+    let rep_dg403 = sttw_read_to_end(c_dg403)?
+    assert rep_dg403.starts_with("HTTP/1.1 502 ")
+    assert rep_dg403.contains("Member role (or higher)")
+    assert !rep_dg403.contains("dg-fake-secret-9999")
+
+    let p_dg_drop = sttw_abandon_get(port, listener)?
+    defer std.sys.Net.close_quiet(move p_dg_drop)
+    std.test.assert_eq_str("dg cancelled on disconnect", sttw_read_to_end(p_dg_drop)?, "")
+
+    // 4. POST /api/stt/transcribe/openai runs off-loop, sends Bearer + gpt-transcribe + WAV, handles 200 and 429.
+    std.sys.Fs.write("${dir}/settings.json", std.bytes.of_str("{\"version\":1,\"dictation\":{\"engine\":\"openai\",\"language\":\"en-US\"}}"))?
+    let oa_cfg = "{\"engine\":\"openai\",\"language\":\"en-US\",\"customBaseUrl\":\"\",\"customModel\":\"\",\"groqModel\":\"whisper-large-v3-turbo\"}"
+    let oa_req = "POST /api/stt/transcribe/openai HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nX-Dictation-Config: $oa_cfg\r\nContent-Length: 4\r\n\r\nabcd"
+    let c_oa = sttw_send_raw(port, oa_req.clone())?
+    defer std.sys.Net.close_quiet(move c_oa)
+    let (p_oa, req_oa) = sttw_accept_multipart(listener)?
+    defer std.sys.Net.close_quiet(move p_oa)
+    assert req_oa.starts_with("POST /v1/audio/transcriptions HTTP/1.1\r\n")
+    assert std.text.lower(req_oa).contains("\r\nauthorization: bearer sk-openai-fake-1234\r\n")
+    assert req_oa.contains("name=\"model\"\r\n\r\ngpt-transcribe\r\n")
+    assert req_oa.contains("name=\"response_format\"\r\n\r\njson\r\n")
+    assert req_oa.contains("name=\"language\"\r\n\r\nen\r\n")
+    assert req_oa.contains("filename=\"dictation.wav\"")
+    let jobs_during_oa: u16 = try { http.Client.get("http://127.0.0.1:${port}/api/jobs?chatId=chat_a")?.status } catch { _ => 0u16 }
+    std.test.assert_eq("answered during openai", jobs_during_oa, 200u16)
+    std.sys.Net.send(p_oa, std.bytes.of_str(sttw_http_reply("200 OK", "{\"text\":\"hello openai\"}")).view_of())?
+    let rep_oa = sttw_read_to_end(c_oa)?
+    assert rep_oa.starts_with("HTTP/1.1 200 ")
+    assert std.text.lower(rep_oa).contains("cache-control: no-store")
+    assert rep_oa.ends_with("\r\n\r\n{\"text\":\"hello openai\"}")
+
+    let c_oa429 = sttw_send_raw(port, oa_req)?
+    defer std.sys.Net.close_quiet(move c_oa429)
+    let (p_oa429, _) = sttw_accept_multipart(listener)?
+    defer std.sys.Net.close_quiet(move p_oa429)
+    std.sys.Net.send(p_oa429, std.bytes.of_str(sttw_http_reply("429 Too Many Requests", "{\"error\":{\"code\":\"credit_balance_exhausted\",\"message\":\"leak sk-openai-fake-1234\"}}")).view_of())?
+    let rep_oa429 = sttw_read_to_end(c_oa429)?
+    assert rep_oa429.starts_with("HTTP/1.1 502 ")
+    assert !rep_oa429.contains("sk-openai-fake-1234")
+    assert !rep_oa429.contains("leak ")
+    assert rep_oa429.ends_with("\r\n\r\n{\"message\":\"OpenAI API credits exhausted (429). Add credits to your API billing account before recording again.\"}")
+
+    // 5. POST /api/stt/transcribe/groq sends Bearer + groq model, omits language on multi, hides upstream error body.
+    std.sys.Fs.write("${dir}/settings.json", std.bytes.of_str("{\"version\":1,\"dictation\":{\"engine\":\"groq\",\"language\":\"multi\",\"groqModel\":\"whisper-large-v3\"}}"))?
+    let gq_cfg = "{\"engine\":\"groq\",\"language\":\"multi\",\"customBaseUrl\":\"\",\"customModel\":\"\",\"groqModel\":\"whisper-large-v3\"}"
+    let gq_req = "POST /api/stt/transcribe/groq HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nX-Dictation-Config: $gq_cfg\r\nContent-Length: 4\r\n\r\nabcd"
+    let c_gq = sttw_send_raw(port, gq_req.clone())?
+    defer std.sys.Net.close_quiet(move c_gq)
+    let (p_gq, req_gq) = sttw_accept_multipart(listener)?
+    defer std.sys.Net.close_quiet(move p_gq)
+    assert req_gq.starts_with("POST /openai/v1/audio/transcriptions HTTP/1.1\r\n")
+    assert std.text.lower(req_gq).contains("\r\nauthorization: bearer gsk-groq-fake-5678\r\n")
+    assert req_gq.contains("name=\"model\"\r\n\r\nwhisper-large-v3\r\n")
+    assert !req_gq.contains("name=\"language\"")
+    std.sys.Net.send(p_gq, std.bytes.of_str(sttw_http_reply("200 OK", "{\"text\":\"hello groq\"}")).view_of())?
+    let rep_gq = sttw_read_to_end(c_gq)?
+    assert rep_gq.starts_with("HTTP/1.1 200 ")
+    assert rep_gq.ends_with("\r\n\r\n{\"text\":\"hello groq\"}")
+
+    let c_gq500 = sttw_send_raw(port, gq_req)?
+    defer std.sys.Net.close_quiet(move c_gq500)
+    let (p_gq500, _) = sttw_accept_multipart(listener)?
+    defer std.sys.Net.close_quiet(move p_gq500)
+    std.sys.Net.send(p_gq500, std.bytes.of_str(sttw_http_reply("500 Internal Server Error", "secret gsk-groq-fake-5678")).view_of())?
+    let rep_gq500 = sttw_read_to_end(c_gq500)?
+    assert rep_gq500.starts_with("HTTP/1.1 502 ")
+    assert !rep_gq500.contains("gsk-groq-fake-5678")
+    assert rep_gq500.ends_with("\r\n\r\n{\"message\":\"Groq transcription failed (500).\"}")
+
+    std.sys.Signals.Test.inject(std.sys.Signal.Term)
+}
+
+test "deepgram token, openai and groq batch stt run off the server loop and redact keys" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, std.sys.Signals.Test, std.sys.Env.Test, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("stt_cloud")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+            std.sys.Env.Test.set("LH_DATA_DIR", dir)
+            std.sys.Env.Test.set("LH_AUTH_FILE", "${dir}/auth.json")
+            let local: u32 = std.sys.Ipv4Addr.parse("127.0.0.1")?.bits()
+            let endpoint = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?
+            defer std.sys.Net.close_quiet(move endpoint)
+            let fake_port: u16 = std.sys.Net.local_port(endpoint)?
+            sttw_setup(dir, fake_port)?
+            std.sys.Fs.write("${dir}/auth.json", std.bytes.of_str("{\"DEEPGRAM_API_KEY\":\"dg-fake-secret-9999\",\"OPENAI_API_KEY\":\"  sk-openai-fake-1234  \",\"GROQ_API_KEY\":\"  gsk-groq-fake-5678  \"}"))?
+            let listener = http.listen_on(local, 0u16)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let watcher = std.sys.Signals.open([std.sys.Signal.Term])?
+            defer close_watch_quiet(move watcher)
+            let key_store = core.key_store_new()?
+            defer core.key_store_close(move key_store)
+            let state = server_state_new(trt_paths(dir))
+            defer server_state_close(move state)
+            stt_host_set_test_endpoints(state.stt, .Some(SttCloudEndpoints {
+                deepgram: "http://127.0.0.1:${fake_port}/v1/auth/grant",
+                openai: "http://127.0.0.1:${fake_port}/v1/audio/transcriptions",
+                groq: "http://127.0.0.1:${fake_port}/openai/v1/audio/transcriptions",
+                trust: core.EndpointTrust.Configured,
+            }))
+            let streams = event_streams_new(core.new(64u64))
+            defer event_streams_close(move streams)
+            let fake = trt_fake_new()
+            defer std.sync.Shared.release_mutex(move fake)
+            provide { std.sys.Env.Snapshot, TrtRunner(fake.share()), core.ClaudeHost.Unavailable } {
+                scope {
+                    let client = fork { sttw_drive_cloud(dir, port, endpoint, state.stt)? }
                     let served: Result<u8, str> = try {
                         run_server(listener, watcher, local, "127.0.0.1:${port}", resolve_config(dir), streams, state, key_store)?
                     } catch {

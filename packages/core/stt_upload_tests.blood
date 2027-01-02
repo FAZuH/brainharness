@@ -9,10 +9,19 @@ priv fn stt_stub_upload(status: u16, body: str) -> SttUpload needs { std.sys.Ran
 priv fn stt_outcome(result: SttUpload) -> str {
     match result {
         .Text { text } => "text $text",
-        .HttpError { status } => "http $status",
+        .HttpError { status, body } => if body.len() > 0 { "http $status:$body" } else { "http $status" },
         .InvalidResponse => "invalid",
         .Timeout => "timeout",
         .Failed => "failed",
+    }
+}
+
+priv fn dg_outcome(result: DeepgramGrant) -> str {
+    match result {
+        .Token { token } => "token $token",
+        .HttpError { status, detail } => if detail.len() > 0 { "http $status:$detail" } else { "http $status" },
+        .EmptyToken => "empty",
+        .Unreachable { detail } => if detail.len() > 0 { "unreachable:$detail" } else { "unreachable" },
     }
 }
 
@@ -49,5 +58,155 @@ test "stt_upload sends the key to the configured endpoint only when there is one
         assert sent.len() == 2
         assert sent[0].headers.get("authorization") == .Some("Bearer sk-test")
         assert sent[1].headers.get("authorization") is .None
+    }
+}
+
+test "deepgram_grant_token maps replies, redacts keys, refuses redirects and public HTTP" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/grant", 200u16, "\u{FEFF}{\"access_token\":\"jwt-abc\"}")
+        std.test.assert_eq_str("ok", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)), "token jwt-abc")
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].headers.get("authorization") == .Some("Token dg-secret-key")
+        assert sent[0].headers.get("content-type") == .Some("application/json")
+        let sent_body: str = match sent[0].body {
+            http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+            http.ClientBody.Text { data } => data.clone(),
+            http.ClientBody.Json { data } => data.clone(),
+            http.ClientBody.Empty => "",
+        }
+        std.test.assert_eq_str("ttl body", sent_body, "{\"ttl_seconds\":300}")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/grant", 200u16, "{\"access_token\":\"\"}")
+        std.test.assert_eq_str("empty str", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)), "empty")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/grant", 200u16, "{\"access_token\":123}")
+        std.test.assert_eq_str("num token", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)), "empty")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/grant", 200u16, "[]")
+        std.test.assert_eq_str("array", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)), "empty")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/grant", 200u16, "null")
+        std.test.assert_eq_str("null", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)), "unreachable")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/grant", 200u16, "not json")
+        std.test.assert_eq_str("bad json", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)), "unreachable")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/grant", 302u16, "")
+        std.test.assert_eq_str("redirect", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)), "unreachable")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/grant", 401u16, "secret dg-secret-key")
+        std.test.assert_eq_str("401 drops body", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)), "http 401")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/grant", 403u16, "secret dg-secret-key")
+        std.test.assert_eq_str("403 drops body", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)), "http 403")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/grant", 500u16, "bad Token dg-secret-key and dg-secret-key")
+        std.test.assert_eq_str("500 redacted", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)), "http 500:bad [redacted] and [redacted]")
+
+        let huge: str = "{\"access_token\":\""
+        for _ in 0..70000u64 { huge.push_byte('a') }
+        huge.push("\"}")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/grant", 200u16, huge)
+        std.test.assert_eq_str("200 too large", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)), "unreachable")
+
+        // Public trust rejects cleartext HTTP and private IPs before any request is sent.
+        let before_pub: u64 = http.ClientStubCtrl.requests().len()
+        http.ClientStubCtrl.clear_routes()
+        std.test.assert_eq_str("public http", dg_outcome(deepgram_grant_token_direct("http://api.deepgram.com/v1/auth/grant", "dg-secret-key", EndpointTrust.Public)), "unreachable")
+        std.test.assert_eq_str("public loopback", dg_outcome(deepgram_grant_token_direct("https://127.0.0.1/v1/auth/grant", "dg-secret-key", EndpointTrust.Public)), "unreachable")
+        assert http.ClientStubCtrl.requests().len() == before_pub
+
+        // Header injection in key is rejected without leaking the key.
+        std.test.assert_eq_str("crlf key", dg_outcome(deepgram_grant_token_direct("http://127.0.0.1:9/v1/auth/grant", "bad\r\nX-Injected: 1", EndpointTrust.Configured)), "unreachable")
+    }
+}
+
+test "stt_upload_batch reads bounded OpenAI error bodies and skips Groq error bodies" {
+    provide { std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/audio/transcriptions", 429u16, "\u{FEFF}{\"error\":{\"code\":\"credit_balance_exhausted\",\"message\":\"sk-openai-secret\"}}")
+        let oa = stt_upload_batch_direct("http://127.0.0.1:9/v1/audio/transcriptions", "gpt-transcribe", .Some("en"), .Some("sk-openai-secret"), b"RIFF", EndpointTrust.Configured, true)
+        std.test.assert_eq_str("openai 429 redacted", stt_outcome(oa), "http 429:{\"error\":{\"code\":\"credit_balance_exhausted\",\"message\":\"[redacted]\"}}")
+
+        // Oversized OpenAI error body (> 16384 bytes) falls back to empty body.
+        let big: str = "{\"error\":{\"code\":\"credit_balance_exhausted\",\"pad\":\""
+        for _ in 0..16400u64 { big.push_byte('x') }
+        big.push("\"}}")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/audio/transcriptions", 429u16, big)
+        let oa_big = stt_upload_batch_direct("http://127.0.0.1:9/v1/audio/transcriptions", "gpt-transcribe", .Some("en"), .Some("sk-openai-secret"), b"RIFF", EndpointTrust.Configured, true)
+        std.test.assert_eq_str("openai 429 oversized", stt_outcome(oa_big), "http 429")
+
+        // OpenAI 500 does not read error body.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/audio/transcriptions", 500u16, "{\"error\":{\"code\":\"model_not_found\"}}")
+        let oa_500 = stt_upload_batch_direct("http://127.0.0.1:9/v1/audio/transcriptions", "gpt-transcribe", .Some("en"), .Some("sk-openai-secret"), b"RIFF", EndpointTrust.Configured, true)
+        std.test.assert_eq_str("openai 500 drops body", stt_outcome(oa_500), "http 500")
+
+        // Groq 429 does not read error body.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/openai/v1/audio/transcriptions", 429u16, "{\"error\":{\"code\":\"credit_balance_exhausted\"}}")
+        let gq = stt_upload_batch_direct("http://127.0.0.1:9/openai/v1/audio/transcriptions", "whisper-large-v3-turbo", .Some("en"), .Some("gsk-secret"), b"RIFF", EndpointTrust.Configured, false)
+        std.test.assert_eq_str("groq 429 drops body", stt_outcome(gq), "http 429")
+
+        // Public trust rejects cleartext HTTP and private IPs before any I/O.
+        let before_pub: u64 = http.ClientStubCtrl.requests().len()
+        http.ClientStubCtrl.clear_routes()
+        let pub_http = stt_upload_batch_direct("http://api.openai.com/v1/audio/transcriptions", "gpt-transcribe", .Some("en"), .Some("sk-openai-secret"), b"RIFF", EndpointTrust.Public, true)
+        std.test.assert_eq_str("public http", stt_outcome(pub_http), "failed")
+        let pub_ip = stt_upload_batch_direct("https://127.0.0.1/v1/audio/transcriptions", "gpt-transcribe", .Some("en"), .Some("sk-openai-secret"), b"RIFF", EndpointTrust.Public, true)
+        std.test.assert_eq_str("public ip", stt_outcome(pub_ip), "failed")
+        assert http.ClientStubCtrl.requests().len() == before_pub
+    }
+}
+
+priv fn stt_serve_slow_error(listener: std.os.Fd, status_line: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(peer, mut sink)?
+    let head: str = "HTTP/1.1 $status_line\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 500\r\n\r\n{\"error\":"
+    let _ = std.sys.Net.send(peer, std.bytes.of_str(head).view_of())?
+    let wait_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Net.recv(peer, mut wait_buf)? > 0 {}
+}
+
+test "deepgram and openai error body watchdogs return status without hanging" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            scope {
+                let server = fork {
+                    try { stt_serve_slow_error(listener, "500 Internal Server Error")? } catch { std.sys.IoError { .. } => {} }
+                    try { stt_serve_slow_error(listener, "429 Too Many Requests")? } catch { std.sys.IoError { .. } => {} }
+                }
+                let dg_start: u64 = std.sys.Clock.now()
+                let dg = deepgram_grant_token("http://127.0.0.1:${port}/v1/auth/grant", "dg-secret-key", EndpointTrust.Configured)
+                let dg_elapsed: u64 = std.sys.Clock.now() - dg_start
+                std.test.assert_eq_str("dg slow 500", dg_outcome(dg), "http 500:{\"error\":")
+                assert dg_elapsed >= 2_500_000_000u64 && dg_elapsed < 4_800_000_000u64
+
+                let oa_start: u64 = std.sys.Clock.now()
+                let oa = stt_upload_batch("http://127.0.0.1:${port}/v1/audio/transcriptions", "gpt-transcribe", .Some("en"), .Some("sk-openai-secret"), b"RIFF", EndpointTrust.Configured, true)
+                let oa_elapsed: u64 = std.sys.Clock.now() - oa_start
+                std.test.assert_eq_str("oa slow 429", stt_outcome(oa), "http 429")
+                assert oa_elapsed >= 2_500_000_000u64 && oa_elapsed < 4_800_000_000u64
+                std.tasks.Task.join_ok<()>(move server)
+            }
+        }
     }
 }

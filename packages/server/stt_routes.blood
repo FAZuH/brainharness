@@ -11,8 +11,8 @@ namespace server
 //   - packages/server/src/runtime/batch-stt.ts
 //   - packages/server/src/handlers/routes/stt/transcribe/[engine]/route.ts
 //
-// Only the custom transcription endpoint is called. Search, Deepgram, OpenAI
-// and Groq calls stay behind clearly named seams.
+// Only Search stays behind a named seam. Deepgram token minting and OpenAI,
+// Groq and custom batch transcription run on the bounded off-loop worker pool.
 // Local speech-to-text (parakeet / /api/stt/local*) is dropped.
 
 pub const CUSTOM_STT_MAX_BODY_BYTES: u64 = 32_768u64
@@ -379,6 +379,21 @@ priv fn custom_stt_key_mutation_inner(paths: core.Paths, method: http.Method, he
 
 // ─── /api/stt/token ──────────────────────────────────────────────────────────
 
+// Test-only override for cloud STT endpoints. Production configuration never
+// constructs or populates this.
+pub struct SttCloudEndpoints {
+    pub deepgram: str,
+    pub openai: str,
+    pub groq: str,
+    pub trust: core.EndpointTrust,
+}
+
+pub struct DeepgramTokenJob {
+    pub endpoint: str,
+    pub api_key: str,
+    pub trust: core.EndpointTrust,
+}
+
 pub enum DeepgramGrantResult {
     Token { token: str },
     HttpError { status: u16, detail: str },
@@ -386,10 +401,13 @@ pub enum DeepgramGrantResult {
     Unreachable { detail: str },
 }
 
-// Seam for POST https://api.deepgram.com/v1/auth/grant. Real network calls
-// to speech providers are not approved in this step.
-priv fn deepgram_grant_token_seam(_api_key: str) -> DeepgramGrantResult {
-    DeepgramGrantResult.Unreachable { detail: "" }
+priv fn deepgram_grant_from_core(result: core.DeepgramGrant) -> DeepgramGrantResult {
+    match result {
+        .Token { token } => DeepgramGrantResult.Token { token: token.clone() },
+        .HttpError { status, detail } => DeepgramGrantResult.HttpError { status, detail: detail.clone() },
+        .EmptyToken => DeepgramGrantResult.EmptyToken,
+        .Unreachable { detail } => DeepgramGrantResult.Unreachable { detail: detail.clone() },
+    }
 }
 
 pub fn format_deepgram_token_grant_error(status: u16, detail: str) -> str {
@@ -407,7 +425,7 @@ priv fn stt_token_from_result(result: DeepgramGrantResult) -> http.Response {
     match result {
         .Token { token } => {
             let o = std.json.object()
-            o.push("token", core.json_str(core.encode_plain_str(token)))
+            o.push("token", core.json_str(token))
             json_response(200u16, o.finish())
         },
         .HttpError { status, detail } => {
@@ -421,15 +439,35 @@ priv fn stt_token_from_result(result: DeepgramGrantResult) -> http.Response {
     }
 }
 
-priv fn stt_token_get(paths: core.Paths, key_store: core.KeyStore) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+pub fn stt_token_busy_response() -> http.Response {
+    stt_message_plain(503u16, "Deepgram unreachable")
+}
+
+pub fn stt_run_token_live(job: DeepgramTokenJob) -> http.Response needs { http.Client, std.tasks.Tasks } {
+    stt_token_from_result(deepgram_grant_from_core(core.deepgram_grant_token(job.endpoint, job.api_key, job.trust)))
+}
+
+priv fn stt_run_token_direct(job: DeepgramTokenJob) -> http.Response needs { http.Client } {
+    stt_token_from_result(deepgram_grant_from_core(core.deepgram_grant_token_direct(job.endpoint, job.api_key, job.trust)))
+}
+
+pub fn stt_token_step(paths: core.Paths, key_store: core.KeyStore, method: http.Method, path: str, cloud_endpoints: Option<SttCloudEndpoints>) -> Option<SttStep> needs { std.sys.Fs, std.sys.Env } {
+    if stt_strip_trailing_slash(path) != "/api/stt/token" { return .None }
+    if !(method is http.Method.Get) && !(method is http.Method.Head) {
+        return .Some(stt_reply(http.Response.empty(404u16)))
+    }
     let key = match core.key_store_key_value(key_store, paths, "DEEPGRAM_API_KEY") {
         .Some { value } => value,
-        .None => return stt_message_plain(503u16, DEEPGRAM_MISSING_KEY_MSG),
+        .None => return .Some(stt_reply(stt_message_plain(503u16, DEEPGRAM_MISSING_KEY_MSG))),
     }
     if key.len() == 0u64 {
-        return stt_message_plain(503u16, DEEPGRAM_MISSING_KEY_MSG)
+        return .Some(stt_reply(stt_message_plain(503u16, DEEPGRAM_MISSING_KEY_MSG)))
     }
-    stt_token_from_result(deepgram_grant_token_seam(key))
+    let (endpoint, trust): (str, core.EndpointTrust) = match cloud_endpoints {
+        .Some { value } => (value.deepgram.clone(), value.trust),
+        .None => (core.DEEPGRAM_GRANT_URL, core.EndpointTrust.Public),
+    }
+    .Some(SttStep.Token { job: DeepgramTokenJob { endpoint, api_key: key, trust } })
 }
 
 // ─── /api/stt/transcribe/:engine ─────────────────────────────────────────────
@@ -450,28 +488,21 @@ pub enum BatchSttResult {
     Failed,
 }
 
-priv fn transcribe_custom(endpoint: str, model: str, language_hint: Option<str>, api_key: Option<str>, pcm: [u8]) -> BatchSttResult needs { std.sys.Random, http.Client } {
-    let wav = build_wav_pcm16_mono_16khz(pcm)
-    let upload = core.stt_upload(endpoint, model, language_hint, api_key, wav.view_of(), core.EndpointTrust.Configured)
+priv fn batch_result_from_core(upload: core.SttUpload) -> BatchSttResult {
     match upload {
-        .Text { text } => BatchSttResult.Text { text },
-        .HttpError { status } => BatchSttResult.HttpError { status, body: "" },
+        .Text { text } => BatchSttResult.Text { text: text.clone() },
+        .HttpError { status, body } => BatchSttResult.HttpError { status, body: body.clone() },
         .InvalidResponse => BatchSttResult.InvalidResponse,
         .Timeout => BatchSttResult.Timeout,
         .Failed => BatchSttResult.Failed,
     }
 }
 
-// Seam for OpenAI/Groq POST /audio/transcriptions. Real network calls
-// to speech providers are not approved in this step.
-priv fn transcribe_batch_seam(_engine: str, _endpoint: str, _model: str, _language_hint: Option<str>, _api_key: Option<str>, _pcm: [u8]) -> BatchSttResult {
-    BatchSttResult.Failed
-}
-
 pub fn format_openai_transcription_error(status: u16, error_body: str) -> str {
     let code: Option<str> = .None
     let typ: Option<str> = .None
-    match core.parse_json(error_body) {
+    let text: str = if error_body.starts_with("\u{FEFF}") { error_body[3..error_body.len()].clone() } else { error_body.clone() }
+    match core.parse_json(text) {
         .Some { value } => {
             if value.is_object() {
                 match core.obj_get_obj(value, "error") {
@@ -613,10 +644,20 @@ priv fn batch_engine_label(engine: str) -> str {
     "Custom transcription server"
 }
 
-priv fn batch_engine_endpoint(engine: str, custom_base_url: str) -> str {
-    if engine == "openai" { return "https://api.openai.com/v1/audio/transcriptions" }
-    if engine == "groq" { return "https://api.groq.com/openai/v1/audio/transcriptions" }
-    "${custom_base_url}/audio/transcriptions"
+priv fn batch_engine_target(engine: str, custom_base_url: str, cloud_endpoints: Option<SttCloudEndpoints>) -> (str, core.EndpointTrust) {
+    if engine == "openai" {
+        return match cloud_endpoints {
+            .Some { value } => (value.openai.clone(), value.trust),
+            .None => (core.OPENAI_STT_URL, core.EndpointTrust.Public),
+        }
+    }
+    if engine == "groq" {
+        return match cloud_endpoints {
+            .Some { value } => (value.groq.clone(), value.trust),
+            .None => (core.GROQ_STT_URL, core.EndpointTrust.Public),
+        }
+    }
+    ("${custom_base_url}/audio/transcriptions", core.EndpointTrust.Configured)
 }
 
 priv fn batch_engine_model(engine: str, config: RecordingConfig) -> str {
@@ -644,18 +685,21 @@ priv fn batch_result_response(engine: str, label: str, result: BatchSttResult) -
     }
 }
 
-// A checked recording still to be sent to the custom endpoint.
+// A checked recording still to be sent to a batch transcription endpoint.
 pub struct SttUploadJob {
+    pub engine: str,
     pub endpoint: str,
     pub model: str,
     pub language_hint: Option<str>,
     pub api_key: Option<str>,
+    pub trust: core.EndpointTrust,
     pub pcm: Vec<u8>,
 }
 
 pub enum SttStep {
     Reply { response: http.Response },
     Upload { job: SttUploadJob },
+    Token { job: DeepgramTokenJob },
 }
 
 pub fn stt_busy_response() -> http.Response {
@@ -666,13 +710,21 @@ priv fn stt_reply(move response: http.Response) -> SttStep {
     SttStep.Reply { response }
 }
 
-// Blocks until the endpoint replies.
-pub fn stt_run_upload(job: SttUploadJob) -> http.Response needs { std.sys.Random, http.Client } {
-    let result = transcribe_custom(job.endpoint, job.model, job.language_hint, job.api_key, job.pcm.view_of())
-    batch_result_response("custom", batch_engine_label("custom"), result)
+// Blocks until the endpoint replies (bounded with OpenAI error watchdog).
+pub fn stt_run_upload_live(job: SttUploadJob) -> http.Response needs { std.sys.Random, http.Client, std.tasks.Tasks } {
+    let wav = build_wav_pcm16_mono_16khz(job.pcm.view_of())
+    let upload = core.stt_upload_batch(job.endpoint, job.model, job.language_hint, job.api_key, wav.view_of(), job.trust, job.engine == "openai")
+    batch_result_response(job.engine, batch_engine_label(job.engine), batch_result_from_core(upload))
 }
 
-priv fn stt_transcribe_post(paths: core.Paths, key_store: core.KeyStore, engine: str, headers: [Header], body_bytes: [u8]) -> SttStep needs { std.sys.Fs, std.sys.Env } {
+// Non-`Tasks` counterpart for direct unit tests and fallback dispatch.
+pub fn stt_run_upload(job: SttUploadJob) -> http.Response needs { std.sys.Random, http.Client } {
+    let wav = build_wav_pcm16_mono_16khz(job.pcm.view_of())
+    let upload = core.stt_upload_batch_direct(job.endpoint, job.model, job.language_hint, job.api_key, wav.view_of(), job.trust, job.engine == "openai")
+    batch_result_response(job.engine, batch_engine_label(job.engine), batch_result_from_core(upload))
+}
+
+priv fn stt_transcribe_post(paths: core.Paths, key_store: core.KeyStore, engine: str, headers: [Header], body_bytes: [u8], cloud_endpoints: Option<SttCloudEndpoints>) -> SttStep needs { std.sys.Fs, std.sys.Env } {
     let dictation = load_dictation_or_empty(paths.shared_data_dir)
     if engine == "parakeet" || engine == "deepgram" || !core.is_dictation_engine_id(dictation, engine) {
         return stt_reply(stt_message_no_store(404u16, "Unknown batch dictation engine."))
@@ -724,20 +776,16 @@ priv fn stt_transcribe_post(paths: core.Paths, key_store: core.KeyStore, engine:
     if engine != "custom" && api_key.is_none() {
         return stt_reply(stt_message_no_store(503u16, "${label} dictation needs an API key in Settings."))
     }
-    let endpoint = batch_engine_endpoint(engine, config.custom_base_url)
+    let (endpoint, trust) = batch_engine_target(engine, config.custom_base_url, cloud_endpoints)
     let model = batch_engine_model(engine, config)
     let language_hint = core.batch_dictation_language_hint(config.language)
-    if engine == "custom" {
-        let pcm: Vec<u8> = Vec.new()
-        pcm.push_bytes(body_bytes)
-        return SttStep.Upload { job: SttUploadJob { endpoint, model, language_hint, api_key, pcm } }
-    }
-    let result = transcribe_batch_seam(engine, endpoint, model, language_hint, api_key, body_bytes)
-    stt_reply(batch_result_response(engine, label, result))
+    let pcm: Vec<u8> = Vec.new()
+    pcm.push_bytes(body_bytes)
+    SttStep.Upload { job: SttUploadJob { engine: engine.clone(), endpoint, model, language_hint, api_key, trust, pcm } }
 }
 
 // `None` when the path is not a transcription route. Sends nothing.
-pub fn stt_transcribe_step(paths: core.Paths, key_store: core.KeyStore, method: http.Method, path: str, headers: [Header], body_bytes: [u8]) -> Option<SttStep> needs { std.sys.Fs, std.sys.Env } {
+pub fn stt_transcribe_step_with(paths: core.Paths, key_store: core.KeyStore, method: http.Method, path: str, headers: [Header], body_bytes: [u8], cloud_endpoints: Option<SttCloudEndpoints>) -> Option<SttStep> needs { std.sys.Fs, std.sys.Env } {
     let stripped = stt_strip_trailing_slash(path)
     let prefix = "/api/stt/transcribe/"
     if !stripped.starts_with(prefix) { return .None }
@@ -749,7 +797,12 @@ pub fn stt_transcribe_step(paths: core.Paths, key_store: core.KeyStore, method: 
         .Some { value } => value,
         .None => return .Some(stt_reply(http.Response.empty(404u16))),
     }
-    .Some(stt_transcribe_post(paths, key_store, engine, headers, body_bytes))
+    .Some(stt_transcribe_post(paths, key_store, engine, headers, body_bytes, cloud_endpoints))
+}
+
+// `None` when the path is not a transcription route. Sends nothing.
+pub fn stt_transcribe_step(paths: core.Paths, key_store: core.KeyStore, method: http.Method, path: str, headers: [Header], body_bytes: [u8]) -> Option<SttStep> needs { std.sys.Fs, std.sys.Env } {
+    stt_transcribe_step_with(paths, key_store, method, path, headers, body_bytes, .None)
 }
 
 // ─── Route dispatch ──────────────────────────────────────────────────────────
@@ -767,16 +820,19 @@ pub fn stt_route_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>,
         }
         return .Some(http.Response.empty(404u16))
     }
-    if stripped == "/api/stt/token" {
-        if method is http.Method.Get || method is http.Method.Head {
-            return .Some(stt_token_get(paths, key_store))
-        }
-        return .Some(http.Response.empty(404u16))
+    match stt_token_step(paths, key_store, method, path, .None) {
+        .Some { value } => return match value {
+            .Reply { response } => .Some(response),
+            .Token { job } => .Some(stt_run_token_direct(job)),
+            .Upload { job } => .Some(stt_run_upload(job)),
+        },
+        .None => {},
     }
     match stt_transcribe_step(paths, key_store, method, path, headers, body_bytes) {
         .Some { value } => match value {
             .Reply { response } => .Some(response),
             .Upload { job } => .Some(stt_run_upload(job)),
+            .Token { job } => .Some(stt_run_token_direct(job)),
         },
         .None => .None,
     }

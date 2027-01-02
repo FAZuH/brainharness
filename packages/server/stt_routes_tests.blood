@@ -402,15 +402,24 @@ test "GET/HEAD/POST /api/stt/token and format_deepgram_token_grant_error" {
                     .Some { value: r } => assert r.status == 503u16,
                     .None => assert false,
                 }
-                // Present key hits named seam -> 502 Deepgram unreachable.
+                // Present key reaches real Deepgram call; stub has no route -> 502 Deepgram unreachable.
                 std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"DEEPGRAM_API_KEY\":\"dg-12345678901234567890\"}"))?
                 match stt_route_response(paths, data_lock, ks, http.Method.Get, "/api/stt/token", [], []) {
                     .Some { value: r } => {
                         assert r.status == 502u16
                         assert stt_res_header(r, "cache-control") is .None
-                        std.test.assert_eq_str("seam dg", stt_res_body(r), "{\"message\":\"Deepgram unreachable\"}")
+                        std.test.assert_eq_str("dg unreachable", stt_res_body(r), "{\"message\":\"Deepgram unreachable\"}")
                     },
                     .None => assert false,
+                }
+                // Production step always targets public HTTPS endpoints when no test override is set.
+                match stt_token_step(paths, ks, http.Method.Get, "/api/stt/token", .None) {
+                    .Some { value: SttStep.Token { job } } => {
+                        std.test.assert_eq_str("dg prod url", job.endpoint, core.DEEPGRAM_GRANT_URL)
+                        assert job.trust is core.EndpointTrust.Public
+                        std.test.assert_eq_str("dg key", job.api_key, "dg-12345678901234567890")
+                    },
+                    _ => assert false,
                 }
             }
         }
@@ -597,11 +606,37 @@ test "POST /api/stt/transcribe/:engine validates engine, headers, settings, PCM,
                     },
                     .None => assert false,
                 }
-                // Groq with key reaches seam -> 502.
-                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"GROQ_API_KEY\":\"gsk_123456789012345\"}"))?
+                // Groq with key builds public HTTPS job; stub has no route -> 502.
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"GROQ_API_KEY\":\"  gsk_123456789012345  \"}"))?
+                match stt_transcribe_step(paths, ks, http.Method.Post, "/api/stt/transcribe/groq", h_groq.view_of(), pcm) {
+                    .Some { value: SttStep.Upload { job } } => {
+                        std.test.assert_eq_str("groq engine", job.engine, "groq")
+                        std.test.assert_eq_str("groq prod url", job.endpoint, core.GROQ_STT_URL)
+                        assert job.trust is core.EndpointTrust.Public
+                        std.test.assert_eq_str("groq model", job.model, "whisper-large-v3-turbo")
+                        assert job.api_key == .Some("gsk_123456789012345")
+                    },
+                    _ => assert false,
+                }
                 match stt_route_response(paths, data_lock, ks, http.Method.Post, "/api/stt/transcribe/groq", h_groq.view_of(), pcm) {
-                    .Some { value: r } => assert r.status == 502u16,
+                    .Some { value: r } => {
+                        assert r.status == 502u16
+                        std.test.assert_eq_str("groq failed", stt_res_body(r), "{\"message\":\"Transcription could not be completed. Check your dictation provider settings and try again.\"}")
+                    },
                     .None => assert false,
+                }
+                // OpenAI with key builds public HTTPS job with gpt-transcribe.
+                std.sys.Fs.write("/data/settings.json", std.bytes.of_str("{\"version\":1,\"dictation\":{\"engine\":\"openai\",\"language\":\"en\"}}"))?
+                std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"OPENAI_API_KEY\":\"  sk_123456789012345  \"}"))?
+                match stt_transcribe_step(paths, ks, http.Method.Post, "/api/stt/transcribe/openai", h_openai.view_of(), pcm) {
+                    .Some { value: SttStep.Upload { job } } => {
+                        std.test.assert_eq_str("openai engine", job.engine, "openai")
+                        std.test.assert_eq_str("openai prod url", job.endpoint, core.OPENAI_STT_URL)
+                        assert job.trust is core.EndpointTrust.Public
+                        std.test.assert_eq_str("openai model", job.model, "gpt-transcribe")
+                        assert job.api_key == .Some("sk_123456789012345")
+                    },
+                    _ => assert false,
                 }
             }
         }

@@ -1,18 +1,46 @@
 namespace core
 
 // Upload of one WAV recording to an OpenAI-compatible
-// `POST /audio/transcriptions`. Old source: runtime/batch-stt.ts.
+// `POST /audio/transcriptions` and Deepgram token grant
+// `POST /v1/auth/grant`.
+// Old sources: runtime/batch-stt.ts, handlers/routes/stt/token/route.ts.
+
+pub const OPENAI_STT_URL: str = "https://api.openai.com/v1/audio/transcriptions"
+pub const GROQ_STT_URL: str = "https://api.groq.com/openai/v1/audio/transcriptions"
+pub const OPENAI_STT_ERROR_LIMIT: u64 = 16384
+pub const OPENAI_STT_ERROR_TIMEOUT_MS: u64 = 3000
+
+pub const DEEPGRAM_GRANT_URL: str = "https://api.deepgram.com/v1/auth/grant"
+pub const DEEPGRAM_TOKEN_TTL_SECONDS: u64 = 300
 
 priv const STT_RESPONSE_LIMIT: u64 = 1048576
 priv const STT_TIMEOUT_MS: u64 = 300000
+priv const DEEPGRAM_RESPONSE_LIMIT: u64 = 65536
+priv const DEEPGRAM_TIMEOUT_MS: u64 = 30000
+priv const DEEPGRAM_ERROR_BODY_MS: u64 = 3000
 
 pub enum SttUpload {
     // `text` is in the internal string form of jsonx.
     Text { text: str },
-    HttpError { status: u16 },
+    // `body` is populated only for OpenAI 403/404/429 (bounded, redacted).
+    HttpError { status: u16, body: str },
     InvalidResponse,
     Timeout,
     Failed,
+}
+
+pub enum DeepgramGrant {
+    // `token` is in the internal string form of jsonx.
+    Token { token: str },
+    // `detail` is bounded plain UTF-8 with request secrets removed.
+    HttpError { status: u16, detail: str },
+    EmptyToken,
+    // `detail` holds only safe recognized network codes, never URLs or keys.
+    Unreachable { detail: str },
+}
+
+priv fn stt_strip_bom(s: str) -> str {
+    if s.starts_with("\u{FEFF}") { s[3..s.len()].clone() } else { s }
 }
 
 // `FormData` turns every line break in a text value into CRLF.
@@ -51,8 +79,7 @@ priv fn stt_boundary() -> Option<str> needs { std.sys.Random } {
 }
 
 priv fn stt_parse_reply(bytes: [u8]) -> SttUpload {
-    let text: str = std.text.from_utf8_lossy(bytes)
-    if text.starts_with("\u{FEFF}") { text = text[3..text.len()].clone() }
+    let text: str = stt_strip_bom(std.text.from_utf8_lossy(bytes))
     match parse_json(text) {
         .Some { value } => match obj_get_str(value, "text") {
             .Some { value: transcript } => SttUpload.Text { text: transcript },
@@ -62,16 +89,76 @@ priv fn stt_parse_reply(bytes: [u8]) -> SttUpload {
     }
 }
 
-// `endpoint` and `model` are in the internal string form. The key is sent to
-// `endpoint` only; redirects are refused.
-pub fn stt_upload(endpoint: str, model: str, language_hint: Option<str>, api_key: Option<str>, wav: [u8], trust: EndpointTrust) -> SttUpload needs { std.sys.Random, http.Client } {
+priv fn stt_read_exact_bounded(mut body: http.BodyHandle, limit: u64) -> Result<std.bytes.Bytes, TransportError> needs { http.Client } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: bool = false
+    while !done {
+        let chunk: http.ClientBodyChunk = try { http.Client.read_body(mut body, TRANSPORT_READ_CHUNK)? } catch {
+            err => return .Err(transport_map_error(err)),
+        }
+        if chunk.data.len() > limit - bytes.len() {
+            return .Err(TransportError.TooLarge { detail: "body" })
+        }
+        bytes.push_bytes(chunk.data.view_of())
+        done = chunk.done
+    }
+    .Ok(move bytes)
+}
+
+// Reads at most `limit` bytes within `timeout_ms`. Returns `(.None, true)` when
+// the outer task scope was cancelled, `(.None, false)` on timeout/overflow/read error.
+priv fn stt_read_exact_bounded_timed(mut body: http.BodyHandle, limit: u64, timeout_ms: u64) -> (Option<std.bytes.Bytes>, bool) needs { http.Client, std.tasks.Tasks } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: bool = false
+    let failed: bool = false
+    let budget_ns: u64 = std.num.min<u64>(timeout_ms, 2147483647u64) * 1_000_000u64
+    let finished: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    scope {
+        let token: std.tasks.CancelToken = std.tasks.scope_token()
+        let watchdog = fork {
+            if !finished.token().wait_timeout(budget_ns) { token.cancel() }
+        }
+        while !done {
+            try {
+                let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, TRANSPORT_READ_CHUNK)?
+                if chunk.data.len() > limit - bytes.len() {
+                    failed = true
+                    done = true
+                } else {
+                    bytes.push_bytes(chunk.data.view_of())
+                    done = chunk.done
+                }
+            } catch {
+                _ => {
+                    failed = true
+                    done = true
+                },
+            }
+        }
+        finished.cancel()
+        std.tasks.Task.join_ok<()>(move watchdog)
+    }
+    std.tasks.CancelSource.close(move finished)
+    let aborted: bool = scope {
+        std.tasks.scope_token().is_cancelled()
+    }
+    if aborted { return (.None, true) }
+    if failed { return (.None, false) }
+    (.Some(move bytes), false)
+}
+
+priv fn stt_wants_openai_error(read_openai_error: bool, status: u16) -> bool {
+    read_openai_error && (status == 403u16 || status == 404u16 || status == 429u16)
+}
+
+priv fn stt_build_request(endpoint: str, model: str, language_hint: Option<str>, api_key: Option<str>, wav: [u8], trust: EndpointTrust) -> Result<ProviderRequest, SttUpload> needs { std.sys.Random } {
     let boundary: str = match stt_boundary() {
         .Some { value } => value,
-        .None => return SttUpload.Failed,
+        .None => return .Err(SttUpload.Failed),
     }
     let headers: Vec<(str, str)> = [("Content-Type", "multipart/form-data; boundary=$boundary")]
     if api_key is .Some(key) { headers.push(("Authorization", "Bearer $key")) }
-    let request: ProviderRequest = ProviderRequest {
+    .Ok(ProviderRequest {
         url: decode_internal_str(endpoint),
         headers,
         body_bytes: stt_multipart(boundary, wav, decode_internal_str(model), language_hint),
@@ -82,13 +169,252 @@ pub fn stt_upload(endpoint: str, model: str, language_hint: Option<str>, api_key
             total_ms: STT_TIMEOUT_MS,
             max_stream_bytes: STT_RESPONSE_LIMIT,
         },
-    }
-    try {
-        let (status, body): (u16, std.bytes.Bytes) = provider_post_once(request)?
-        if status < 200u16 || status >= 300u16 { return SttUpload.HttpError { status } }
-        stt_parse_reply(body.view_of())
-    } catch {
+    })
+}
+
+priv fn stt_map_transport_error(err: TransportError) -> SttUpload {
+    match err {
         TransportError.Timeout { phase } => if phase == "connect" { SttUpload.Failed } else { SttUpload.Timeout },
         _ => SttUpload.Failed,
+    }
+}
+
+// `endpoint` and `model` are in the internal string form. The key is sent to
+// `endpoint` only; redirects are refused.
+pub fn stt_upload(endpoint: str, model: str, language_hint: Option<str>, api_key: Option<str>, wav: [u8], trust: EndpointTrust) -> SttUpload needs { std.sys.Random, http.Client } {
+    let req: ProviderRequest = match stt_build_request(endpoint, model, language_hint, api_key, wav, trust) {
+        .Ok { value } => value,
+        .Err { error } => return error,
+    }
+    try {
+        let (status, body): (u16, std.bytes.Bytes) = provider_post_once(req)?
+        if status < 200u16 || status >= 300u16 { return SttUpload.HttpError { status, body: "" } }
+        stt_parse_reply(body.view_of())
+    } catch {
+        err => stt_map_transport_error(err),
+    }
+}
+
+// Like `stt_upload`, and when `read_openai_error` is true reads up to 16 KiB
+// within 3 s for HTTP 403/404/429 (redacted; empty on overflow/timeout/error).
+pub fn stt_upload_batch(endpoint: str, model: str, language_hint: Option<str>, api_key: Option<str>, wav: [u8], trust: EndpointTrust, read_openai_error: bool) -> SttUpload needs { std.sys.Random, http.Client, std.tasks.Tasks } {
+    let req: ProviderRequest = match stt_build_request(endpoint, model, language_hint, api_key, wav, trust) {
+        .Ok { value } => value,
+        .Err { error } => return error,
+    }
+    let secrets: Vec<str> = transport_secrets(req)
+    try {
+        transport_check_url(req.url, req.trust)?
+        let request: http.ClientRequest = transport_build(req)?
+        let opened: http.OpenedResponse = transport_send(move request)?
+        let (status, _, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+        if status >= 300u16 && status < 400u16 {
+            http.Client.close_body_quiet(move body)
+            return SttUpload.Failed
+        }
+        if status < 200u16 || status >= 300u16 {
+            if !stt_wants_openai_error(read_openai_error, status) {
+                http.Client.close_body_quiet(move body)
+                return SttUpload.HttpError { status, body: "" }
+            }
+            let (err_bytes, aborted) = stt_read_exact_bounded_timed(mut body, OPENAI_STT_ERROR_LIMIT, OPENAI_STT_ERROR_TIMEOUT_MS)
+            http.Client.close_body_quiet(move body)
+            if aborted { return SttUpload.Failed }
+            let err_text: str = match err_bytes {
+                .Some { value } => transport_redact(stt_strip_bom(std.text.from_utf8_lossy(value.view_of())), secrets),
+                .None => "",
+            }
+            return SttUpload.HttpError { status, body: err_text }
+        }
+        let ok_bytes = stt_read_exact_bounded(mut body, STT_RESPONSE_LIMIT)
+        http.Client.close_body_quiet(move body)
+        match ok_bytes {
+            .Ok { value } => stt_parse_reply(value.view_of()),
+            .Err { error } => stt_map_transport_error(error),
+        }
+    } catch {
+        err => stt_map_transport_error(err),
+    }
+}
+
+// Non-`Tasks` counterpart for direct unit tests and fallback dispatch.
+pub fn stt_upload_batch_direct(endpoint: str, model: str, language_hint: Option<str>, api_key: Option<str>, wav: [u8], trust: EndpointTrust, read_openai_error: bool) -> SttUpload needs { std.sys.Random, http.Client } {
+    let req: ProviderRequest = match stt_build_request(endpoint, model, language_hint, api_key, wav, trust) {
+        .Ok { value } => value,
+        .Err { error } => return error,
+    }
+    let secrets: Vec<str> = transport_secrets(req)
+    try {
+        transport_check_url(req.url, req.trust)?
+        let request: http.ClientRequest = transport_build(req)?
+        let opened: http.OpenedResponse = transport_send(move request)?
+        let (status, _, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+        if status >= 300u16 && status < 400u16 {
+            http.Client.close_body_quiet(move body)
+            return SttUpload.Failed
+        }
+        if status < 200u16 || status >= 300u16 {
+            if !stt_wants_openai_error(read_openai_error, status) {
+                http.Client.close_body_quiet(move body)
+                return SttUpload.HttpError { status, body: "" }
+            }
+            let err_bytes = stt_read_exact_bounded(mut body, OPENAI_STT_ERROR_LIMIT)
+            http.Client.close_body_quiet(move body)
+            let err_text: str = match err_bytes {
+                .Ok { value } => transport_redact(stt_strip_bom(std.text.from_utf8_lossy(value.view_of())), secrets),
+                .Err { .. } => "",
+            }
+            return SttUpload.HttpError { status, body: err_text }
+        }
+        let ok_bytes = stt_read_exact_bounded(mut body, STT_RESPONSE_LIMIT)
+        http.Client.close_body_quiet(move body)
+        match ok_bytes {
+            .Ok { value } => stt_parse_reply(value.view_of()),
+            .Err { error } => stt_map_transport_error(error),
+        }
+    } catch {
+        err => stt_map_transport_error(err),
+    }
+}
+
+priv fn deepgram_build_request(endpoint: str, api_key: str, trust: EndpointTrust) -> ProviderRequest {
+    ProviderRequest {
+        url: endpoint.clone(),
+        headers: [
+            ("Authorization", "Token $api_key"),
+            ("Content-Type", "application/json"),
+        ],
+        body: "{\"ttl_seconds\":${DEEPGRAM_TOKEN_TTL_SECONDS}}",
+        trust,
+        options: TransportOptions {
+            headers_ms: DEEPGRAM_TIMEOUT_MS,
+            idle_ms: DEEPGRAM_TIMEOUT_MS,
+            total_ms: DEEPGRAM_TIMEOUT_MS,
+            max_error_body: DEEPGRAM_RESPONSE_LIMIT,
+            error_body_ms: DEEPGRAM_ERROR_BODY_MS,
+            max_stream_bytes: DEEPGRAM_RESPONSE_LIMIT,
+        },
+    }
+}
+
+priv fn deepgram_map_transport_error(err: TransportError) -> DeepgramGrant {
+    match err {
+        TransportError.Timeout { phase } => DeepgramGrant.Unreachable {
+            detail: if phase == "connect" { "UND_ERR_CONNECT_TIMEOUT" } else { "ETIMEDOUT" },
+        },
+        TransportError.Network { detail } => DeepgramGrant.Unreachable {
+            detail: if detail == "name lookup failed" { "ENOTFOUND" } else { "" },
+        },
+        _ => DeepgramGrant.Unreachable { detail: "" },
+    }
+}
+
+priv fn deepgram_parse_reply(bytes: [u8]) -> DeepgramGrant {
+    let text: str = stt_strip_bom(std.text.from_utf8_lossy(bytes))
+    match parse_json(text) {
+        .Some { value } => {
+            if value.is_null() { return DeepgramGrant.Unreachable { detail: "" } }
+            if !value.is_object() { return DeepgramGrant.EmptyToken }
+            match obj_get_str(value, "access_token") {
+                .Some { value: token } => {
+                    if token.len() > 0u64 {
+                        DeepgramGrant.Token { token }
+                    } else {
+                        DeepgramGrant.EmptyToken
+                    }
+                },
+                .None => DeepgramGrant.EmptyToken,
+            }
+        },
+        .None => DeepgramGrant.Unreachable { detail: "" },
+    }
+}
+
+// POSTs `{"ttl_seconds":300}` with `Authorization: Token <api_key>`.
+// Redirects are refused; error bodies are bounded, timed, and redacted.
+pub fn deepgram_grant_token(endpoint: str, api_key: str, trust: EndpointTrust) -> DeepgramGrant needs { http.Client, std.tasks.Tasks } {
+    let req: ProviderRequest = deepgram_build_request(endpoint, api_key, trust)
+    let secrets: Vec<str> = transport_secrets(req)
+    let options: TransportOptions = req.options.clone()
+    try {
+        transport_check_url(req.url, req.trust)?
+        let request: http.ClientRequest = transport_build(req)?
+        let opened: http.OpenedResponse = transport_send(move request)?
+        let (status, _, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+        if status >= 300u16 && status < 400u16 {
+            http.Client.close_body_quiet(move body)
+            return DeepgramGrant.Unreachable { detail: "" }
+        }
+        if status < 200u16 || status >= 300u16 {
+            if status == 401u16 || status == 403u16 {
+                http.Client.close_body_quiet(move body)
+                return DeepgramGrant.HttpError { status, detail: "" }
+            }
+            let err_read: Result<str, TransportError> = try transport_error_body(mut body, options, secrets)
+            http.Client.close_body_quiet(move body)
+            let detail: str = match err_read {
+                .Ok { value } => value,
+                .Err { error } => {
+                    if error is TransportError.Cancelled { return DeepgramGrant.Unreachable { detail: "" } }
+                    ""
+                },
+            }
+            return DeepgramGrant.HttpError { status, detail }
+        }
+        let ok_bytes = stt_read_exact_bounded(mut body, DEEPGRAM_RESPONSE_LIMIT)
+        http.Client.close_body_quiet(move body)
+        match ok_bytes {
+            .Ok { value } => deepgram_parse_reply(value.view_of()),
+            .Err { error } => deepgram_map_transport_error(error),
+        }
+    } catch {
+        err => deepgram_map_transport_error(err),
+    }
+}
+
+// Non-`Tasks` counterpart for direct unit tests and fallback dispatch.
+pub fn deepgram_grant_token_direct(endpoint: str, api_key: str, trust: EndpointTrust) -> DeepgramGrant needs { http.Client } {
+    let req: ProviderRequest = deepgram_build_request(endpoint, api_key, trust)
+    let secrets: Vec<str> = transport_secrets(req)
+    try {
+        transport_check_url(req.url, req.trust)?
+        let request: http.ClientRequest = transport_build(req)?
+        let opened: http.OpenedResponse = transport_send(move request)?
+        let (status, _, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+        if status >= 300u16 && status < 400u16 {
+            http.Client.close_body_quiet(move body)
+            return DeepgramGrant.Unreachable { detail: "" }
+        }
+        if status < 200u16 || status >= 300u16 {
+            if status == 401u16 || status == 403u16 {
+                http.Client.close_body_quiet(move body)
+                return DeepgramGrant.HttpError { status, detail: "" }
+            }
+            let margin: u64 = 0
+            for secret in secrets { margin = std.num.max<u64>(margin, secret.len()) }
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let done: bool = false
+            while !done && buf.len() < DEEPGRAM_RESPONSE_LIMIT + margin {
+                try {
+                    let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, TRANSPORT_READ_CHUNK)?
+                    buf.push_bytes(chunk.data.view_of())
+                    done = chunk.done
+                } catch {
+                    _ => done = true,
+                }
+            }
+            http.Client.close_body_quiet(move body)
+            let redacted: str = transport_redact(std.text.from_utf8_lossy(buf.view_of()), secrets)
+            let cut: u64 = redacted.floor_char_boundary(std.num.min<u64>(redacted.len(), DEEPGRAM_RESPONSE_LIMIT))
+            return DeepgramGrant.HttpError { status, detail: redacted[0..cut].clone() }
+        }
+        let ok_bytes = stt_read_exact_bounded(mut body, DEEPGRAM_RESPONSE_LIMIT)
+        http.Client.close_body_quiet(move body)
+        match ok_bytes {
+            .Ok { value } => deepgram_parse_reply(value.view_of()),
+            .Err { error } => deepgram_map_transport_error(error),
+        }
+    } catch {
+        err => deepgram_map_transport_error(err),
     }
 }

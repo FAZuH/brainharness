@@ -1,23 +1,29 @@
 namespace server
 
-// Uploads to the custom transcription endpoint run on a fixed set of worker
-// tasks so the server loop keeps serving. `StreamApp` cannot defer a reply, so
-// the request is held as a stream: the handler writes the first bytes of the
-// status line, the loop writes the rest once a worker is done and closes the
-// connection. A client disconnect or shutdown cancels the upload. CLI probes
-// (`cli_probe_workers.blood`) hold their replies on the same host.
+// Batch uploads (custom, OpenAI, Groq) and Deepgram token minting run on a
+// fixed set of worker tasks so the server loop keeps serving. `StreamApp`
+// cannot defer a reply, so the request is held as a stream: the handler writes
+// the first bytes of the status line, the loop writes the rest once a worker is
+// done and closes the connection. A client disconnect or shutdown cancels the
+// outbound request. CLI probes (`cli_probe_workers.blood`) hold their replies
+// on the same host.
 
 pub const STT_RUNNERS: u64 = 4u64
-// Recordings waiting for a worker; more are refused. Each is up to 19.2 MB.
+// Jobs waiting for a worker; more are refused. Uploads are up to 19.2 MB each.
 pub const STT_QUEUE_CAPACITY: u64 = 4u64
 
 const STT_HEAD_PREFIX: str = "HTTP/1.1 "
 const STT_STOP_POLL_MS: i64 = 20i64
 const STT_REPLY_MAX_BYTES: u64 = 16_777_216u64
 
+pub enum SttJob {
+    Upload { job: SttUploadJob },
+    Token { job: DeepgramTokenJob },
+}
+
 struct SttWork {
     id: http.ConnId,
-    job: SttUploadJob,
+    job: SttJob,
 }
 
 struct SttDone {
@@ -28,10 +34,12 @@ struct SttDone {
 struct SttHostState {
     enabled: bool,
     closing: bool,
+    // Test-only override for cloud STT endpoints; never set by production config.
+    test_endpoints: Option<SttCloudEndpoints>,
     // Queued or running requests; true once cancelled.
     pending: std.Map<u64, bool>,
-    // Recordings waiting for a worker. Held here so a disconnect frees the
-    // queue slot and drops the audio immediately.
+    // Jobs waiting for a worker. Held here so a disconnect frees the
+    // queue slot and drops the payload immediately.
     queue: Vec<SttWork>,
     // Replies being written out. Only the server loop touches it.
     flushing: Vec<http.ConnId>,
@@ -63,6 +71,7 @@ pub fn stt_host_new() -> SttHost {
         state: std.sync.Mutex.new(SttHostState {
             enabled: false,
             closing: false,
+            test_endpoints: .None,
             pending: std.Map.new<u64, bool>(),
             queue: Vec.new(),
             flushing: Vec.new(),
@@ -88,6 +97,12 @@ pub fn stt_host_enable(host: view SttHost) {
 
 pub fn stt_host_enabled(host: view SttHost) -> bool {
     host.state.with { mut st => st.enabled }
+}
+
+// Test-only override for cloud STT endpoints. Production configuration never
+// calls this.
+priv fn stt_host_set_test_endpoints(host: view SttHost, endpoints: Option<SttCloudEndpoints>) {
+    host.state.with { mut st => st.test_endpoints = endpoints.clone() }
 }
 
 pub fn stt_host_shutdown(host: view SttHost) {
@@ -133,7 +148,7 @@ priv fn stt_cancelled(host: view SttHost, raw_id: u64) -> bool {
 }
 
 // Never blocks. False when every queue place is taken or shutting down.
-pub fn stt_queue(host: view SttHost, id: http.ConnId, job: SttUploadJob) -> bool {
+pub fn stt_queue_job(host: view SttHost, id: http.ConnId, job: SttJob) -> bool {
     host.state.with { mut st =>
         if st.closing || st.queue.len() >= STT_QUEUE_CAPACITY { return false }
         st.pending.insert(id.raw(), false)
@@ -141,6 +156,11 @@ pub fn stt_queue(host: view SttHost, id: http.ConnId, job: SttUploadJob) -> bool
         let _ = host.jobs.try_send(())
         true
     }
+}
+
+// Never blocks. False when every queue place is taken or shutting down.
+pub fn stt_queue(host: view SttHost, id: http.ConnId, job: SttUploadJob) -> bool {
+    stt_queue_job(host, id, SttJob.Upload { job: job.clone() })
 }
 
 priv fn stt_take_next(host: view SttHost) -> Option<SttWork> {
@@ -154,19 +174,54 @@ priv fn stt_take_next(host: view SttHost) -> Option<SttWork> {
     }
 }
 
-// The transcription routes, run up to the upload. `None` leaves the request to
-// the ordinary handlers.
-pub fn stt_defer(paths: core.Paths, key_store: core.KeyStore, host: view SttHost, id: http.ConnId, config: AccessConfig, path: str, headers: [Header], body_bytes: [u8]) -> Option<SttDeferred> needs { std.sys.Fs, std.sys.Env } {
-    if !path.starts_with("/api/stt/transcribe/") { return .None }
+// The token and transcription routes, run up to the outbound HTTP call. `None`
+// leaves the request to the ordinary handlers.
+pub fn stt_defer(paths: core.Paths, key_store: core.KeyStore, host: view SttHost, id: http.ConnId, config: AccessConfig, method: http.Method, path: str, headers: [Header], body_bytes: [u8]) -> Option<SttDeferred> needs { std.sys.Fs, std.sys.Env } {
+    let stripped = stt_strip_trailing_slash(path)
+    if stripped == "/api/stt/token" {
+        if !(method is http.Method.Get) && !(method is http.Method.Head) { return .None }
+        if check(method_name(method), path, headers, config).is_some() { return .None }
+        if dropped_response_bytes(method_name(method), path, body_bytes).is_some() { return .None }
+        let test_endpoints = host.state.with { mut st => st.test_endpoints.clone() }
+        return match stt_token_step(paths, key_store, method, path, test_endpoints) {
+            .Some { value } => match value {
+                .Reply { response } => .Some(SttDeferred.Reply { response }),
+                .Token { job } => if method is http.Method.Head {
+                    // `http.StreamApp` rejects deferred `StartSse` for HEAD; refuse
+                    // without blocking the server loop or minting a throwaway token.
+                    .Some(SttDeferred.Reply { response: http.Response.empty(405u16).with_header("Allow", "GET") })
+                } else if stt_queue_job(host, id, SttJob.Token { job }) {
+                    .Some(SttDeferred.Queued)
+                } else {
+                    .Some(SttDeferred.Reply { response: stt_token_busy_response() })
+                },
+                .Upload { job } => if method is http.Method.Head {
+                    .Some(SttDeferred.Reply { response: http.Response.empty(405u16).with_header("Allow", "GET") })
+                } else if stt_queue_job(host, id, SttJob.Upload { job }) {
+                    .Some(SttDeferred.Queued)
+                } else {
+                    .Some(SttDeferred.Reply { response: stt_busy_response() })
+                },
+            },
+            .None => .None,
+        }
+    }
+    if !(method is http.Method.Post) || !path.starts_with("/api/stt/transcribe/") { return .None }
     if check("POST", path, headers, config).is_some() { return .None }
     if dropped_response_bytes("POST", path, body_bytes).is_some() { return .None }
-    match stt_transcribe_step(paths, key_store, http.Method.Post, path, headers, body_bytes) {
+    let test_endpoints = host.state.with { mut st => st.test_endpoints.clone() }
+    match stt_transcribe_step_with(paths, key_store, method, path, headers, body_bytes, test_endpoints) {
         .Some { value } => match value {
             .Reply { response } => .Some(SttDeferred.Reply { response }),
             .Upload { job } => if stt_queue(host, id, job) {
                 .Some(SttDeferred.Queued)
             } else {
                 .Some(SttDeferred.Reply { response: stt_busy_response() })
+            },
+            .Token { job } => if stt_queue_job(host, id, SttJob.Token { job }) {
+                .Some(SttDeferred.Queued)
+            } else {
+                .Some(SttDeferred.Reply { response: stt_token_busy_response() })
             },
         },
         .None => .None,
@@ -187,14 +242,23 @@ priv fn stt_wait_stop(host: view SttHost, raw_id: u64) needs { std.tasks.Tasks }
     }
 }
 
-priv fn stt_upload_arm(work: SttWork, host: view SttHost) needs { std.sys.Random, http.Client } {
-    let response = stt_run_upload(work.job)
+priv fn stt_job_trust(job: SttJob) -> core.EndpointTrust {
+    match job {
+        .Upload { job } => job.trust,
+        .Token { job } => job.trust,
+    }
+}
+
+priv fn stt_job_arm(work: SttWork, host: view SttHost) needs { std.sys.Random, http.Client, std.tasks.Tasks } {
+    let response = match work.job {
+        .Upload { job } => stt_run_upload_live(job),
+        .Token { job } => stt_run_token_live(job),
+    }
     let _ = host.done.send(SttDone { id: work.id, response })
 }
 
 pub fn run_stt_worker(host: view SttHost, waker: view std.sys.Waker) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
-    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { http.DnsLookup, http.ClientFetch(config), tls.Unaudited } {
+    provide { http.DnsLookup } {
         while true {
             try { host.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
             let work = match stt_take_next(host) {
@@ -203,9 +267,12 @@ pub fn run_stt_worker(host: view SttHost, waker: view std.sys.Waker) needs { std
             }
             let raw_id: u64 = work.id.raw()
             if !stt_cancelled(host, raw_id) {
-                race {
-                    stt_upload_arm(work.clone(), host),
-                    stt_wait_stop(host, raw_id),
+                let trust = stt_job_trust(work.job)
+                provide { http.Client.Reactor(core.transport_client_config(trust)), tls.Unaudited } {
+                    race {
+                        stt_job_arm(work.clone(), host),
+                        stt_wait_stop(host, raw_id),
+                    }
                 }
                 waker.wake()
             }
