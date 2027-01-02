@@ -1104,7 +1104,7 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
                         },
                         .None => {},
                     }
-                    if side_chat_watch_attach(state.job_runtime, chat, thread_id, id) {
+                    if side_chat_watch_attach(state.paths, state.job_runtime, chat, thread_id, id) {
                         let rw = http.begin_response_minor(mut tx, 200u16, date, wire.head.minor)
                         http.push_header_lines(
                             mut tx,

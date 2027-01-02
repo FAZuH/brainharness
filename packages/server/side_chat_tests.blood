@@ -345,3 +345,200 @@ test "chat_compaction_pending counts the input and side-chat delivery updates" {
         }
     }
 }
+
+test "side_chat_watch_attach reads fresh open state after mid-answer PATCH" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        sc_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let thread_open = "{\"id\":\"side_w1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}]}"
+            let chat_json = "{\"version\":2,\"id\":\"chat_w1\",\"title\":\"W\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[],\"sideChats\":[${thread_open}]}"
+            std.sys.Fs.write("/data/chats/chat_w1.json", std.bytes.of_str(chat_json))?
+            let paths = core.resolve_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner<()>(move data_lock) }
+            let bus = core.new(8u64)
+            defer core.close(move bus)
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
+
+            let chat_internal = core.encode_plain_str("chat_w1")
+            let key = side_run_key(chat_internal.clone(), "side_w1")
+            let cancel = std.tasks.CancelSource.new()
+            let shared = cancel.share()
+            std.tasks.CancelSource.close(move cancel)
+            let ask_conn = http.ConnId { slot: 1u32, gen: 1u32 }
+            assert side_run_start(rt.side.state, key, chat_internal, "side_w1", "ans_w1", "custom:fake", "2026-01-01T00:00:01.000Z", .None, move shared, ask_conn, sc_json_val(thread_open))
+
+            let patched = side_chat_patch_response(paths, data_lock, bus, "chat_w1", "side_w1", "{\"open\":false}")
+            assert patched.status == 200u16
+
+            let watch_conn = http.ConnId { slot: 2u32, gen: 1u32 }
+            assert side_chat_watch_attach(paths, rt, "chat_w1", "side_w1", watch_conn)
+            let out: str = rt.side.state.with { mut st =>
+                match st.conns.lookup(watch_conn.raw()) {
+                    .Some { value } => value.out.clone(),
+                    .None => "",
+                }
+            }
+            assert out.contains("\"open\":false")
+            assert !out.contains("\"open\":true")
+        }
+    }
+}
+
+test "side_chat_stop_response_with_runtime settles queued run immediately and prevents double settle" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        sc_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let thread_json = "{\"id\":\"side_q1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}]}"
+            let chat_json = "{\"version\":2,\"id\":\"chat_q1\",\"title\":\"Q\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[],\"sideChats\":[${thread_json}]}"
+            std.sys.Fs.write("/data/chats/chat_q1.json", std.bytes.of_str(chat_json))?
+            let paths = core.resolve_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner<()>(move data_lock) }
+            let bus = core.new(8u64)
+            defer core.close(move bus)
+            let sub = core.subscribe(bus)
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
+
+            let chat_internal = core.encode_plain_str("chat_q1")
+            let key = side_run_key(chat_internal.clone(), "side_q1")
+            let cancel = std.tasks.CancelSource.new()
+            let shared = cancel.share()
+            std.tasks.CancelSource.close(move cancel)
+            let ask_conn = http.ConnId { slot: 3u32, gen: 1u32 }
+            assert side_run_start(rt.side.state, key.clone(), chat_internal, "side_q1", "ans_q1", "custom:fake", "2026-01-01T00:00:01.000Z", .Some("req_q1"), move shared, ask_conn, sc_json_val(thread_json))
+
+            // Stopping a queued ask settles it synchronously without waiting for a worker.
+            let stopped = side_chat_stop_response_with_runtime(paths, data_lock, bus, rt, "chat_q1", "side_q1")
+            assert stopped.status == 200u16
+            std.test.assert_eq_str("stop body", ce_resp_text(stopped), "{\"ok\":true}")
+            assert side_active_info(rt.side.state, key.clone()).is_none()
+            match side_run_take_cancel(rt.side, key.clone()) {
+                .Some { value: src } => {
+                    std.tasks.CancelSource.close(move src)
+                    assert false
+                },
+                .None => {},
+            }
+
+            let (out, closing): (str, bool) = rt.side.state.with { mut st =>
+                match st.conns.lookup(ask_conn.raw()) {
+                    .Some { value } => (value.out.clone(), value.closing),
+                    .None => ("", false),
+                }
+            }
+            assert closing
+            assert out.contains("\"type\":\"done\"")
+            assert out.contains("\"stopped\":true")
+
+            let saved = core.get_chat(paths.data, "chat_q1") ?? core.ChatRecord { raw: core.json_null() }
+            let msgs = saved.side_chats()[0].messages()
+            assert msgs.len() == 2u64
+            assert core.obj_get_bool(msgs[1].raw, "stopped") == .Some(true)
+            std.test.assert_eq_str("req id", core.obj_get_str(msgs[1].raw, "requestId") ?? "", "req_q1")
+
+            let evs = core.poll(bus, sub)
+            assert evs.len() == 2u64
+            std.test.assert_eq_str("ev0", evs[0].kind, core.EVENT_SIDE_CHATS_CHANGED)
+            std.test.assert_eq_str("ev1", evs[1].kind, core.EVENT_RECORD_CHANGED)
+
+            let again = side_chat_stop_response_with_runtime(paths, data_lock, bus, rt, "chat_q1", "side_q1")
+            assert again.status == 409u16
+
+            // A worker racing into side_run_begin after queued stop claimed settling gets Claimed.
+            let key2 = side_run_key(core.encode_plain_str("chat_q1"), "side_q2")
+            let cancel2 = std.tasks.CancelSource.new()
+            let shared2 = cancel2.share()
+            std.tasks.CancelSource.close(move cancel2)
+            assert side_run_start(rt.side.state, key2.clone(), core.encode_plain_str("chat_q1"), "side_q2", "ans_q2", "custom:fake", "2026-01-01T00:00:02.000Z", .None, move shared2, http.ConnId { slot: 4u32, gen: 1u32 }, sc_json_val(thread_json))
+            assert side_run_claim_queued_stop(rt.side, key2.clone()) is SideStopResult.Queued { .. }
+            assert side_run_begin(rt.side, key2.clone()) is SideRunBegin.Claimed
+            side_run_finish(rt.side.state, key2, "")
+        }
+    }
+}
+
+test "side_settle finishes the run atomically with saving under data_lock" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        sc_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let thread_json = "{\"id\":\"side_s1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}]}"
+            let chat_json = "{\"version\":2,\"id\":\"chat_s1\",\"title\":\"S\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[],\"sideChats\":[${thread_json}]}"
+            std.sys.Fs.write("/data/chats/chat_s1.json", std.bytes.of_str(chat_json))?
+            let paths = core.resolve_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner<()>(move data_lock) }
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
+
+            let chat_internal = core.encode_plain_str("chat_s1")
+            let key = side_run_key(chat_internal.clone(), "side_s1")
+            let cancel = std.tasks.CancelSource.new()
+            let shared = cancel.share()
+            std.tasks.CancelSource.close(move cancel)
+            let ask_conn = http.ConnId { slot: 5u32, gen: 1u32 }
+            assert side_run_start(rt.side.state, key.clone(), chat_internal, "side_s1", "ans_s1", "custom:fake", "2026-01-01T00:00:01.000Z", .None, move shared, ask_conn, sc_json_val(thread_json))
+
+            let answer = side_answer_value("ans_s1", "done text", "2026-01-01T00:00:02.000Z", "custom:fake", .None, SideOutcome.Done, .None)
+            side_settle(rt.side, paths.clone(), data_lock, key.clone(), "chat_s1", "side_s1", answer, .None, "ans_s1", "2026-01-01T00:00:02.000Z", "custom:fake")
+
+            let saved = core.get_chat(paths.data, "chat_s1") ?? core.ChatRecord { raw: core.json_null() }
+            assert saved.side_chats()[0].messages().len() == 2u64
+            assert side_active_info(rt.side.state, key).is_none()
+            let (out, closing): (str, bool) = rt.side.state.with { mut st =>
+                match st.conns.lookup(ask_conn.raw()) {
+                    .Some { value } => (value.out.clone(), value.closing),
+                    .None => ("", false),
+                }
+            }
+            assert closing
+            assert out.contains("\"type\":\"done\"")
+            assert out.contains("done text")
+        }
+    }
+}
+
+test "side_chat_watch_attach returns false for chat or thread deleted mid-answer" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        sc_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let thread_json = "{\"id\":\"side_d1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}]}"
+            let chat_json = "{\"version\":2,\"id\":\"chat_d1\",\"title\":\"D\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[],\"sideChats\":[]}"
+            std.sys.Fs.write("/data/chats/chat_d1.json", std.bytes.of_str(chat_json))?
+            let paths = core.resolve_paths()
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
+
+            let chat_internal = core.encode_plain_str("chat_d1")
+            let key = side_run_key(chat_internal.clone(), "side_d1")
+            let cancel = std.tasks.CancelSource.new()
+            let shared = cancel.share()
+            std.tasks.CancelSource.close(move cancel)
+            let ask_conn = http.ConnId { slot: 6u32, gen: 1u32 }
+            assert side_run_start(rt.side.state, key, chat_internal, "side_d1", "ans_d1", "custom:fake", "2026-01-01T00:00:01.000Z", .None, move shared, ask_conn, sc_json_val(thread_json))
+
+            // Thread missing on disk -> watch does not attach, fallback responds 404.
+            let watch_conn = http.ConnId { slot: 7u32, gen: 1u32 }
+            assert !side_chat_watch_attach(paths, rt, "chat_d1", "side_d1", watch_conn)
+            let missing_thread = side_chat_watch_response(paths, "chat_d1", "side_d1")
+            assert missing_thread.status == 404u16
+            std.test.assert_eq_str("missing thread", ce_resp_text(missing_thread), "{\"error\":\"Unknown side conversation\"}")
+
+            // Chat deleted on disk while run is active -> watch does not attach, fallback responds 404.
+            std.sys.Fs.remove("/data/chats/chat_d1.json")?
+            assert !side_chat_watch_attach(paths, rt, "chat_d1", "side_d1", watch_conn)
+            let missing_chat = side_chat_watch_response(paths, "chat_d1", "side_d1")
+            assert missing_chat.status == 404u16
+            std.test.assert_eq_str("missing chat", ce_resp_text(missing_chat), "{\"error\":\"Unknown chat\"}")
+
+            let attached = rt.side.state.with { mut st => st.conns.contains(watch_conn.raw()) }
+            assert !attached
+        }
+    }
+}

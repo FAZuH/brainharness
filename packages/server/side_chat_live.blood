@@ -314,14 +314,14 @@ pub fn side_chat_snapshot(host: view SideChatHost, chat_plain: str, saved: std.j
     core.json_list(out)
 }
 
-priv fn side_run_attach_existing(state: view std.sync.Mutex<SideHostState>, key: str, conn_id: http.ConnId, head_sent: bool) -> bool {
+priv fn side_run_attach_existing(state: view std.sync.Mutex<SideHostState>, key: str, thread_value: std.json.Value, conn_id: http.ConnId, head_sent: bool) -> bool {
     state.with { mut st =>
         match st.runs.remove(key) {
             .Some { value: run_opt } => {
                 let run = run_opt
                 let SideRun { chat_id, thread_id, answer_id, model, text: run_text, updated_at, operation_id, conns, thread, phase, stop_requested } = move run
                 let frames: str = ""
-                frames.push(side_thread_frame(thread.clone()))
+                frames.push(side_thread_frame(thread_value))
                 frames.push(side_text_frame(run_text.clone()))
                 st.conns.insert(conn_id.raw(), SideConn { id: conn_id, out: frames, head_sent, closing: false, stalled: false })
                 conns.push(conn_id.raw())
@@ -458,28 +458,53 @@ priv fn side_detach(host: view SideChatHost, raw_id: u64) {
     }
 }
 
-priv fn side_run_stop(host: view SideChatHost, key: str) -> bool {
+enum SideStopResult {
+    NotRunning,
+    Signaled,
+    Queued {
+        chat_id: str,
+        thread_id: str,
+        answer_id: str,
+        model: str,
+        request_id: Option<str>,
+        text: str,
+    },
+}
+
+priv fn side_run_claim_queued_stop(host: view SideChatHost, key: str) -> SideStopResult {
     host.state.with { mut st =>
         match st.runs.remove(key.clone()) {
             .Some { value: run_opt } => {
                 let run = run_opt
                 let SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested } = move run
-                let allowed: bool = match phase {
-                    SideRunPhase.Settling => stop_requested,
-                    _ => true,
+                if phase is SideRunPhase.Settling {
+                    let res = if stop_requested { SideStopResult.Signaled } else { SideStopResult.NotRunning }
+                    let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested }
+                    st.runs.insert(key.clone(), move next)
+                    return res
                 }
-                let next_stop: bool = if allowed { true } else { stop_requested }
-                let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested: next_stop }
-                st.runs.insert(key.clone(), move next)
-                if allowed {
-                    match side_cancel_index(st.cancels.view_of(), key) {
-                        .Some { value: idx } => st.cancels.view_of()[idx].source.cancel(),
-                        .None => {},
+                match side_cancel_index(st.cancels.view_of(), key) {
+                    .Some { value: idx } => st.cancels.view_of()[idx].source.cancel(),
+                    .None => {},
+                }
+                if (phase is SideRunPhase.Queued) && !stop_requested && !st.closing {
+                    let res = SideStopResult.Queued {
+                        chat_id: chat_id.clone(),
+                        thread_id: thread_id.clone(),
+                        answer_id: answer_id.clone(),
+                        model: model.clone(),
+                        request_id: operation_id.clone(),
+                        text: text.clone(),
                     }
+                    let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase: SideRunPhase.Settling, stop_requested: true }
+                    st.runs.insert(key.clone(), move next)
+                    return res
                 }
-                allowed
+                let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested: true }
+                st.runs.insert(key.clone(), move next)
+                SideStopResult.Signaled
             },
-            .None => false,
+            .None => SideStopResult.NotRunning,
         }
     }
 }
@@ -519,6 +544,7 @@ priv fn side_chat_stop_all_host(host: view SideChatHost, chat_id_plain: str) {
 // The worker's atomic claim of the run before model work starts.
 enum SideRunBegin {
     Gone,
+    Claimed,
     Stopped { text: str },
     Running,
 }
@@ -533,6 +559,11 @@ priv fn side_run_begin(host: view SideChatHost, key: str) -> SideRunBegin {
                     let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested }
                     st.runs.insert(key.clone(), move next)
                     return SideRunBegin.Gone
+                }
+                if phase is SideRunPhase.Settling {
+                    let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested }
+                    st.runs.insert(key.clone(), move next)
+                    return SideRunBegin.Claimed
                 }
                 if stop_requested {
                     let next = SideRun { chat_id, thread_id, answer_id, model, text: text.clone(), updated_at, operation_id, conns, thread, phase: SideRunPhase.Settling, stop_requested }
@@ -641,10 +672,25 @@ pub fn side_chats_list_response_with_runtime(paths: core.Paths, id: str, rt: vie
     json_response(200u16, o.finish())
 }
 
-pub fn side_chat_stop_response_with_runtime(rt: view JobRuntime, id: str, thread_id: str) -> http.Response {
+pub fn side_chat_stop_response_with_runtime(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    bus: core.EventBus,
+    rt: view JobRuntime,
+    id: str,
+    thread_id: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let key = side_run_key(core.encode_plain_str(id), core.encode_plain_str(thread_id))
-    if !side_run_stop(rt.side, key) {
-        return error_response(409u16, "No side answer is running")
+    match side_run_claim_queued_stop(rt.side, key.clone()) {
+        SideStopResult.NotRunning => return error_response(409u16, "No side answer is running"),
+        SideStopResult.Signaled => {},
+        SideStopResult.Queued { chat_id: _, thread_id: tid_internal, answer_id, model, request_id, text } => {
+            let at_plain = core.iso_now()
+            let answer = side_answer_value(answer_id.clone(), text, at_plain.clone(), model.clone(), request_id, SideOutcome.Aborted, .None)
+            side_settle(rt.side, paths, data_lock, key, id.clone(), tid_internal, answer, .None, answer_id, at_plain, model)
+            side_emit_changed_now(bus, id.clone(), core.EVENT_SIDE_CHATS_CHANGED)
+            side_emit_changed_now(bus, id, core.EVENT_RECORD_CHANGED)
+        },
     }
     let o = std.json.object()
     o.push("ok", core.json_bool(true))
@@ -652,9 +698,21 @@ pub fn side_chat_stop_response_with_runtime(rt: view JobRuntime, id: str, thread
 }
 
 // Handler-side attach for GET watch on a running thread. True when attached.
-pub fn side_chat_watch_attach(rt: view JobRuntime, id: str, thread_id: str, conn: http.ConnId) -> bool {
-    let key = side_run_key(core.encode_plain_str(id), core.encode_plain_str(thread_id))
-    side_run_attach_existing(rt.side.state, key, conn, true)
+// Matches old-ts watch(): reads the chat and thread from disk first so deleted
+// chats/threads return 404 and PATCHed fields (like `open`) are never stale.
+pub fn side_chat_watch_attach(paths: core.Paths, rt: view JobRuntime, id: str, thread_id: str, conn: http.ConnId) -> bool needs { std.sys.Fs } {
+    let chat = match core.get_chat(paths.data, id) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let threads = core.json_items(core.obj_get(chat.raw, "sideChats") ?? core.json_list(Vec.new<std.json.Value>()))
+    let target_id = core.encode_plain_str(thread_id)
+    let thread = match sc_find_thread_by_internal_id(threads.view_of(), target_id) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let key = side_run_key(core.encode_plain_str(id), target_id)
+    side_run_attach_existing(rt.side.state, key, thread, conn, true)
 }
 
 pub fn side_chat_detach(host: view SideChatHost, raw_id: u64) {
@@ -1055,10 +1113,14 @@ priv fn side_stream_answer(
     }
 }
 
-priv fn side_emit_changed(bus: core.EventBus, waker: view std.sys.Waker, chat_id_plain: str, kind: str) {
+priv fn side_emit_changed_now(bus: core.EventBus, chat_id_plain: str, kind: str) {
     let ev = std.json.object()
     ev.push("chatId", core.json_str(core.encode_plain_str(chat_id_plain)))
     let _ = core.emit(bus, kind, core.write_json_compact(ev.finish()))
+}
+
+priv fn side_emit_changed(bus: core.EventBus, waker: view std.sys.Waker, chat_id_plain: str, kind: str) {
+    side_emit_changed_now(bus, chat_id_plain, kind)
     waker.wake()
 }
 
@@ -1374,7 +1436,7 @@ priv fn side_ask_plan_locked(
             if active_matches || sc_thread_has_request_id(target, req_id) {
                 match active {
                     .Some { value: run } => {
-                        if side_run_attach_existing(rt.side.state, key, conn, false) {
+                        if side_run_attach_existing(rt.side.state, key, target.clone(), conn, false) {
                             return SideAskPlan.Attached
                         }
                         return SideAskPlan.Reply { response: side_chat_idle_ndjson(target) }
@@ -1501,7 +1563,9 @@ priv fn side_answer_value(
 }
 
 priv fn side_settle_locked(
+    host: SideChatHost,
     paths: core.Paths,
+    key: str,
     chat_plain: str,
     thread_id: str,
     answer: std.json.Value,
@@ -1509,7 +1573,7 @@ priv fn side_settle_locked(
     answer_id: str,
     at_plain: str,
     model: str,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let saved_thread: Option<std.json.Value> = .None
     let stored = core.update_side_chats(paths.data, chat_plain, |current: Vec<core.SideChatThread>| -> Vec<core.SideChatThread> {
         let out: Vec<core.SideChatThread> = Vec.with_capacity(current.len())
@@ -1559,11 +1623,14 @@ priv fn side_settle_locked(
         },
         .None => {},
     }
-    frame
+    // Finish the run under data_lock so a new ask cannot observe the saved
+    // answer and still get 409 from a lingering run entry.
+    side_run_finish(host.state, key, frame)
+    true
 }
 
 priv fn side_settle(
-    host: view SideChatHost,
+    host: SideChatHost,
     paths: core.Paths,
     data_lock: view std.sync.Mutex<()>,
     key: str,
@@ -1575,10 +1642,9 @@ priv fn side_settle(
     at_plain: str,
     model: str,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let frame = std.sync.Mutex.with<(), str>(data_lock, |mut _u: ()| -> str {
-        side_settle_locked(paths.clone(), chat_plain, thread_id, answer.clone(), usage.clone(), answer_id, at_plain, model)
+    let _ok: bool = std.sync.Mutex.with<(), bool>(data_lock, |mut _u: ()| -> bool {
+        side_settle_locked(host, paths.clone(), key, chat_plain, thread_id, answer.clone(), usage.clone(), answer_id, at_plain, model)
     })
-    side_run_finish(host.state, key, frame)
 }
 
 priv fn side_settle_run(
@@ -1634,6 +1700,9 @@ priv fn side_run_execute(
     match side_run_begin(host, key.clone()) {
         SideRunBegin.Gone => {
             side_run_finish(host.state, key.clone(), "")
+            std.tasks.CancelSource.close(move cancel_share)
+        },
+        SideRunBegin.Claimed => {
             std.tasks.CancelSource.close(move cancel_share)
         },
         SideRunBegin.Stopped { text } => {
