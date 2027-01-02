@@ -1136,6 +1136,10 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
                     },
                     .None => {},
                 }
+                if body_bytes.len > IMPORT_MAX_BODY_BYTES {
+                    http.write_response(mut tx, http.Response.status(413u16), date, close, http.BodyMode.Full)
+                    return http.StreamAction.Respond
+                }
                 match dropped_response_bytes("POST", path, body_bytes) {
                     .Some { value } => {
                         http.write_response(mut tx, value, date, close, http.BodyMode.Full)

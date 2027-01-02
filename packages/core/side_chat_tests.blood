@@ -65,6 +65,17 @@ test "side lesson document renders prose, learner text and answered checks in fu
     assert doc.contains("*The learner's notes:* I counted wrong")
 }
 
+test "side lesson document renders non-lettered open question options without bullets" {
+    let messages = sc_messages([
+        "{\"id\":\"a_multi\",\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"q_multi\",\"name\":\"quiz\",\"arguments\":{\"type\":\"check\",\"question\":\"Pick all that apply.\",\"options\":[{\"label\":\"Alpha\",\"value\":\"a\"},{\"label\":\"Beta\",\"value\":\"b\"}],\"multiSelect\":true,\"explanation\":\"SECRET-EXPLANATION\",\"correctAnswer\":[\"a\"]}}]}",
+    ])
+    let doc = side_chat_lesson_document(messages)
+    assert doc.contains("1. Alpha\n2. Beta") || doc.contains("1. Beta\n2. Alpha")
+    assert !doc.contains("- 1.")
+    assert !doc.contains("- 2.")
+    assert !doc.contains("SECRET-EXPLANATION")
+}
+
 test "side lesson document hides open keys and active problem solutions" {
     let messages = sc_messages([
         "{\"id\":\"a1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Derivatives measure change.\"},{\"type\":\"toolCall\",\"id\":\"q2\",\"name\":\"quiz\",\"arguments\":{\"type\":\"check\",\"question\":\"Which limit defines the derivative?\",\"options\":[{\"label\":\"Difference quotient as h→0\",\"value\":\"dq\"},{\"label\":\"Area under the curve\",\"value\":\"area\"}],\"explanation\":\"SECRET-EXPLANATION the slope is the limit of secants\",\"correctAnswer\":\"dq\"}},{\"type\":\"toolCall\",\"id\":\"q3\",\"name\":\"explain\",\"arguments\":{\"type\":\"check\",\"question\":\"Explain the slope.\",\"correctAnswer\":\"SECRET-COMMITTED\"}}]}",

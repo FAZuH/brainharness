@@ -498,7 +498,7 @@ priv fn side_open_question_markdown(tool: str, input: std.json.Value, tool_call_
                                     let letter = option_letter_at(i + 1u64) ?? ""
                                     rows.push("- ${letter}. ${opt.label}")
                                 } else {
-                                    rows.push("- ${i + 1u64}. ${opt.label}")
+                                    rows.push("${i + 1u64}. ${opt.label}")
                                 }
                             }
                             lines.push(std.text.join(rows, "\n"))

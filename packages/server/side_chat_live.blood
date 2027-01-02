@@ -3,7 +3,7 @@ namespace server
 // Live side-chat answers: one worker per running answer, NDJSON frames written
 // by the server loop, and the run registry the ask/watch/stop routes share.
 
-pub const SIDE_CHAT_RUNNERS: u64 = 4u64
+pub const SIDE_CHAT_RUNNERS: u64 = 8u64
 const SIDE_HEAD_PREFIX: str = "HTTP/1.1 "
 const SIDE_REPLY_MAX_BYTES: u64 = 67_108_864u64
 const SIDE_OUT_CAP: u64 = 8_388_608u64
@@ -31,6 +31,17 @@ struct SideConn {
     head_sent: bool,
     closing: bool,
     stalled: bool,
+}
+
+struct SideConnSnap {
+    id: http.ConnId,
+    head_sent: bool,
+    stalled: bool,
+}
+
+struct SideDrain {
+    id: http.ConnId,
+    text: str,
 }
 
 struct SideChatWork {
@@ -221,18 +232,18 @@ pub fn side_chat_snapshot(host: view SideChatHost, chat_plain: str, saved: std.j
     core.json_list(out)
 }
 
-priv fn side_run_attach_existing(state: view std.sync.Mutex<SideHostState>, key: str, conn_id: http.ConnId, thread_value: std.json.Value, text: str, head_sent: bool) -> bool {
+priv fn side_run_attach_existing(state: view std.sync.Mutex<SideHostState>, key: str, conn_id: http.ConnId, thread_value: std.json.Value, head_sent: bool) -> bool {
     state.with { mut st =>
         match st.runs.remove(key) {
             .Some { value: run_opt } => {
                 let run = run_opt
-                let SideRun { chat_id, thread_id, answer_id, model, text: old_text, updated_at, operation_id, conns } = move run
+                let SideRun { chat_id, thread_id, answer_id, model, text: run_text, updated_at, operation_id, conns } = move run
                 let frames: str = ""
                 frames.push(side_thread_frame(thread_value))
-                frames.push(side_text_frame(text))
+                frames.push(side_text_frame(run_text.clone()))
                 st.conns.insert(conn_id.raw(), SideConn { id: conn_id, out: frames, head_sent, closing: false, stalled: false })
                 conns.push(conn_id.raw())
-                let next = SideRun { chat_id, thread_id, answer_id, model, text: old_text, updated_at, operation_id, conns }
+                let next = SideRun { chat_id, thread_id, answer_id, model, text: run_text, updated_at, operation_id, conns }
                 st.runs.insert(key.clone(), move next)
                 true
             },
@@ -450,15 +461,71 @@ priv fn side_watch_thread_value(paths: core.Paths, id: str, thread_id: str) -> O
 // Handler-side attach for GET watch on a running thread. True when attached.
 pub fn side_chat_watch_attach(rt: view JobRuntime, id: str, thread_id: str, thread_value: std.json.Value, conn: http.ConnId) -> bool {
     let key = side_run_key(core.encode_plain_str(id), core.encode_plain_str(thread_id))
-    let active = match side_active_info(rt.side.state, key) {
-        .Some { value } => value,
-        .None => return false,
-    }
-    side_run_attach_existing(rt.side.state, key, conn, thread_value, active.text, true)
+    side_run_attach_existing(rt.side.state, key, conn, thread_value, true)
 }
 
 pub fn side_chat_detach(host: view SideChatHost, raw_id: u64) {
     side_detach(host, raw_id)
+}
+
+priv fn side_conn_snap(state: view std.sync.Mutex<SideHostState>, key: u64) -> Option<SideConnSnap> {
+    state.with { mut st =>
+        match st.conns.lookup(key) {
+            .Some { value } => .Some { value: SideConnSnap { id: value.id, head_sent: value.head_sent, stalled: value.stalled } },
+            .None => .None,
+        }
+    }
+}
+
+priv fn side_conn_set_head_sent(state: view std.sync.Mutex<SideHostState>, key: u64) {
+    state.with { mut st =>
+        match st.conns.remove(key) {
+            .Some { value: conn_opt } => {
+                let conn = conn_opt
+                conn.head_sent = true
+                st.conns.insert(key, conn)
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn side_conn_drain(state: view std.sync.Mutex<SideHostState>, key: u64) -> Option<SideDrain> {
+    state.with { mut st =>
+        match st.conns.remove(key) {
+            .Some { value: conn_opt } => {
+                let conn = conn_opt
+                if !conn.head_sent || conn.out.is_empty() {
+                    st.conns.insert(key, conn)
+                    .None
+                } else {
+                    let text: str = conn.out.clone()
+                    conn.out = ""
+                    let id = conn.id
+                    st.conns.insert(key, conn)
+                    .Some { value: SideDrain { id, text } }
+                }
+            },
+            .None => .None,
+        }
+    }
+}
+
+priv fn side_conn_take_closed(state: view std.sync.Mutex<SideHostState>, key: u64) -> Option<http.ConnId> {
+    state.with { mut st =>
+        match st.conns.remove(key) {
+            .Some { value: conn_opt } => {
+                let conn = conn_opt
+                if conn.closing && conn.head_sent && conn.out.is_empty() {
+                    .Some { value: conn.id }
+                } else {
+                    st.conns.insert(key, conn)
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    }
 }
 
 pub fn side_chat_flush(mut r: http.Reactor, t: http.SocketTransport, host: view SideChatHost, now: http.Now) needs { std.sys.Net, std.sys.Poll } {
@@ -491,30 +558,25 @@ pub fn side_chat_flush(mut r: http.Reactor, t: http.SocketTransport, host: view 
         out
     }
     for key in keys {
-        let taken: Option<SideConn> = host.state.with { mut st => st.conns.remove(key) }
-        let conn: SideConn = match taken {
+        let snap = match side_conn_snap(host.state, key) {
             .Some { value } => value,
             .None => continue,
         }
-        let queued: u64 = match r.stream_queued(conn.id) {
+        let queued: u64 = match r.stream_queued(snap.id) {
             .Some { value } => value,
             .None => {
                 side_detach(host, key)
                 continue
             },
         }
-        if conn.stalled {
-            let _ = r.close_stream_sockets(t, conn.id)
+        if snap.stalled {
+            let _ = r.close_stream_sockets(t, snap.id)
             side_detach(host, key)
             continue
         }
-        let mut_conn = conn
-        let push_failed = false
-        if !mut_conn.head_sent {
-            if queued != 0u64 {
-                host.state.with { mut st => st.conns.insert(key, mut_conn) }
-                continue
-            }
+        let head_sent = snap.head_sent
+        if !head_sent {
+            if queued != 0u64 { continue }
             let htx = std.bytes.Bytes.new()
             let rw = http.begin_response_minor(mut htx, 200u16, now.date, 1u8)
             http.push_header_lines(
@@ -524,37 +586,58 @@ pub fn side_chat_flush(mut r: http.Reactor, t: http.SocketTransport, host: view 
             )
             http.finish_headers(mut htx, move rw)
             let hall: [u8] = htx.view_of()
-            match r.push_sse_raw_sockets(t, mut_conn.id, hall[SIDE_HEAD_PREFIX.len()..hall.len], now.ms) {
-                http.SsePush.Sent | http.SsePush.Queued => { mut_conn.head_sent = true },
-                http.SsePush.Overflow | http.SsePush.Stale | http.SsePush.Closed => { push_failed = true },
-            }
-        }
-        if push_failed {
-            side_detach(host, key)
-            continue
-        }
-        if queued == 0u64 && !mut_conn.out.is_empty() {
-            let text: str = mut_conn.out.clone()
-            mut_conn.out = ""
-            match r.push_sse_raw_sockets(t, mut_conn.id, std.bytes.of_str(text).view_of(), now.ms) {
-                http.SsePush.Sent | http.SsePush.Queued => {},
+            match r.push_sse_raw_sockets(t, snap.id, hall[SIDE_HEAD_PREFIX.len()..hall.len], now.ms) {
+                http.SsePush.Sent | http.SsePush.Queued => {
+                    side_conn_set_head_sent(host.state, key)
+                    head_sent = true
+                },
                 http.SsePush.Overflow | http.SsePush.Stale | http.SsePush.Closed => {
                     side_detach(host, key)
                     continue
                 },
             }
-        } else if mut_conn.head_sent && queued == 0u64 && mut_conn.out.is_empty() && mut_conn.closing {
-            let _ = r.close_stream_sockets(t, mut_conn.id)
-            continue
         }
-        host.state.with { mut st => st.conns.insert(key, mut_conn) }
+        if queued == 0u64 && head_sent {
+            match side_conn_drain(host.state, key) {
+                .Some { value: d } => {
+                    match r.push_sse_raw_sockets(t, d.id, std.bytes.of_str(d.text).view_of(), now.ms) {
+                        http.SsePush.Sent | http.SsePush.Queued => {},
+                        http.SsePush.Overflow | http.SsePush.Stale | http.SsePush.Closed => {
+                            side_detach(host, key)
+                            continue
+                        },
+                    }
+                },
+                .None => {},
+            }
+        }
+        let queued_after: u64 = match r.stream_queued(snap.id) {
+            .Some { value } => value,
+            .None => {
+                side_detach(host, key)
+                continue
+            },
+        }
+        if queued_after == 0u64 {
+            match side_conn_take_closed(host.state, key) {
+                .Some { value: id } => { let _ = r.close_stream_sockets(t, id) },
+                .None => {},
+            }
+        }
     }
 }
 
 pub fn side_chat_wait_ms(host: view SideChatHost) -> Option<u64> {
     host.state.with { mut st =>
-        let pending = st.conns.len() > 0u64 || st.flushing.len() > 0u64
-        if pending { .Some(10u64) } else { .None }
+        if st.flushing.len() > 0u64 { return .Some(10u64) }
+        for key in st.conns.keys_view() {
+            if st.conns.lookup(key) is .Some { value } {
+                if !value.head_sent || !value.out.is_empty() || value.closing || value.stalled {
+                    return .Some(10u64)
+                }
+            }
+        }
+        .None
     }
 }
 
@@ -973,7 +1056,7 @@ priv fn side_ask_plan_locked(
             if active_matches || sc_thread_has_request_id(target, req_id) {
                 match active {
                     .Some { value: run } => {
-                        if side_run_attach_existing(rt.side.state, key, conn, target.clone(), run.text, false) {
+                        if side_run_attach_existing(rt.side.state, key, conn, target.clone(), false) {
                             return SideAskPlan.Attached
                         }
                         return SideAskPlan.Reply { response: side_chat_idle_ndjson(target) }

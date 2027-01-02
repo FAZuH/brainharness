@@ -340,3 +340,125 @@ test("POST .../stop aborts a running side answer and persists the stopped partia
 		await fake.close();
 	}
 });
+
+test("side-chat completion reaches every attached watcher", { skip }, async () => {
+	const fake = await startFakeAiServer();
+	try {
+		await withCaseServer("side-chat-watch-race", {}, async (server) => {
+			const base = server.url;
+			await configureFakeProvider(base, fake);
+			const { chatId, anchor } = await createChatWithReply(base, fake);
+
+			const gate = createGate();
+			const firstChunk = "Side ";
+			const finalChunk = `${"x".repeat(1024 * 1024)}!`;
+			const expectedText = `${firstChunk}${finalChunk}`;
+			fake.enqueue({ chunks: [firstChunk, finalChunk], gate, gateAfter: 1 });
+			const ask = openAsk(base, chatId, { anchor, text: "What does that mean?" });
+			const watches = [];
+			try {
+				const response = await ask.headers();
+				assertNdjsonHeaders(response);
+				const first = await ask.next();
+				assert.equal(first.type, "thread");
+				const threadId = first.thread.id;
+				const initialText = await ask.next();
+				assert.deepEqual(initialText, { type: "text", text: "" });
+
+				await fake.waitForChatRequest(1);
+				const partial = await ask.collectUntil(
+					(item) => item.type === "text" && item.text === firstChunk,
+					5000,
+				);
+				assert.equal(partial[partial.length - 1].text, firstChunk);
+
+				const WATCHERS = 60;
+				for (let i = 0; i < WATCHERS; i += 1) {
+					watches.push(openNdjson(base, `/api/chats/${chatId}/side-chats/${threadId}`));
+				}
+				await Promise.all(
+					watches.map(async (watch) => {
+						const headers = await watch.headers(8000);
+						assertNdjsonHeaders(headers);
+					}),
+				);
+
+				await Promise.all(
+					watches.map(async (watch) => {
+						const snapshotThread = await watch.next(8000);
+						assert.equal(snapshotThread.type, "thread");
+						const snapshotText = await watch.next(8000);
+						assert.deepEqual(snapshotText, { type: "text", text: firstChunk });
+					}),
+				);
+
+				gate.release();
+				const results = await Promise.all(watches.map((watch) => watch.collectAll(5000)));
+				for (const frames of results) {
+					const done = frames[frames.length - 1];
+					assert.equal(done?.type, "done");
+					assert.equal(done.thread.id, threadId);
+					assert.equal(done.thread.messages[1].text, expectedText);
+				}
+
+				const askRest = await ask.collectAll(5000);
+				const askDone = askRest[askRest.length - 1];
+				assert.equal(askDone.type, "done");
+			} finally {
+				gate.release();
+				await Promise.allSettled(watches.map((watch) => watch.close()));
+				await ask.close();
+			}
+		});
+	} finally {
+		await fake.close();
+	}
+});
+
+test("more than four side answers run concurrently", { skip }, async () => {
+	const fake = await startFakeAiServer();
+	try {
+		await withCaseServer("side-chat-concurrency", {}, async (server) => {
+			const base = server.url;
+			await configureFakeProvider(base, fake);
+			const chats = [];
+			for (let i = 0; i < 5; i += 1) {
+				chats.push(await createChatWithReply(base, fake));
+			}
+			assert.equal(fake.state.chatRequests, 5);
+
+			const gates = [];
+			for (let i = 0; i < 5; i += 1) {
+				const gate = createGate();
+				gates.push(gate);
+				fake.enqueue({ chunks: [`Side ${i + 1}!`], gate, gateAfter: 1 });
+			}
+			const asks = chats.map(({ chatId, anchor }, i) =>
+				openAsk(base, chatId, { anchor, text: `Question ${i + 1}` }),
+			);
+			try {
+				for (let i = 0; i < 5; i += 1) {
+					await fake.waitForChatRequest(5 + i, 3000);
+				}
+				for (const gate of gates) gate.release();
+				const results = await Promise.all(asks.map((ask) => ask.collectAll(8000)));
+				const texts = [];
+				const threadIds = new Set();
+				for (const frames of results) {
+					const done = frames[frames.length - 1];
+					assert.equal(done.type, "done");
+					assert.equal(done.thread.messages.length, 2);
+					texts.push(done.thread.messages[1].text);
+					threadIds.add(done.thread.id);
+				}
+				assert.equal(threadIds.size, 5);
+				assert.deepEqual(texts.sort(), ["Side 1!", "Side 2!", "Side 3!", "Side 4!", "Side 5!"]);
+			} finally {
+				for (const gate of gates) gate.release();
+				await Promise.allSettled(asks.map((ask) => ask.close()));
+			}
+		});
+	} finally {
+		await fake.close();
+	}
+});
