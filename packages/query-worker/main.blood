@@ -1,0 +1,7 @@
+namespace query_worker
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { core.SqLimitSys } {
+        core.query_worker_main()
+    }
+}

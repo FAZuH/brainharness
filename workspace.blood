@@ -1,5 +1,5 @@
 Workspace {
-    members: ["packages/server", "packages/core"]
+    members: ["packages/server", "packages/core", "packages/query-worker"]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }

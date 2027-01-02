@@ -186,7 +186,8 @@ layer LiveTools(
     move plans: std.sync.Shared<PlanLink>,
     files: core.FsContext,
     reads_images: bool,
-): core.AgentTools needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    busy: std.sync.Shared<std.sync.Atomic<u32>>,
+): core.AgentTools needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Process } {
     defer turn_release_link(move plans)
 
     fn run(invocation: core.ToolInvocation) -> core.ToolReturn {
@@ -194,7 +195,7 @@ layer LiveTools(
         let found: Option<core.ToolReturn> = if invocation.tool_name == "plan_init" {
             .Some(turn_ask_plan(plans, invocation))
         } else {
-            match turn_run_source_tool(data_dir, files, reads_images, invocation) {
+            match turn_run_source_tool(data_dir, files, reads_images, invocation, busy) {
                 .Some(value) => .Some(value),
                 .None => turn_run_tool(data_dir, chat_id, gate, invocation),
             }
@@ -216,6 +217,10 @@ fn turn_link_new() -> std.sync.Shared<PlanLink> {
         requests: std.sync.Channel.new(1u64),
         replies: std.sync.Channel.new(1u64),
     })
+}
+
+fn turn_release_busy(move busy: std.sync.Shared<std.sync.Atomic<u32>>) {
+    std.sync.Shared.release_atomic<u32>(move busy)
 }
 
 fn turn_release_link(move link: std.sync.Shared<PlanLink>) {
@@ -282,15 +287,15 @@ fn turn_run_tool(data_dir: str, chat_id: str, gate: view core.PracticeGate, invo
 }
 
 // The learner-file and saved-session tools. They only read.
-fn turn_run_source_tool(data_dir: str, files: core.FsContext, reads_images: bool, invocation: core.ToolInvocation) -> Option<core.ToolReturn> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn turn_run_source_tool(data_dir: str, files: core.FsContext, reads_images: bool, invocation: core.ToolInvocation, busy: std.sync.Shared<std.sync.Atomic<u32>>) -> Option<core.ToolReturn> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Process } {
     let args = invocation.arguments.clone()
     match invocation.tool_name {
         "read" => .Some(core.run_read_tool(files, reads_images, args)),
         "ls" => .Some(core.run_ls_tool(files, args)),
         "find" => .Some(core.run_find_tool(files, args)),
         "grep" => .Some(core.run_grep_tool(files, args)),
-        "grep_sessions" => .Some(core.run_grep_sessions_tool(data_dir, args)),
-        "query_sessions" => .Some(core.run_query_sessions_tool(data_dir, args)),
+        "grep_sessions" => .Some(core.run_grep_sessions_tool(data_dir, args, busy)),
+        "query_sessions" => .Some(core.run_query_sessions_tool(data_dir, args, busy, "")),
         "send_to_user" => .Some(core.run_send_to_user_tool()),
         _ => .None,
     }
@@ -550,7 +555,8 @@ fn turn_run_loop(
     waker: view std.sys.Waker,
     stop: std.tasks.CancelToken,
     log: view std.sync.Mutex<TurnLog>,
-) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client } {
+    busy: std.sync.Shared<std.sync.Atomic<u32>>,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Process } {
     let chat: str = core.decode_internal_str(job.chat_id)
     let gate = core.create_practice_gate(data_dir, chat)
     let control = core.AgentControl.new()
@@ -565,7 +571,7 @@ fn turn_run_loop(
     scope {
         let relay = fork { turn_relay_abort(stop, abort, done) }
         let planner = fork { turn_serve_plans(plans, data_dir, chat, data_lock) }
-        turn_run_agent(plan, data_dir, job, rt, waker, control, move gate, plans, log)
+        turn_run_agent(plan, data_dir, job, rt, waker, control, move gate, plans, log, busy)
         done.cancel()
         std.tasks.Task.join_ok<()>(move relay)
         std.sync.Shared.with(plans) { value => std.sync.Channel.close(value.requests) }
@@ -588,14 +594,15 @@ fn turn_run_agent(
     move gate: core.PracticeGate,
     plans: view std.sync.Shared<PlanLink>,
     log: view std.sync.Mutex<TurnLog>,
-) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client } {
+    busy: std.sync.Shared<std.sync.Atomic<u32>>,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Process } {
     let chat: str = core.decode_internal_str(job.chat_id)
     let transcript: Vec<core.Message> = plan.transcript.clone()
     provide { http.Client.Reactor(core.transport_client_config(core.agent_trust(plan.config.target))), tls.Unaudited } {
         provide {
             core.Llm.Live,
             LiveHost(log, rt, waker, control, job, plan.kind),
-            LiveTools(data_dir, chat, move gate, std.sync.Shared.share(plans), plan.files, plan.reads_images),
+            LiveTools(data_dir, chat, move gate, std.sync.Shared.share(plans), plan.files, plan.reads_images, busy),
         } {
             core.run_agent(plan.config, control, mut transcript, [])
         }
@@ -698,7 +705,9 @@ fn turn_settle(
 /// Runs turns against the configured providers.
 pub layer LiveTurnRunner(
     move paths: core.Paths,
-): TurnRunner needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Stdio } {
+    move busy: std.sync.Shared<std.sync.Atomic<u32>>,
+): TurnRunner needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, http.ClientReactorCtrl, http.Client, std.sys.Stdio, std.sys.Process } {
+    defer turn_release_busy(move busy)
     fn ready() -> bool { true }
 
     fn run(job: TurnJob, rt: view JobRuntime, waker: view std.sys.Waker, cancel: std.tasks.CancelToken, data_lock: view std.sync.Mutex<()>, key_store: view core.KeyStore, bus: core.EventBus) -> i64 fails { TurnFailed } {
@@ -735,7 +744,7 @@ pub layer LiveTurnRunner(
             added: Vec.new<std.json.Value>(),
             steps: Vec.new<core.CallUsage>(),
         })
-        turn_run_loop(plan, paths.data, data_lock, job, rt, waker, cancel, log)
+        turn_run_loop(plan, paths.data, data_lock, job, rt, waker, cancel, log, busy)
         turn_settle(paths, data_lock, bus, job, rt, waker, model, log)
         let _ = std.sync.Mutex.into_inner(move log)
         200i64

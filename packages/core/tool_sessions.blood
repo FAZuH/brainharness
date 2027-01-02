@@ -1443,7 +1443,7 @@ fn search_compile(args: std.json.Value) -> std.Result<Regex, str> {
 }
 
 /// The saved chats under `data_dir`, searched in id order.
-pub fn run_grep_sessions_tool(data_dir: str, args: std.json.Value) -> ToolReturn needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+fn run_grep_sessions_tool_locked(data_dir: str, args: std.json.Value) -> ToolReturn needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let regex: Regex = match search_compile(args) {
         .Ok { value } => value.clone(),
         .Err { error } => return fs_failed(error),
@@ -1518,4 +1518,11 @@ pub fn run_grep_sessions_tool(data_dir: str, args: std.json.Value) -> ToolReturn
         if !finished { break }
     }
     ToolReturn.Json { value: session_result(search, sessions, skipped, finished) }
+}
+
+pub fn run_grep_sessions_tool(data_dir: str, args: std.json.Value, busy: std.sync.Shared<std.sync.Atomic<u32>>) -> ToolReturn needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() { return fs_failed("Session search cancelled") }
+    if !sq_busy_try_acquire(busy) { return fs_failed("Another session query is already running") }
+    defer sq_busy_release(busy)
+    run_grep_sessions_tool_locked(data_dir, args)
 }

@@ -17,12 +17,68 @@ fn ts_error(result: ToolReturn) -> str {
     json_get_plain(first, "text") ?? ""
 }
 
+fn ts_build_worker(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let pkg: str = if std.sys.Fs.exists("packages/query-worker/package.blood")? { "packages/query-worker" } else { "../../packages/query-worker" }
+    let out = std.path.join(dir, "query-worker")
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, pkg)
+    std.sys.arg(mut cmd, "--dev")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out)
+    let res = std.sys.Process.run_status(cmd)?
+    let ok: bool = match res.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    assert ok
+    out
+}
+
+fn ts_executable(dir: str, name: str, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 493u32)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())
+    std.sys.Fs.close(move fd)?
+    assert written.is_ok()
+    path
+}
+
+fn ts_pid_gone(pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..100 {
+        let alive: bool = try {
+            std.sys.Process.kill(pid, 0)?
+            true
+        } catch {
+            std.os.Errno { code } => code != std.os.ESRCH,
+        }
+        if !alive { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+fn ts_read_pid(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        _ => return .None,
+    }
+    try { .Some { value: std.num.parse_u64(text.trim())? } } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
 test "grep_sessions finds what the old search found" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("toolsessions")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
-        let none = run_grep_sessions_tool(base, tf_args("pattern", "chain"))
+        let busy = sq_busy_new()
+        defer sq_busy_close(move busy)
+        let none = run_grep_sessions_tool(base, tf_args("pattern", "chain"), busy)
         assert ts_text(none).contains("\"sessions\":0")
         let fixture = tf_fixture("sessions.json")?
         let expected = tf_fixture("sessions-expected.json")?
@@ -30,7 +86,7 @@ test "grep_sessions finds what the old search found" {
         let index: u64 = 0u64
         for args in json_items(obj_get(fixture, "cases") ?? std.json.Value.Null) {
             let want = list_at(expected, index) ?? std.json.Value.Null
-            let result = run_grep_sessions_tool(base, args)
+            let result = run_grep_sessions_tool(base, args, busy)
             let case = write_json_compact(args)
             if obj_get(want, "error") is .Some(_) {
                 std.test.assert_eq_str("case $index $case", ts_error(result), tf_plain(want, "error"))
@@ -53,11 +109,14 @@ fn ts_write_chats(base: str, fixture: std.json.Value) needs { std.sys.Fs } fails
 }
 
 test "query_sessions matches the old query engine" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("querysessions")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
-        let empty = run_query_sessions_tool(base, tf_args("sql", "SELECT 1 AS one"))
+        let worker = ts_build_worker(base)?
+        let busy = sq_busy_new()
+        defer sq_busy_close(move busy)
+        let empty = run_query_sessions_tool(base, tf_args("sql", "SELECT 1 AS one"), busy, worker)
         assert ts_text(empty).contains("\"coverage\":{\"sessions\":0,\"skipped\":0,\"complete\":true}")
         let fixture = tf_fixture("sessions.json")?
         let expected = tf_fixture("queries-expected.json")?
@@ -69,7 +128,7 @@ test "query_sessions matches the old query engine" {
                 _ => "",
             }
             let want = list_at(expected, index) ?? std.json.Value.Null
-            let result = run_query_sessions_tool(base, tf_args("sql", sql))
+            let result = run_query_sessions_tool(base, tf_args("sql", sql), busy, worker)
             let case = sql
             if obj_get(want, "error") is .Some(_) {
                 std.test.assert_eq_str("case $index $case", ts_error(result), tf_plain(want, "error"))
@@ -83,10 +142,13 @@ test "query_sessions matches the old query engine" {
 }
 
 test "query_sessions refuses unsupported SQLite features clearly" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("querylimits")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let worker = ts_build_worker(base)?
+        let busy = sq_busy_new()
+        defer sq_busy_close(move busy)
         for sql in [
             "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n<3) SELECT n FROM x",
             "SELECT * FROM events RIGHT JOIN sessions ON sessions.session_id=events.session_id",
@@ -102,7 +164,7 @@ test "query_sessions refuses unsupported SQLite features clearly" {
             "SELECT * FROM json_each",
             "SELECT * FROM main.json_each('[1]')",
         ] {
-            let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql)))
+            let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker))
             assert message.contains("not supported") || message.contains("not authorized")
             assert message != "Tool not found"
         }
@@ -110,22 +172,122 @@ test "query_sessions refuses unsupported SQLite features clearly" {
 }
 
 test "session tools register and query_sessions passes on only SELECT or WITH" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("querytool")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let worker = ts_build_worker(base)?
+        let busy = sq_busy_new()
+        defer sq_busy_close(move busy)
         let registry = ToolRegistry.new()
         assert register_grep_sessions_tool(mut registry) is .Ok(_)
         assert register_query_sessions_tool(mut registry) is .Ok(_)
         assert registry.has("grep_sessions") && registry.has("query_sessions")
         for sql in ["SELECT 1", "  -- c\n /* d */ with x as (select 1) select * from x"] {
-            assert ts_error(run_query_sessions_tool(base, tf_args("sql", sql))) == ""
+            assert ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker)) == ""
         }
         for sql in ["DELETE FROM events", "PRAGMA table_info(events)", "SELECTX", "/* SELECT", ""] {
-            assert ts_error(run_query_sessions_tool(base, tf_args("sql", sql))) != ""
+            assert ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker)) != ""
         }
-        assert ts_error(run_query_sessions_tool(base, tf_args("sql", "SELECT\0"))) == "SQL must be text of at most 16384 UTF-8 bytes"
+        assert ts_error(run_query_sessions_tool(base, tf_args("sql", "SELECT\0"), busy, worker)) == "SQL must be text of at most 16384 UTF-8 bytes"
         let huge = "SELECT 1${tf_repeat(" ", 20000)}"
-        assert ts_error(run_query_sessions_tool(base, tf_args("sql", huge))) == "SQL must be text of at most 16384 UTF-8 bytes"
+        assert ts_error(run_query_sessions_tool(base, tf_args("sql", huge), busy, worker)) == "SQL must be text of at most 16384 UTF-8 bytes"
+    }
+}
+
+fn ts_slow_sql() -> str {
+    "SELECT count(*) FROM json_each('[1,2,3,4,5,6,7,8,9,10]') a, json_each('[1,2,3,4,5,6,7,8,9,10]') b, json_each('[1,2,3,4,5,6,7,8,9,10]') c, json_each('[1,2,3,4,5,6,7,8,9,10]') d, json_each('[1,2,3,4,5,6,7,8,9,10]') e, json_each('[1,2,3,4,5,6,7,8,9,10]') f, json_each('[1,2,3,4,5,6,7,8,9,10]') g, json_each('[1,2,3,4,5,6,7,8,9,10]') h, json_each('[1,2,3,4,5,6,7,8,9,10]') i"
+}
+
+fn ts_pid_wrapper(base: str, worker: str, name: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pidfile = std.path.join(base, name)
+    let script = "#!/bin/sh\necho $$$$ > '${pidfile}'\nexec '${worker}' \"$$@\"\n"
+    let wrapper = ts_executable(base, "${name}.sh", script)?
+    (wrapper, pidfile)
+}
+
+test "query_sessions times out a runaway query and frees the worker slot" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("querytimeout")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let worker = ts_build_worker(base)?
+        let (wrapper, pidfile) = ts_pid_wrapper(base, worker, "timeout.pid")?
+        let busy = sq_busy_new()
+        defer sq_busy_close(move busy)
+        let result = run_query_sessions_tool(base, tf_args("sql", ts_slow_sql()), busy, wrapper)
+        assert ts_error(result) == "Session query timed out"
+        let pid = ts_read_pid(pidfile) ?? 0u64
+        assert pid > 0u64
+        assert ts_pid_gone(pid)
+        let after = run_query_sessions_tool(base, tf_args("sql", "SELECT 1 AS one"), busy, worker)
+        assert ts_text(after).contains("\"rows\":[[1]]")
+    }
+}
+
+test "cancelling the caller stops the query worker and frees the slot" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("querycancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let worker = ts_build_worker(base)?
+        let (wrapper, pidfile) = ts_pid_wrapper(base, worker, "cancel.pid")?
+        let busy = sq_busy_new()
+        defer sq_busy_close(move busy)
+        scope {
+            let token = std.tasks.scope_token()
+            let killer = fork {
+                std.tasks.sleep(std.time.millis(100)) ?? ()
+                token.cancel()
+            }
+            let result = run_query_sessions_tool(base, tf_args("sql", ts_slow_sql()), busy, wrapper)
+            assert ts_error(result) == "Session query cancelled"
+            killer.join_ok()
+        }
+        let pid = ts_read_pid(pidfile) ?? 0u64
+        assert pid > 0u64
+        assert ts_pid_gone(pid)
+        let after = run_query_sessions_tool(base, tf_args("sql", "SELECT 1 AS one"), busy, worker)
+        assert ts_text(after).contains("\"rows\":[[1]]")
+    }
+}
+
+test "session query and search share one busy slot" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("querybusy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let worker = ts_build_worker(base)?
+        let busy = sq_busy_new()
+        defer sq_busy_close(move busy)
+        assert sq_busy_try_acquire(busy)
+        let busy_query = run_query_sessions_tool(base, tf_args("sql", "SELECT 1 AS one"), busy, worker)
+        assert ts_error(busy_query) == "Another session query is already running"
+        let busy_grep = run_grep_sessions_tool(base, tf_args("pattern", "x"), busy)
+        assert ts_error(busy_grep) == "Another session query is already running"
+        sq_busy_release(busy)
+        let after = run_query_sessions_tool(base, tf_args("sql", "SELECT 1 AS one"), busy, worker)
+        assert ts_text(after).contains("\"rows\":[[1]]")
+        let after_grep = run_grep_sessions_tool(base, tf_args("pattern", "x"), busy)
+        assert ts_error(after_grep) == ""
+    }
+}
+
+test "query_sessions caps runaway memory and recovers" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("querymemory")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let worker = ts_build_worker(base)?
+        let (wrapper, pidfile) = ts_pid_wrapper(base, worker, "memory.pid")?
+        let busy = sq_busy_new()
+        defer sq_busy_close(move busy)
+        let result = run_query_sessions_tool(base, tf_args("sql", "SELECT length(zeroblob(300000000))"), busy, wrapper)
+        assert ts_error(result) == "Query exceeds the resource limit"
+        let pid = ts_read_pid(pidfile) ?? 0u64
+        assert pid > 0u64
+        assert ts_pid_gone(pid)
+        let after = run_query_sessions_tool(base, tf_args("sql", "SELECT 1 AS one"), busy, worker)
+        assert ts_text(after).contains("\"rows\":[[1]]")
     }
 }

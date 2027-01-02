@@ -960,6 +960,7 @@ priv struct ServerState {
     model_catalog_cache: ModelCatalogCache,
     stt: SttHost,
     live: LiveHub,
+    session_query_busy: std.sync.Shared<std.sync.Atomic<u32>>,
 }
 
 priv fn server_state_new(move paths: core.Paths) -> ServerState needs { std.sys.Fs, std.sys.Env } {
@@ -972,11 +973,13 @@ priv fn server_state_new(move paths: core.Paths) -> ServerState needs { std.sys.
         model_catalog_cache: model_catalog_cache_new(),
         stt: stt_host_new(),
         live: live_hub_new(),
+        session_query_busy: std.sync.Shared.new_atomic<u32>(0u32),
     }
 }
 
 priv fn server_state_close(move state: ServerState) {
-    let ServerState { paths, data_lock, job_runtime, sub_store, price_catalog, model_catalog_cache, stt, live } = move state
+    let ServerState { paths, data_lock, job_runtime, sub_store, price_catalog, model_catalog_cache, stt, live, session_query_busy } = move state
+    std.sync.Shared.release_atomic<u32>(move session_query_busy)
     stt_host_close(move stt)
     let _ = paths
     let _ = price_catalog
@@ -1564,7 +1567,7 @@ priv fn run_live_server(listener: std.os.Fd, watcher: std.sys.SignalWatcher, add
     fails { std.sys.IoError }
 {
     // Workers read the environment too, so they get an immutable copy of it.
-    provide { std.sys.Env.Snapshot, LiveTurnRunner(state.paths.clone()) } {
+    provide { std.sys.Env.Snapshot, LiveTurnRunner(state.paths.clone(), std.sync.Shared.share(state.session_query_busy)) } {
         run_server(listener, watcher, addr, move url_host, move static_config, streams, state, key_store)?
     }
 }
@@ -1577,6 +1580,11 @@ priv fn parse_flush_ms(raw: str) -> Option<u64> {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
+    if std.sys.Env.arg(0u64) == (.Some { value: "__query_sessions_worker" }) {
+        return provide { core.SqLimitSys } {
+            core.query_worker_main()
+        }
+    }
     let watcher: std.sys.SignalWatcher = try {
         std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
     } catch {

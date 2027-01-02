@@ -12,6 +12,43 @@ const SQ_MAX_RESULT_BYTES: u64 = 32_768u64
 const SQ_MAX_EVIDENCE_BYTES: u64 = 67_108_864u64
 const SQ_DEADLINE_MS: u64 = 5_000u64
 const SQ_SAFE_INT: i64 = 9_007_199_254_740_991i64
+const SQ_CHILD_MEMORY_BYTES: u64 = 134_217_728u64
+const SQ_RLIMIT_DATA: i32 = 2i32
+const SQ_RLIMIT_AS_LINUX: i32 = 9i32
+const SQ_RLIMIT_AS_MACOS: i32 = 5i32
+
+pub fn sq_busy_new() -> std.sync.Shared<std.sync.Atomic<u32>> {
+    std.sync.Shared.new_atomic<u32>(0u32)
+}
+
+pub fn sq_busy_try_acquire(busy: std.sync.Shared<std.sync.Atomic<u32>>) -> bool {
+    std.sync.Shared.with(busy, |a: std.sync.Atomic<u32>| -> bool {
+        let (_, won) = a.compare_exchange<u32>(0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        won
+    })
+}
+
+pub fn sq_busy_release(busy: std.sync.Shared<std.sync.Atomic<u32>>) {
+    std.sync.Shared.with(busy, |a: std.sync.Atomic<u32>| -> () {
+        a.store<u32>(0u32, std.sync.Ordering.Release)
+    })
+}
+
+pub fn sq_busy_close(move busy: std.sync.Shared<std.sync.Atomic<u32>>) {
+    std.sync.Shared.release_atomic<u32>(move busy)
+}
+
+@derive(Copy)
+@repr(C)
+struct SqRLimit {
+    cur: u64,
+    max: u64,
+}
+
+pub shareable extern service SqLimitSys {
+    @target(os: "linux", os: "macos")
+    fn setrlimit(resource: i32, limit: SqRLimit) -> i32 fails { std.os.Errno } = "setrlimit";
+}
 
 const SQ_WHITELIST: str = "|abs|avg|ceil|ceiling|char|coalesce|concat|concat_ws|count|cume_dist|date|datetime|dense_rank|exp|first_value|floor|format|glob|group_concat|hex|if|ifnull|iif|instr|julianday|lag|last_value|lead|length|like|likelihood|likely|ln|log|log10|log2|lower|ltrim|max|min|mod|nth_value|ntile|nullif|octet_length|percent_rank|pow|power|printf|quote|radians|random|randomblob|rank|replace|round|row_number|rtrim|sign|sin|sinh|sqrt|strftime|string_agg|substr|substring|sum|tan|tanh|time|timediff|total|trim|trunc|typeof|unicode|unixepoch|unlikely|unhex|upper|zeroblob|acos|acosh|asin|asinh|atan|atan2|atanh|cos|cosh|degrees|pi|json|json_array|json_array_length|json_error_position|json_extract|json_group_array|json_group_object|json_insert|json_object|json_patch|json_pretty|json_quote|json_remove|json_replace|json_set|json_type|json_valid|"
 
@@ -991,36 +1028,453 @@ struct SqLoad {
     skipped: u64,
 }
 
-fn sq_load(mut db: bsqlite.Database, data_dir: str, deadline_ns: u64) -> std.Result<SqLoad, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let chats = chats_dir(data_dir)
-    let found = try { std.sys.Fs.stat(chats)? } catch {
-        e => if e.kind is std.sys.IoKind.NotFound {
-            return .Ok(SqLoad { sessions: 0u64, skipped: 0u64 })
-        } else {
-            return .Err("Could not load saved session evidence")
+// --- child worker and wire protocol ---
+
+fn sq_cap_child_memory() needs { SqLimitSys } {
+    if std.os.target() is .Windows | .Wasm { return }
+    let limit: SqRLimit = SqRLimit { cur: SQ_CHILD_MEMORY_BYTES, max: SQ_CHILD_MEMORY_BYTES }
+    let _ = try {
+        let _ = SqLimitSys.setrlimit(SQ_RLIMIT_DATA, limit)?;
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let resource: i32 = if std.os.linux() { SQ_RLIMIT_AS_LINUX } else { SQ_RLIMIT_AS_MACOS }
+    let _ = try {
+        let _ = SqLimitSys.setrlimit(resource, limit)?;
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+enum SqLine {
+    Line { text: str },
+    Eof,
+    Bad,
+}
+
+fn sq_read_wire_line(mut inbuf: std.bytes.Bytes, mut eof: bool) -> SqLine needs { std.sys.Stdio } {
+    loop {
+        let n: u64 = inbuf.len()
+        let at: u64 = 0u64
+        let found: Option<u64> = .None
+        while at < n {
+            if inbuf.byte(at) == 10u8 {
+                found = .Some { value: at }
+                break
+            }
+            at += 1u64
+        }
+        match found {
+            .Some { value: pos } => {
+                let line: str = try {
+                    inbuf.to_str_range(0u64, pos)?
+                } catch {
+                    std.Malformed { .. } => return .Bad,
+                }
+                inbuf.consume(pos + 1u64)
+                return .Line { text: line }
+            },
+            .None => {
+                if eof {
+                    if n == 0u64 { return .Eof }
+                    let line: str = try {
+                        inbuf.to_str_range(0u64, n)?
+                    } catch {
+                        std.Malformed { .. } => return .Bad,
+                    }
+                    inbuf.consume(n)
+                    return .Line { text: line }
+                }
+                let got: std.Result<u64, std.sys.IoError> = try {
+                    std.Result.Ok { value: std.sys.Stdio.read_in(mut inbuf)? }
+                } catch {
+                    e => std.Result.Err { error: e },
+                }
+                match got {
+                    .Ok { value: count } => if count == 0u64 { eof = true },
+                    .Err { .. } => return .Bad,
+                }
+            },
+        }
+    }
+}
+
+fn sq_decode_sql_line(text: str) -> Option<str> {
+    match parse_json(text) {
+        .Some { value } => match value {
+            .Str { value: s } => .Some { value: decode_internal_str(s) },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn sq_wire_owned(v: std.json.Value) -> Option<bsqlite.OwnedVal> {
+    match v {
+        .Null => .Some { value: bsqlite.OwnedVal.Null },
+        .Str { value: s } => .Some { value: bsqlite.OwnedVal.text(decode_internal_str(s)) },
+        .Number { value: num } => {
+            let n: i64 = try {
+                std.num.parse_i64(num.text)?
+            } catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            .Some { value: bsqlite.OwnedVal.Int(n) }
+        },
+        _ => .None,
+    }
+}
+
+fn sq_wire_count(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value: num } => {
+            let n: i64 = try {
+                std.num.parse_i64(num.text)?
+            } catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            if n < 0i64 { return .None }
+            .Some { value: n.to_u64() }
+        },
+        _ => .None,
+    }
+}
+
+enum SqWireRow {
+    Counts { sessions: u64, skipped: u64 },
+    Row { tag: str, values: Vec<bsqlite.OwnedVal> },
+    Bad,
+}
+
+fn sq_wire_parse_row(line: str) -> SqWireRow {
+    let parsed: std.json.Value = match parse_json(line) {
+        .Some { value } => value.clone(),
+        .None => return .Bad,
+    }
+    let items = json_items(parsed)
+    if items.len() < 1u64 { return .Bad }
+    let tag: str = match items[0u64] {
+        .Str { value: s } => decode_internal_str(s),
+        _ => return .Bad,
+    }
+    if tag == "c" {
+        if items.len() != 3u64 { return .Bad }
+        let sessions: u64 = match sq_wire_count(items[1u64]) {
+            .Some { value } => value,
+            .None => return .Bad,
+        }
+        let skipped: u64 = match sq_wire_count(items[2u64]) {
+            .Some { value } => value,
+            .None => return .Bad,
+        }
+        return .Counts { sessions: sessions, skipped: skipped }
+    }
+    if tag != "s" && tag != "e" && tag != "m" { return .Bad }
+    let values: Vec<bsqlite.OwnedVal> = Vec.new()
+    for i in 1u64..items.len() {
+        match sq_wire_owned(items[i]) {
+            .Some { value: owned } => values.push(owned),
+            .None => return .Bad,
+        }
+    }
+    .Row { tag: tag, values: values }
+}
+
+fn sq_flush_one(mut db: bsqlite.Database, sql: str, mut rows: Vec<Vec<bsqlite.OwnedVal>>) -> bool needs { std.sys.Fs } {
+    if rows.len() == 0u64 { return true }
+    let taken: Vec<Vec<bsqlite.OwnedVal>> = std.mem.replace<Vec<Vec<bsqlite.OwnedVal>>>(mut rows, Vec.new())
+    match sq_insert_batch(mut db, sql, taken) {
+        .Some { value: _ } => false,
+        .None => true,
+    }
+}
+
+fn sq_flush_batches(mut db: bsqlite.Database, mut sessions: Vec<Vec<bsqlite.OwnedVal>>, mut events: Vec<Vec<bsqlite.OwnedVal>>, mut sides: Vec<Vec<bsqlite.OwnedVal>>) -> bool needs { std.sys.Fs } {
+    if !sq_flush_one(mut db, SQ_INSERT_SESSION, mut sessions) { return false }
+    if !sq_flush_one(mut db, SQ_INSERT_EVENT, mut events) { return false }
+    sq_flush_one(mut db, SQ_INSERT_SIDE, mut sides)
+}
+
+fn sq_worker_reply(value: std.json.Value) needs { std.sys.Stdio } {
+    let text = write_json_compact(value)
+    let line: str = "${text}\n"
+    let _ = try {
+        std.sys.Stdio.write_out_or_broken_pipe(line)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn sq_worker_reply_error(message: str) needs { std.sys.Stdio } {
+    let fields: Vec<(str, std.json.Value)> = Vec.new()
+    fields.push(("error", json_pstr(message)))
+    sq_worker_reply(json_object(fields))
+}
+
+fn sq_worker_reply_result(value: std.json.Value) needs { std.sys.Stdio } {
+    let fields: Vec<(str, std.json.Value)> = Vec.new()
+    fields.push(("result", value.clone()))
+    sq_worker_reply(json_object(fields))
+}
+
+pub fn query_worker_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, SqLimitSys } {
+    sq_cap_child_memory()
+    let inbuf = std.bytes.Bytes.new()
+    let eof = false
+    let sql: str = match sq_read_wire_line(mut inbuf, mut eof) {
+        .Line { text } => match sq_decode_sql_line(text) {
+            .Some { value } => value.clone(),
+            .None => {
+                sq_worker_reply_error("Could not load saved session evidence")
+                return 0u8
+            },
+        },
+        .Eof => {
+            sq_worker_reply_error("Could not load saved session evidence")
+            return 0u8
+        },
+        .Bad => {
+            sq_worker_reply_error("Could not load saved session evidence")
+            return 0u8
         },
     }
-    if !(found.kind is std.sys.FileKind.Dir) { return .Err("Could not load saved session evidence") }
-    let entries = try { std.sys.Fs.list(chats)? } catch { e => return .Err("Could not load saved session evidence") }
+    let key: std.crypto.SipKey = try {
+        std.crypto.SipKey.random()?
+    } catch {
+        std.os.Errno { .. } => {
+            sq_worker_reply_error("Could not prepare saved session evidence")
+            return 0u8
+        },
+    }
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_memory_rw_with_key(key)?
+    } catch {
+        e => {
+            let _ = e
+            sq_worker_reply_error("Could not prepare saved session evidence")
+            return 0u8
+        },
+    }
+    defer bsqlite.Database.close(move db)
+    let seeded: Option<bsqlite.Error> = try {
+        let _ = bsqlite.Database.seed_random(mut db)?
+        .None
+    } catch {
+        e => .Some { value: e },
+    }
+    if seeded is .Some(_) {
+        sq_worker_reply_error("Could not prepare saved session evidence")
+        return 0u8
+    }
+    bsqlite.Database.set_clock_wall_ns(mut db, std.sys.Clock.wall().ns)
+    let zone: i64 = try {
+        std.sys.Clock.zone_offset(std.sys.Clock.wall())?
+    } catch {
+        std.sys.IoError { .. } => 0i64,
+    }
+    bsqlite.Database.set_zone_offset_s(mut db, zone)
+    let schema_err: Option<bsqlite.Error> = try {
+        let _ = bsqlite.Database.exec(mut db, SQ_SCHEMA)?
+        .None
+    } catch {
+        e => .Some { value: e },
+    }
+    if schema_err is .Some(_) {
+        sq_worker_reply_error("Could not prepare saved session evidence")
+        return 0u8
+    }
+    let begin_err: Option<bsqlite.Error> = try {
+        let _ = bsqlite.Database.exec(mut db, "BEGIN")?
+        .None
+    } catch {
+        e => .Some { value: e },
+    }
+    if begin_err is .Some(_) {
+        sq_worker_reply_error("Could not prepare saved session evidence")
+        return 0u8
+    }
+
+    let sessions_batch: Vec<Vec<bsqlite.OwnedVal>> = Vec.new()
+    let events_batch: Vec<Vec<bsqlite.OwnedVal>> = Vec.new()
+    let sides_batch: Vec<Vec<bsqlite.OwnedVal>> = Vec.new()
+    let batch_total: u64 = 0u64
+    let sessions_count: u64 = 0u64
+    let skipped_count: u64 = 0u64
+    let load_failed = false
+    let reading = true
+    while reading && !load_failed {
+        match sq_read_wire_line(mut inbuf, mut eof) {
+            .Eof => reading = false,
+            .Bad => load_failed = true,
+            .Line { text: line } => {
+                match sq_wire_parse_row(line) {
+                    .Counts { sessions, skipped } => {
+                        sessions_count = sessions
+                        skipped_count = skipped
+                    },
+                    .Row { tag, values } => {
+                        if tag == "s" {
+                            if values.len() != 5u64 { load_failed = true; continue }
+                            sessions_batch.push(values)
+                        } else if tag == "e" {
+                            if values.len() != 27u64 { load_failed = true; continue }
+                            events_batch.push(values)
+                        } else {
+                            if values.len() != 10u64 { load_failed = true; continue }
+                            sides_batch.push(values)
+                        }
+                        batch_total += 1u64
+                        if batch_total >= 256u64 {
+                            if !sq_flush_batches(mut db, mut sessions_batch, mut events_batch, mut sides_batch) {
+                                load_failed = true
+                                continue
+                            }
+                            batch_total = 0u64
+                        }
+                    },
+                    .Bad => load_failed = true,
+                }
+            },
+        }
+    }
+    if !load_failed {
+        if !sq_flush_batches(mut db, mut sessions_batch, mut events_batch, mut sides_batch) {
+            load_failed = true
+        }
+    }
+    if load_failed {
+        sq_worker_reply_error("Could not load saved session evidence")
+        return 0u8
+    }
+    let commit_err: Option<bsqlite.Error> = try {
+        let _ = bsqlite.Database.exec(mut db, "COMMIT")?
+        .None
+    } catch {
+        e => .Some { value: e },
+    }
+    if commit_err is .Some(_) {
+        sq_worker_reply_error("Could not prepare saved session evidence")
+        return 0u8
+    }
+    let load = SqLoad { sessions: sessions_count, skipped: skipped_count }
+    match sq_run_query(mut db, sql, load, std.u64.MAX) {
+        .Ok { value } => sq_worker_reply_result(value),
+        .Err { error } => sq_worker_reply_error(error),
+    }
+    0u8
+}
+
+enum SqWireStatus {
+    Ok,
+    Cancelled,
+    TimedOut,
+    WriteError,
+}
+
+fn sq_wire_flush(mut buf: std.bytes.Bytes, mut child: std.sys.IoChild, deadline_ns: u64) -> SqWireStatus needs { std.sys.Clock, std.sys.Process } {
+    if buf.len() == 0u64 { return .Ok }
+    if std.tasks.scope_cancelled() { return .Cancelled }
+    if std.sys.Clock.now() >= deadline_ns { return .TimedOut }
+    let wrote: bool = try {
+        child.write_all(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        if std.tasks.scope_cancelled() { return .Cancelled }
+        if std.sys.Clock.now() >= deadline_ns { return .TimedOut }
+        return .WriteError
+    }
+    buf.clear()
+    .Ok
+}
+
+fn sq_wire_emit(mut buf: std.bytes.Bytes, mut child: std.sys.IoChild, value: std.json.Value, deadline_ns: u64) -> SqWireStatus needs { std.sys.Clock, std.sys.Process } {
+    buf.push_str(write_json_compact(value))
+    buf.push_byte(10u8)
+    if buf.len() >= 65536u64 {
+        return sq_wire_flush(mut buf, mut child, deadline_ns)
+    }
+    .Ok
+}
+
+fn sq_wire_send_now(mut buf: std.bytes.Bytes, mut child: std.sys.IoChild, value: std.json.Value, deadline_ns: u64) -> SqWireStatus needs { std.sys.Clock, std.sys.Process } {
+    let pushed = sq_wire_emit(mut buf, mut child, value, deadline_ns)
+    if pushed is .Ok {
+        return sq_wire_flush(mut buf, mut child, deadline_ns)
+    }
+    pushed
+}
+
+fn sq_wire_value(v: bsqlite.OwnedVal) -> std.json.Value {
+    match v {
+        .Null => std.json.Value.Null,
+        .Int(n) => std.json.Value.from_i64(n),
+        .Real(f) => std.json.Value.from_f64(f),
+        .Text(bytes) => json_pstr(std.text.from_utf8_lossy(bytes.view_of())),
+        .Blob(bytes) => json_pstr(std.text.from_utf8_lossy(bytes.view_of())),
+    }
+}
+
+fn sq_wire_row(tag: str, values: Vec<bsqlite.OwnedVal>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new()
+    items.push(json_pstr(tag))
+    for v in values {
+        items.push(sq_wire_value(v))
+    }
+    json_list(items)
+}
+
+enum SqLoadStatus {
+    Ok { sessions: u64, skipped: u64 },
+    Cancelled,
+    TimedOut,
+    LocalError,
+    WriteError,
+}
+
+fn sq_load_failure(status: SqWireStatus) -> SqLoadStatus {
+    match status {
+        .Cancelled => .Cancelled,
+        .TimedOut => .TimedOut,
+        _ => .WriteError,
+    }
+}
+
+fn sq_stream_load(mut buf: std.bytes.Bytes, mut child: std.sys.IoChild, data_dir: str, deadline_ns: u64) -> SqLoadStatus needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let chats = chats_dir(data_dir)
+    let found = try {
+        std.sys.Fs.stat(chats)?
+    } catch {
+        e => if e.kind is std.sys.IoKind.NotFound {
+            return .Ok { sessions: 0u64, skipped: 0u64 }
+        } else {
+            return .LocalError
+        },
+    }
+    if !(found.kind is std.sys.FileKind.Dir) { return .LocalError }
+    let entries = try {
+        std.sys.Fs.list(chats)?
+    } catch {
+        e => return .LocalError,
+    }
     let ids: Vec<str> = Vec.new()
     for entry in entries {
         if !entry.name.ends_with(".json") { continue }
         ids.push(entry.name[0u64..(entry.name.len() - 5u64)].clone())
     }
     ids.sort()
-
-    let begin_err: Option<bsqlite.Error> = try {
-        let _ = bsqlite.Database.exec(mut db, "BEGIN")?
-        .None
-    } catch { e => .Some(e) }
-    if begin_err is .Some(_) { return .Err("Could not prepare saved session evidence") }
-
     let sessions: u64 = 0u64
     let skipped: u64 = 0u64
     let evidence_bytes: u64 = 0u64
     for id in ids {
-        if std.tasks.scope_cancelled() { return .Err("Session query cancelled") }
-        if std.sys.Clock.now() > deadline_ns { return .Err("Session query timed out") }
+        if std.tasks.scope_cancelled() { return .Cancelled }
+        if std.sys.Clock.now() >= deadline_ns { return .TimedOut }
         let saved: Option<SavedSession> = if is_session_id(id) { read_saved_session(std.path.join(chats, "$id.json"), id) } else { .None }
         let session: SavedSession = match saved {
             .Some { value } => value.clone(),
@@ -1030,37 +1484,30 @@ fn sq_load(mut db: bsqlite.Database, data_dir: str, deadline_ns: u64) -> std.Res
             },
         }
         sessions += 1u64
-        let session_rows: Vec<Vec<bsqlite.OwnedVal>> = Vec.new()
         let srow: Vec<bsqlite.OwnedVal> = Vec.new()
         srow.push(bsqlite.OwnedVal.text(session.id))
         srow.push(bsqlite.OwnedVal.text(session.title))
         srow.push(bsqlite.OwnedVal.text(session.kind))
         srow.push(bsqlite.OwnedVal.text(session.created_at))
         srow.push(bsqlite.OwnedVal.text(session.updated_at))
-        session_rows.push(srow)
-        let event_rows: Vec<Vec<bsqlite.OwnedVal>> = Vec.new()
+        let sstatus = sq_wire_emit(mut buf, mut child, sq_wire_row("s", srow), deadline_ns)
+        if !(sstatus is .Ok) { return sq_load_failure(sstatus) }
         for row in session.evidence.events {
             let built = sq_event_values(session.id, row)
             evidence_bytes += built.1
-            event_rows.push(built.0)
+            if evidence_bytes > SQ_MAX_EVIDENCE_BYTES { return .LocalError }
+            let estatus = sq_wire_emit(mut buf, mut child, sq_wire_row("e", built.0), deadline_ns)
+            if !(estatus is .Ok) { return sq_load_failure(estatus) }
         }
-        let side_rows: Vec<Vec<bsqlite.OwnedVal>> = Vec.new()
         for row in session.evidence.side_messages {
             let built = sq_side_values(session.id, row)
             evidence_bytes += built.1
-            side_rows.push(built.0)
+            if evidence_bytes > SQ_MAX_EVIDENCE_BYTES { return .LocalError }
+            let mstatus = sq_wire_emit(mut buf, mut child, sq_wire_row("m", built.0), deadline_ns)
+            if !(mstatus is .Ok) { return sq_load_failure(mstatus) }
         }
-        if evidence_bytes > SQ_MAX_EVIDENCE_BYTES { return .Err("Could not load saved session evidence") }
-        if sq_insert_batch(mut db, SQ_INSERT_SESSION, session_rows) is .Some(_) { return .Err("Could not load saved session evidence") }
-        if event_rows.len() > 0u64 && sq_insert_batch(mut db, SQ_INSERT_EVENT, event_rows) is .Some(_) { return .Err("Could not load saved session evidence") }
-        if side_rows.len() > 0u64 && sq_insert_batch(mut db, SQ_INSERT_SIDE, side_rows) is .Some(_) { return .Err("Could not load saved session evidence") }
     }
-    let commit_err: Option<bsqlite.Error> = try {
-        let _ = bsqlite.Database.exec(mut db, "COMMIT")?
-        .None
-    } catch { e => .Some(e) }
-    if commit_err is .Some(_) { return .Err("Could not prepare saved session evidence") }
-    .Ok(SqLoad { sessions, skipped })
+    .Ok { sessions: sessions, skipped: skipped }
 }
 
 // --- query execution ---
@@ -1189,7 +1636,7 @@ fn sq_body(columns: Vec<std.json.Value>, rows: Vec<std.json.Value>, tr_rows: boo
     json_object(fields)
 }
 
-fn sq_run_query(mut db: bsqlite.Database, sql: str, load: SqLoad, deadline_ns: u64) -> std.Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+fn sq_run_query(mut db: bsqlite.Database, sql: str, load: SqLoad, deadline_ns: u64) -> std.Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
     let st: bsqlite.Statement = try {
         bsqlite.Database.prepare(mut db, sql)?
     } catch { e => return .Err(sq_sql_error(e, sql)) }
@@ -1276,37 +1723,221 @@ fn sq_run_query(mut db: bsqlite.Database, sql: str, load: SqLoad, deadline_ns: u
     .Ok(sq_body(columns, rows_list, tr_rows, tr_cells, tr_bytes, load.sessions, load.skipped))
 }
 
-pub fn run_query_sessions_tool(data_dir: str, args: std.json.Value) -> ToolReturn needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+enum SqFinish {
+    Exited { output: std.sys.Output },
+    Cancelled,
+    TimedOut,
+    Failed,
+}
+
+enum SqEnvelope {
+    Result { value: std.json.Value },
+    Error { message: str },
+    Bad,
+}
+
+fn sq_parse_envelope(stdout: str) -> SqEnvelope {
+    let text = stdout.trim()
+    if text.is_empty() { return .Bad }
+    let parsed: std.json.Value = match parse_json(text) {
+        .Some { value } => value.clone(),
+        .None => return .Bad,
+    }
+    match obj_get(parsed.clone(), "error") {
+        .Some { value: err } => match err {
+            .Str { value: s } => .Error { message: decode_internal_str(s) },
+            _ => .Bad,
+        },
+        .None => match obj_get(parsed, "result") {
+            .Some { value: r } => .Result { value: r },
+            .None => .Bad,
+        },
+    }
+}
+
+fn sq_result_from_output(output: std.sys.Output) -> ToolReturn {
+    let ok: bool = match output.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok { return fs_failed("Session query process stopped unexpectedly") }
+    match sq_parse_envelope(output.stdout) {
+        .Result { value } => ToolReturn.Json { value: value },
+        .Error { message } => fs_failed(message),
+        .Bad => fs_failed("Session query process stopped unexpectedly"),
+    }
+}
+
+fn sq_wait_and_close(move child: std.sys.IoChild, deadline_ns: u64) -> SqFinish needs { std.sys.Clock, std.sys.Process } {
+    let c = child
+    let outcome: Option<u8> = loop {
+        if std.tasks.scope_cancelled() { break .Some { value: 1u8 } }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break .Some { value: 2u8 } }
+        let rem = deadline_ns - now
+        let slice: u64 = if rem < 20_000_000u64 { rem } else { 20_000_000u64 }
+        let waited: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+            std.Result.Ok { value: c.wait_within(slice)? }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        match waited {
+            .Ok { value: maybe } => match maybe {
+                .Some { value: _exit } => break .None,
+                .None => {
+                    if std.tasks.scope_cancelled() { break .Some { value: 1u8 } }
+                    if std.sys.Clock.now() >= deadline_ns { break .Some { value: 2u8 } }
+                },
+            },
+            .Err { .. } => {
+                if std.tasks.scope_cancelled() { break .Some { value: 1u8 } }
+                if std.sys.Clock.now() >= deadline_ns { break .Some { value: 2u8 } }
+                break .Some { value: 3u8 }
+            },
+        }
+    }
+    match outcome {
+        .Some { value: code } => {
+            c.abort()
+            if code == 1u8 { .Cancelled } else if code == 2u8 { .TimedOut } else { .Failed }
+        },
+        .None => {
+            let closed: std.Result<std.sys.Output, std.sys.IoError> = try {
+                std.Result.Ok { value: c.close()? }
+            } catch {
+                e => std.Result.Err { error: e },
+            }
+            match closed {
+                .Ok { value: output } => .Exited { output: output },
+                .Err { .. } => .Failed,
+            }
+        },
+    }
+}
+
+fn sq_failure_after_child(move child: std.sys.IoChild, default_message: str) -> ToolReturn needs { std.sys.Process } {
+    let c = child
+    let waited: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+        std.Result.Ok { value: c.try_wait()? }
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    match waited {
+        .Ok { value: maybe } => match maybe {
+            .Some { value: _exit } => {
+                let closed: std.Result<std.sys.Output, std.sys.IoError> = try {
+                    std.Result.Ok { value: c.close()? }
+                } catch {
+                    e => std.Result.Err { error: e },
+                }
+                match closed {
+                    .Ok { value: output } => match sq_parse_envelope(output.stdout) {
+                        .Error { message } => fs_failed(message),
+                        _ => fs_failed(default_message),
+                    },
+                    .Err { .. } => fs_failed(default_message),
+                }
+            },
+            .None => {
+                c.abort()
+                fs_failed(default_message)
+            },
+        },
+        .Err { .. } => {
+            c.abort()
+            fs_failed(default_message)
+        },
+    }
+}
+
+fn sq_handle_wire_failure(move child: std.sys.IoChild, status: SqWireStatus, default_message: str) -> ToolReturn needs { std.sys.Process } {
+    match status {
+        .Cancelled => {
+            child.abort()
+            fs_failed("Session query cancelled")
+        },
+        .TimedOut => {
+            child.abort()
+            fs_failed("Session query timed out")
+        },
+        _ => sq_failure_after_child(move child, default_message),
+    }
+}
+
+fn sq_self_worker_program() -> str needs { std.sys.Process } {
+    let exe: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+    exe
+}
+
+fn sq_worker_program(worker_bin: str) -> str needs { std.sys.Process } {
+    if worker_bin.len() > 0u64 { worker_bin.clone() } else { sq_self_worker_program() }
+}
+
+fn sq_run_tool_locked(data_dir: str, args: std.json.Value, worker_bin: str) -> ToolReturn needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let sql = arg_str(args, "sql")
     match sq_screen(sql) {
         .Some { value: message } => return fs_failed(sq_slice_400(message)),
         .None => {},
     }
     let deadline_ns = std.sys.Clock.now() + SQ_DEADLINE_MS * 1_000_000u64
-    let key: std.crypto.SipKey = try {
-        std.crypto.SipKey.random()?
-    } catch { e => return fs_failed("Could not prepare saved session evidence") }
-    let db: bsqlite.Database = try {
-        bsqlite.Database.open_memory_rw_with_key(key)?
-    } catch { e => return fs_failed("Could not prepare saved session evidence") }
-    defer bsqlite.Database.close(move db)
-    let _ = try {
-        bsqlite.Database.seed_random(mut db)?
-    } catch { e => return fs_failed("Could not prepare saved session evidence") }
-    bsqlite.Database.set_clock_wall_ns(mut db, std.sys.Clock.wall().ns)
-    let zone: i64 = try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => 0i64 }
-    bsqlite.Database.set_zone_offset_s(mut db, zone)
-    let schema_err: Option<bsqlite.Error> = try {
-        let _ = bsqlite.Database.exec(mut db, SQ_SCHEMA)?
-        .None
-    } catch { e => .Some(e) }
-    if schema_err is .Some(_) { return fs_failed("Could not prepare saved session evidence") }
-    let load: SqLoad = match sq_load(mut db, data_dir, deadline_ns) {
-        .Ok { value } => value.clone(),
-        .Err { error } => return fs_failed(error),
+    let program = sq_worker_program(worker_bin)
+    if program.len == 0u64 { return fs_failed("Session query process stopped unexpectedly") }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "__query_sessions_worker")
+    cmd.timeout_ns = SQ_DEADLINE_MS * 1_000_000u64
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { .. } => return fs_failed("Session query process stopped unexpectedly"),
     }
-    match sq_run_query(mut db, sql, load, deadline_ns) {
-        .Ok { value } => ToolReturn.Json { value },
-        .Err { error } => fs_failed(error),
+    let c = child
+    let buf = std.bytes.Bytes.new()
+    let header_status = sq_wire_send_now(mut buf, mut c, json_pstr(sql), deadline_ns)
+    if !(header_status is .Ok) {
+        return sq_handle_wire_failure(move c, header_status, "Session query process stopped unexpectedly")
     }
+    match sq_stream_load(mut buf, mut c, data_dir, deadline_ns) {
+        .Ok { sessions, skipped } => {
+            let counts: Vec<std.json.Value> = Vec.new()
+            counts.push(json_pstr("c"))
+            counts.push(json_u64(sessions))
+            counts.push(json_u64(skipped))
+            let final_status = sq_wire_send_now(mut buf, mut c, json_list(counts), deadline_ns)
+            if !(final_status is .Ok) {
+                return sq_handle_wire_failure(move c, final_status, "Could not load saved session evidence")
+            }
+            c.close_stdin()
+            match sq_wait_and_close(move c, deadline_ns) {
+                .Cancelled => fs_failed("Session query cancelled"),
+                .TimedOut => fs_failed("Session query timed out"),
+                .Failed => fs_failed("Session query process stopped unexpectedly"),
+                .Exited { output } => sq_result_from_output(output),
+            }
+        },
+        .Cancelled => {
+            c.abort()
+            fs_failed("Session query cancelled")
+        },
+        .TimedOut => {
+            c.abort()
+            fs_failed("Session query timed out")
+        },
+        .LocalError => {
+            c.abort()
+            fs_failed("Could not load saved session evidence")
+        },
+        .WriteError => sq_failure_after_child(move c, "Could not load saved session evidence"),
+    }
+}
+
+pub fn run_query_sessions_tool(data_dir: str, args: std.json.Value, busy: std.sync.Shared<std.sync.Atomic<u32>>, worker_bin: str) -> ToolReturn needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if std.tasks.scope_cancelled() { return fs_failed("Session query cancelled") }
+    if !sq_busy_try_acquire(busy) { return fs_failed("Another session query is already running") }
+    defer sq_busy_release(busy)
+    sq_run_tool_locked(data_dir, args, worker_bin)
 }

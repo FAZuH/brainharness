@@ -1,0 +1,8 @@
+Package {
+    name: "query-worker"
+    version: "0.9.3"
+    entry: "query_worker.main"
+    deps: [
+        Dep { name: "core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+}
