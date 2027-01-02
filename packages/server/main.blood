@@ -1098,26 +1098,21 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
                         },
                         .None => {},
                     }
-                    match side_watch_thread_value(state.paths, chat, thread_id) {
-                        .Some { value: thread_value } => {
-                            if side_chat_watch_attach(state.job_runtime, chat, thread_id, thread_value, id) {
-                                let rw = http.begin_response_minor(mut tx, 200u16, date, wire.head.minor)
-                                http.push_header_lines(
-                                    mut tx,
-                                    rw,
-                                    "Content-Type: application/x-ndjson; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: close\r\n",
-                                )
-                                http.finish_headers(mut tx, move rw)
-                                return http.StreamAction.StartSse {
-                                    config: http.SseConfig {
-                                        max_queue_bytes: SIDE_REPLY_MAX_BYTES,
-                                        heartbeat_ms: 0u64,
-                                        write_timeout_ms: 0u64,
-                                    },
-                                }
-                            }
-                        },
-                        .None => {},
+                    if side_chat_watch_attach(state.job_runtime, chat, thread_id, id) {
+                        let rw = http.begin_response_minor(mut tx, 200u16, date, wire.head.minor)
+                        http.push_header_lines(
+                            mut tx,
+                            rw,
+                            "Content-Type: application/x-ndjson; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: close\r\n",
+                        )
+                        http.finish_headers(mut tx, move rw)
+                        return http.StreamAction.StartSse {
+                            config: http.SseConfig {
+                                max_queue_bytes: SIDE_REPLY_MAX_BYTES,
+                                heartbeat_ms: 0u64,
+                                write_timeout_ms: 0u64,
+                            },
+                        }
                     }
                 }
             }
@@ -1148,11 +1143,48 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
                     .None => {},
                 }
                 let body: str = if body_bytes.len == 0u64 { "" } else { std.text.from_utf8_lossy(body_bytes) }
-                if side_chat_queue(state.job_runtime.side, id, chat, body) {
-                    return side_chat_await_reply(mut tx)
+                let parsed = core.parse_json(body) ?? std.json.Value.Null
+                let input = match parse_side_ask_input(parsed) {
+                    .Ok { value } => value,
+                    .Err { error } => {
+                        http.write_response(mut tx, error_response_raw(400u16, error), date, close, http.BodyMode.Full)
+                        return http.StreamAction.Respond
+                    },
                 }
-                http.write_response(mut tx, error_response(503u16, "The server is shutting down."), date, close, http.BodyMode.Full)
-                return http.StreamAction.Respond
+                if chat_deletion_reserved(state.job_runtime.reservations, chat) {
+                    http.write_response(mut tx, sc_deletion_pending_response(), date, close, http.BodyMode.Full)
+                    return http.StreamAction.Respond
+                }
+                let chat_internal = core.encode_plain_str(chat)
+                if compaction_running(state.job_runtime.compaction, chat_internal) {
+                    match side_chat_defer(state.job_runtime.side, id, chat, input) {
+                        SideChatDeferResult.Queued => return side_chat_await_reply(mut tx),
+                        SideChatDeferResult.Full => {
+                            http.write_response(mut tx, error_response(503u16, "Too many side answers are queued. Try again shortly."), date, close, http.BodyMode.Full)
+                            return http.StreamAction.Respond
+                        },
+                        SideChatDeferResult.Closing => {
+                            http.write_response(mut tx, error_response(503u16, "The server is shutting down."), date, close, http.BodyMode.Full)
+                            return http.StreamAction.Respond
+                        },
+                    }
+                }
+                match side_chat_ask_start(state.job_runtime, state.paths, state.data_lock, key_store, streams.events.bus, id, chat, input, true) {
+                    SideAskStart.Reply { response } => {
+                        http.write_response(mut tx, response, date, close, http.BodyMode.Full)
+                        return http.StreamAction.Respond
+                    },
+                    SideAskStart.Attached => return side_chat_await_reply(mut tx),
+                    SideAskStart.Started { key, work } => {
+                        match side_chat_enqueue(state.job_runtime.side, key, move work) {
+                            .None => return side_chat_await_reply(mut tx),
+                            .Some { value: response } => {
+                                http.write_response(mut tx, response, date, close, http.BodyMode.Full)
+                                return http.StreamAction.Respond
+                            },
+                        }
+                    },
+                }
             }
         }
         if stt_host_enabled(state.stt) {
@@ -1465,8 +1497,13 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
             })
         }
         defer side_workers.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
-        // Runs before the scope joins the workers.
-        defer side_chat_host_shutdown(state.job_runtime.side)
+        // Runs before the scope joins the workers; the data lock keeps a start
+        // from registering after closing is set.
+        defer {
+            std.sync.Mutex.with<(), ()>(state.data_lock, |mut _u: ()| -> () {
+                side_chat_host_shutdown(state.job_runtime.side)
+            })
+        }
         if TurnRunner.ready() { side_chat_host_enable(state.job_runtime.side) }
         let has_more = false
         while !reactor.is_drained() && !std.tasks.scope_cancelled() {

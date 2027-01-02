@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { test } from "node:test";
 import { waitForTurnSettled } from "./lib/chat.mjs";
 import { withCaseServer } from "./lib/env.mjs";
@@ -11,7 +13,7 @@ import {
 	startFakeAiServer,
 	waitForAbort,
 } from "./lib/fake-ai.mjs";
-import { call, getJson } from "./lib/http.mjs";
+import { call, getJson, request } from "./lib/http.mjs";
 import { assertJsonResponse } from "./lib/normalize.mjs";
 import { assertNdjsonHeaders, openNdjson } from "./lib/streams.mjs";
 
@@ -44,6 +46,54 @@ function openAsk(base, chatId, body) {
 		method: "POST",
 		headers: { "content-type": "application/json", origin: base },
 		body: JSON.stringify(body),
+	});
+}
+
+function writeFixtureChat(instance, id, { messages, blobBytes = 0 }) {
+	const record = {
+		version: 2,
+		id,
+		title: `Fixture ${id}`,
+		createdAt: "2026-01-01T00:00:00.000Z",
+		updatedAt: "2026-01-01T00:00:00.000Z",
+		kind: "teach",
+		messages,
+	};
+	if (blobBytes > 0) record.blob = "x".repeat(blobBytes);
+	fs.writeFileSync(path.join(instance.dataDir, "chats", `${id}.json`), JSON.stringify(record));
+}
+
+function lessonMessages(count) {
+	const messages = [];
+	for (let i = 0; i < count; i += 1) {
+		if (i > 0) messages.push({ id: `msg_user_${i}`, role: "user", content: "next" });
+		messages.push({
+			id: `msg_a_${i}`,
+			role: "assistant",
+			stopReason: "stop",
+			content: [{ type: "text", text: `Lesson ${i}` }],
+		});
+	}
+	return messages;
+}
+
+function lessonAnchor(index) {
+	return {
+		messageId: `msg_a_${index}`,
+		partId: `msg_a_${index}-t0`,
+		blockIndex: 0,
+		blockText: `Lesson ${index}`,
+	};
+}
+
+function waitChildExit(child, timeoutMs) {
+	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => resolve(false), timeoutMs);
+		child.once("exit", () => {
+			clearTimeout(timer);
+			resolve(true);
+		});
 	});
 }
 
@@ -458,6 +508,255 @@ test("more than four side answers run concurrently", { skip }, async () => {
 				await Promise.allSettled(asks.map((ask) => ask.close()));
 			}
 		});
+	} finally {
+		await fake.close();
+	}
+});
+
+test("side-chat stop and the saved answer agree when the provider finishes first", { skip }, async () => {
+	const fake = await startFakeAiServer();
+	try {
+		await withCaseServer(
+			"side-chat-stop-race",
+			{
+				mutate: (instance) => {
+					writeFixtureChat(instance, "chat_r2_race", {
+						messages: lessonMessages(1),
+						blobBytes: 16 * 1024 * 1024,
+					});
+				},
+			},
+			async (server) => {
+				const base = server.url;
+				await configureFakeProvider(base, fake);
+				fake.enqueue({ chunks: ["Final answer"] });
+				const ask = openAsk(base, "chat_r2_race", { anchor: lessonAnchor(0), text: "Question" });
+				let threadId;
+				try {
+					const response = await ask.headers(5000);
+					assertNdjsonHeaders(response);
+					const first = await ask.next(5000);
+					assert.equal(first.type, "thread");
+					threadId = first.thread.id;
+					const initial = await ask.next(5000);
+					assert.deepEqual(initial, { type: "text", text: "" });
+
+					const provider = await fake.waitForChatRequest(0, 5000);
+					await provider.closed;
+					await new Promise((resolve) => setTimeout(resolve, 50));
+
+					const stop = await call(base, "POST", `/api/chats/chat_r2_race/side-chats/${threadId}/stop`);
+					const rest = await ask.collectAll(8000);
+					const done = rest[rest.length - 1];
+					assert.equal(done.type, "done");
+
+					const listed = await getJson(base, "/api/chats/chat_r2_race/side-chats");
+					const saved = listed.threads[0].messages.at(-1);
+					assert.equal(saved.role, "assistant");
+					if (stop.status === 200) {
+						assert.deepEqual(stop.body, { ok: true });
+						assert.equal(saved.stopped, true, "a 200 stop must persist a stopped answer");
+					} else {
+						assert.equal(stop.status, 409);
+						assert.notEqual(saved.stopped, true, "a 409 stop must not persist a stopped answer");
+					}
+				} finally {
+					await ask.close();
+				}
+			},
+		);
+	} finally {
+		await fake.close();
+	}
+});
+
+test("side-chat asks beyond the runner count still validate, stream, watch and stop", { skip }, async () => {
+	const fake = await startFakeAiServer();
+	try {
+		await withCaseServer(
+			"side-chat-overflow",
+			{
+				mutate: (instance) => {
+					for (let i = 0; i < 9; i += 1) {
+						writeFixtureChat(instance, `chat_r2_o${i}`, { messages: lessonMessages(1) });
+					}
+				},
+			},
+			async (server) => {
+				const base = server.url;
+				await configureFakeProvider(base, fake);
+				const gates = [];
+				for (let i = 0; i < 8; i += 1) {
+					const gate = createGate();
+					gates.push(gate);
+					fake.enqueue({ chunks: [`Held ${i}`], gate, gateAfter: 1 });
+				}
+				const running = [];
+				try {
+					for (let i = 0; i < 8; i += 1) {
+						running.push(openAsk(base, `chat_r2_o${i}`, { anchor: lessonAnchor(0), text: `Q${i}` }));
+					}
+					await Promise.all(
+						running.map(async (stream) => {
+							const headers = await stream.headers(5000);
+							assertNdjsonHeaders(headers);
+						}),
+					);
+					for (let i = 0; i < 8; i += 1) await fake.waitForChatRequest(i, 5000);
+
+					const bad = await request(`${base}/api/chats/chat_r2_o8/side-chats`, {
+						method: "POST",
+						headers: { "content-type": "application/json", origin: base },
+						body: JSON.stringify({ anchor: { messageId: "msg_nope", partId: "msg_nope-t0", blockIndex: 0, blockText: "x" }, text: "bad" }),
+						timeoutMs: 1500,
+					});
+					assert.equal(bad.status, 400);
+					assert.deepEqual(bad.body, { error: "The source is not a teaching segment in this session" });
+
+					const queued = openAsk(base, "chat_r2_o8", { anchor: lessonAnchor(0), text: "Queued" });
+					let queuedThreadId;
+					try {
+						const response = await queued.headers(1500);
+						assertNdjsonHeaders(response);
+						const first = await queued.next(1500);
+						assert.equal(first.type, "thread");
+						queuedThreadId = first.thread.id;
+						const initial = await queued.next(1500);
+						assert.deepEqual(initial, { type: "text", text: "" });
+
+						const watch = openNdjson(base, `/api/chats/chat_r2_o8/side-chats/${queuedThreadId}`);
+						try {
+							const watchHeaders = await watch.headers(1500);
+							assertNdjsonHeaders(watchHeaders);
+							const watchThread = await watch.next(1500);
+							assert.equal(watchThread.type, "thread");
+							assert.equal(watchThread.thread.id, queuedThreadId);
+							const watchText = await watch.next(1500);
+							assert.deepEqual(watchText, { type: "text", text: "" });
+
+							const stopped = await call(base, "POST", `/api/chats/chat_r2_o8/side-chats/${queuedThreadId}/stop`);
+							assertJsonResponse(stopped);
+							assert.deepEqual(stopped.body, { ok: true });
+
+							for (const gate of gates) gate.release();
+							const rest = await queued.collectAll(8000);
+							const done = rest[rest.length - 1];
+							assert.equal(done.type, "done");
+							assert.equal(done.thread.messages.length, 2);
+							assert.equal(done.thread.messages[1].role, "assistant");
+							assert.equal(done.thread.messages[1].text, "");
+							assert.equal(done.thread.messages[1].stopped, true);
+
+							const watchRest = await watch.collectAll(8000);
+							const watchDone = watchRest[watchRest.length - 1];
+							assert.equal(watchDone.type, "done");
+							assert.equal(watchDone.thread.messages[1].stopped, true);
+						} finally {
+							await watch.close();
+						}
+					} finally {
+						await queued.close();
+					}
+				} finally {
+					for (const gate of gates) gate.release();
+					await Promise.allSettled(running.map((stream) => stream.close()));
+				}
+			},
+		);
+	} finally {
+		await fake.close();
+	}
+});
+
+test("side-chat queue is bounded with a clear error", { skip }, async () => {
+	const fake = await startFakeAiServer();
+	try {
+		await withCaseServer(
+			"side-chat-queue-bound",
+			{
+				mutate: (instance) => {
+					writeFixtureChat(instance, "chat_r2_bound", { messages: lessonMessages(73) });
+				},
+			},
+			async (server) => {
+				const base = server.url;
+				await configureFakeProvider(base, fake);
+				const gates = [];
+				for (let i = 0; i < 8; i += 1) {
+					const gate = createGate();
+					gates.push(gate);
+					fake.enqueue({ chunks: [`Held ${i}`], gate, gateAfter: 1 });
+				}
+				const streams = [];
+				try {
+					for (let i = 0; i < 8; i += 1) {
+						const stream = openAsk(base, "chat_r2_bound", { anchor: lessonAnchor(i), text: `Q${i}` });
+						streams.push(stream);
+						const headers = await stream.headers(5000);
+						assertNdjsonHeaders(headers);
+						await stream.next(5000);
+						await stream.next(5000);
+					}
+					for (let i = 0; i < 8; i += 1) await fake.waitForChatRequest(i, 5000);
+
+					for (let i = 8; i < 72; i += 1) {
+						const stream = openAsk(base, "chat_r2_bound", { anchor: lessonAnchor(i), text: `Q${i}` });
+						streams.push(stream);
+						const headers = await stream.headers(2000);
+						assertNdjsonHeaders(headers);
+						await stream.next(2000);
+						await stream.next(2000);
+					}
+
+					const full = await request(`${base}/api/chats/chat_r2_bound/side-chats`, {
+						method: "POST",
+						headers: { "content-type": "application/json", origin: base },
+						body: JSON.stringify({ anchor: lessonAnchor(72), text: "Q72" }),
+						timeoutMs: 2000,
+					});
+					assert.equal(full.status, 503);
+					assert.deepEqual(full.body, { error: "Too many side answers are queued. Try again shortly." });
+				} finally {
+					for (const gate of gates) gate.release();
+					await Promise.allSettled(streams.map((stream) => stream.close()));
+				}
+			},
+		);
+	} finally {
+		await fake.close();
+	}
+});
+
+test("shutdown cancels a side-chat start that has not reached the provider", { skip }, async () => {
+	const fake = await startFakeAiServer();
+	try {
+		await withCaseServer(
+			"side-chat-shutdown",
+			{
+				mutate: (instance) => {
+					writeFixtureChat(instance, "chat_r2_shutdown", {
+						messages: lessonMessages(1),
+						blobBytes: 32 * 1024 * 1024,
+					});
+				},
+			},
+			async (server) => {
+				const base = server.url;
+				await configureFakeProvider(base, fake);
+				const gate = createGate();
+				fake.enqueue({ chunks: ["Never"], gate, gateAfter: 1 });
+				const ask = openAsk(base, "chat_r2_shutdown", { anchor: lessonAnchor(0), text: "Question" });
+				try {
+					await new Promise((resolve) => setTimeout(resolve, 50));
+					server.child.kill("SIGTERM");
+					const exited = await waitChildExit(server.child, 3000);
+					assert.equal(exited, true, "server must exit promptly while a side-chat start is pending");
+				} finally {
+					gate.release();
+					await ask.close();
+				}
+			},
+		);
 	} finally {
 		await fake.close();
 	}
