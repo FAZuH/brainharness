@@ -1,0 +1,596 @@
+namespace core
+
+priv const BRIDGE_TEST_SECRET: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv struct FakeDesktopReply {
+    parts: Vec<str>,
+    hold: bool = false
+}
+
+priv fn bridge_test_config(port: u16) -> SubscriptionBridgeConfig {
+    SubscriptionBridgeConfig {
+        desktop_server: true,
+        base_url: .Some("http://127.0.0.1:${port}"),
+        secret: .Some(BRIDGE_TEST_SECRET.clone()),
+        request_timeout_ms: 5000u64,
+        connect_timeout_ms: 2000u64,
+        sse_idle_ms: 5000u64,
+        sse_backoff_initial_ms: 20u64,
+        sse_backoff_max_ms: 80u64,
+    }
+}
+
+priv fn bridge_test_http(status: str, extra: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n$extra\r\n$body"
+}
+
+priv fn bridge_test_send(peer: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let _ = std.sys.Net.send(peer, std.bytes.of_str(text).view_of())?
+}
+
+priv fn bridge_test_read_request(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let header_end: Option<u64> = .None
+    let content_len = 0u64
+    while true {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if header_end.is_none() {
+            let pos = try { text.find("\r\n\r\n")? } catch { std.NotFound { .. } => text.len() }
+            if pos < text.len() {
+                header_end = .Some(pos + 4u64)
+                let head = text[0..pos].clone()
+                for line in head.split("\r\n") {
+                    let lower = transport_lower(line)
+                    if lower.starts_with("content-length:") {
+                        let raw = line[15..line.len()].trim().clone()
+                        content_len = try { std.num.parse_u64(raw)? } catch { _ => 0u64 }
+                    }
+                }
+            }
+        }
+        match header_end {
+            .Some(start) => {
+                if got.len() >= start + content_len { return text }
+            },
+            .None => {},
+        }
+        if std.sys.Net.recv(peer, mut got)? == 0u64 { return std.text.from_utf8_lossy(got.view_of()) }
+    }
+    ""
+}
+
+priv fn bridge_test_serve(listener: std.os.Fd, reply: FakeDesktopReply) -> str
+    needs { std.sys.Net, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let req = bridge_test_read_request(peer)?
+    for part in reply.parts {
+        bridge_test_send(peer, part)?
+        try { std.tasks.sleep(std.time.millis(10))? } catch { std.tasks.Cancelled { .. } => {} }
+    }
+    if reply.hold {
+        let sink = std.bytes.Bytes.new()
+        while std.sys.Net.recv(peer, mut sink)? > 0u64 {}
+    }
+    req
+}
+
+priv fn bridge_test_chatgpt_status_json(active_id: str, allow_bg: bool, plan_enabled: str) -> str {
+    let pe = if plan_enabled.len() > 0u64 { ",\"planEnabled\":${plan_enabled}" } else { "" }
+    let bg = if allow_bg { "true" } else { "false" }
+    "{\"available\":true,\"pending\":false,\"allowBackgroundUse\":${bg},\"activeId\":\"${active_id}\",\"accounts\":[{\"id\":\"${active_id}\",\"email\":\"u@example.invalid\",\"registration\":\"oaiapp_1\",\"connected\":true${pe}}],\"error\":null}"
+}
+
+priv fn bridge_test_supported_models() -> Vec<Model> {
+    let out: Vec<Model> = Vec.new()
+    let m1 = parse_model(parse_json("{\"id\":\"gpt-5\",\"name\":\"Catalog Name\",\"api\":\"openai-responses\",\"provider\":\"openai\",\"baseUrl\":\"https://api.openai.com/v1\",\"reasoning\":true,\"input\":[\"text\",\"image\"],\"cost\":{\"input\":5,\"output\":15,\"cacheRead\":1,\"cacheWrite\":2},\"contextWindow\":200000,\"maxTokens\":32000,\"headers\":{\"X-Default\":\"drop-me\"},\"samplingParams\":{\"temperature\":0.7}}") ?? json_null())
+    let m2 = parse_model(parse_json("{\"id\":\"gpt-4-chat\",\"name\":\"Completions Only\",\"api\":\"openai-completions\",\"provider\":\"openai\",\"baseUrl\":\"https://api.openai.com/v1\",\"contextWindow\":128000,\"maxTokens\":4096}") ?? json_null())
+    let m3 = parse_model(parse_json("{\"id\":\"gpt-5-mini\",\"name\":\"Mini\",\"api\":\"openai-responses\",\"provider\":\"openai\",\"baseUrl\":\"https://api.openai.com/v1\",\"reasoning\":false,\"input\":[\"text\"],\"contextWindow\":128000,\"maxTokens\":16000}") ?? json_null())
+    out.push(m1)
+    out.push(m2)
+    out.push(m3)
+    out
+}
+
+priv fn bridge_test_native_snapshot(rev: u64, epoch: u64, auth_rev: u64, conn_id: str, allow_bg: bool, copilot_connected: bool) -> str {
+    let bg = if allow_bg { "true" } else { "false" }
+    let conn = if copilot_connected { "true" } else { "false" }
+    "{\"statuses\":[{\"providerId\":\"github-copilot\",\"available\":true,\"connected\":${conn},\"pending\":false,\"allowBackgroundUse\":${bg},\"connectionId\":\"${conn_id}\",\"epoch\":${epoch},\"authorityRevision\":${auth_rev},\"revision\":${rev}},{\"providerId\":\"xai\",\"available\":true,\"connected\":true,\"pending\":false,\"allowBackgroundUse\":true,\"connectionId\":\"xai-conn-1\",\"epoch\":1,\"authorityRevision\":1,\"revision\":${rev}}],\"models\":{\"github-copilot\":[{\"id\":\"gpt-4o\",\"name\":\"GPT-4o\",\"api\":\"openai-completions\",\"provider\":\"github-copilot\",\"baseUrl\":\"https://api.individual.githubcopilot.com\",\"contextWindow\":128000,\"maxTokens\":4096},{\"id\":\"foreign\",\"name\":\"Foreign\",\"api\":\"openai-completions\",\"provider\":\"other\",\"baseUrl\":\"https://example.invalid\",\"contextWindow\":1000,\"maxTokens\":100}],\"xai\":[{\"id\":\"grok-3\",\"name\":\"Grok 3\",\"api\":\"openai-completions\",\"provider\":\"xai\",\"baseUrl\":\"https://api.x.ai/v1\",\"contextWindow\":131072,\"maxTokens\":8192}]}}"
+}
+
+test "subscription bridge provider id mapping and url validation" {
+    std.test.assert_eq_str("copilot id", native_subscription_id("github-copilot-subscription") ?? "", "github-copilot")
+    std.test.assert_eq_str("xai id", native_subscription_id("xai-subscription") ?? "", "xai")
+    assert native_subscription_id("chatgpt").is_none()
+    assert native_subscription_id("github-copilot").is_none()
+    std.test.assert_eq_str("copilot logical", native_subscription_logical_id("github-copilot") ?? "", "github-copilot-subscription")
+    std.test.assert_eq_str("xai logical", native_subscription_logical_id("xai") ?? "", "xai-subscription")
+    assert native_subscription_logical_id("openai").is_none()
+
+    std.test.assert_eq_str("ipv4", subscription_bridge_validate_url("http://127.0.0.1:4567") ?? "", "http://127.0.0.1:4567")
+    std.test.assert_eq_str("trailing slash", subscription_bridge_validate_url("http://127.0.0.1:4567/") ?? "", "http://127.0.0.1:4567")
+    std.test.assert_eq_str("ipv6", subscription_bridge_validate_url("http://[::1]:4567/") ?? "", "http://[::1]:4567")
+    assert subscription_bridge_validate_url("https://127.0.0.1:4567").is_none()
+    assert subscription_bridge_validate_url("http://example.com:4567").is_none()
+    assert subscription_bridge_validate_url("http://10.0.0.1:4567").is_none()
+    assert subscription_bridge_validate_url("http://user:pass@127.0.0.1:4567").is_none()
+    assert subscription_bridge_validate_url("http://127.0.0.1:4567/internal").is_none()
+    assert subscription_bridge_validate_url("http://127.0.0.1:4567?a=1").is_none()
+    assert subscription_bridge_validate_url("http://127.0.0.1:4567#x").is_none()
+
+    assert !subscription_bridge_config_connected(SubscriptionBridgeConfig { desktop_server: false, base_url: .Some("http://127.0.0.1:1"), secret: .Some(BRIDGE_TEST_SECRET.clone()) })
+    assert !subscription_bridge_config_connected(SubscriptionBridgeConfig { desktop_server: true, base_url: .Some("http://127.0.0.1:1"), secret: .Some("short") })
+    assert !subscription_bridge_config_connected(SubscriptionBridgeConfig { desktop_server: true, base_url: .Some("http://example.com:1"), secret: .Some(BRIDGE_TEST_SECRET.clone()) })
+    assert subscription_bridge_config_connected(bridge_test_config(1234u16))
+}
+
+test "chatgpt push packets enforce strict types, stamps, and selective abort" {
+    let bridge = subscription_bridge_new(bridge_test_config(9999u16))
+    defer subscription_bridge_close(move bridge)
+    assert !chatgpt_bridge_connected(bridge)
+    assert obj_get_bool(chatgpt_bridge_status(bridge), "allowBackgroundUse") == .Some(true)
+
+    let fg = chatgpt_abort_controller(bridge, false)
+    let bg = chatgpt_abort_controller(bridge, true)
+    let nat = subscription_abort_controller(bridge, "github-copilot", true)
+
+    // Missing planEnabled is NOT connected (strict === true)
+    let st_no_plan = bridge_test_chatgpt_status_json("acc-1", true, "")
+    let missing_plan = parse_json("{\"channel\":\"lh:chatgpt\",\"kind\":\"state\",\"stamp\":{\"epoch\":1,\"authorityRevision\":1,\"revision\":1},\"status\":${st_no_plan},\"invalidate\":\"none\",\"notifyCatalogReaders\":true}") ?? json_null()
+    let r1 = subscription_bridge_apply_chatgpt_packet(bridge, missing_plan)
+    assert r1.chatgpt_changed
+    assert !chatgpt_bridge_connected(bridge)
+
+    // Wrong channel, float revision, bad planEnabled type are ignored
+    let st_ok = bridge_test_chatgpt_status_json("acc-1", true, "true")
+    let st_bad_plan = bridge_test_chatgpt_status_json("acc-1", true, "\"true\"")
+    let bad_chan = parse_json("{\"channel\":\"other\",\"kind\":\"state\",\"stamp\":{\"epoch\":1,\"authorityRevision\":1,\"revision\":5},\"status\":${st_ok}}") ?? json_null()
+    assert !subscription_bridge_apply_chatgpt_packet(bridge, bad_chan).chatgpt_changed
+    let bad_rev = parse_json("{\"channel\":\"lh:chatgpt\",\"kind\":\"state\",\"stamp\":{\"epoch\":1,\"authorityRevision\":1,\"revision\":2.5},\"status\":${st_ok}}") ?? json_null()
+    assert !subscription_bridge_apply_chatgpt_packet(bridge, bad_rev).chatgpt_changed
+    let bad_plan = parse_json("{\"channel\":\"lh:chatgpt\",\"kind\":\"state\",\"stamp\":{\"epoch\":1,\"authorityRevision\":1,\"revision\":2},\"status\":${st_bad_plan}}") ?? json_null()
+    assert !subscription_bridge_apply_chatgpt_packet(bridge, bad_plan).chatgpt_changed
+
+    // Valid connected status with background off + invalidate: "background"
+    let st_bg_off = bridge_test_chatgpt_status_json("acc-1", false, "true")
+    let bg_off = parse_json("{\"channel\":\"lh:chatgpt\",\"kind\":\"state\",\"stamp\":{\"epoch\":1,\"authorityRevision\":1,\"revision\":3},\"status\":${st_bg_off},\"invalidate\":\"background\",\"notifyCatalogReaders\":false}") ?? json_null()
+    let r2 = subscription_bridge_apply_chatgpt_packet(bridge, bg_off)
+    assert r2.chatgpt_changed
+    assert !r2.notify_catalog_readers
+    assert chatgpt_bridge_connected(bridge)
+    assert !chatgpt_bridge_background_allowed(bridge)
+    assert bg.source.is_cancelled()
+    assert bridge_controller_reason(bridge, bg.id) is .Background
+    assert !fg.source.is_cancelled()
+    assert !nat.source.is_cancelled()
+
+    // Stale revision is ignored
+    let stale = parse_json("{\"channel\":\"lh:chatgpt\",\"kind\":\"state\",\"stamp\":{\"epoch\":1,\"authorityRevision\":1,\"revision\":2},\"status\":${st_ok},\"invalidate\":\"all\"}") ?? json_null()
+    assert !subscription_bridge_apply_chatgpt_packet(bridge, stale).chatgpt_changed
+    assert !fg.source.is_cancelled()
+
+    // invalidate: "all" aborts foreground and upgrades background reason to All
+    let inv_all = parse_json("{\"channel\":\"lh:chatgpt\",\"kind\":\"state\",\"stamp\":{\"epoch\":2,\"authorityRevision\":2,\"revision\":4},\"status\":${st_ok},\"invalidate\":\"all\",\"notifyCatalogReaders\":true}") ?? json_null()
+    let r3 = subscription_bridge_apply_chatgpt_packet(bridge, inv_all)
+    assert r3.chatgpt_changed
+    assert r3.notify_catalog_readers
+    assert fg.source.is_cancelled()
+    assert bridge_controller_reason(bridge, fg.id) is .All
+    assert bridge_controller_reason(bridge, bg.id) is .All
+    assert !nat.source.is_cancelled()
+
+    // Background packet cannot downgrade All back to Background
+    let bg_again = parse_json("{\"channel\":\"lh:chatgpt\",\"kind\":\"state\",\"stamp\":{\"epoch\":2,\"authorityRevision\":2,\"revision\":5},\"status\":${st_bg_off},\"invalidate\":\"background\"}") ?? json_null()
+    let _ = subscription_bridge_apply_chatgpt_packet(bridge, bg_again)
+    assert bridge_controller_reason(bridge, bg.id) is .All
+
+    bridge_controller_release(bridge, move fg)
+    bridge_controller_release(bridge, move bg)
+    bridge_controller_release(bridge, move nat)
+}
+
+test "native subscription packets filter models, remap logical ids, and abort per provider" {
+    let bridge = subscription_bridge_new(bridge_test_config(9999u16))
+    defer subscription_bridge_close(move bridge)
+
+    let cop_fg = subscription_abort_controller(bridge, "github-copilot", false)
+    let cop_bg = subscription_abort_controller(bridge, "github-copilot", true)
+    let xai_bg = subscription_abort_controller(bridge, "xai", true)
+
+    let snap1 = bridge_test_native_snapshot(1u64, 1u64, 1u64, "c1", true, true)
+    let p1 = parse_json("{\"channel\":\"lh:subscriptions\",\"op\":\"changed\",\"snapshot\":${snap1}}") ?? json_null()
+    assert subscription_bridge_apply_native_packet(bridge, p1).native_changed
+    assert native_subscription_connected(bridge, "github-copilot")
+    assert native_subscription_background_allowed(bridge, "github-copilot")
+    assert native_subscription_connected(bridge, "xai")
+    // Foreign model filtered out; provider remapped to logical id
+    assert native_subscription_models(bridge).len() == 2u64
+    assert native_subscription_model(bridge, "github-copilot-subscription", "gpt-4o").is_some()
+    assert native_subscription_model(bridge, "github-copilot-subscription", "foreign").is_none()
+    assert native_subscription_model(bridge, "xai-subscription", "grok-3").is_some()
+
+    let scope = match subscription_bridge_scope(bridge, "github-copilot", "gpt-4o") {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert subscription_bridge_scope_current(bridge, scope.clone())
+    assert native_admission_current(bridge, "github-copilot", subscription_admission_scope(scope.clone()))
+
+    // Background disabled aborts only copilot background
+    let snap2 = bridge_test_native_snapshot(2u64, 1u64, 1u64, "c1", false, true)
+    let p2 = parse_json("{\"channel\":\"lh:subscriptions\",\"op\":\"changed\",\"snapshot\":${snap2}}") ?? json_null()
+    assert subscription_bridge_apply_native_packet(bridge, p2).native_changed
+    assert !native_subscription_background_allowed(bridge, "github-copilot")
+    assert cop_bg.source.is_cancelled()
+    assert bridge_controller_reason(bridge, cop_bg.id) is .Background
+    assert !cop_fg.source.is_cancelled()
+    assert !xai_bg.source.is_cancelled()
+
+    // Connection change aborts copilot foreground and upgrades background to All
+    let snap3 = bridge_test_native_snapshot(3u64, 1u64, 1u64, "c2", true, true)
+    let p3 = parse_json("{\"channel\":\"lh:subscriptions\",\"op\":\"changed\",\"snapshot\":${snap3}}") ?? json_null()
+    let _ = subscription_bridge_apply_native_packet(bridge, p3)
+    assert cop_fg.source.is_cancelled()
+    assert bridge_controller_reason(bridge, cop_fg.id) is .All
+    assert bridge_controller_reason(bridge, cop_bg.id) is .All
+    assert !xai_bg.source.is_cancelled()
+    assert !subscription_bridge_scope_current(bridge, scope)
+
+    // Disconnect clears everything and cancels xai
+    subscription_bridge_disconnect(bridge)
+    assert !native_subscription_connected(bridge, "xai")
+    assert native_subscription_models(bridge).len() == 0u64
+    assert xai_bg.source.is_cancelled()
+    assert bridge_controller_reason(bridge, xai_bg.id) is .All
+
+    bridge_controller_release(bridge, move cop_fg)
+    bridge_controller_release(bridge, move cop_bg)
+    bridge_controller_release(bridge, move xai_bg)
+}
+
+test "chatgpt models, lease guards, denial, and error redaction over fake desktop loopback" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let bridge = subscription_bridge_new(bridge_test_config(port))
+            defer subscription_bridge_close(move bridge)
+
+            let st_on = bridge_test_chatgpt_status_json("acc-1", true, "true")
+            let st_off = bridge_test_chatgpt_status_json("acc-1", false, "true")
+            let models_body = "{\"epoch\":1,\"authorityRevision\":2,\"revision\":3,\"status\":${st_on},\"accountId\":\"acc-1\",\"models\":[{\"id\":\"gpt-5-mini\",\"name\":\"Mini Live\"},{\"id\":\"gpt-4-chat\",\"name\":\"Skip Completions\"},{\"id\":\"unknown\",\"name\":\"Skip Unknown\"},{\"id\":\"gpt-5\",\"name\":\"GPT-5 Live\"}]}"
+            let replies: Vec<FakeDesktopReply> = [
+                FakeDesktopReply { parts: [bridge_test_http("200 OK", "Content-Type: application/json\r\n", models_body)] },
+                FakeDesktopReply { parts: [bridge_test_http("200 OK", "Content-Type: application/json\r\n", "{\"accessToken\":\"tok-live-abc\",\"accountId\":\"acc-1\",\"epoch\":1,\"authorityRevision\":2,\"revision\":3}")] },
+                FakeDesktopReply { parts: [bridge_test_http("200 OK", "Content-Type: application/json\r\n", "{\"accessToken\":\"sk-forbidden\",\"accountId\":\"acc-1\",\"epoch\":1,\"authorityRevision\":2,\"revision\":3}")] },
+                FakeDesktopReply { parts: [bridge_test_http("200 OK", "Content-Type: application/json\r\n", "{\"accessToken\":\"tok-stale\",\"accountId\":\"acc-1\",\"epoch\":9,\"authorityRevision\":2,\"revision\":3}")] },
+                FakeDesktopReply { parts: [bridge_test_http("200 OK", "Content-Type: application/json\r\n", "{\"epoch\":1,\"authorityRevision\":2,\"revision\":4,\"status\":${st_off}}")] },
+                FakeDesktopReply { parts: [bridge_test_http("403 Forbidden", "Content-Type: application/json\r\n", "{\"ok\":false,\"stamp\":{\"epoch\":1,\"authorityRevision\":2,\"revision\":4},\"error\":\"denied ${BRIDGE_TEST_SECRET}\"}")] },
+                FakeDesktopReply { parts: [bridge_test_http("302 Found", "Location: http://127.0.0.1:${port}/evil\r\n", "")] },
+                FakeDesktopReply { parts: [bridge_test_http("200 OK", "Content-Type: application/json\r\n", "not-json{")] },
+            ]
+            scope {
+                let server = fork {
+                    let seen: Vec<str> = []
+                    for r in replies {
+                        try { seen.push(bridge_test_serve(listener, r)?) } catch { std.sys.IoError { .. } => {} }
+                    }
+                    seen
+                }
+
+                // 1. models refresh preserves account order, drops headers & samplingParams, zeroes cost
+                assert chatgpt_refresh_models(bridge, bridge_test_supported_models(), true).is_ok()
+                let got_models = chatgpt_bridge_models(bridge)
+                assert got_models.len() == 2u64
+                std.test.assert_eq_str("order 0", got_models[0].id, "gpt-5-mini")
+                std.test.assert_eq_str("name 0", got_models[0].name, "Mini Live")
+                std.test.assert_eq_str("provider 0", got_models[0].provider, "chatgpt")
+                std.test.assert_eq_str("order 1", got_models[1].id, "gpt-5")
+                assert got_models[1].headers.is_none()
+                let has_sampling = false
+                for e in got_models[1].rest.extra {
+                    if e.0 == "samplingParams" { has_sampling = true }
+                }
+                assert !has_sampling
+                match got_models[1].cost {
+                    .Some(c) => assert c.input == 0.0 && c.output == 0.0 && c.cache_read == 0.0 && c.cache_write == 0.0,
+                    .None => assert false,
+                }
+
+                let scope = match chatgpt_bridge_scope(bridge, "gpt-5") {
+                    .Ok(s) => s,
+                    .Err(_) => { assert false; return },
+                }
+
+                // 2. valid lease
+                match chatgpt_lease(bridge, scope.clone(), true) {
+                    .Ok(lease) => {
+                        std.test.assert_eq_str("token", lease.access_token, "tok-live-abc")
+                        std.test.assert_eq_str("acct", lease.account_id, "acc-1")
+                    },
+                    .Err(_) => assert false,
+                }
+
+                // 3. sk- token rejected as stale
+                match chatgpt_lease(bridge, scope.clone(), false) {
+                    .Ok(_) => assert false,
+                    .Err(e) => std.test.assert_eq_str("sk rejected", e.message, SUB_BRIDGE_ERR_CHATGPT_LEASE_STALE),
+                }
+
+                // 4. mismatched epoch rejected as stale
+                match chatgpt_lease(bridge, scope.clone(), false) {
+                    .Ok(_) => assert false,
+                    .Err(e) => std.test.assert_eq_str("epoch rejected", e.message, SUB_BRIDGE_ERR_CHATGPT_LEASE_STALE),
+                }
+
+                // 5. denial confirms background consent off via status RPC
+                let ctrl = chatgpt_abort_controller(bridge, true)
+                let denial = chatgpt_denial(bridge, .Some(scope.clone()), ctrl.id, false, true)
+                assert denial is .Background
+                bridge_controller_release(bridge, move ctrl)
+
+                // 6. 403 error preserves stamp and redacts desktop secret
+                match chatgpt_request_status(bridge) {
+                    .Ok(_) => assert false,
+                    .Err(e) => {
+                        assert e.status == .Some(403u16)
+                        assert !e.message.contains(BRIDGE_TEST_SECRET)
+                        assert e.message.contains("[redacted]")
+                        match e.stamp {
+                            .Some(st) => assert st.revision == 4u64,
+                            .None => assert false,
+                        }
+                    },
+                }
+
+                // 7. redirect rejected without following
+                match chatgpt_request_status(bridge) {
+                    .Ok(_) => assert false,
+                    .Err(e) => assert e.status == .Some(302u16),
+                }
+
+                // 8. malformed JSON becomes an error, never a trap
+                match chatgpt_request_status(bridge) {
+                    .Ok(_) => assert false,
+                    .Err(e) => std.test.assert_eq_str("bad json", e.message, SUB_BRIDGE_ERR_CHATGPT_FAILED),
+                }
+
+                let seen = std.tasks.Task.join_ok<Vec<str>>(move server)
+                assert seen.len() == 8u64
+                assert seen[0].starts_with("POST /internal/chatgpt/models HTTP/1.1\r\n")
+                assert seen[0].contains("x-learnharness-desktop: ${BRIDGE_TEST_SECRET}")
+                assert seen[0].contains("{\"notifyCatalogReaders\":true}")
+                assert seen[1].starts_with("POST /internal/chatgpt/lease HTTP/1.1\r\n")
+                assert seen[1].contains("\"expectedAccountId\":\"acc-1\"")
+                assert seen[1].contains("\"expectedAuthorityRevision\":2")
+                assert seen[1].contains("\"selectedModelId\":\"gpt-5\"")
+                assert seen[4].starts_with("POST /internal/chatgpt/status HTTP/1.1\r\n")
+            }
+        }
+    }
+}
+
+test "native snapshot, lease guards, and denial over fake desktop loopback" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let bridge = subscription_bridge_new(bridge_test_config(port))
+            defer subscription_bridge_close(move bridge)
+
+            let scope_json = "{\"providerId\":\"github-copilot\",\"connectionId\":\"c1\",\"epoch\":1,\"authorityRevision\":2,\"selectedModelId\":\"gpt-4o\"}"
+            let replies: Vec<FakeDesktopReply> = [
+                FakeDesktopReply { parts: [bridge_test_http("200 OK", "Content-Type: application/json\r\n", bridge_test_native_snapshot(1u64, 1u64, 2u64, "c1", true, true))] },
+                FakeDesktopReply { parts: [bridge_test_http("200 OK", "Content-Type: application/json\r\n", "{\"scope\":${scope_json},\"auth\":{\"apiKey\":\"cp-lease-1\",\"headers\":{\"X-Null\":null,\"X-Cop\":\"v1\"},\"baseUrl\":\"https://api.individual.githubcopilot.com\"}}")] },
+                FakeDesktopReply { parts: [bridge_test_http("200 OK", "Content-Type: application/json\r\n", "{\"scope\":${scope_json},\"auth\":{\"headers\":{\"X-Null\":null}}}")] },
+                FakeDesktopReply { parts: [bridge_test_http("200 OK", "Content-Type: application/json\r\n", bridge_test_native_snapshot(2u64, 1u64, 2u64, "c1", false, true))] },
+                FakeDesktopReply { parts: [bridge_test_http("500 Internal Server Error", "Content-Type: application/json\r\n", "{\"error\":\"boom\"}")] },
+            ]
+            scope {
+                let server = fork {
+                    let seen: Vec<str> = []
+                    for r in replies {
+                        try { seen.push(bridge_test_serve(listener, r)?) } catch { std.sys.IoError { .. } => {} }
+                    }
+                    seen
+                }
+
+                match subscription_refresh_models(bridge) {
+                    .Ok(changed) => assert changed,
+                    .Err(_) => assert false,
+                }
+                let sc = match subscription_bridge_scope(bridge, "github-copilot", "gpt-4o") {
+                    .Ok(s) => s,
+                    .Err(_) => { assert false; return },
+                }
+
+                match subscription_lease(bridge, sc.clone(), true) {
+                    .Ok(auth) => {
+                        std.test.assert_eq_str("apiKey", auth.api_key ?? "", "cp-lease-1")
+                        std.test.assert_eq_str("baseUrl", auth.base_url ?? "", "https://api.individual.githubcopilot.com")
+                        assert auth.headers.len() == 2u64
+                    },
+                    .Err(_) => assert false,
+                }
+
+                // Empty auth rejected as stale
+                match subscription_lease(bridge, sc.clone(), false) {
+                    .Ok(_) => assert false,
+                    .Err(e) => std.test.assert_eq_str("empty auth", e.message, SUB_BRIDGE_ERR_SUB_LEASE_STALE),
+                }
+
+                // Denial refreshes snapshot and reports Background when allowBackgroundUse flips false
+                let ctrl = subscription_abort_controller(bridge, "github-copilot", true)
+                let denial = subscription_denial(bridge, .Some(sc), ctrl.id, false, true)
+                assert denial is .Background
+                bridge_controller_release(bridge, move ctrl)
+
+                // Refresh failure invalidates cache and aborts native controllers
+                let nat_ctrl = subscription_abort_controller(bridge, "xai", false)
+                assert subscription_refresh_models(bridge).is_err()
+                assert !native_subscription_connected(bridge, "xai")
+                assert nat_ctrl.source.is_cancelled()
+                assert bridge_controller_reason(bridge, nat_ctrl.id) is .All
+                bridge_controller_release(bridge, move nat_ctrl)
+
+                let seen = std.tasks.Task.join_ok<Vec<str>>(move server)
+                assert seen.len() == 5u64
+                assert seen[0].starts_with("POST /internal/subscriptions/snapshot HTTP/1.1\r\n")
+                assert seen[1].starts_with("POST /internal/subscriptions/lease HTTP/1.1\r\n")
+            }
+        }
+    }
+}
+
+test "SSE push listener applies events, emits bus updates, and invalidates on drop" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let bridge = subscription_bridge_new(bridge_test_config(port))
+            defer subscription_bridge_close(move bridge)
+            let bus = new(16u64)
+            defer close(move bus)
+            let sub = subscribe(bus)
+
+            let cg_st = bridge_test_chatgpt_status_json("acc-1", true, "true")
+            let ns_snap = bridge_test_native_snapshot(1u64, 1u64, 1u64, "c1", true, true)
+            let cg_data = "{\"channel\":\"lh:chatgpt\",\"kind\":\"state\",\"stamp\":{\"epoch\":1,\"authorityRevision\":1,\"revision\":1},\"status\":${cg_st},\"invalidate\":\"none\",\"notifyCatalogReaders\":true}"
+            let ns_data = "{\"channel\":\"lh:subscriptions\",\"op\":\"changed\",\"snapshot\":${ns_snap}}"
+            let sse_reply = FakeDesktopReply {
+                parts: [
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "event: chatgpt\ndata: ",
+                    cg_data,
+                    "\n\nevent: subscriptions\ndata: ",
+                    ns_data,
+                    "\n\n",
+                ],
+            }
+            let unauth_reply = FakeDesktopReply {
+                parts: [bridge_test_http("401 Unauthorized", "", "nope")],
+            }
+            let cg_ctrl = chatgpt_abort_controller(bridge, false)
+            let nat_ctrl = subscription_abort_controller(bridge, "xai", false)
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+
+            scope {
+                let server = fork {
+                    let seen: Vec<str> = []
+                    try { seen.push(bridge_test_serve(listener, sse_reply)?) } catch { std.sys.IoError { .. } => {} }
+                    try { seen.push(bridge_test_serve(listener, unauth_reply)?) } catch { std.sys.IoError { .. } => {} }
+                    seen
+                }
+
+                let exit = subscription_bridge_listen_events_once(bridge, .Some(bus), stop.token())
+                assert exit is .Disconnected
+                // Drop cleared both caches and aborted active controllers
+                assert !chatgpt_bridge_connected(bridge)
+                assert !native_subscription_connected(bridge, "xai")
+                assert cg_ctrl.source.is_cancelled()
+                assert bridge_controller_reason(bridge, cg_ctrl.id) is .All
+                assert nat_ctrl.source.is_cancelled()
+                assert bridge_controller_reason(bridge, nat_ctrl.id) is .All
+                let seqs = subscription_bridge_change_seqs(bridge)
+                // chatgpt: 1 event + 1 disconnect; native: 1 event + 1 disconnect
+                assert seqs.0 == 2u64
+                assert seqs.1 == 2u64
+                let events = poll(bus, sub)
+                assert events.len() >= 1u64
+                std.test.assert_eq_str("event kind", events[0].kind, EVENT_SUBSCRIPTIONS_CHANGED)
+
+                let exit2 = subscription_bridge_listen_events_once(bridge, .Some(bus), stop.token())
+                assert exit2 is .AuthRejected
+
+                let seen = std.tasks.Task.join_ok<Vec<str>>(move server)
+                assert seen.len() == 2u64
+                assert seen[0].starts_with("GET /internal/events HTTP/1.1\r\n")
+                assert seen[0].contains("x-learnharness-desktop: ${BRIDGE_TEST_SECRET}")
+            }
+
+            bridge_controller_release(bridge, move cg_ctrl)
+            bridge_controller_release(bridge, move nat_ctrl)
+        }
+    }
+}
+
+test "SSE push listener stops promptly when stop token is cancelled" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let bridge = subscription_bridge_new(bridge_test_config(port))
+            defer subscription_bridge_close(move bridge)
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let hold_reply = FakeDesktopReply {
+                parts: ["HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: keep\n\n"],
+                hold: true,
+            }
+            scope {
+                let server = fork {
+                    let _ = try { bridge_test_serve(listener, hold_reply)? } catch { std.sys.IoError { .. } => "" }
+                }
+                let stopper = fork {
+                    try { std.tasks.sleep(std.time.millis(50))? } catch { std.tasks.Cancelled { .. } => {} }
+                    stop.cancel()
+                }
+                subscription_bridge_run_events(bridge, .None, stop.token())
+                std.tasks.Task.join_ok<()>(move stopper)
+                std.tasks.Task.join_ok<()>(move server)
+            }
+        }
+    }
+}
+
+test "chatgpt_refresh_models discards response invalidated while in flight" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let bridge = subscription_bridge_new(bridge_test_config(port))
+            defer subscription_bridge_close(move bridge)
+            let st_on = bridge_test_chatgpt_status_json("acc-1", true, "true")
+            let models_body = "{\"epoch\":1,\"authorityRevision\":1,\"revision\":1,\"status\":${st_on},\"accountId\":\"acc-1\",\"models\":[{\"id\":\"gpt-5\",\"name\":\"Stale GPT-5\"}]}"
+            let slow_reply = FakeDesktopReply {
+                parts: [
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${models_body.len()}\r\n\r\n",
+                    models_body,
+                ],
+            }
+            scope {
+                let server = fork {
+                    let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+                    match accepted {
+                        .Ok(peer) => {
+                            defer std.sys.Net.close_quiet(move peer)
+                            let _ = try { bridge_test_read_request(peer)? } catch { std.sys.IoError { .. } => "" }
+                            try { std.tasks.sleep(std.time.millis(80))? } catch { std.tasks.Cancelled { .. } => {} }
+                            for part in slow_reply.parts {
+                                let _ = try { bridge_test_send(peer, part)? } catch { std.sys.IoError { .. } => {} }
+                            }
+                        },
+                        .Err(_) => {},
+                    }
+                }
+                let invalidator = fork {
+                    try { std.tasks.sleep(std.time.millis(30))? } catch { std.tasks.Cancelled { .. } => {} }
+                    let inv = parse_json("{\"channel\":\"lh:chatgpt\",\"kind\":\"state\",\"stamp\":{\"epoch\":2,\"authorityRevision\":2,\"revision\":2},\"status\":${st_on},\"invalidate\":\"all\",\"notifyCatalogReaders\":true}") ?? json_null()
+                    let _ = subscription_bridge_apply_chatgpt_packet(bridge, inv)
+                }
+                assert chatgpt_refresh_models(bridge, bridge_test_supported_models(), true).is_ok()
+                std.tasks.Task.join_ok<()>(move invalidator)
+                std.tasks.Task.join_ok<()>(move server)
+                assert chatgpt_bridge_models(bridge).len() == 0u64
+                assert chatgpt_bridge_stamp(bridge).epoch == 2u64
+            }
+        }
+    }
+}

@@ -1,0 +1,1877 @@
+namespace core
+
+// Desktop loopback subscription bridge for ChatGPT and native subscriptions
+// (GitHub Copilot, xAI/Grok).
+//
+// Mirrors old TS packages/core/src/agent/chatgpt-bridge.ts and
+// packages/core/src/agent/subscription-bridge.ts, replacing inherited Node IPC
+// with authenticated 127.0.0.1 HTTP POST RPCs and a single GET /internal/events
+// SSE push stream.
+//
+// Strings inside `std.json.Value` and `Model` follow the internal string form
+// documented in `jsonx.blood`; strings in `Auth`, `ChatGPTLease.access_token`,
+// HTTP headers, URLs, and `BridgeError.message` are plain text.
+// Secrets (desktop API secret, leased access tokens, Auth credentials) are
+// never logged, echoed, or included in error messages.
+
+pub const GITHUB_COPILOT_LOGICAL_ID: str = "github-copilot-subscription"
+pub const XAI_LOGICAL_ID: str = "xai-subscription"
+
+pub const SUB_BRIDGE_HEADER_SECRET: str = "x-learnharness-desktop"
+pub const SUB_BRIDGE_SECRET_MIN_UTF16: u64 = 64u64
+pub const SUB_BRIDGE_REQUEST_TIMEOUT_MS: u64 = 45000u64
+pub const SUB_BRIDGE_CONNECT_TIMEOUT_MS: u64 = 5000u64
+pub const SUB_BRIDGE_SSE_IDLE_MS: u64 = 300000u64
+pub const SUB_BRIDGE_MAX_JSON_BYTES: u64 = 16777216u64
+pub const SUB_BRIDGE_MAX_ERROR_BODY: u64 = 65536u64
+pub const SUB_BRIDGE_MAX_SSE_LINE: u64 = 16777216u64
+pub const SUB_BRIDGE_MAX_SSE_EVENT: u64 = 16777216u64
+pub const SUB_BRIDGE_MAX_SAFE_INT: u64 = 9007199254740991u64
+pub const SUB_BRIDGE_SSE_BACKOFF_INITIAL_MS: u64 = 250u64
+pub const SUB_BRIDGE_SSE_BACKOFF_MAX_MS: u64 = 5000u64
+priv const SUB_BRIDGE_CANCEL_POLL_NS: u64 = 20000000u64
+
+pub const SUB_BRIDGE_ERR_CHATGPT_DESKTOP_ONLY: str = "ChatGPT sign-in is available only in the desktop app with a private server connection."
+pub const SUB_BRIDGE_ERR_SUB_DESKTOP_ONLY: str = "Subscription sign-in is available only in the desktop app with a private server connection."
+pub const SUB_BRIDGE_ERR_CHATGPT_TIMEOUT: str = "The ChatGPT desktop connection timed out."
+pub const SUB_BRIDGE_ERR_SUB_TIMEOUT: str = "The subscription desktop connection timed out."
+pub const SUB_BRIDGE_ERR_CLOSED: str = "The desktop connection closed."
+pub const SUB_BRIDGE_ERR_CHATGPT_FAILED: str = "ChatGPT connection failed."
+pub const SUB_BRIDGE_ERR_SUB_FAILED: str = "Subscription connection failed."
+pub const SUB_BRIDGE_ERR_CHATGPT_CATALOG: str = "ChatGPT account model catalog is unavailable"
+pub const SUB_BRIDGE_ERR_CHATGPT_AUTHORITY: str = "ChatGPT catalog authority changed"
+pub const SUB_BRIDGE_ERR_CHATGPT_LEASE_STALE: str = "ChatGPT lease is stale"
+pub const SUB_BRIDGE_ERR_SUB_CATALOG: str = "Subscription model catalog unavailable"
+pub const SUB_BRIDGE_ERR_SUB_CHANGED: str = "Subscription connection changed"
+pub const SUB_BRIDGE_ERR_SUB_LEASE_STALE: str = "Subscription lease is stale"
+
+// ─── Public types ────────────────────────────────────────────────────────────
+
+pub struct SubscriptionBridgeConfig {
+    pub desktop_server: bool = false
+    pub base_url: Option<str> = .None
+    /// Holds a secret; never log, show, or JSON-encode it.
+    pub secret: Option<str> = .None
+    pub request_timeout_ms: u64 = SUB_BRIDGE_REQUEST_TIMEOUT_MS
+    pub connect_timeout_ms: u64 = SUB_BRIDGE_CONNECT_TIMEOUT_MS
+    pub sse_idle_ms: u64 = SUB_BRIDGE_SSE_IDLE_MS
+    pub max_body_bytes: u64 = SUB_BRIDGE_MAX_JSON_BYTES
+    pub max_error_body: u64 = SUB_BRIDGE_MAX_ERROR_BODY
+    pub sse_backoff_initial_ms: u64 = SUB_BRIDGE_SSE_BACKOFF_INITIAL_MS
+    pub sse_backoff_max_ms: u64 = SUB_BRIDGE_SSE_BACKOFF_MAX_MS
+}
+
+@derive(Copy, std.Eq)
+pub struct Stamp {
+    pub epoch: u64,
+    pub authority_revision: u64,
+    pub revision: u64,
+}
+
+/// Admission scope for ChatGPT (also reused as compatibility shape for native
+/// subscriptions where `account_id` holds the local `connection_id`).
+@derive(std.Eq)
+pub struct ChatGPTScope {
+    pub account_id: str,
+    pub epoch: u64,
+    pub authority_revision: u64,
+    pub selected_model_id: str,
+}
+
+/// Holds secret `access_token` (plain text); never log, show, or encode it.
+pub struct ChatGPTLease {
+    pub access_token: str,
+    pub account_id: str,
+    pub epoch: u64,
+    pub authority_revision: u64,
+    pub revision: u64,
+}
+
+@derive(std.Eq)
+pub struct NativeSubscriptionScope {
+    pub provider_id: str,
+    pub connection_id: str,
+    pub epoch: u64,
+    pub authority_revision: u64,
+    pub selected_model_id: str,
+}
+
+pub struct NativeSubscriptionStatus {
+    pub provider_id: str,
+    pub available: bool,
+    pub connected: bool,
+    pub pending: bool,
+    pub committing: bool,
+    pub allow_background_use: bool,
+    pub connection_id: Option<str>,
+    pub epoch: u64,
+    pub authority_revision: u64,
+    pub revision: u64,
+    pub error: Option<str>,
+    pub raw: std.json.Value,
+}
+
+@derive(Copy, std.Eq)
+pub enum NoDispatchKind {
+    Background,
+    All,
+    Other,
+}
+
+@derive(Copy, std.Eq)
+pub enum BridgeCancelReason {
+    None,
+    All,
+    Background,
+}
+
+pub struct BridgeError {
+    /// Plain text, redacted of any desktop secret.
+    pub message: str,
+    pub stamp: Option<Stamp>,
+    pub status: Option<u16>,
+}
+
+pub struct BridgeApplyResult {
+    pub chatgpt_changed: bool = false
+    pub notify_catalog_readers: bool = false
+    pub native_changed: bool = false
+}
+
+@derive(Copy, std.Eq)
+pub enum BridgeEventExit {
+    Stopped,
+    Disconnected,
+    AuthRejected,
+}
+
+pub struct BridgeController {
+    pub id: u64,
+    pub source: std.tasks.CancelSource,
+    pub background: bool,
+}
+
+// ─── Internal bridge state ───────────────────────────────────────────────────
+
+struct RegisteredController {
+    id: u64,
+    /// `.None` for ChatGPT; `.Some(provider_id)` for native subscriptions.
+    provider_id: Option<str>,
+    background: bool,
+    reason: BridgeCancelReason,
+    source: std.tasks.CancelSource,
+}
+
+struct ChatGPTBridgeState {
+    status: std.json.Value,
+    stamp: Stamp,
+    models: Vec<Model>,
+    catalog_account: Option<str>,
+    catalog_request: u64,
+    active_refresh_seq: u64,
+    active_refresh_done: u64,
+    change_seq: u64,
+}
+
+struct NativeBridgeState {
+    statuses: std.Map<str, NativeSubscriptionStatus>,
+    models: std.Map<str, Vec<Model>>,
+    change_seq: u64,
+}
+
+struct BridgeInner {
+    config: SubscriptionBridgeConfig,
+    chatgpt: ChatGPTBridgeState,
+    native: NativeBridgeState,
+    controllers: Vec<RegisteredController>,
+    next_controller_id: u64,
+    closed: bool,
+}
+
+pub struct SubscriptionBridge {
+    inner: std.sync.Mutex<BridgeInner>,
+}
+
+// ─── Provider ID mapping ─────────────────────────────────────────────────────
+
+pub fn native_subscription_id(logical_id: str) -> Option<str> {
+    if logical_id == GITHUB_COPILOT_LOGICAL_ID {
+        .Some(GITHUB_COPILOT_PROVIDER_ID.clone())
+    } else if logical_id == XAI_LOGICAL_ID {
+        .Some(XAI_PROVIDER_ID.clone())
+    } else {
+        .None
+    }
+}
+
+pub fn native_subscription_logical_id(provider_id: str) -> Option<str> {
+    if provider_id == GITHUB_COPILOT_PROVIDER_ID {
+        .Some(GITHUB_COPILOT_LOGICAL_ID.clone())
+    } else if provider_id == XAI_PROVIDER_ID {
+        .Some(XAI_LOGICAL_ID.clone())
+    } else {
+        .None
+    }
+}
+
+// ─── Config and validation ───────────────────────────────────────────────────
+
+pub fn subscription_bridge_config_from_env() -> SubscriptionBridgeConfig needs { std.sys.Env } {
+    let desktop_server = match std.sys.Env.var("LH_DESKTOP_SERVER") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    let secret = std.sys.Env.var("LH_DESKTOP_API_SECRET")
+    let base_url = std.sys.Env.var("LH_DESKTOP_SUBSCRIPTION_URL")
+    SubscriptionBridgeConfig {
+        desktop_server,
+        base_url,
+        secret,
+    }
+}
+
+priv fn bridge_utf16_len(s: str) -> u64 {
+    let n = 0u64
+    for c in std.text.chars(s) {
+        if c > 65535u32 { n += 2u64 } else { n += 1u64 }
+    }
+    n
+}
+
+priv fn bridge_is_loopback_host(host: str) -> bool {
+    let lower = transport_lower(host)
+    let n = lower.len()
+    let bare = if n >= 2u64 && lower.starts_with("[") && lower.ends_with("]") {
+        lower[1..n - 1u64].clone()
+    } else {
+        lower
+    }
+    bare == "127.0.0.1" || bare == "::1"
+}
+
+/// Validates and normalizes `LH_DESKTOP_SUBSCRIPTION_URL`.
+/// Accepts only `http://127.0.0.1[:port]` or `http://[::1][:port]` with no
+/// userinfo, path (other than optional trailing `/`), query, or fragment.
+pub fn subscription_bridge_validate_url(url: str) -> Option<str> {
+    if url.contains("@") || url.contains("?") || url.contains("#") { return .None }
+    let parsed: http.Url = try { http.parse_url(url)? } catch { _ => return .None }
+    if !(parsed.scheme is .Http) { return .None }
+    if !bridge_is_loopback_host(parsed.host) { return .None }
+    if parsed.target != "/" { return .None }
+    let trimmed = url.clone()
+    if trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1u64].clone()
+    }
+    .Some(trimmed)
+}
+
+pub fn subscription_bridge_config_connected(cfg: SubscriptionBridgeConfig) -> bool {
+    if !cfg.desktop_server { return false }
+    let secret = match cfg.secret {
+        .Some(s) => s,
+        .None => return false,
+    }
+    if secret.len() == 0u64 || bridge_utf16_len(secret) < SUB_BRIDGE_SECRET_MIN_UTF16 {
+        return false
+    }
+    match cfg.base_url {
+        .Some(u) => subscription_bridge_validate_url(u).is_some(),
+        .None => false,
+    }
+}
+
+priv fn bridge_secret_list(cfg: SubscriptionBridgeConfig) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match cfg.secret {
+        .Some(s) => if s.len() >= 4u64 { out.push(s.clone()) },
+        .None => {},
+    }
+    out
+}
+
+priv fn bridge_redact(move text: str, cfg: SubscriptionBridgeConfig) -> str {
+    let secrets = bridge_secret_list(cfg)
+    if secrets.len() == 0u64 { return text }
+    transport_redact(move text, secrets)
+}
+
+priv fn bridge_error(message: str) -> BridgeError {
+    BridgeError { message: message.clone(), stamp: .None, status: .None }
+}
+
+priv fn bridge_safe_nonneg_int(v: std.json.Value) -> Option<u64> {
+    match v.as_u64() {
+        .Some(u) => if u <= SUB_BRIDGE_MAX_SAFE_INT { .Some(u) } else { .None },
+        .None => match v.as_f64() {
+            .Some(f) => {
+                if !std.f64.is_finite(f) || f < 0.0 || f > 9007199254740991.0 { return .None }
+                if f != std.f64.floor(f) { return .None }
+                .Some(f.to_u64())
+            },
+            .None => .None,
+        },
+    }
+}
+
+priv fn bridge_obj_safe_int(v: std.json.Value, key: str) -> Option<u64> {
+    match obj_get(v, key) {
+        .Some(found) => bridge_safe_nonneg_int(found),
+        .None => .None,
+    }
+}
+
+priv fn bridge_parse_stamp(v: std.json.Value) -> Option<Stamp> {
+    if !v.is_object() { return .None }
+    let epoch = bridge_obj_safe_int(v, "epoch") ?? return .None
+    let authority_revision = bridge_obj_safe_int(v, "authorityRevision") ?? return .None
+    let revision = bridge_obj_safe_int(v, "revision") ?? return .None
+    .Some(Stamp { epoch, authority_revision, revision })
+}
+
+priv fn bridge_opt_str_or_null(v: std.json.Value, key: str) -> Result<Option<str>, ()> {
+    match obj_get(v, key) {
+        .Some(found) => {
+            if found.is_null() {
+                .Ok(.None)
+            } else {
+                match value_as_str(found) {
+                    .Some(s) => .Ok(.Some(s)),
+                    .None => .Err(()),
+                }
+            }
+        },
+        .None => .Err(()),
+    }
+}
+
+pub fn chatgpt_unavailable_status() -> std.json.Value {
+    let o = std.json.object()
+    o.push("available", json_bool(false))
+    o.push("pending", json_bool(false))
+    o.push("allowBackgroundUse", json_bool(true))
+    o.push("activeId", json_null())
+    o.push("accounts", json_list(Vec.new<std.json.Value>()))
+    o.push("error", json_null())
+    o.finish()
+}
+
+priv fn bridge_validate_chatgpt_status(v: std.json.Value) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    if obj_get_bool(v, "available").is_none() { return .None }
+    if obj_get_bool(v, "pending").is_none() { return .None }
+    if obj_get_bool(v, "allowBackgroundUse").is_none() { return .None }
+    if bridge_opt_str_or_null(v, "activeId").is_err() { return .None }
+    if bridge_opt_str_or_null(v, "error").is_err() { return .None }
+    match obj_get(v, "catalogError") {
+        .Some(ce) => {
+            if !ce.is_null() && value_as_str(ce).is_none() { return .None }
+        },
+        .None => {},
+    }
+    let accounts = obj_get_list(v, "accounts") ?? return .None
+    let n = list_len(accounts)
+    for i in 0..n {
+        let a = list_at(accounts, i) ?? return .None
+        if !a.is_object() { return .None }
+        if obj_get_str(a, "id").is_none() { return .None }
+        if obj_get_str(a, "email").is_none() { return .None }
+        if obj_get_str(a, "registration").is_none() { return .None }
+        if obj_get_bool(a, "connected").is_none() { return .None }
+        match obj_get(a, "planEnabled") {
+            .Some(pe) => if pe.as_bool().is_none() { return .None },
+            .None => {},
+        }
+        match obj_get(a, "canSignInAgain") {
+            .Some(cs) => if cs.as_bool().is_none() { return .None },
+            .None => {},
+        }
+    }
+    .Some(v.clone())
+}
+
+priv fn bridge_chatgpt_connected_raw(status: std.json.Value) -> bool {
+    if obj_get_bool(status, "available") != .Some(true) { return false }
+    let active_id = match obj_get_str(status, "activeId") {
+        .Some(id) => id,
+        .None => return false,
+    }
+    let accounts = match obj_get_list(status, "accounts") {
+        .Some(list) => list,
+        .None => return false,
+    }
+    let n = list_len(accounts)
+    for i in 0..n {
+        let a = match list_at(accounts, i) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if obj_get_str(a, "id") == .Some(active_id.clone()) &&
+            obj_get_bool(a, "connected") == .Some(true) &&
+            obj_get_bool(a, "planEnabled") == .Some(true) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bridge_chatgpt_clear_catalog(mut cg: ChatGPTBridgeState) {
+    cg.models = Vec.new<Model>()
+    cg.catalog_account = .None
+}
+
+priv fn bridge_chatgpt_accept_status(mut cg: ChatGPTBridgeState, stamp: Stamp, status: std.json.Value) {
+    if stamp.revision < cg.stamp.revision { return }
+    let prev_active = obj_get_str(cg.status, "activeId")
+    let next_active = obj_get_str(status, "activeId")
+    if stamp.epoch != cg.stamp.epoch ||
+        stamp.authority_revision != cg.stamp.authority_revision ||
+        next_active != prev_active {
+        bridge_chatgpt_clear_catalog(mut cg)
+    }
+    cg.status = status.clone()
+    cg.stamp = stamp
+}
+
+priv fn bridge_upgrade_reason(current: BridgeCancelReason, next: BridgeCancelReason) -> BridgeCancelReason {
+    match current {
+        .All => BridgeCancelReason.All,
+        .Background => match next {
+            .All => BridgeCancelReason.All,
+            _ => BridgeCancelReason.Background,
+        },
+        .None => next,
+    }
+}
+
+priv fn bridge_abort_chatgpt(mut controllers: Vec<RegisteredController>, reason: BridgeCancelReason) {
+    if reason is .None { return }
+    for entry in mut controllers {
+        if entry.provider_id.is_some() { continue }
+        if reason is .All || entry.background {
+            entry.reason = bridge_upgrade_reason(entry.reason, reason)
+            entry.source.cancel()
+        }
+    }
+}
+
+priv fn bridge_abort_native(
+    mut controllers: Vec<RegisteredController>,
+    provider_id: Option<str>,
+    reason: BridgeCancelReason,
+) {
+    if reason is .None { return }
+    for entry in mut controllers {
+        let owned = match entry.provider_id.clone() {
+            .Some(id) => id,
+            .None => continue,
+        }
+        match provider_id.clone() {
+            .Some(target) => if owned != target { continue },
+            .None => {},
+        }
+        if reason is .All || entry.background {
+            entry.reason = bridge_upgrade_reason(entry.reason, reason)
+            entry.source.cancel()
+        }
+    }
+}
+
+priv fn bridge_abort_all(mut controllers: Vec<RegisteredController>) {
+    for entry in mut controllers {
+        entry.reason = BridgeCancelReason.All
+        entry.source.cancel()
+    }
+}
+
+priv fn bridge_invalidate_native(mut st: BridgeInner, provider_id: Option<str>) {
+    bridge_abort_native(mut st.controllers, provider_id.clone(), BridgeCancelReason.All)
+    match provider_id {
+        .Some(id) => {
+            let _ = st.native.models.remove(id.clone())
+            let _ = st.native.statuses.remove(id)
+        },
+        .None => {
+            st.native.models.clear()
+            st.native.statuses.clear()
+        },
+    }
+}
+
+priv fn bridge_disconnect_inner(mut st: BridgeInner) {
+    st.chatgpt.status = chatgpt_unavailable_status()
+    bridge_chatgpt_clear_catalog(mut st.chatgpt)
+    st.chatgpt.catalog_request += 1u64
+    st.chatgpt.change_seq += 1u64
+    st.native.models.clear()
+    st.native.statuses.clear()
+    st.native.change_seq += 1u64
+    bridge_abort_all(mut st.controllers)
+}
+
+priv fn bridge_parse_native_status(v: std.json.Value) -> Option<NativeSubscriptionStatus> {
+    if !v.is_object() { return .None }
+    let provider_id = obj_get_str(v, "providerId") ?? return .None
+    if !is_native_subscription_id(provider_id) { return .None }
+    let epoch = bridge_obj_safe_int(v, "epoch") ?? return .None
+    let authority_revision = bridge_obj_safe_int(v, "authorityRevision") ?? return .None
+    let revision = bridge_obj_safe_int(v, "revision") ?? return .None
+    let available = obj_get_bool(v, "available") ?? return .None
+    let connected = obj_get_bool(v, "connected") ?? return .None
+    let pending = obj_get_bool(v, "pending") ?? return .None
+    let allow_background_use = obj_get_bool(v, "allowBackgroundUse") ?? return .None
+    let committing = match obj_get(v, "committing") {
+        .Some(c) => c.as_bool() ?? return .None,
+        .None => false,
+    }
+    let connection_id: Option<str> = match obj_get(v, "connectionId") {
+        .Some(cid) => {
+            if cid.is_null() {
+                .None
+            } else {
+                .Some(value_as_str(cid) ?? return .None)
+            }
+        },
+        .None => .None,
+    }
+    let error: Option<str> = match obj_get(v, "error") {
+        .Some(err) => {
+            if err.is_null() {
+                .None
+            } else {
+                .Some(value_as_str(err) ?? return .None)
+            }
+        },
+        .None => .None,
+    }
+    .Some(NativeSubscriptionStatus {
+        provider_id,
+        available,
+        connected,
+        pending,
+        committing,
+        allow_background_use,
+        connection_id,
+        epoch,
+        authority_revision,
+        revision,
+        error,
+        raw: v.clone(),
+    })
+}
+
+priv fn bridge_clone_native_status(s: view NativeSubscriptionStatus) -> NativeSubscriptionStatus {
+    NativeSubscriptionStatus {
+        provider_id: s.provider_id.clone(),
+        available: s.available,
+        connected: s.connected,
+        pending: s.pending,
+        committing: s.committing,
+        allow_background_use: s.allow_background_use,
+        connection_id: s.connection_id.clone(),
+        epoch: s.epoch,
+        authority_revision: s.authority_revision,
+        revision: s.revision,
+        error: s.error.clone(),
+        raw: s.raw.clone(),
+    }
+}
+
+priv fn bridge_accept_native_snapshot(mut st: BridgeInner, snapshot: std.json.Value) -> bool {
+    if !snapshot.is_object() { return false }
+    let statuses = match obj_get_list(snapshot, "statuses") {
+        .Some(list) => list,
+        .None => return false,
+    }
+    let models_map = match obj_get_obj(snapshot, "models") {
+        .Some(obj) => obj,
+        .None => return false,
+    }
+    let changed = false
+    let sn = list_len(statuses)
+    for i in 0..sn {
+        let raw_entry = match list_at(statuses, i) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let entry = match bridge_parse_native_status(raw_entry) {
+            .Some(parsed) => parsed,
+            .None => continue,
+        }
+        let logical_id = match native_subscription_logical_id(entry.provider_id) {
+            .Some(id) => id,
+            .None => continue,
+        }
+        let prev: Option<NativeSubscriptionStatus> = match st.native.statuses.get_view(entry.provider_id) {
+            .Some(p) => .Some(bridge_clone_native_status(p)),
+            .None => .None,
+        }
+        let is_stale = match prev {
+            .Some(p) => entry.revision < p.revision,
+            .None => false,
+        }
+        if is_stale { continue }
+        let abort_all = match prev {
+            .Some(p) => {
+                entry.connection_id != p.connection_id ||
+                entry.epoch != p.epoch ||
+                entry.authority_revision != p.authority_revision ||
+                !entry.available ||
+                !entry.connected
+            },
+            .None => false,
+        }
+        if abort_all {
+            bridge_abort_native(mut st.controllers, .Some(entry.provider_id.clone()), BridgeCancelReason.All)
+        } else if !entry.allow_background_use {
+            bridge_abort_native(mut st.controllers, .Some(entry.provider_id.clone()), BridgeCancelReason.Background)
+        }
+        let entry_changed = match prev {
+            .Some(p) => entry.revision != p.revision,
+            .None => true,
+        }
+        let usable = entry.available && entry.connected
+        let pid = entry.provider_id.clone()
+        st.native.statuses.insert(pid.clone(), entry)
+        let next_models: Vec<Model> = Vec.new()
+        if usable {
+            match obj_get_list(models_map, pid) {
+                .Some(list) => {
+                    let mn = list_len(list)
+                    for j in 0..mn {
+                        let mval = match list_at(list, j) {
+                            .Some(v) => v,
+                            .None => continue,
+                        }
+                        if !mval.is_object() { continue }
+                        if obj_get_str(mval, "provider") != .Some(pid.clone()) { continue }
+                        let model = parse_model(mval)
+                        model.provider = logical_id.clone()
+                        next_models.push(model)
+                    }
+                },
+                .None => {},
+            }
+        }
+        st.native.models.insert(pid, next_models)
+        if entry_changed { changed = true }
+    }
+    if changed { st.native.change_seq += 1u64 }
+    changed
+}
+
+priv fn bridge_chatgpt_model_present(models: view Vec<Model>, id: str) -> bool {
+    for i in 0..models.len() {
+        match models.get_view(i) {
+            .Some(m) => if m.id == id { return true },
+            .None => {},
+        }
+    }
+    false
+}
+
+priv fn bridge_chatgpt_scope_current_inner(st: view BridgeInner, scope: ChatGPTScope) -> bool {
+    if st.closed || !subscription_bridge_config_connected(st.config) { return false }
+    if !bridge_chatgpt_connected_raw(st.chatgpt.status) { return false }
+    if st.chatgpt.catalog_account != .Some(scope.account_id.clone()) { return false }
+    if obj_get_str(st.chatgpt.status, "activeId") != .Some(scope.account_id.clone()) { return false }
+    if scope.epoch != st.chatgpt.stamp.epoch { return false }
+    if scope.authority_revision != st.chatgpt.stamp.authority_revision { return false }
+    bridge_chatgpt_model_present(st.chatgpt.models, scope.selected_model_id)
+}
+
+priv fn bridge_native_connected_inner(st: view BridgeInner, provider_id: str) -> bool {
+    if st.closed || !subscription_bridge_config_connected(st.config) { return false }
+    match st.native.statuses.get_view(provider_id) {
+        .Some(s) => s.available && s.connected && match s.connection_id {
+            .Some(cid) => cid.len() > 0u64,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn bridge_native_model_present(st: view BridgeInner, provider_id: str, logical_id: str, model_id: str) -> bool {
+    match st.native.models.get_view(provider_id) {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.get_view(i) {
+                    .Some(m) => if m.provider == logical_id && m.id == model_id { return true },
+                    .None => {},
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn bridge_native_scope_current_inner(st: view BridgeInner, scope: NativeSubscriptionScope) -> bool {
+    let logical_id = match native_subscription_logical_id(scope.provider_id) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if !bridge_native_connected_inner(st, scope.provider_id) { return false }
+    if !bridge_native_model_present(st, scope.provider_id, logical_id, scope.selected_model_id) { return false }
+    match st.native.statuses.get_view(scope.provider_id) {
+        .Some(s) => {
+            s.connection_id == .Some(scope.connection_id.clone()) &&
+            s.epoch == scope.epoch &&
+            s.authority_revision == scope.authority_revision
+        },
+        .None => false,
+    }
+}
+
+priv fn bridge_drop_sampling_params(rest: JsonRest) -> JsonRest {
+    let order: Vec<str> = Vec.new()
+    for k in rest.order {
+        if k != "samplingParams" { order.push(k.clone()) }
+    }
+    let extra: Vec<(str, std.json.Value)> = Vec.new()
+    for pair in rest.extra {
+        if pair.0 != "samplingParams" { extra.push(pair.clone()) }
+    }
+    JsonRest { order, extra }
+}
+
+priv fn bridge_merge_chatgpt_models(supported: Vec<Model>, entries: std.json.Value) -> Result<Vec<Model>, ()> {
+    if !entries.is_array() { return .Err(()) }
+    let out: Vec<Model> = Vec.new()
+    let n = list_len(entries)
+    for i in 0..n {
+        let entry = list_at(entries, i) ?? return .Err(())
+        if !entry.is_object() { return .Err(()) }
+        let id = obj_get_str(entry, "id") ?? return .Err(())
+        let name = obj_get_str(entry, "name") ?? return .Err(())
+        for j in 0..supported.len() {
+            let known = match supported.get_cloned(j) {
+                .Some(m) => m,
+                .None => continue,
+            }
+            if known.id == id && known.api is .Some(.OpenAIResponses) {
+                known.provider = CHATGPT_PROVIDER_ID.clone()
+                known.name = name
+                known.headers = .None
+                known.rest = bridge_drop_sampling_params(known.rest)
+                known.cost = .Some(ModelCost {
+                    input: 0.0,
+                    output: 0.0,
+                    cache_read: 0.0,
+                    cache_write: 0.0,
+                    tiers: .None,
+                    rest: JsonRest.new(),
+                })
+                out.push(known)
+                break
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn bridge_find_reason(controllers: view Vec<RegisteredController>, id: u64) -> BridgeCancelReason {
+    let view_slice = controllers.view_of()
+    for i in 0..view_slice.len() {
+        if view_slice[i].id == id { return view_slice[i].reason }
+    }
+    BridgeCancelReason.None
+}
+
+// ─── Lifecycle ───────────────────────────────────────────────────────────────
+
+pub fn subscription_bridge_new(move config: SubscriptionBridgeConfig) -> SubscriptionBridge {
+    SubscriptionBridge {
+        inner: std.sync.Mutex.new(BridgeInner {
+            config,
+            chatgpt: ChatGPTBridgeState {
+                status: chatgpt_unavailable_status(),
+                stamp: Stamp { epoch: 0u64, authority_revision: 0u64, revision: 0u64 },
+                models: Vec.new<Model>(),
+                catalog_account: .None,
+                catalog_request: 0u64,
+                active_refresh_seq: 0u64,
+                active_refresh_done: 0u64,
+                change_seq: 0u64,
+            },
+            native: NativeBridgeState {
+                statuses: std.Map.new<str, NativeSubscriptionStatus>(),
+                models: std.Map.new<str, Vec<Model>>(),
+                change_seq: 0u64,
+            },
+            controllers: Vec.new<RegisteredController>(),
+            next_controller_id: 1u64,
+            closed: false,
+        }),
+    }
+}
+
+pub fn subscription_bridge_close(move bridge: SubscriptionBridge) {
+    let SubscriptionBridge { inner } = move bridge
+    let BridgeInner { controllers, .. } = std.sync.Mutex.into_inner(move inner)
+    for entry in move controllers {
+        entry.source.cancel()
+        std.tasks.CancelSource.close(move entry.source)
+    }
+}
+
+pub fn subscription_bridge_connected(bridge: view SubscriptionBridge) -> bool {
+    bridge.inner.with { st => !st.closed && subscription_bridge_config_connected(st.config) }
+}
+
+pub fn subscription_bridge_disconnect(bridge: view SubscriptionBridge) {
+    bridge.inner.with { mut st => bridge_disconnect_inner(mut st) }
+}
+
+pub fn subscription_bridge_change_seqs(bridge: view SubscriptionBridge) -> (u64, u64) {
+    bridge.inner.with { st => (st.chatgpt.change_seq, st.native.change_seq) }
+}
+
+// ─── Push packet handlers (also used directly by unit tests) ────────────────
+
+/// Applies an `lh:chatgpt` push packet (`kind: "state"`).
+pub fn subscription_bridge_apply_chatgpt_packet(
+    bridge: view SubscriptionBridge,
+    packet: std.json.Value,
+) -> BridgeApplyResult {
+    let out = BridgeApplyResult {}
+    if !packet.is_object() { return out }
+    if obj_get_str(packet, "channel") != .Some("lh:chatgpt") { return out }
+    if obj_get_str(packet, "kind") != .Some("state") { return out }
+    let stamp = match obj_get(packet, "stamp") {
+        .Some(v) => match bridge_parse_stamp(v) {
+            .Some(s) => s,
+            .None => return out,
+        },
+        .None => return out,
+    }
+    let status = match obj_get(packet, "status") {
+        .Some(v) => match bridge_validate_chatgpt_status(v) {
+            .Some(s) => s,
+            .None => return out,
+        },
+        .None => return out,
+    }
+    let invalidate = obj_get_str(packet, "invalidate") ?? "none"
+    let notify_catalog = obj_get_bool(packet, "notifyCatalogReaders") != .Some(false)
+    bridge.inner.with { mut st =>
+        if st.closed || stamp.revision < st.chatgpt.stamp.revision { return }
+        bridge_chatgpt_accept_status(mut st.chatgpt, stamp, status)
+        if invalidate == "all" {
+            st.chatgpt.catalog_request += 1u64
+            bridge_chatgpt_clear_catalog(mut st.chatgpt)
+            bridge_abort_chatgpt(mut st.controllers, BridgeCancelReason.All)
+        } else if invalidate == "background" {
+            bridge_abort_chatgpt(mut st.controllers, BridgeCancelReason.Background)
+        }
+        st.chatgpt.change_seq += 1u64
+        out.chatgpt_changed = true
+        out.notify_catalog_readers = notify_catalog
+    }
+    out
+}
+
+/// Applies an `lh:subscriptions` push packet (`op: "changed"`).
+pub fn subscription_bridge_apply_native_packet(
+    bridge: view SubscriptionBridge,
+    packet: std.json.Value,
+) -> BridgeApplyResult {
+    let out = BridgeApplyResult {}
+    if !packet.is_object() { return out }
+    if obj_get_str(packet, "channel") != .Some("lh:subscriptions") { return out }
+    if obj_get_str(packet, "op") != .Some("changed") { return out }
+    let snapshot = match obj_get(packet, "snapshot") {
+        .Some(v) => v,
+        .None => return out,
+    }
+    bridge.inner.with { mut st =>
+        if st.closed { return }
+        out.native_changed = bridge_accept_native_snapshot(mut st, snapshot)
+    }
+    out
+}
+
+// ─── Cancel controller registry ──────────────────────────────────────────────
+
+priv fn bridge_register_controller(
+    bridge: view SubscriptionBridge,
+    provider_id: Option<str>,
+    background: bool,
+) -> BridgeController {
+    let source = std.tasks.CancelSource.new()
+    let shared = source.share()
+    let id = bridge.inner.with { mut st =>
+        let next = st.next_controller_id
+        st.next_controller_id = next + 1u64
+        let reason = if st.closed {
+            shared.cancel()
+            BridgeCancelReason.All
+        } else {
+            BridgeCancelReason.None
+        }
+        st.controllers.push(RegisteredController {
+            id: next,
+            provider_id: provider_id.clone(),
+            background,
+            reason,
+            source: move shared,
+        })
+        next
+    }
+    BridgeController { id, source: move source, background }
+}
+
+pub fn chatgpt_abort_controller(bridge: view SubscriptionBridge, background: bool) -> BridgeController {
+    bridge_register_controller(bridge, .None, background)
+}
+
+pub fn subscription_abort_controller(
+    bridge: view SubscriptionBridge,
+    provider_id: str,
+    background: bool,
+) -> BridgeController {
+    bridge_register_controller(bridge, .Some(provider_id.clone()), background)
+}
+
+pub fn bridge_controller_release(bridge: view SubscriptionBridge, move ctrl: BridgeController) {
+    let BridgeController { id, source, background: _ } = move ctrl
+    bridge.inner.with { mut st =>
+        for i in 0u64..st.controllers.len() {
+            if st.controllers.view_of()[i].id != id { continue }
+            let removed = try { st.controllers.swap_remove(i)? } catch { std.NotFound { .. } => break }
+            let RegisteredController { source: stored, .. } = move removed
+            std.tasks.CancelSource.close(move stored)
+            break
+        }
+    }
+    std.tasks.CancelSource.close(move source)
+}
+
+pub fn bridge_controller_reason(bridge: view SubscriptionBridge, id: u64) -> BridgeCancelReason {
+    bridge.inner.with { st => bridge_find_reason(st.controllers, id) }
+}
+
+// ─── Cached ChatGPT accessors ────────────────────────────────────────────────
+
+pub fn chatgpt_bridge_status(bridge: view SubscriptionBridge) -> std.json.Value {
+    bridge.inner.with { st => st.chatgpt.status.clone() }
+}
+
+pub fn chatgpt_bridge_stamp(bridge: view SubscriptionBridge) -> Stamp {
+    bridge.inner.with { st => st.chatgpt.stamp }
+}
+
+pub fn chatgpt_bridge_connected(bridge: view SubscriptionBridge) -> bool {
+    bridge.inner.with { st =>
+        !st.closed &&
+        subscription_bridge_config_connected(st.config) &&
+        bridge_chatgpt_connected_raw(st.chatgpt.status)
+    }
+}
+
+pub fn chatgpt_bridge_background_allowed(bridge: view SubscriptionBridge) -> bool {
+    bridge.inner.with { st =>
+        !st.closed &&
+        subscription_bridge_config_connected(st.config) &&
+        bridge_chatgpt_connected_raw(st.chatgpt.status) &&
+        obj_get_bool(st.chatgpt.status, "allowBackgroundUse") == .Some(true)
+    }
+}
+
+pub fn chatgpt_bridge_models(bridge: view SubscriptionBridge) -> Vec<Model> {
+    bridge.inner.with { st => st.chatgpt.models.clone() }
+}
+
+pub fn chatgpt_bridge_model(bridge: view SubscriptionBridge, id: str) -> Option<Model> {
+    bridge.inner.with { st =>
+        for i in 0..st.chatgpt.models.len() {
+            match st.chatgpt.models.get_view(i) {
+                .Some(m) => if m.id == id { return st.chatgpt.models.get_cloned(i) },
+                .None => {},
+            }
+        }
+        .None
+    }
+}
+
+pub fn chatgpt_bridge_scope(bridge: view SubscriptionBridge, selected_model_id: str) -> Result<ChatGPTScope, BridgeError> {
+    bridge.inner.with { st =>
+        if st.closed || !subscription_bridge_config_connected(st.config) || !bridge_chatgpt_connected_raw(st.chatgpt.status) {
+            return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_CATALOG))
+        }
+        let catalog_account = match st.chatgpt.catalog_account.clone() {
+            .Some(id) => id,
+            .None => return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_CATALOG)),
+        }
+        if obj_get_str(st.chatgpt.status, "activeId") != .Some(catalog_account.clone()) {
+            return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_CATALOG))
+        }
+        if !bridge_chatgpt_model_present(st.chatgpt.models, selected_model_id) {
+            return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_CATALOG))
+        }
+        .Ok(ChatGPTScope {
+            account_id: catalog_account,
+            epoch: st.chatgpt.stamp.epoch,
+            authority_revision: st.chatgpt.stamp.authority_revision,
+            selected_model_id: selected_model_id.clone(),
+        })
+    }
+}
+
+pub fn chatgpt_bridge_scope_current(bridge: view SubscriptionBridge, scope: ChatGPTScope) -> bool {
+    bridge.inner.with { st => bridge_chatgpt_scope_current_inner(st, scope) }
+}
+
+// ─── Cached native subscription accessors ────────────────────────────────────
+
+pub fn native_subscription_status(bridge: view SubscriptionBridge, provider_id: str) -> Option<NativeSubscriptionStatus> {
+    bridge.inner.with { st =>
+        match st.native.statuses.get_view(provider_id) {
+            .Some(s) => .Some(bridge_clone_native_status(s)),
+            .None => .None,
+        }
+    }
+}
+
+pub fn native_subscription_connected(bridge: view SubscriptionBridge, provider_id: str) -> bool {
+    bridge.inner.with { st => bridge_native_connected_inner(st, provider_id) }
+}
+
+pub fn native_subscription_background_allowed(bridge: view SubscriptionBridge, provider_id: str) -> bool {
+    bridge.inner.with { st =>
+        if !bridge_native_connected_inner(st, provider_id) { return false }
+        match st.native.statuses.get_view(provider_id) {
+            .Some(s) => s.allow_background_use,
+            .None => false,
+        }
+    }
+}
+
+pub fn native_subscription_models(bridge: view SubscriptionBridge) -> Vec<Model> {
+    bridge.inner.with { st =>
+        let out: Vec<Model> = Vec.new()
+        if st.closed || !subscription_bridge_config_connected(st.config) { return out }
+        for pid in native_subscription_ids() {
+            match st.native.models.get_view(pid) {
+                .Some(list) => {
+                    for i in 0..list.len() {
+                        match list.get_cloned(i) {
+                            .Some(m) => out.push(m),
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        out
+    }
+}
+
+pub fn native_subscription_model(bridge: view SubscriptionBridge, logical_id: str, model_id: str) -> Option<Model> {
+    let provider_id = native_subscription_id(logical_id) ?? return .None
+    bridge.inner.with { st =>
+        if st.closed || !subscription_bridge_config_connected(st.config) { return .None }
+        match st.native.models.get_view(provider_id) {
+            .Some(list) => {
+                for i in 0..list.len() {
+                    match list.get_view(i) {
+                        .Some(m) => if m.provider == logical_id && m.id == model_id { return list.get_cloned(i) },
+                        .None => {},
+                    }
+                }
+                .None
+            },
+            .None => .None,
+        }
+    }
+}
+
+pub fn subscription_bridge_scope(
+    bridge: view SubscriptionBridge,
+    provider_id: str,
+    selected_model_id: str,
+) -> Result<NativeSubscriptionScope, BridgeError> {
+    let logical_id = match native_subscription_logical_id(provider_id) {
+        .Some(id) => id,
+        .None => return .Err(bridge_error(SUB_BRIDGE_ERR_SUB_CATALOG)),
+    }
+    bridge.inner.with { st =>
+        if !bridge_native_connected_inner(st, provider_id) {
+            return .Err(bridge_error(SUB_BRIDGE_ERR_SUB_CATALOG))
+        }
+        if !bridge_native_model_present(st, provider_id, logical_id, selected_model_id) {
+            return .Err(bridge_error(SUB_BRIDGE_ERR_SUB_CATALOG))
+        }
+        match st.native.statuses.get_view(provider_id) {
+            .Some(s) => match s.connection_id.clone() {
+                .Some(connection_id) => .Ok(NativeSubscriptionScope {
+                    provider_id: provider_id.clone(),
+                    connection_id,
+                    epoch: s.epoch,
+                    authority_revision: s.authority_revision,
+                    selected_model_id: selected_model_id.clone(),
+                }),
+                .None => .Err(bridge_error(SUB_BRIDGE_ERR_SUB_CATALOG)),
+            },
+            .None => .Err(bridge_error(SUB_BRIDGE_ERR_SUB_CATALOG)),
+        }
+    }
+}
+
+pub fn subscription_bridge_scope_current(bridge: view SubscriptionBridge, scope: NativeSubscriptionScope) -> bool {
+    bridge.inner.with { st => bridge_native_scope_current_inner(st, scope) }
+}
+
+/// Compatibility shape for the shared admission cycle; `account_id` holds the
+/// local `connection_id`.
+pub fn subscription_admission_scope(scope: NativeSubscriptionScope) -> ChatGPTScope {
+    ChatGPTScope {
+        account_id: scope.connection_id.clone(),
+        epoch: scope.epoch,
+        authority_revision: scope.authority_revision,
+        selected_model_id: scope.selected_model_id.clone(),
+    }
+}
+
+pub fn native_admission_current(bridge: view SubscriptionBridge, provider_id: str, scope: ChatGPTScope) -> bool {
+    subscription_bridge_scope_current(bridge, NativeSubscriptionScope {
+        provider_id: provider_id.clone(),
+        connection_id: scope.account_id.clone(),
+        epoch: scope.epoch,
+        authority_revision: scope.authority_revision,
+        selected_model_id: scope.selected_model_id.clone(),
+    })
+}
+
+// ─── Loopback HTTP transport helpers ─────────────────────────────────────────
+
+priv fn bridge_read_config(bridge: view SubscriptionBridge, desktop_only_err: str) -> Result<(SubscriptionBridgeConfig, str, str), BridgeError> {
+    let cfg_res: Result<SubscriptionBridgeConfig, BridgeError> = bridge.inner.with { st =>
+        if st.closed { return .Err(bridge_error(SUB_BRIDGE_ERR_CLOSED)) }
+        .Ok(SubscriptionBridgeConfig {
+            desktop_server: st.config.desktop_server,
+            base_url: st.config.base_url.clone(),
+            secret: st.config.secret.clone(),
+            request_timeout_ms: st.config.request_timeout_ms,
+            connect_timeout_ms: st.config.connect_timeout_ms,
+            sse_idle_ms: st.config.sse_idle_ms,
+            max_body_bytes: st.config.max_body_bytes,
+            max_error_body: st.config.max_error_body,
+            sse_backoff_initial_ms: st.config.sse_backoff_initial_ms,
+            sse_backoff_max_ms: st.config.sse_backoff_max_ms,
+        })
+    }
+    let cfg = cfg_res?
+    if !cfg.desktop_server {
+        return .Err(bridge_error(desktop_only_err))
+    }
+    let secret = match cfg.secret.clone() {
+        .Some(s) => s,
+        .None => return .Err(bridge_error(desktop_only_err)),
+    }
+    if secret.len() == 0u64 || bridge_utf16_len(secret) < SUB_BRIDGE_SECRET_MIN_UTF16 {
+        return .Err(bridge_error(desktop_only_err))
+    }
+    let raw_url = match cfg.base_url.clone() {
+        .Some(u) => u,
+        .None => return .Err(bridge_error(desktop_only_err)),
+    }
+    let base_url = match subscription_bridge_validate_url(raw_url) {
+        .Some(u) => u,
+        .None => return .Err(bridge_error(desktop_only_err)),
+    }
+    .Ok((cfg, base_url, secret))
+}
+
+priv fn bridge_map_http_err(err: http.ClientError, timeout_msg: str) -> BridgeError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => bridge_error(timeout_msg),
+            _ => bridge_error(SUB_BRIDGE_ERR_CLOSED),
+        },
+        http.ClientError.Response { .. } => bridge_error(SUB_BRIDGE_ERR_CLOSED),
+    }
+}
+
+priv fn bridge_read_bounded_body(
+    mut body: http.BodyHandle,
+    max_bytes: u64,
+    timeout_msg: str,
+) -> Result<std.bytes.Bytes, BridgeError> needs { http.Client } {
+    let bytes = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        let chunk = try { http.Client.read_body(mut body, TRANSPORT_READ_CHUNK)? } catch {
+            err => return .Err(bridge_map_http_err(err, timeout_msg)),
+        }
+        if chunk.data.len() > max_bytes - bytes.len() {
+            return .Err(bridge_error("Desktop response too large."))
+        }
+        bytes.push_bytes(chunk.data.view_of())
+        done = chunk.done
+    }
+    .Ok(bytes)
+}
+
+priv fn bridge_parse_error_response(
+    status: u16,
+    raw_bytes: [u8],
+    cfg: SubscriptionBridgeConfig,
+    fallback_msg: str,
+) -> BridgeError {
+    let text = bridge_redact(std.text.from_utf8_lossy(raw_bytes), cfg)
+    let message = fallback_msg.clone()
+    let stamp: Option<Stamp> = .None
+    if parse_json(text) is .Some(v) {
+        if v.is_object() {
+            match obj_get_str(v, "error") {
+                .Some(e) => {
+                    let decoded = decode_internal_str(e)
+                    if decoded.len() > 0u64 {
+                        message = bridge_redact(decoded, cfg)
+                    }
+                },
+                .None => {},
+            }
+            match obj_get(v, "stamp") {
+                .Some(sv) => { stamp = bridge_parse_stamp(sv) },
+                .None => {},
+            }
+        }
+    }
+    BridgeError { message, stamp, status: .Some(status) }
+}
+
+priv fn bridge_http_post(
+    bridge: view SubscriptionBridge,
+    path: str,
+    body_value: std.json.Value,
+    desktop_only_err: str,
+    timeout_msg: str,
+    fallback_err: str,
+) -> Result<std.json.Value, BridgeError> needs { http.Client } {
+    let (cfg, base_url, secret) = bridge_read_config(bridge, desktop_only_err)?
+    let url = base_url
+    url.push(path)
+    let payload = write_json_compact(body_value)
+    let req = http.ClientRequest.post(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: cfg.connect_timeout_ms,
+            headers_ms: cfg.request_timeout_ms,
+            idle_ms: cfg.request_timeout_ms,
+            total_ms: cfg.request_timeout_ms,
+        })
+        .with_max_response_bytes(cfg.max_body_bytes)
+        .with_bytes_body(std.bytes.of_str(payload))
+    req = try { req.with_header(SUB_BRIDGE_HEADER_SECRET, secret)? } catch {
+        _ => return .Err(bridge_error(desktop_only_err)),
+    }
+    req = try { req.with_header("content-type", "application/json")? } catch {
+        _ => return .Err(bridge_error(fallback_err)),
+    }
+    req = try { req.with_header("cache-control", "no-store")? } catch {
+        _ => return .Err(bridge_error(fallback_err)),
+    }
+    let opened = try { http.Client.open(req)? } catch {
+        err => return .Err(bridge_map_http_err(err, timeout_msg)),
+    }
+    let (status, _, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    if status >= 300u16 && status < 400u16 {
+        http.Client.close_body_quiet(move body)
+        return .Err(BridgeError { message: fallback_err.clone(), stamp: .None, status: .Some(status) })
+    }
+    if status < 200u16 || status >= 300u16 {
+        let err_bytes = match bridge_read_bounded_body(mut body, cfg.max_error_body, timeout_msg) {
+            .Ok(b) => b,
+            .Err(_) => std.bytes.Bytes.new(),
+        }
+        http.Client.close_body_quiet(move body)
+        return .Err(bridge_parse_error_response(status, err_bytes.view_of(), cfg, fallback_err))
+    }
+    let resp_bytes = bridge_read_bounded_body(mut body, cfg.max_body_bytes, timeout_msg)
+    http.Client.close_body_quiet(move body)
+    let bytes = resp_bytes?
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    match parse_json(text) {
+        .Some(v) => .Ok(v),
+        .None => .Err(bridge_error(fallback_err)),
+    }
+}
+
+// ─── ChatGPT RPCs ────────────────────────────────────────────────────────────
+
+pub fn chatgpt_request_status(bridge: view SubscriptionBridge) -> Result<(Stamp, std.json.Value), BridgeError> needs { http.Client } {
+    let raw = bridge_http_post(
+        bridge,
+        "/internal/chatgpt/status",
+        std.json.object().finish(),
+        SUB_BRIDGE_ERR_CHATGPT_DESKTOP_ONLY,
+        SUB_BRIDGE_ERR_CHATGPT_TIMEOUT,
+        SUB_BRIDGE_ERR_CHATGPT_FAILED,
+    )?
+    if !raw.is_object() { return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_FAILED)) }
+    let stamp = bridge_parse_stamp(raw) ?? return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_FAILED))
+    let status = match obj_get(raw, "status") {
+        .Some(s) => bridge_validate_chatgpt_status(s) ?? return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_FAILED)),
+        .None => return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_FAILED)),
+    }
+    .Ok((stamp, status))
+}
+
+pub fn chatgpt_refresh_models(
+    bridge: view SubscriptionBridge,
+    supported: Vec<Model>,
+    notify_catalog_readers: bool,
+) -> Result<(), BridgeError> needs { http.Client } {
+    let connected = bridge.inner.with { mut st =>
+        if st.closed || !subscription_bridge_config_connected(st.config) {
+            bridge_chatgpt_clear_catalog(mut st.chatgpt)
+            return false
+        }
+        true
+    }
+    if !connected { return .Ok(()) }
+    let sequence = bridge.inner.with { mut st =>
+        st.chatgpt.catalog_request += 1u64
+        let seq = st.chatgpt.catalog_request
+        st.chatgpt.active_refresh_seq = seq
+        seq
+    }
+    let body = std.json.object()
+    body.push("notifyCatalogReaders", json_bool(notify_catalog_readers))
+    let resp = bridge_http_post(
+        bridge,
+        "/internal/chatgpt/models",
+        body.finish(),
+        SUB_BRIDGE_ERR_CHATGPT_DESKTOP_ONLY,
+        SUB_BRIDGE_ERR_CHATGPT_TIMEOUT,
+        SUB_BRIDGE_ERR_CHATGPT_FAILED,
+    )
+    let result: Result<(), BridgeError> = match resp {
+        .Err(err) => {
+            bridge.inner.with { mut st =>
+                if sequence == st.chatgpt.catalog_request {
+                    bridge_chatgpt_clear_catalog(mut st.chatgpt)
+                }
+            }
+            .Err(err)
+        },
+        .Ok(raw) => {
+            let stamp_opt = bridge_parse_stamp(raw)
+            let status_opt: Option<std.json.Value> = match obj_get(raw, "status") {
+                .Some(s) => bridge_validate_chatgpt_status(s),
+                .None => .None,
+            }
+            let account_res = bridge_opt_str_or_null(raw, "accountId")
+            let models_opt = obj_get_list(raw, "models")
+            let merged_res: Result<Vec<Model>, ()> = match models_opt {
+                .Some(list) => bridge_merge_chatgpt_models(supported, list),
+                .None => .Err(()),
+            }
+            match (stamp_opt, status_opt, account_res, merged_res) {
+                (.Some(stamp), .Some(status), .Ok(account_id), .Ok(merged)) => {
+                    bridge.inner.with { mut st =>
+                        if sequence != st.chatgpt.catalog_request { return }
+                        bridge_chatgpt_accept_status(mut st.chatgpt, stamp, status)
+                        if stamp.epoch != st.chatgpt.stamp.epoch ||
+                            stamp.authority_revision != st.chatgpt.stamp.authority_revision ||
+                            account_id != obj_get_str(st.chatgpt.status, "activeId") ||
+                            !bridge_chatgpt_connected_raw(st.chatgpt.status) {
+                            return
+                        }
+                        st.chatgpt.catalog_account = account_id
+                        st.chatgpt.models = merged
+                    }
+                    .Ok(())
+                },
+                _ => {
+                    bridge.inner.with { mut st =>
+                        if sequence == st.chatgpt.catalog_request {
+                            bridge_chatgpt_clear_catalog(mut st.chatgpt)
+                        }
+                    }
+                    .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_FAILED))
+                },
+            }
+        },
+    }
+    bridge.inner.with { mut st =>
+        if sequence > st.chatgpt.active_refresh_done {
+            st.chatgpt.active_refresh_done = sequence
+        }
+    }
+    result
+}
+
+pub fn chatgpt_lease(
+    bridge: view SubscriptionBridge,
+    scope: ChatGPTScope,
+    background: bool,
+) -> Result<ChatGPTLease, BridgeError> needs { http.Client } {
+    if !chatgpt_bridge_scope_current(bridge, scope.clone()) {
+        return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_AUTHORITY))
+    }
+    let body = std.json.object()
+    body.push("background", json_bool(background))
+    body.push("expectedAccountId", std.json.Value.Str { value: scope.account_id.clone() })
+    body.push("expectedAuthorityRevision", json_u64(scope.authority_revision))
+    body.push("selectedModelId", std.json.Value.Str { value: scope.selected_model_id.clone() })
+    let raw = bridge_http_post(
+        bridge,
+        "/internal/chatgpt/lease",
+        body.finish(),
+        SUB_BRIDGE_ERR_CHATGPT_DESKTOP_ONLY,
+        SUB_BRIDGE_ERR_CHATGPT_TIMEOUT,
+        SUB_BRIDGE_ERR_CHATGPT_FAILED,
+    )?
+    if !raw.is_object() { return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_LEASE_STALE)) }
+    let stamp = bridge_parse_stamp(raw) ?? return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_LEASE_STALE))
+    let account_id = obj_get_str(raw, "accountId") ?? return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_LEASE_STALE))
+    let access_token_raw = obj_get_str(raw, "accessToken") ?? return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_LEASE_STALE))
+    let access_token = decode_internal_str(access_token_raw)
+    if access_token.len() == 0u64 || access_token.starts_with("sk-") {
+        return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_LEASE_STALE))
+    }
+    if !chatgpt_bridge_scope_current(bridge, scope.clone()) ||
+        stamp.epoch != scope.epoch ||
+        stamp.authority_revision != scope.authority_revision ||
+        account_id != scope.account_id {
+        return .Err(bridge_error(SUB_BRIDGE_ERR_CHATGPT_LEASE_STALE))
+    }
+    .Ok(ChatGPTLease {
+        access_token,
+        account_id,
+        epoch: stamp.epoch,
+        authority_revision: stamp.authority_revision,
+        revision: stamp.revision,
+    })
+}
+
+/// Safe status confirmation establishes consent-only denial without parsing
+/// error text.
+pub fn chatgpt_denial(
+    bridge: view SubscriptionBridge,
+    scope: Option<ChatGPTScope>,
+    controller_id: u64,
+    caller_aborted: bool,
+    background: bool,
+) -> NoDispatchKind needs { http.Client } {
+    if caller_aborted || bridge_controller_reason(bridge, controller_id) is .All {
+        return NoDispatchKind.All
+    }
+    let sc = match scope {
+        .Some(s) => s,
+        .None => return NoDispatchKind.Other,
+    }
+    if !chatgpt_bridge_scope_current(bridge, sc.clone()) {
+        return NoDispatchKind.Other
+    }
+    if bridge_controller_reason(bridge, controller_id) is .Background {
+        return NoDispatchKind.Background
+    }
+    if !background {
+        return NoDispatchKind.Other
+    }
+    match chatgpt_request_status(bridge) {
+        .Ok((stamp, status)) => {
+            bridge.inner.with { mut st =>
+                if !st.closed {
+                    bridge_chatgpt_accept_status(mut st.chatgpt, stamp, status)
+                }
+            }
+        },
+        .Err(_) => return NoDispatchKind.Other,
+    }
+    if bridge_controller_reason(bridge, controller_id) is .All ||
+        !chatgpt_bridge_scope_current(bridge, sc) {
+        return NoDispatchKind.All
+    }
+    if !chatgpt_bridge_background_allowed(bridge) {
+        NoDispatchKind.Background
+    } else {
+        NoDispatchKind.Other
+    }
+}
+
+// ─── Native subscription RPCs ────────────────────────────────────────────────
+
+pub fn subscription_refresh_models(bridge: view SubscriptionBridge) -> Result<bool, BridgeError> needs { http.Client } {
+    let connected = bridge.inner.with { mut st =>
+        if st.closed || !subscription_bridge_config_connected(st.config) {
+            bridge_invalidate_native(mut st, .None)
+            return false
+        }
+        true
+    }
+    if !connected { return .Ok(false) }
+    match bridge_http_post(
+        bridge,
+        "/internal/subscriptions/snapshot",
+        std.json.object().finish(),
+        SUB_BRIDGE_ERR_SUB_DESKTOP_ONLY,
+        SUB_BRIDGE_ERR_SUB_TIMEOUT,
+        SUB_BRIDGE_ERR_SUB_FAILED,
+    ) {
+        .Ok(snapshot) => {
+            let changed = bridge.inner.with { mut st =>
+                if st.closed { return false }
+                bridge_accept_native_snapshot(mut st, snapshot)
+            }
+            .Ok(changed)
+        },
+        .Err(err) => {
+            bridge.inner.with { mut st =>
+                bridge_invalidate_native(mut st, .None)
+                st.native.change_seq += 1u64
+            }
+            .Err(err)
+        },
+    }
+}
+
+priv fn bridge_parse_native_scope(v: std.json.Value) -> Option<NativeSubscriptionScope> {
+    if !v.is_object() { return .None }
+    let provider_id = obj_get_str(v, "providerId") ?? return .None
+    if !is_native_subscription_id(provider_id) { return .None }
+    let connection_id = obj_get_str(v, "connectionId") ?? return .None
+    if connection_id.len() == 0u64 { return .None }
+    let epoch = bridge_obj_safe_int(v, "epoch") ?? return .None
+    let authority_revision = bridge_obj_safe_int(v, "authorityRevision") ?? return .None
+    let selected_model_id = obj_get_str(v, "selectedModelId") ?? return .None
+    if selected_model_id.len() == 0u64 { return .None }
+    .Some(NativeSubscriptionScope {
+        provider_id,
+        connection_id,
+        epoch,
+        authority_revision,
+        selected_model_id,
+    })
+}
+
+priv fn bridge_parse_lease_auth(v: std.json.Value) -> Option<Auth> {
+    if !v.is_object() { return .None }
+    let api_key: Option<str> = match obj_get(v, "apiKey") {
+        .Some(k) => .Some(decode_internal_str(value_as_str(k) ?? return .None)),
+        .None => .None,
+    }
+    let base_url: Option<str> = match obj_get(v, "baseUrl") {
+        .Some(u) => .Some(decode_internal_str(value_as_str(u) ?? return .None)),
+        .None => .None,
+    }
+    let headers: Vec<(str, Option<str>)> = Vec.new()
+    let has_nonempty_header = false
+    match obj_get(v, "headers") {
+        .Some(hobj) => {
+            if !hobj.is_object() { return .None }
+            for e in object_entries(hobj) {
+                let hk = decode_internal_str(e.0)
+                if e.1.is_null() {
+                    headers.push((hk, .None))
+                } else {
+                    let hv = decode_internal_str(value_as_str(e.1) ?? return .None)
+                    if hv.len() > 0u64 { has_nonempty_header = true }
+                    headers.push((hk, .Some(hv)))
+                }
+            }
+        },
+        .None => {},
+    }
+    let has_key = match api_key {
+        .Some(k) => k.len() > 0u64,
+        .None => false,
+    }
+    if !has_key && !has_nonempty_header { return .None }
+    .Some(Auth { api_key, headers, base_url })
+}
+
+pub fn subscription_lease(
+    bridge: view SubscriptionBridge,
+    scope: NativeSubscriptionScope,
+    background: bool,
+) -> Result<Auth, BridgeError> needs { http.Client } {
+    if !subscription_bridge_scope_current(bridge, scope.clone()) {
+        return .Err(bridge_error(SUB_BRIDGE_ERR_SUB_CHANGED))
+    }
+    let scope_json = std.json.object()
+    scope_json.push("providerId", std.json.Value.Str { value: scope.provider_id.clone() })
+    scope_json.push("connectionId", std.json.Value.Str { value: scope.connection_id.clone() })
+    scope_json.push("epoch", json_u64(scope.epoch))
+    scope_json.push("authorityRevision", json_u64(scope.authority_revision))
+    scope_json.push("selectedModelId", std.json.Value.Str { value: scope.selected_model_id.clone() })
+    let body = std.json.object()
+    body.push("background", json_bool(background))
+    body.push("scope", scope_json.finish())
+    let raw = bridge_http_post(
+        bridge,
+        "/internal/subscriptions/lease",
+        body.finish(),
+        SUB_BRIDGE_ERR_SUB_DESKTOP_ONLY,
+        SUB_BRIDGE_ERR_SUB_TIMEOUT,
+        SUB_BRIDGE_ERR_SUB_FAILED,
+    )?
+    if !raw.is_object() { return .Err(bridge_error(SUB_BRIDGE_ERR_SUB_LEASE_STALE)) }
+    let returned_scope = match obj_get(raw, "scope") {
+        .Some(sv) => bridge_parse_native_scope(sv) ?? return .Err(bridge_error(SUB_BRIDGE_ERR_SUB_LEASE_STALE)),
+        .None => return .Err(bridge_error(SUB_BRIDGE_ERR_SUB_LEASE_STALE)),
+    }
+    let auth = match obj_get(raw, "auth") {
+        .Some(av) => bridge_parse_lease_auth(av) ?? return .Err(bridge_error(SUB_BRIDGE_ERR_SUB_LEASE_STALE)),
+        .None => return .Err(bridge_error(SUB_BRIDGE_ERR_SUB_LEASE_STALE)),
+    }
+    if !subscription_bridge_scope_current(bridge, scope.clone()) || returned_scope != scope {
+        return .Err(bridge_error(SUB_BRIDGE_ERR_SUB_LEASE_STALE))
+    }
+    .Ok(auth)
+}
+
+pub fn subscription_denial(
+    bridge: view SubscriptionBridge,
+    scope: Option<NativeSubscriptionScope>,
+    controller_id: u64,
+    caller_aborted: bool,
+    background: bool,
+) -> NoDispatchKind needs { http.Client } {
+    if caller_aborted || bridge_controller_reason(bridge, controller_id) is .All {
+        return NoDispatchKind.All
+    }
+    let sc = match scope {
+        .Some(s) => s,
+        .None => return NoDispatchKind.Other,
+    }
+    if !subscription_bridge_scope_current(bridge, sc.clone()) {
+        return NoDispatchKind.Other
+    }
+    if bridge_controller_reason(bridge, controller_id) is .Background {
+        return NoDispatchKind.Background
+    }
+    if !background {
+        return NoDispatchKind.Other
+    }
+    let _ = subscription_refresh_models(bridge)
+    if !subscription_bridge_scope_current(bridge, sc.clone()) {
+        return NoDispatchKind.All
+    }
+    if native_subscription_background_allowed(bridge, sc.provider_id) {
+        NoDispatchKind.Other
+    } else {
+        NoDispatchKind.Background
+    }
+}
+
+// ─── SSE push listener (GET /internal/events) ────────────────────────────────
+
+priv fn bridge_emit_changed(bus: Option<view EventBus>) {
+    match bus {
+        .Some(b) => { let _ = emit(b, EVENT_SUBSCRIPTIONS_CHANGED, "{}") },
+        .None => {},
+    }
+}
+
+priv fn bridge_open_events_cancellable(
+    move req: http.ClientRequest,
+    stop: std.tasks.CancelToken,
+) -> Result<http.OpenedResponse, http.ClientError> needs { http.Client, std.tasks.Tasks } {
+    let finished = std.tasks.CancelSource.new()
+    let result = scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork {
+            while !finished.token().wait_timeout(SUB_BRIDGE_CANCEL_POLL_NS) {
+                if stop.is_cancelled() {
+                    token.cancel()
+                    break
+                }
+            }
+        }
+        let opened = try http.Client.open(req)
+        finished.cancel()
+        std.tasks.Task.join_ok<()>(move watcher)
+        opened
+    }
+    std.tasks.CancelSource.close(move finished)
+    result
+}
+
+priv fn bridge_read_events_cancellable(
+    mut body: http.BodyHandle,
+    stop: std.tasks.CancelToken,
+) -> Result<http.ClientBodyChunk, http.ClientError> needs { http.Client, std.tasks.Tasks } {
+    let finished = std.tasks.CancelSource.new()
+    let result = scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork {
+            while !finished.token().wait_timeout(SUB_BRIDGE_CANCEL_POLL_NS) {
+                if stop.is_cancelled() {
+                    token.cancel()
+                    break
+                }
+            }
+        }
+        let chunk = try http.Client.read_body(mut body, TRANSPORT_READ_CHUNK)
+        finished.cancel()
+        std.tasks.Task.join_ok<()>(move watcher)
+        chunk
+    }
+    std.tasks.CancelSource.close(move finished)
+    result
+}
+
+priv fn bridge_handle_sse_events(
+    bridge: view SubscriptionBridge,
+    bus: Option<view EventBus>,
+    events: [SseEvent],
+) {
+    for ev in events {
+        if ev.event == "chatgpt" {
+            if parse_json(ev.data) is .Some(packet) {
+                let res = subscription_bridge_apply_chatgpt_packet(bridge, packet)
+                if res.chatgpt_changed {
+                    bridge_emit_changed(bus)
+                }
+            }
+        } else if ev.event == "subscriptions" {
+            if parse_json(ev.data) is .Some(packet) {
+                let res = subscription_bridge_apply_native_packet(bridge, packet)
+                if res.native_changed {
+                    bridge_emit_changed(bus)
+                }
+            }
+        }
+    }
+}
+
+/// Runs a single SSE connection to `GET /internal/events`.
+/// On stream drop or error (when `stop` is not cancelled), invalidates the
+/// bridge cache, aborts all active controllers, and emits
+/// `EVENT_SUBSCRIPTIONS_CHANGED`.
+pub fn subscription_bridge_listen_events_once(
+    bridge: view SubscriptionBridge,
+    bus: Option<view EventBus>,
+    stop: std.tasks.CancelToken,
+) -> BridgeEventExit needs { http.Client, std.tasks.Tasks } {
+    if stop.is_cancelled() { return BridgeEventExit.Stopped }
+    let (cfg, base_url, secret) = match bridge_read_config(bridge, SUB_BRIDGE_ERR_SUB_DESKTOP_ONLY) {
+        .Ok(parts) => parts,
+        .Err(_) => {
+            subscription_bridge_disconnect(bridge)
+            bridge_emit_changed(bus)
+            return BridgeEventExit.AuthRejected
+        },
+    }
+    let url = base_url
+    url.push("/internal/events")
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: cfg.connect_timeout_ms,
+            headers_ms: cfg.request_timeout_ms,
+            idle_ms: cfg.sse_idle_ms,
+            total_ms: 0u64,
+        })
+        .with_max_response_bytes(cfg.max_body_bytes)
+    req = try { req.with_header(SUB_BRIDGE_HEADER_SECRET, secret)? } catch {
+        _ => return BridgeEventExit.AuthRejected,
+    }
+    req = try { req.with_header("accept", "text/event-stream")? } catch {
+        _ => return BridgeEventExit.Disconnected,
+    }
+    req = try { req.with_header("cache-control", "no-store")? } catch {
+        _ => return BridgeEventExit.Disconnected,
+    }
+    let opened = match bridge_open_events_cancellable(move req, stop) {
+        .Ok(o) => o,
+        .Err(_) => {
+            if stop.is_cancelled() { return BridgeEventExit.Stopped }
+            subscription_bridge_disconnect(bridge)
+            bridge_emit_changed(bus)
+            return BridgeEventExit.Disconnected
+        },
+    }
+    let (status, _, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    if status == 401u16 || status == 403u16 {
+        http.Client.close_body_quiet(move body)
+        subscription_bridge_disconnect(bridge)
+        bridge_emit_changed(bus)
+        return BridgeEventExit.AuthRejected
+    }
+    if status < 200u16 || status >= 300u16 {
+        http.Client.close_body_quiet(move body)
+        if stop.is_cancelled() { return BridgeEventExit.Stopped }
+        subscription_bridge_disconnect(bridge)
+        bridge_emit_changed(bus)
+        return BridgeEventExit.Disconnected
+    }
+    let decoder = sse_decoder(SUB_BRIDGE_MAX_SSE_LINE, SUB_BRIDGE_MAX_SSE_EVENT)
+    let ready: Vec<SseEvent> = Vec.new()
+    let done = false
+    while !done {
+        if stop.is_cancelled() {
+            http.Client.close_body_quiet(move body)
+            return BridgeEventExit.Stopped
+        }
+        let chunk = match bridge_read_events_cancellable(mut body, stop) {
+            .Ok(c) => c,
+            .Err(_) => {
+                http.Client.close_body_quiet(move body)
+                if stop.is_cancelled() { return BridgeEventExit.Stopped }
+                subscription_bridge_disconnect(bridge)
+                bridge_emit_changed(bus)
+                return BridgeEventExit.Disconnected
+            },
+        }
+        ready.clear()
+        let push_ok = try {
+            sse_push(mut decoder, chunk.data.view_of(), mut ready)?
+            if chunk.done { sse_finish(mut decoder, mut ready)? }
+            true
+        } catch {
+            _ => false,
+        }
+        if !push_ok {
+            http.Client.close_body_quiet(move body)
+            subscription_bridge_disconnect(bridge)
+            bridge_emit_changed(bus)
+            return BridgeEventExit.Disconnected
+        }
+        if ready.len() > 0u64 {
+            bridge_handle_sse_events(bridge, bus, ready.view_of())
+        }
+        done = chunk.done
+    }
+    http.Client.close_body_quiet(move body)
+    if stop.is_cancelled() { return BridgeEventExit.Stopped }
+    subscription_bridge_disconnect(bridge)
+    bridge_emit_changed(bus)
+    BridgeEventExit.Disconnected
+}
+
+/// Long-running SSE push reader loop with exponential backoff until `stop` is
+/// cancelled or the desktop listener rejects authentication (401/403).
+pub fn subscription_bridge_run_events(
+    bridge: view SubscriptionBridge,
+    bus: Option<view EventBus>,
+    stop: std.tasks.CancelToken,
+) needs { http.Client, std.tasks.Tasks } {
+    let (initial_ms, max_ms) = bridge.inner.with { st =>
+        let lo = if st.config.sse_backoff_initial_ms == 0u64 { SUB_BRIDGE_SSE_BACKOFF_INITIAL_MS } else { st.config.sse_backoff_initial_ms }
+        let hi = if st.config.sse_backoff_max_ms < lo { lo } else { st.config.sse_backoff_max_ms }
+        (lo, hi)
+    }
+    let delay_ms = initial_ms
+    while !stop.is_cancelled() {
+        let before = subscription_bridge_change_seqs(bridge)
+        let exit = subscription_bridge_listen_events_once(bridge, bus, stop)
+        match exit {
+            .Stopped => return,
+            .AuthRejected => return,
+            .Disconnected => {},
+        }
+        // Reset backoff only after a connection carried events (beyond the
+        // single disconnect bump).
+        let after = subscription_bridge_change_seqs(bridge)
+        if after.0 > before.0 + 1u64 || after.1 > before.1 + 1u64 {
+            delay_ms = initial_ms
+        }
+        if stop.wait_timeout(delay_ms * 1000000u64) { return }
+        let doubled = delay_ms * 2u64
+        delay_ms = if doubled > max_ms { max_ms } else { doubled }
+    }
+}
