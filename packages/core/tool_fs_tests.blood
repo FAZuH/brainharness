@@ -305,3 +305,82 @@ test "show_image registers annotation wording and saves bounded png snapshots" {
         assert write_json_compact(blocks_to_json(gif_err.content)).contains("conversion or resizing")
     }
 }
+
+test "image dimension parsers handle hostile headers without trapping" {
+    // Top-down BMP with negative biHeight = -1 and biHeight = i32::MIN.
+    assert abs_i32_u32(0xffffffffu32) == 1u32
+    assert abs_i32_u32(0x80000000u32) == 0x80000000u32
+    let bmp_neg: [u8; 26] = [
+        0x42u8, 0x4du8, 0x1au8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x1au8, 0u8, 0u8, 0u8,
+        0x28u8, 0u8, 0u8, 0u8,
+        0x04u8, 0u8, 0u8, 0u8,
+        0xfdu8, 0xffu8, 0xffu8, 0xffu8,
+    ]
+    match check_image_dimensions(bmp_neg, "image/bmp") {
+        .Ok { value } => {
+            assert value.0 == 4u32
+            assert value.1 == 3u32
+        },
+        .Err { .. } => assert false,
+    }
+    let bmp_min_h: [u8; 26] = [
+        0x42u8, 0x4du8, 0x1au8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x1au8, 0u8, 0u8, 0u8,
+        0x28u8, 0u8, 0u8, 0u8,
+        0x04u8, 0u8, 0u8, 0u8,
+        0x00u8, 0x00u8, 0x00u8, 0x80u8,
+    ]
+    assert check_image_dimensions(bmp_min_h, "image/bmp").is_err()
+    let bmp_neg_w: [u8; 26] = [
+        0x42u8, 0x4du8, 0x1au8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x1au8, 0u8, 0u8, 0u8,
+        0x28u8, 0u8, 0u8, 0u8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0x04u8, 0u8, 0u8, 0u8,
+    ]
+    assert check_image_dimensions(bmp_neg_w, "image/bmp").is_err()
+
+    // Bounds helpers do not overflow on extreme offsets.
+    assert be32(b"abcd", std.u64.MAX) == 0u32
+    assert le16(b"ab", std.u64.MAX) == 0u32
+    assert le24(b"abc", std.u64.MAX) == 0u32
+    assert le32(b"abcd", std.u64.MAX) == 0u32
+    assert !has_ascii(b"abcd", std.u64.MAX, "a")
+
+    // PNG with hostile 0xffffffff chunk length does not trap or hang.
+    let bad_png: [u8; 24] = [
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0x41u8, 0x42u8, 0x43u8, 0x44u8,
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+    ]
+    assert !is_animated_png(bad_png)
+
+    // JPEG stops at SOS (0xda) and EOI (0xd9) and rejects short SOF / truncated lengths.
+    let jpeg_after_sos: [u8; 15] = [
+        0xffu8, 0xd8u8,
+        0xffu8, 0xdau8,
+        0xffu8, 0xc0u8, 0x00u8, 0x0bu8, 0x08u8, 0x00u8, 0x02u8, 0x00u8, 0x03u8, 0x01u8, 0x00u8,
+    ]
+    assert jpeg_size(jpeg_after_sos) == (0u32, 0u32)
+    let jpeg_after_eoi: [u8; 15] = [
+        0xffu8, 0xd8u8,
+        0xffu8, 0xd9u8,
+        0xffu8, 0xc0u8, 0x00u8, 0x0bu8, 0x08u8, 0x00u8, 0x02u8, 0x00u8, 0x03u8, 0x01u8, 0x00u8,
+    ]
+    assert jpeg_size(jpeg_after_eoi) == (0u32, 0u32)
+    let jpeg_short_sof: [u8; 11] = [
+        0xffu8, 0xd8u8,
+        0xffu8, 0xc0u8, 0x00u8, 0x07u8, 0x08u8, 0x00u8, 0x02u8, 0x00u8, 0x03u8,
+    ]
+    assert jpeg_size(jpeg_short_sof) == (0u32, 0u32)
+    let jpeg_valid: [u8; 14] = [
+        0xffu8, 0xd8u8,
+        0xffu8, 0xffu8, 0xc0u8, 0x00u8, 0x09u8, 0x08u8, 0x00u8, 0x02u8, 0x00u8, 0x03u8, 0x01u8, 0x00u8,
+    ]
+    assert jpeg_size(jpeg_valid) == (3u32, 2u32)
+
+    // Short WebP / PNG / GIF headers return errors cleanly.
+    assert check_image_dimensions(b"short", "image/png").is_err()
+    assert check_image_dimensions(b"short", "image/gif").is_err()
+    assert check_image_dimensions(b"short", "image/bmp").is_err()
+    assert check_image_dimensions(b"RIFF\x00\x00\x00\x00WEBPVP8 ", "image/webp").is_err()
+}

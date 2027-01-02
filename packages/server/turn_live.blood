@@ -214,15 +214,18 @@ enum LockToolRequest {
     SaveImage { snapshot_id: str, image: core.ImageSnapshot },
 }
 
+linear struct PlanCall {
+    req: LockToolRequest,
+    reply: std.sync.Sink<core.ToolReturn>,
+}
+
 struct PlanLink {
-    requests: std.sync.Channel<LockToolRequest>,
-    replies: std.sync.Channel<core.ToolReturn>,
+    requests: std.sync.Channel<PlanCall>,
 }
 
 fn turn_link_new() -> std.sync.Shared<PlanLink> {
     std.sync.Shared.new(PlanLink {
         requests: std.sync.Channel.new(1u64),
-        replies: std.sync.Channel.new(1u64),
     })
 }
 
@@ -232,28 +235,49 @@ fn turn_release_busy(move busy: std.sync.Shared<std.sync.Atomic<u32>>) {
 
 fn turn_release_link(move link: std.sync.Shared<PlanLink>) {
     std.sync.Shared.release_with(move link) { move value =>
-        let PlanLink { requests, replies } = move value
-        std.sync.Channel.release(move requests)
-        std.sync.Channel.release(move replies)
+        let PlanLink { requests } = move value
+        std.sync.Channel.close_drain(move requests) { move call =>
+            let PlanCall { req: _, reply } = move call
+            std.sync.Sink.release(move reply)
+        }
     }
 }
 
-fn turn_recv_reply(link: view PlanLink) -> Option<core.ToolReturn> {
-    try { .Some(link.replies.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
-}
-
-fn turn_recv_request(link: view PlanLink) -> Option<LockToolRequest> {
-    try { .Some(link.requests.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+fn turn_ask_lock_tool_timeout(link: view std.sync.Shared<PlanLink>, req: LockToolRequest, timeout_ns: Option<u64>) -> core.ToolReturn {
+    let reply_ch: std.sync.Channel<core.ToolReturn> = std.sync.Channel.new(1u64)
+    defer std.sync.Channel.release(move reply_ch)
+    let sent: bool = std.sync.Shared.with(link) { value =>
+        let sink: std.sync.Sink<core.ToolReturn> = std.sync.Channel.sink(reply_ch)
+        let call = PlanCall { req: req.clone(), reply: move sink }
+        match value.requests.send(move call) {
+            .Ok { .. } => true,
+            .Err { error } => {
+                match move error {
+                    std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => {
+                        let PlanCall { req: _, reply } = move item
+                        std.sync.Sink.release(move reply)
+                    },
+                }
+                false
+            },
+        }
+    }
+    if !sent {
+        return core.ToolReturn.Failed { message: "Operation aborted" }
+    }
+    match timeout_ns {
+        .Some { value: ns } => match std.sync.Channel.recv_timeout(reply_ch, ns) {
+            .Ok { value } => value,
+            .Err { .. } => core.ToolReturn.Failed { message: "Operation aborted" },
+        },
+        .None => try { reply_ch.recv()? } catch {
+            std.sync.ChannelClosed { .. } => core.ToolReturn.Failed { message: "Operation aborted" },
+        },
+    }
 }
 
 fn turn_ask_lock_tool(link: view std.sync.Shared<PlanLink>, req: LockToolRequest) -> core.ToolReturn {
-    let sent: bool = std.sync.Shared.with(link) { value => value.requests.send(req.clone()).is_ok() }
-    let reply: Option<core.ToolReturn> = if sent {
-        std.sync.Shared.with(link) { value => turn_recv_reply(value) }
-    } else {
-        .None
-    }
-    reply ?? core.ToolReturn.Failed { message: "Operation aborted" }
+    turn_ask_lock_tool_timeout(link, req, .None)
 }
 
 fn turn_run_show_image(link: view std.sync.Shared<PlanLink>, files: core.FsContext, args: std.json.Value) -> core.ToolReturn needs { std.sys.Fs } {
@@ -267,10 +291,6 @@ fn turn_run_show_image(link: view std.sync.Shared<PlanLink>, files: core.FsConte
         core.ToolReturn.Text { .. } => core.show_image_return(loaded, args),
         other => other,
     }
-}
-
-fn turn_send_reply(link: view PlanLink, reply: core.ToolReturn) {
-    let _ = link.replies.send(reply.clone()).is_ok()
 }
 
 fn turn_run_tool_locked(data_lock: view std.sync.Mutex<()>, data_dir: str, chat_id: str, invocation: core.ToolInvocation) -> Option<core.ToolReturn> needs { std.sys.Fs } {
@@ -297,20 +317,23 @@ fn turn_serve_plans(
     data_lock: view std.sync.Mutex<()>,
 ) needs { std.sys.Fs } {
     loop {
-        let asked: Option<LockToolRequest> = std.sync.Shared.with(link) { value => turn_recv_request(value) }
-        let req: LockToolRequest = match asked {
-            .Some(value) => value,
-            .None => break,
-        }
-        let reply: core.ToolReturn = match req {
-            LockToolRequest.Plan { invocation } => {
-                turn_run_tool_locked(data_lock, data_dir, chat_id, invocation) ?? core.ToolReturn.Failed { message: "Tool not found" }
+        let asked: Result<PlanCall, std.sync.ChannelClosed> = std.sync.Shared.with(link) { value => try value.requests.recv() }
+        match move asked {
+            .Ok(call) => {
+                let PlanCall { req, reply } = move call
+                let result: core.ToolReturn = match req {
+                    LockToolRequest.Plan { invocation } => {
+                        turn_run_tool_locked(data_lock, data_dir, chat_id, invocation) ?? core.ToolReturn.Failed { message: "Tool not found" }
+                    },
+                    LockToolRequest.SaveImage { snapshot_id, image } => {
+                        turn_save_image_locked(data_lock, data_dir, chat_id, snapshot_id, image)
+                    },
+                }
+                let _ = std.sync.Sink.try_send(reply, result)
+                std.sync.Sink.release(move reply)
             },
-            LockToolRequest.SaveImage { snapshot_id, image } => {
-                turn_save_image_locked(data_lock, data_dir, chat_id, snapshot_id, image)
-            },
+            .Err(_) => break,
         }
-        std.sync.Shared.with(link) { value => turn_send_reply(value, reply) }
     }
 }
 

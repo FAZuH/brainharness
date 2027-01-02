@@ -98,3 +98,61 @@ test "turn_registry registers show_image only for teacher, practice, and free wi
     let no_files = tl_must_registry(turn_registry(core.session_tool_names(core.SessionKind.Teacher, turn), false, true))
     assert !no_files.has("show_image")
 }
+
+test "PlanLink pairs parallel replies and discards timed-out replies" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("turn_planlink_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all(core.chats_dir(dir.clone()))?
+        std.sys.Fs.write("${dir}/chats/c1.json", std.bytes.of_str("{\"id\":\"c1\",\"kind\":\"teach\",\"title\":\"Plan\",\"createdAt\":\"2026-12-01T00:00:00.000Z\",\"updatedAt\":\"2026-12-01T00:00:00.000Z\",\"messages\":[]}"))?
+
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        let good_sid = core.image_snapshot_id(png_b64)
+        let good_img = core.ImageSnapshot { mime_type: "image/png", data: png_b64.clone(), width: 1.0, height: 1.0 }
+        let bad_img = core.ImageSnapshot { mime_type: "image/png", data: png_b64.clone(), width: 1.0, height: 1.0 }
+        let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+        let plans: std.sync.Shared<PlanLink> = turn_link_new()
+        let plan_inv = core.ToolInvocation { tool_call_id: "call_p", tool_name: "plan_init", arguments: core.json_object([]) }
+
+        scope {
+            let server = fork { turn_serve_plans(plans, dir, "c1", data_lock) }
+
+            // Parallel mix of failing SaveImage, succeeding SaveImage, and plan_init:
+            // each caller must receive its own reply.
+            let t_bad = fork {
+                turn_ask_lock_tool(plans, LockToolRequest.SaveImage { snapshot_id: "not-hex", image: bad_img.clone() })
+            }
+            let t_good = fork {
+                turn_ask_lock_tool(plans, LockToolRequest.SaveImage { snapshot_id: good_sid.clone(), image: good_img.clone() })
+            }
+            let t_plan = fork {
+                turn_ask_lock_tool(plans, LockToolRequest.Plan { invocation: plan_inv.clone() })
+            }
+            let r_bad = std.tasks.Task.join_ok<core.ToolReturn>(move t_bad)
+            let r_good = std.tasks.Task.join_ok<core.ToolReturn>(move t_good)
+            let r_plan = std.tasks.Task.join_ok<core.ToolReturn>(move t_plan)
+            assert r_bad is core.ToolReturn.Failed { .. }
+            assert r_good is core.ToolReturn.Text { .. }
+            assert r_plan is core.ToolReturn.Json { .. }
+
+            // Timed-out call leaves no stale reply for the next caller.
+            let timed_out: core.ToolReturn = std.sync.Mutex.with<(), core.ToolReturn>(data_lock, |mut _u: ()| -> core.ToolReturn {
+                turn_ask_lock_tool_timeout(plans, LockToolRequest.SaveImage { snapshot_id: "bad-while-locked", image: bad_img.clone() }, .Some(25_000_000u64))
+            })
+            match timed_out {
+                core.ToolReturn.Failed { message } => std.test.assert_eq_str("timeout msg", message, "Operation aborted"),
+                _ => assert false,
+            }
+            // Once data_lock is released, the timed-out request drains and a fresh good request gets its own Ok reply.
+            let fresh = turn_ask_lock_tool(plans, LockToolRequest.SaveImage { snapshot_id: good_sid.clone(), image: good_img.clone() })
+            assert fresh is core.ToolReturn.Text { .. }
+
+            std.sync.Shared.with(plans) { value => std.sync.Channel.close(value.requests) }
+            std.tasks.Task.join_ok<()>(move server)
+        }
+
+        turn_release_link(move plans)
+        let _ = std.sync.Mutex.into_inner(move data_lock)
+    }
+}
