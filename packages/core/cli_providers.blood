@@ -133,6 +133,17 @@ pub fn antigravity_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 
 // ─── The child process ───────────────────────────────────────────────────────
 
+fn cli_child_path(server_dir: str, raw_path: str) -> Option<str> {
+    let dirs: Vec<str> = Vec.new()
+    for dir in raw_path.split(":") {
+        match cli_absolute_dir(server_dir, dir.clone()) {
+            .Some { value } => if !value.contains(":") { dirs.push(value) },
+            .None => {},
+        }
+    }
+    if dirs.len() == 0u64 { .None } else { .Some(std.text.join(dirs, ":")) }
+}
+
 /// The environment a vendor CLI gets: never the desktop capability. Under
 /// LH_IGNORE_ENV_KEYS no managed key name at all (old initAuthEnv deleted
 /// them from the process before externalCliEnv ran); otherwise only file-only
@@ -157,14 +168,10 @@ pub fn cli_child_env(paths: Paths, agy: bool) -> Vec<str> needs { std.sys.Env, s
     for entry in std.sys.Env.vars() {
         if entry.0.len() == 0u64 || hidden.contains(entry.0) { continue }
         if entry.0 == "PATH" {
-            let dirs: Vec<str> = Vec.new()
-            for dir in entry.1.split(":") {
-                match cli_absolute_dir(server_dir, dir.clone()) {
-                    .Some { value } => dirs.push(value),
-                    .None => {},
-                }
+            match cli_child_path(server_dir, entry.1) {
+                .Some { value } => out.push("PATH=$value"),
+                .None => {},
             }
-            out.push("PATH=${std.text.join(dirs, ":")}")
             continue
         }
         out.push("${entry.0}=${entry.1}")

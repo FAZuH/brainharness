@@ -312,3 +312,38 @@ test "an interpreter planted in the temporary directory is not picked up" {
         assert found.status.version == .Some("2.1.259")
     }
 }
+
+test "child PATH omits empty results and drops relative entries containing colons" {
+    assert cli_child_path("", "bin:.").is_none()
+    assert cli_child_path("", "bin:/usr/bin") == .Some("/usr/bin")
+    assert cli_child_path("/tmp/a:b", "bin").is_none()
+    assert cli_child_path("/tmp/a:b", "bin:/usr/bin") == .Some("/usr/bin")
+    assert cli_child_path("/tmp/a:b", "..:/usr/bin") == .Some("/tmp:/usr/bin")
+    assert cli_child_path("/tmp/ok", "bin::/usr/bin") == .Some("/tmp/ok/bin:/tmp/ok:/usr/bin")
+}
+
+test "managed key set in both launch env and auth.json stays visible to a CLI child" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-auth-both-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        clip_env(dir)
+        let paths = clip_paths(dir.clone())
+        let auth = std.json.object()
+        auth.push("ANTHROPIC_API_KEY", json_str("sk-ant-file"))
+        auth.push("DEEPSEEK_API_KEY", json_str("sk-ds-file-only"))
+        let _ = std.sys.Fs.write(paths.auth_file.clone(), std.bytes.of_str(write_json_compact(auth.finish())))?
+        std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-launch")
+        std.sys.Env.Test.unset("DEEPSEEK_API_KEY")
+        let body = "if [ \"$$1\" = --version ]; then\nprintf '%s\\n%s\\n' \"$$ANTHROPIC_API_KEY\" \"$$DEEPSEEK_API_KEY\" > \"$dir/seen.txt\"\necho '2.1.259 (Claude Code)'\nexit 0\nfi"
+        let binary = clip_script(dir.clone(), "claude", body)?
+        let catalog = cli_catalog_new()
+        defer cli_catalog_close(move catalog)
+
+        let checked = claude_installation(catalog, cli_system(paths, false), [binary])
+
+        std.test.assert_eq_str("state", checked.status.state, "meets-minimum")
+        std.test.assert_eq_str("child env", std.sys.Fs.read_text("$dir/seen.txt")?, "sk-ant-launch\n\n")
+    }
+}

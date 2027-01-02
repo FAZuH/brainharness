@@ -30,6 +30,9 @@ struct SttHostState {
     closing: bool,
     // Queued or running requests; true once cancelled.
     pending: std.Map<u64, bool>,
+    // Recordings waiting for a worker. Held here so a disconnect frees the
+    // queue slot and drops the audio immediately.
+    queue: Vec<SttWork>,
     // Replies being written out. Only the server loop touches it.
     flushing: Vec<http.ConnId>,
     // Whether each CLI has a probe queued or running, and who waits for it.
@@ -41,7 +44,7 @@ struct SttHostState {
 }
 
 pub struct SttHost {
-    jobs: std.sync.Channel<SttWork>,
+    jobs: std.sync.Channel<()>,
     probes: std.sync.Channel<CliProbe>,
     done: std.sync.Channel<SttDone>,
     state: std.sync.Mutex<SttHostState>,
@@ -54,13 +57,14 @@ pub enum SttDeferred {
 
 pub fn stt_host_new() -> SttHost {
     SttHost {
-        jobs: std.sync.Channel.new<SttWork>(STT_QUEUE_CAPACITY),
+        jobs: std.sync.Channel.new<()>(STT_QUEUE_CAPACITY),
         probes: std.sync.Channel.new<CliProbe>(PROBE_QUEUE_CAPACITY),
         done: std.sync.Channel.unbounded<SttDone>(),
         state: std.sync.Mutex.new(SttHostState {
             enabled: false,
             closing: false,
             pending: std.Map.new<u64, bool>(),
+            queue: Vec.new(),
             flushing: Vec.new(),
             agy_running: false,
             claude_running: false,
@@ -87,13 +91,37 @@ pub fn stt_host_enabled(host: view SttHost) -> bool {
 }
 
 pub fn stt_host_shutdown(host: view SttHost) {
-    host.state.with { mut st => st.closing = true }
+    host.state.with { mut st =>
+        st.closing = true
+        st.queue.clear()
+    }
     std.sync.Channel.close(host.jobs)
+}
+
+priv fn stt_drop_queued(mut queue: Vec<SttWork>, raw_id: u64) -> bool {
+    let found: Option<u64> = .None
+    for i in 0u64..queue.len() {
+        if queue[i].id.raw() == raw_id {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .Some { value } => {
+            let _ = try { queue.remove(value)? } catch { std.NotFound { .. } => return false }
+            true
+        },
+        .None => false,
+    }
 }
 
 pub fn stt_cancel(host: view SttHost, raw_id: u64) {
     host.state.with { mut st =>
-        if st.pending.contains(raw_id) { st.pending.insert(raw_id, true) }
+        if stt_drop_queued(mut st.queue, raw_id) {
+            let _ = st.pending.remove(raw_id)
+        } else if st.pending.contains(raw_id) {
+            st.pending.insert(raw_id, true)
+        }
         // The probe itself carries on: its result is cached for the next caller.
         st.agy_waiting.retain { id => id.raw() != raw_id }
         st.claude_waiting.retain { id => id.raw() != raw_id }
@@ -104,17 +132,25 @@ priv fn stt_cancelled(host: view SttHost, raw_id: u64) -> bool {
     host.state.with { mut st => st.closing || (st.pending.lookup(raw_id) ?? false) }
 }
 
-// Never blocks. False when every worker and queue place is taken.
+// Never blocks. False when every queue place is taken or shutting down.
 pub fn stt_queue(host: view SttHost, id: http.ConnId, job: SttUploadJob) -> bool {
-    host.state.with { mut st => st.pending.insert(id.raw(), false) }
-    match host.jobs.try_send(SttWork { id, job: job.clone() }) {
-        .Ok(_) => true,
-        .Err(_) => {
-            host.state.with { mut st =>
-                let _ = st.pending.remove(id.raw())
-            }
-            false
-        },
+    host.state.with { mut st =>
+        if st.closing || st.queue.len() >= STT_QUEUE_CAPACITY { return false }
+        st.pending.insert(id.raw(), false)
+        st.queue.push(SttWork { id, job: job.clone() })
+        let _ = host.jobs.try_send(())
+        true
+    }
+}
+
+priv fn stt_take_next(host: view SttHost) -> Option<SttWork> {
+    host.state.with { mut st =>
+        if st.closing || st.queue.len() == 0u64 { return .None }
+        let work = try { st.queue.remove(0u64)? } catch { std.NotFound { .. } => return .None }
+        if st.queue.len() > 0u64 {
+            let _ = host.jobs.try_send(())
+        }
+        .Some(work)
     }
 }
 
@@ -160,7 +196,11 @@ pub fn run_stt_worker(host: view SttHost, waker: view std.sys.Waker) needs { std
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.DnsLookup, http.ClientFetch(config), tls.Unaudited } {
         while true {
-            let work = try { host.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+            try { host.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+            let work = match stt_take_next(host) {
+                .Some { value } => value,
+                .None => continue,
+            }
             let raw_id: u64 = work.id.raw()
             if !stt_cancelled(host, raw_id) {
                 race {

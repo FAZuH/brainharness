@@ -10,10 +10,15 @@ fn sttw_setup(dir: str, fake_port: u16) needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 fn sttw_upload(port: u16, fake_port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    sttw_upload_with(port, fake_port, false)?
+}
+
+fn sttw_upload_with(port: u16, fake_port: u16, close: bool) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
     let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     errdefer std.sys.Net.close_quiet(move client)
     let config: str = "{\"engine\":\"custom\",\"language\":\"en-US\",\"customBaseUrl\":\"http://127.0.0.1:${fake_port}/v1\",\"customModel\":\"whisper-1\",\"groqModel\":\"whisper-large-v3-turbo\"}"
-    let request: str = "POST /api/stt/transcribe/custom HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/octet-stream\r\nX-Dictation-Config: $config\r\nContent-Length: 4\r\n\r\nabcd"
+    let conn_hdr: str = if close { "Connection: close\r\n" } else { "" }
+    let request: str = "POST /api/stt/transcribe/custom HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${conn_hdr}Content-Type: application/octet-stream\r\nX-Dictation-Config: $config\r\nContent-Length: 4\r\n\r\nabcd"
     std.sys.Net.send(client, std.bytes.of_str(request).view_of())?
     client
 }
@@ -119,5 +124,193 @@ test "a waiting upload leaves the server serving, and is cancelled by disconnect
             }
         }
     }
+    }
+}
+
+fn sttw_sample_job() -> SttUploadJob {
+    let pcm: Vec<u8> = Vec.new()
+    pcm.push_bytes(std.bytes.of_str("abcd").view_of())
+    SttUploadJob {
+        endpoint: "http://127.0.0.1:1/v1/audio/transcriptions",
+        model: "whisper-1",
+        language_hint: .None,
+        api_key: .None,
+        pcm,
+    }
+}
+
+fn sttw_conn(slot: u32) -> http.ConnId {
+    http.ConnId { slot, gen: 1u32 }
+}
+
+test "cancelling a queued upload frees its queue slot immediately" {
+    let host = stt_host_new()
+    defer stt_host_close(move host)
+    let job = sttw_sample_job()
+    let id1 = sttw_conn(1u32)
+    let id2 = sttw_conn(2u32)
+    let id3 = sttw_conn(3u32)
+    let id4 = sttw_conn(4u32)
+    let id100 = sttw_conn(100u32)
+    let id101 = sttw_conn(101u32)
+    let id102 = sttw_conn(102u32)
+    assert stt_queue(host, id1, job.clone())
+    assert stt_queue(host, id2, job.clone())
+    assert stt_queue(host, id3, job.clone())
+    assert stt_queue(host, id4, job.clone())
+    assert !stt_queue(host, id100, job.clone())
+
+    stt_cancel(host, id2.raw())
+    assert host.state.with { mut st => st.queue.len() == STT_QUEUE_CAPACITY - 1u64 && !st.pending.contains(id2.raw()) }
+    assert stt_queue(host, id101, job.clone())
+    assert !stt_queue(host, id102, job)
+
+    // Remaining queued items keep FIFO order without the cancelled entry.
+    let ids: Vec<u64> = Vec.new()
+    for _ in 0u64..STT_QUEUE_CAPACITY {
+        match stt_take_next(host) {
+            .Some { value } => ids.push(value.id.raw()),
+            .None => {},
+        }
+    }
+    assert ids.len() == 4u64
+    assert ids[0u64] == id1.raw() && ids[1u64] == id3.raw() && ids[2u64] == id4.raw() && ids[3u64] == id101.raw()
+}
+
+fn sttw_wait_queue_len(host: view SttHost, target: u64) needs { std.tasks.Tasks } {
+    for _ in 0u64..500u64 {
+        let qlen = host.state.with { mut st => st.queue.len() }
+        if qlen == target { return }
+        try { std.tasks.sleep(std.time.millis(2i64))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+fn sttw_drive_queue_release(port: u16, fake_port: u16, listener: std.os.Fd, host: view SttHost) needs { std.sys.Net, std.tasks.Tasks, std.test.Asserts, std.sys.Signals.TestControl } fails { std.sys.IoError } {
+    for _ in 0u64..2000u64 {
+        if stt_host_enabled(host) { break }
+        try { std.tasks.sleep(std.time.millis(2i64))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+    let active_clients = Vec.new_linear<std.os.Fd>()
+    defer active_clients.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    let active_peers = Vec.new_linear<std.os.Fd>()
+    defer active_peers.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    for _ in 0u64..STT_RUNNERS {
+        let client = sttw_upload(port, fake_port)?
+        errdefer std.sys.Net.close_quiet(move client)
+        let peer = sttw_accept(listener)?
+        active_clients.push_linear(move client)
+        active_peers.push_linear(move peer)
+    }
+    let queued_clients = Vec.new_linear<std.os.Fd>()
+    defer queued_clients.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    for _ in 0u64..STT_QUEUE_CAPACITY {
+        queued_clients.push_linear(sttw_upload(port, fake_port)?)
+    }
+    sttw_wait_queue_len(host, STT_QUEUE_CAPACITY)
+    let overflow = sttw_upload_with(port, fake_port, true)?
+    let overflow_reply = try sttw_read_to_end(overflow)
+    std.sys.Net.close_quiet(move overflow)
+    assert overflow_reply?.starts_with("HTTP/1.1 503 ")
+
+    // Disconnect one queued client; its slot must be freed before any worker finishes.
+    match try queued_clients.pop_linear() {
+        .Ok { value: dropped } => std.sys.Net.close_quiet(move dropped),
+        .Err { .. } => {
+            std.test.fail_msg("queued client missing")
+            return
+        },
+    }
+    sttw_wait_queue_len(host, STT_QUEUE_CAPACITY - 1u64)
+    let replacement = sttw_upload(port, fake_port)?
+    queued_clients.push_linear(move replacement)
+    sttw_wait_queue_len(host, STT_QUEUE_CAPACITY)
+
+    // Finish the held active uploads.
+    let active_ok: u64 = 0u64
+    loop {
+        let peer = match try active_peers.pop_linear() {
+            .Ok { value } => value,
+            .Err { .. } => break,
+        }
+        let _ = try std.sys.Net.send(peer, std.bytes.of_str(STTW_REPLY).view_of())
+        std.sys.Net.close_quiet(move peer)
+    }
+    loop {
+        let client = match try active_clients.pop_linear() {
+            .Ok { value } => value,
+            .Err { .. } => break,
+        }
+        let reply = try sttw_read_to_end(client)
+        std.sys.Net.close_quiet(move client)
+        match reply {
+            .Ok { value } => if value.starts_with("HTTP/1.1 200 ") { active_ok += 1u64 },
+            .Err { .. } => {},
+        }
+    }
+    std.test.assert_eq("active ok", active_ok, STT_RUNNERS)
+    // Exactly the four live queued uploads should reach the upstream endpoint.
+    for _ in 0u64..STT_QUEUE_CAPACITY {
+        match try sttw_accept(listener) {
+            .Ok { value: peer } => {
+                let _ = try std.sys.Net.send(peer, std.bytes.of_str(STTW_REPLY).view_of())
+                std.sys.Net.close_quiet(move peer)
+            },
+            .Err { .. } => {},
+        }
+    }
+    let queued_ok: u64 = 0u64
+    loop {
+        let client = match try queued_clients.pop_linear() {
+            .Ok { value } => value,
+            .Err { .. } => break,
+        }
+        let reply = try sttw_read_to_end(client)
+        std.sys.Net.close_quiet(move client)
+        match reply {
+            .Ok { value } => if value.starts_with("HTTP/1.1 200 ") { queued_ok += 1u64 },
+            .Err { .. } => {},
+        }
+    }
+    std.test.assert_eq("queued ok", queued_ok, STT_QUEUE_CAPACITY)
+    std.sys.Signals.Test.inject(std.sys.Signal.Term)
+}
+
+test "a disconnected queued upload frees its slot for a new upload" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, std.sys.Signals.Test, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("stt_qfree")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            let local: u32 = std.sys.Ipv4Addr.parse("127.0.0.1")?.bits()
+            let endpoint = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16i32 })?
+            defer std.sys.Net.close_quiet(move endpoint)
+            let fake_port: u16 = std.sys.Net.local_port(endpoint)?
+            sttw_setup(dir, fake_port)?
+            let listener = http.listen_on(local, 0u16)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let watcher = std.sys.Signals.open([std.sys.Signal.Term])?
+            defer close_watch_quiet(move watcher)
+            let key_store = core.key_store_new()?
+            defer core.key_store_close(move key_store)
+            let state = server_state_new(trt_paths(dir))
+            defer server_state_close(move state)
+            let streams = event_streams_new(core.new(64u64))
+            defer event_streams_close(move streams)
+            let fake = trt_fake_new()
+            defer std.sync.Shared.release_mutex(move fake)
+            provide { std.sys.Env.Snapshot, TrtRunner(fake.share()), core.ClaudeHost.Unavailable } {
+                scope {
+                    let client = fork { sttw_drive_queue_release(port, fake_port, endpoint, state.stt)? }
+                    let served: Result<u8, str> = try {
+                        run_server(listener, watcher, local, "127.0.0.1:${port}", resolve_config(dir), streams, state, key_store)?
+                    } catch {
+                        std.sys.IoError { .. } => .Err("io"),
+                    }
+                    std.tasks.Task.join(move client)?
+                    assert served is .Ok(_)
+                }
+            }
+        }
     }
 }
