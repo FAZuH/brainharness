@@ -1,0 +1,312 @@
+namespace server
+
+// Remote model catalog refresh runs on a single bounded background worker so
+// the server loop never blocks on network I/O. Concurrent POST /api/models
+// requests coalesce onto the in-flight refresh, matching old TS
+// remote-model-catalog.ts.
+
+pub const CATALOG_RUNNERS: u64 = 1u64
+pub const CATALOG_QUEUE_CAPACITY: u64 = 1u64
+
+const CATALOG_STOP_POLL_MS: i64 = 20i64
+
+struct CatalogRefreshJob {
+    providers: Vec<str>,
+    base_url: str,
+    timeout_ms: u64,
+}
+
+struct CatalogDone {
+    id: http.ConnId,
+    response: http.Response,
+}
+
+struct CatalogHostState {
+    enabled: bool,
+    closing: bool,
+    running: bool,
+    waiting: Vec<http.ConnId>,
+    flushing: Vec<http.ConnId>,
+}
+
+pub struct CatalogHost {
+    jobs: std.sync.Channel<CatalogRefreshJob>,
+    done: std.sync.Channel<CatalogDone>,
+    state: std.sync.Mutex<CatalogHostState>,
+}
+
+pub fn catalog_host_new() -> CatalogHost {
+    CatalogHost {
+        jobs: std.sync.Channel.new<CatalogRefreshJob>(CATALOG_QUEUE_CAPACITY),
+        done: std.sync.Channel.unbounded<CatalogDone>(),
+        state: std.sync.Mutex.new(CatalogHostState {
+            enabled: false,
+            closing: false,
+            running: false,
+            waiting: Vec.new(),
+            flushing: Vec.new(),
+        }),
+    }
+}
+
+pub fn catalog_host_close(move host: CatalogHost) {
+    let CatalogHost { jobs, done, state } = move host
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn catalog_host_enable(host: view CatalogHost) {
+    host.state.with { mut st => st.enabled = true }
+}
+
+pub fn catalog_host_enabled(host: view CatalogHost) -> bool {
+    host.state.with { mut st => st.enabled }
+}
+
+pub fn catalog_host_shutdown(host: view CatalogHost) {
+    host.state.with { mut st => st.closing = true }
+    std.sync.Channel.close(host.jobs)
+}
+
+// Removes a disconnected waiter; the refresh itself carries on so other
+// waiters and future reads still benefit from it.
+pub fn catalog_cancel(host: view CatalogHost, raw_id: u64) {
+    host.state.with { mut st =>
+        st.waiting.retain { id => id.raw() != raw_id }
+    }
+}
+
+priv fn catalog_closing(host: view CatalogHost) -> bool {
+    host.state.with { mut st => st.closing }
+}
+
+priv fn catalog_finish(host: view CatalogHost) -> Vec<http.ConnId> {
+    host.state.with { mut st =>
+        st.running = false
+        std.mem.replace(mut st.waiting, Vec.new())
+    }
+}
+
+// Enqueues a refresh against the given base URL and timeout, or coalesces onto
+// the one already running.
+pub fn catalog_defer_with_target(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
+    cache: ModelCatalogCache,
+    host: view CatalogHost,
+    id: http.ConnId,
+    config: AccessConfig,
+    method: http.Method,
+    path: str,
+    headers: [Header],
+    body_bytes: [u8],
+    base_url: str,
+    timeout_ms: u64,
+) -> Option<SttDeferred> needs { std.sys.Fs, std.sys.Env } {
+    if !(method is http.Method.Post) || collapse_slashes(path) != "/api/models" {
+        return .None
+    }
+    if check("POST", path, headers, config).is_some() { return .None }
+    if dropped_response_bytes("POST", path, body_bytes).is_some() { return .None }
+
+    let fast_state: u8 = host.state.with { mut st =>
+        if st.closing { return 2u8 }
+        if st.running {
+            st.waiting.push(id)
+            return 1u8
+        }
+        0u8
+    }
+    if fast_state == 2u8 {
+        return .Some(SttDeferred.Reply { response: models_refresh_failed_response() })
+    }
+    if fast_state == 1u8 {
+        return .Some(SttDeferred.Queued)
+    }
+
+    let builtins = model_catalog_cache_builtins(cache, paths.shared_data_dir)
+    let providers = std.sync.Mutex.with<(), Vec<str>>(data_lock, |mut _u: ()| -> Vec<str> {
+        refreshable_configured_providers(paths, key_store, builtins)
+    })
+    if providers.len() == 0u64 {
+        let model_catalog = model_catalog_cache_merged(cache, paths)
+        return .Some(SttDeferred.Reply { response: models_no_providers_response(paths, data_lock, key_store, model_catalog) })
+    }
+
+    let claimed: u8 = host.state.with { mut st =>
+        if st.closing { return 2u8 }
+        if st.running {
+            st.waiting.push(id)
+            return 1u8
+        }
+        st.running = true
+        st.waiting.push(id)
+        0u8
+    }
+    if claimed == 2u8 {
+        return .Some(SttDeferred.Reply { response: models_refresh_failed_response() })
+    }
+    if claimed == 1u8 {
+        return .Some(SttDeferred.Queued)
+    }
+    let job = CatalogRefreshJob {
+        providers,
+        base_url: base_url.clone(),
+        timeout_ms,
+    }
+    match host.jobs.try_send(move job) {
+        .Ok(_) => .Some(SttDeferred.Queued),
+        .Err(_) => {
+            let _ = catalog_finish(host)
+            .Some(SttDeferred.Reply { response: models_refresh_failed_response() })
+        },
+    }
+}
+
+pub fn catalog_defer(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
+    cache: ModelCatalogCache,
+    host: view CatalogHost,
+    id: http.ConnId,
+    config: AccessConfig,
+    method: http.Method,
+    path: str,
+    headers: [Header],
+    body_bytes: [u8],
+) -> Option<SttDeferred> needs { std.sys.Fs, std.sys.Env } {
+    catalog_defer_with_target(
+        paths,
+        data_lock,
+        key_store,
+        cache,
+        host,
+        id,
+        config,
+        method,
+        path,
+        headers,
+        body_bytes,
+        core.REMOTE_MODEL_CATALOG_BASE_URL,
+        core.REMOTE_MODEL_CATALOG_TIMEOUT_MS,
+    )
+}
+
+priv fn catalog_wait_stop(host: view CatalogHost) needs { std.tasks.Tasks } {
+    while !catalog_closing(host) {
+        try { std.tasks.sleep(std.time.millis(CATALOG_STOP_POLL_MS))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+priv fn catalog_run_job(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
+    cache: ModelCatalogCache,
+    host: view CatalogHost,
+    job: CatalogRefreshJob,
+) needs { std.sys.Fs, std.sys.Env, http.Client, std.tasks.Tasks } {
+    let builtins = model_catalog_cache_builtins(cache, paths.shared_data_dir)
+    let current = model_catalog_cache_remote(cache, paths)
+    let res = core.refresh_remote_model_catalog(
+        paths.data,
+        builtins,
+        current,
+        job.providers,
+        job.base_url,
+        job.timeout_ms,
+    )
+    let response = match res {
+        .Ok { value } => {
+            if value.0 == "updated" {
+                model_catalog_cache_apply_remote(cache, value.1)
+            }
+            let merged = model_catalog_cache_merged(cache, paths)
+            models_refresh_ok_response(paths, data_lock, key_store, merged, value.0)
+        },
+        .Err { .. } => models_refresh_failed_response(),
+    }
+    for id in catalog_finish(host) {
+        let _ = host.done.send(CatalogDone { id, response: response.clone() })
+    }
+}
+
+// Worker loop using the ambient `http.Client` (used directly by tests with a
+// local fake catalog server).
+pub fn run_catalog_worker_with_client(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
+    cache: ModelCatalogCache,
+    host: view CatalogHost,
+    waker: view std.sys.Waker,
+) needs { std.sys.Fs, std.sys.Env, http.Client, std.tasks.Tasks } {
+    while true {
+        let job = try { host.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if catalog_closing(host) {
+            let response = models_refresh_failed_response()
+            for id in catalog_finish(host) {
+                let _ = host.done.send(CatalogDone { id, response: response.clone() })
+            }
+            waker.wake()
+            continue
+        }
+        race {
+            catalog_run_job(paths, data_lock, key_store, cache, host, job),
+            catalog_wait_stop(host),
+        }
+        let leftovers = catalog_finish(host)
+        if leftovers.len() > 0u64 {
+            let response = models_refresh_failed_response()
+            for id in leftovers {
+                let _ = host.done.send(CatalogDone { id, response: response.clone() })
+            }
+        }
+        waker.wake()
+    }
+}
+
+// Production worker: fail-closed HTTPS-only, no private IPs, no redirects.
+pub fn run_catalog_worker(
+    paths: core.Paths,
+    data_lock: view std.sync.Mutex<()>,
+    key_store: core.KeyStore,
+    cache: ModelCatalogCache,
+    host: view CatalogHost,
+    waker: view std.sys.Waker,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    provide { http.ClientFetch(http.ClientFetchConfig.default()), tls.Unaudited } {
+        run_catalog_worker_with_client(paths, data_lock, key_store, cache, host, waker)
+    }
+}
+
+// Called by the server loop: writes finished replies and closes each
+// connection once its reply has left.
+pub fn catalog_flush(mut r: http.Reactor, t: http.SocketTransport, host: view CatalogHost, now: http.Now) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let done = match host.done.try_recv() {
+            .Ok(value) => value,
+            .Err(_) => break,
+        }
+        if !r.is_stream_alive(done.id) { continue }
+        let reply = std.bytes.Bytes.new()
+        http.write_response(mut reply, done.response.clone(), now.date, true, http.BodyMode.Full)
+        let rest: [u8] = reply.view_of()
+        let _ = r.push_sse_raw_sockets(t, done.id, rest[STT_HEAD_PREFIX.len()..rest.len], now.ms)
+        host.state.with { mut st => st.flushing.push(done.id) }
+    }
+    let waiting: Vec<http.ConnId> = host.state.with { mut st => std.mem.replace(mut st.flushing, Vec.new()) }
+    for id in waiting {
+        match r.stream_queued(id) {
+            .Some { value } => if value == 0u64 {
+                let _ = r.close_stream_sockets(t, id)
+            } else {
+                host.state.with { mut st => st.flushing.push(id) }
+            },
+            .None => {},
+        }
+    }
+}

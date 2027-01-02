@@ -62,7 +62,7 @@ pub fn resolve_turn(
     } else if spec.provider == "claude-code" {
         claude_code_model(spec.id)
     } else if spec.provider == "anthropic" || spec.provider == "openai" || spec.provider == "google" {
-        catalog_model(paths.shared_data_dir, spec.provider, spec.id)
+        catalog_model_with_data(paths.data, paths.shared_data_dir, spec.provider, spec.id)
     } else if spec.provider == "antigravity" || spec.provider == "chatgpt" || is_native_subscription_id(spec.provider) {
         connection_model(connection, spec.provider, spec.id)
     } else {
@@ -169,6 +169,19 @@ pub fn catalog_model(shared_data_dir: str, provider: str, id: str) -> Option<Mod
         return .Some(model)
     }
     .None
+}
+
+/// Checks the bundled catalog first, then the validated remote overlay in `data_dir`.
+pub fn catalog_model_with_data(data_dir: str, shared_data_dir: str, provider: str, id: str) -> Option<Model> needs { std.sys.Fs } {
+    match catalog_model(shared_data_dir, provider, id) {
+        .Some { value } => return .Some(value),
+        .None => {},
+    }
+    let file = std.path.join(data_dir, MODEL_CATALOG_FILE_NAME)
+    if !path_exists(file) { return .None }
+    let builtins = load_remote_catalog_builtins(shared_data_dir)
+    let snapshot = restore_remote_model_catalog(data_dir, builtins)
+    remote_catalog_find_model(snapshot, provider, id)
 }
 
 fn blank_model(provider: str, id: str) -> Model {

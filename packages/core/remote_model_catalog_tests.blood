@@ -1,0 +1,254 @@
+namespace core
+
+fn rmc_test_write_builtins(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let text: str = "{"
+    text.push("\"anthropic\":[{\"id\":\"claude-base\",\"name\":\"Claude Base\",\"reasoning\":true,\"input\":[\"text\",\"image\"],\"supportedLevels\":[\"off\",\"low\",\"high\"],\"cost\":{\"input\":3,\"output\":15,\"cacheRead\":0.3,\"cacheWrite\":3.75},\"contextWindow\":200000,\"maxTokens\":8192,\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com\"}],")
+    text.push("\"openai\":[{\"id\":\"gpt-base\",\"name\":\"GPT Base\",\"reasoning\":true,\"input\":[\"text\",\"image\"],\"supportedLevels\":[\"off\",\"low\",\"high\"],\"cost\":{\"input\":2,\"output\":8,\"cacheRead\":0.2,\"cacheWrite\":0},\"contextWindow\":128000,\"maxTokens\":16384,\"api\":\"openai-responses\",\"baseUrl\":\"https://api.openai.com/v1\"}],")
+    text.push("\"google\":[{\"id\":\"gemini-base\",\"name\":\"Gemini Base\",\"reasoning\":true,\"input\":[\"text\",\"image\"],\"supportedLevels\":[\"off\",\"low\",\"high\"],\"cost\":{\"input\":1,\"output\":4,\"cacheRead\":0.1,\"cacheWrite\":0},\"contextWindow\":1000000,\"maxTokens\":8192,\"api\":\"google-generative-ai\",\"baseUrl\":\"https://generativelanguage.googleapis.com/v1beta\"}],")
+    text.push("\"groq\":[{\"id\":\"groq-base\",\"name\":\"Groq Base\",\"reasoning\":false,\"input\":[\"text\"],\"supportedLevels\":[\"off\"],\"cost\":{\"input\":0.1,\"output\":0.2,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":8192,\"maxTokens\":4096,\"api\":\"openai-completions\",\"baseUrl\":\"https://api.groq.com/openai/v1\",\"compat\":{\"thinkingFormat\":\"chat-template\",\"chatTemplateArgs\":{\"enable_thinking\":true,\"nested\":{\"a\":1,\"b\":2}}}}],")
+    text.push("\"radius\":[{\"id\":\"rad-1\",\"name\":\"Rad 1\",\"reasoning\":false,\"input\":[\"text\"],\"supportedLevels\":[\"off\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":8192,\"maxTokens\":4096}],")
+    text.push("\"typesafe\":[]}")
+    std.sys.Fs.write(std.path.join(dir, "model-catalog.json"), std.bytes.of_str(text))?
+}
+
+fn rmc_test_parse(s: str) -> std.json.Value {
+    match parse_json(s) {
+        .Some { value } => value,
+        .None => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+fn rmc_test_row_json(id: str) -> str {
+    "{\"id\":\"$id\",\"name\":\"  New Model  \",\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com\",\"reasoning\":true,\"thinkingLevelMap\":{\"max\":\"max\",\"off\":null,\"extra\":123},\"input\":[\"text\",\"image\"],\"cost\":{\"input\":5,\"output\":25,\"cacheRead\":0.5,\"cacheWrite\":6.25,\"extra\":1,\"tiers\":[{\"inputTokensAbove\":100000,\"input\":10,\"output\":50,\"cacheRead\":1,\"cacheWrite\":12.5}]},\"contextWindow\":200000,\"maxTokens\":64000,\"compat\":{\"forceAdaptiveThinking\":true,\"openRouterRouting\":{\"only\":[\"x\"]},\"vercelGatewayRouting\":{\"order\":[\"y\"]},\"allowedFallbackModels\":[{\"id\":\"z\"}]}}"
+}
+
+fn rmc_test_serve_once(listener: std.os.Fd, reply: str, delay_ms: i64) needs { std.sys.Net, std.tasks.Tasks } {
+    let peer = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return }
+    defer std.sys.Net.close_quiet(move peer)
+    let req: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(req.view_of()).contains("\r\n\r\n") {
+        let n = try { std.sys.Net.recv(peer, mut req)? } catch { std.sys.IoError { .. } => return }
+        if n == 0u64 { return }
+    }
+    if delay_ms > 0i64 {
+        try { std.tasks.sleep(std.time.millis(delay_ms))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+    let _ = try { std.sys.Net.send(peer, std.bytes.of_str(reply).view_of())? } catch { std.sys.IoError { .. } => return }
+}
+
+fn rmc_test_http_reply(status: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+test "catalog_rows_from_json supports array, models envelope, and id map" {
+    let arr = catalog_rows_from_json(rmc_test_parse("[{\"id\":\"a\"}]"))
+    assert arr.is_ok()
+    let env = catalog_rows_from_json(rmc_test_parse("{\"models\":[{\"id\":\"a\"},{\"id\":\"b\"}]}"))
+    match env {
+        .Ok { value } => assert value.len() == 2u64,
+        .Err { .. } => assert false,
+    }
+    let map = catalog_rows_from_json(rmc_test_parse("{\"k1\":{\"id\":\"a\"},\"k2\":{\"id\":\"b\"}}"))
+    match map {
+        .Ok { value } => assert value.len() == 2u64,
+        .Err { .. } => assert false,
+    }
+    assert catalog_rows_from_json(rmc_test_parse("{\"models\":{}}")).is_err()
+    assert catalog_rows_from_json(rmc_test_parse("[{\"name\":\"no-id\"}]")).is_err()
+    assert catalog_rows_from_json(rmc_test_parse("\"str\"")).is_err()
+    assert catalog_rows_from_json(rmc_test_parse("null")).is_err()
+}
+
+test "checked_remote_models emits exact old-ts key order and skips non-chat/known/unknown routes" {
+    provide { std.sys.MemFs } {
+        rmc_test_write_builtins("/schema")?
+        let builtins = load_remote_catalog_builtins("/schema")
+        assert remote_builtins_has(builtins, "anthropic")
+        assert !remote_builtins_has(builtins, "radius")
+        assert !remote_builtins_has(builtins, "typesafe")
+        let body = rmc_test_parse("[{\"id\":\"skip-img\",\"type\":\"image\"},{\"id\":\"skip-cls\",\"type\":\"classifier\"},{\"id\":\"claude-base\",\"api\":\"bad\"},{\"id\":\"other-route\",\"api\":\"anthropic-messages\",\"baseUrl\":\"https://other.example\"},${rmc_test_row_json("claude-new")}]")
+        let models = match validate_remote_catalog_rows(builtins, "anthropic", body) {
+            .Ok { value } => value,
+            .Err { .. } => {
+                assert false
+                Vec.new<std.json.Value>()
+            },
+        }
+        assert models.len() == 1u64
+        let snap = RemoteModelCatalog { providers: [("anthropic", models)] }
+        let encoded = encode_remote_model_catalog(snap)
+        let expected = "{\"version\":1,\"providers\":{\"anthropic\":[{\"name\":\"New Model\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":null,\"max\":\"max\"},\"input\":[\"text\",\"image\"],\"cost\":{\"input\":5,\"output\":25,\"cacheRead\":0.5,\"cacheWrite\":6.25,\"tiers\":[{\"input\":10,\"output\":50,\"cacheRead\":1,\"cacheWrite\":12.5,\"inputTokensAbove\":100000}]},\"contextWindow\":200000,\"maxTokens\":64000,\"id\":\"claude-new\",\"provider\":\"anthropic\",\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com\",\"compat\":{\"forceAdaptiveThinking\":true}}]}}"
+        std.test.assert_eq_str("encoded snapshot", encoded, expected)
+    }
+}
+
+test "checked_remote_models enforces identity, regex, null vs absent, samplingParams, and compat strictness" {
+    provide { std.sys.MemFs } {
+        rmc_test_write_builtins("/schema")?
+        let builtins = load_remote_catalog_builtins("/schema")
+        // Lone surrogate + literal U+E000 in name are allowed and preserved.
+        let sur = "[{\"id\":\"claude-sur\",\"name\":\"A\\ud800\u{E000}B\",\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":1000,\"maxTokens\":100,\"compat\":{}}]"
+        let sur_res = validate_remote_catalog_rows(builtins, "anthropic", rmc_test_parse(sur))
+        match sur_res {
+            .Ok { value } => {
+                let s = write_json_compact(value[0].clone())
+                assert s.contains("\"name\":\"A\\ud800\u{E000}B\"")
+                assert s.contains("\"compat\":{}")
+            },
+            .Err { .. } => assert false,
+        }
+        // Invalid IDs and google colon.
+        assert validate_remote_catalog_rows(builtins, "anthropic", rmc_test_parse("[${rmc_test_row_json("a/../b")}]")).is_err()
+        assert validate_remote_catalog_rows(builtins, "anthropic", rmc_test_parse("[${rmc_test_row_json("a/./b")}]")).is_err()
+        assert validate_remote_catalog_rows(builtins, "anthropic", rmc_test_parse("[${rmc_test_row_json("/lead")}]")).is_err()
+        let g_colon = "[{\"id\":\"gem:1\",\"name\":\"G\",\"api\":\"google-generative-ai\",\"baseUrl\":\"https://generativelanguage.googleapis.com/v1beta\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":1000,\"maxTokens\":100}]"
+        assert validate_remote_catalog_rows(builtins, "google", rmc_test_parse(g_colon)).is_err()
+        // Duplicate ID.
+        assert validate_remote_catalog_rows(builtins, "anthropic", rmc_test_parse("[${rmc_test_row_json("dup")},${rmc_test_row_json("dup")}]")).is_err()
+        // Non-empty samplingParams rejected.
+        let sp = "[{\"id\":\"claude-sp\",\"name\":\"S\",\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":1000,\"maxTokens\":100,\"samplingParams\":{\"temperature\":0.5}}]"
+        assert validate_remote_catalog_rows(builtins, "anthropic", rmc_test_parse(sp)).is_err()
+        // Null compat rejected; unknown compat key rejected; chatTemplateArgs on anthropic rejected.
+        let c_null = "[{\"id\":\"claude-cn\",\"name\":\"S\",\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":1000,\"maxTokens\":100,\"compat\":null}]"
+        assert validate_remote_catalog_rows(builtins, "anthropic", rmc_test_parse(c_null)).is_err()
+        let c_unk = "[{\"id\":\"claude-cu\",\"name\":\"S\",\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":1000,\"maxTokens\":100,\"compat\":{\"unknownFlag\":true}}]"
+        assert validate_remote_catalog_rows(builtins, "anthropic", rmc_test_parse(c_unk)).is_err()
+        let c_tmpl = "[{\"id\":\"claude-ct\",\"name\":\"S\",\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":1000,\"maxTokens\":100,\"compat\":{\"chatTemplateArgs\":{}}}]"
+        assert validate_remote_catalog_rows(builtins, "anthropic", rmc_test_parse(c_tmpl)).is_err()
+        // Completions chatTemplateArgs exact deep-strict-equal match (key order ignored).
+        let g_ok = "[{\"id\":\"groq-new\",\"name\":\"GN\",\"api\":\"openai-completions\",\"baseUrl\":\"https://api.groq.com/openai/v1\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":1000,\"maxTokens\":100,\"compat\":{\"thinkingFormat\":\"chat-template\",\"chatTemplateArgs\":{\"nested\":{\"b\":2,\"a\":1},\"enable_thinking\":true}}}]"
+        assert validate_remote_catalog_rows(builtins, "groq", rmc_test_parse(g_ok)).is_ok()
+        let g_bad = "[{\"id\":\"groq-new\",\"name\":\"GN\",\"api\":\"openai-completions\",\"baseUrl\":\"https://api.groq.com/openai/v1\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":1000,\"maxTokens\":100,\"compat\":{\"thinkingFormat\":\"chat-template\",\"chatTemplateArgs\":{\"enable_thinking\":false}}}]"
+        assert validate_remote_catalog_rows(builtins, "groq", rmc_test_parse(g_bad)).is_err()
+        // Non-integer contextWindow rejected.
+        let float_cw = "[{\"id\":\"claude-f\",\"name\":\"F\",\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":1000.5,\"maxTokens\":100}]"
+        assert validate_remote_catalog_rows(builtins, "anthropic", rmc_test_parse(float_cw)).is_err()
+    }
+}
+
+test "refresh_remote_model_catalog handles updated, unchanged, 404/501, error, redirect, size cap, timeout, and turn resolve" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("rmc_test")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let schema_dir = std.path.join(dir, "schema")
+            let data_dir = std.path.join(dir, "data")
+            rmc_test_write_builtins(schema_dir)?
+            let builtins = load_remote_catalog_builtins(schema_dir)
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let base_url = "http://127.0.0.1:${port}/api/models/providers"
+
+            // no-providers
+            let np = refresh_remote_model_catalog(data_dir, builtins, empty_remote_model_catalog(), Vec.new(), base_url, 2000u64)
+            match np {
+                .Ok { value } => std.test.assert_eq_str("no-providers", value.0, "no-providers"),
+                .Err { .. } => assert false,
+            }
+
+            // updated -> writes data/model-catalog.json
+            let reply1 = rmc_test_http_reply("200 OK", "[${rmc_test_row_json("claude-new")}]")
+            let snap1 = scope {
+                let srv = fork { rmc_test_serve_once(listener, reply1, 0i64) }
+                let res = refresh_remote_model_catalog(data_dir, builtins, empty_remote_model_catalog(), ["anthropic"], base_url, 2000u64)
+                let _ = std.tasks.Task.join(move srv)
+                match res {
+                    .Ok { value } => {
+                        std.test.assert_eq_str("updated", value.0, "updated")
+                        value.1
+                    },
+                    .Err { .. } => {
+                        assert false
+                        empty_remote_model_catalog()
+                    },
+                }
+            }
+            let saved_bytes = std.sys.Fs.read_text(std.path.join(data_dir, "model-catalog.json"))?
+            std.test.assert_eq_str("disk matches encoded", saved_bytes, encode_remote_model_catalog(snap1))
+
+            // catalog_model_with_data resolves refreshed model
+            let resolved = catalog_model_with_data(data_dir, schema_dir, "anthropic", "claude-new")
+            match resolved {
+                .Some { value } => std.test.assert_eq_str("resolved name", value.name, "New Model"),
+                .None => assert false,
+            }
+
+            // unchanged -> does not error or overwrite
+            let snap2 = scope {
+                let srv = fork { rmc_test_serve_once(listener, reply1, 0i64) }
+                let res = refresh_remote_model_catalog(data_dir, builtins, snap1, ["anthropic"], base_url, 2000u64)
+                let _ = std.tasks.Task.join(move srv)
+                match res {
+                    .Ok { value } => {
+                        std.test.assert_eq_str("unchanged", value.0, "unchanged")
+                        value.1
+                    },
+                    .Err { .. } => {
+                        assert false
+                        empty_remote_model_catalog()
+                    },
+                }
+            }
+
+            // 404 keeps existing snapshot
+            scope {
+                let srv = fork { rmc_test_serve_once(listener, rmc_test_http_reply("404 Not Found", "{}"), 0i64) }
+                let res = refresh_remote_model_catalog(data_dir, builtins, snap2, ["anthropic"], base_url, 2000u64)
+                let _ = std.tasks.Task.join(move srv)
+                match res {
+                    .Ok { value } => std.test.assert_eq_str("404 unchanged", value.0, "unchanged"),
+                    .Err { .. } => assert false,
+                }
+            }
+
+            // 501 keeps existing snapshot
+            scope {
+                let srv = fork { rmc_test_serve_once(listener, rmc_test_http_reply("501 Not Implemented", "{}"), 0i64) }
+                let res = refresh_remote_model_catalog(data_dir, builtins, snap2, ["anthropic"], base_url, 2000u64)
+                let _ = std.tasks.Task.join(move srv)
+                match res {
+                    .Ok { value } => std.test.assert_eq_str("501 unchanged", value.0, "unchanged"),
+                    .Err { .. } => assert false,
+                }
+            }
+
+            // 302 redirect fails (not followed) and preserves disk file
+            scope {
+                let redir = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:${port}/other\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                let srv = fork { rmc_test_serve_once(listener, redir, 0i64) }
+                let res = refresh_remote_model_catalog(data_dir, builtins, snap2, ["anthropic"], base_url, 2000u64)
+                let _ = std.tasks.Task.join(move srv)
+                assert res.is_err()
+            }
+
+            // Content-Length > 2 MiB fails with ShardTooLarge
+            scope {
+                let big = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2097153\r\n\r\n"
+                let srv = fork { rmc_test_serve_once(listener, big, 0i64) }
+                let res = refresh_remote_model_catalog(data_dir, builtins, snap2, ["anthropic"], base_url, 2000u64)
+                let _ = std.tasks.Task.join(move srv)
+                match res {
+                    .Err { error: .ShardTooLarge } => {},
+                    _ => assert false,
+                }
+            }
+
+            // Timeout enforced
+            scope {
+                let srv = fork { rmc_test_serve_once(listener, reply1, 500i64) }
+                let res = refresh_remote_model_catalog(data_dir, builtins, snap2, ["anthropic"], base_url, 80u64)
+                let _ = std.tasks.Task.join(move srv)
+                assert res.is_err()
+            }
+
+            // Disk file remained intact after all failures
+            std.test.assert_eq_str("disk intact", std.sys.Fs.read_text(std.path.join(data_dir, "model-catalog.json"))?, saved_bytes)
+        }
+    }
+}

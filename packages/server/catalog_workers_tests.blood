@@ -1,0 +1,263 @@
+namespace server
+
+priv fn cw_setup(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${dir}/schema-data")?
+    std.sys.Fs.make_dir_all("${dir}/data")?
+    let catalog = "{\"anthropic\":[{\"id\":\"claude-base\",\"name\":\"Claude Base\",\"reasoning\":true,\"input\":[\"text\",\"image\"],\"supportedLevels\":[\"off\",\"low\",\"high\"],\"cost\":{\"input\":3,\"output\":15,\"cacheRead\":0.3,\"cacheWrite\":3.75},\"contextWindow\":200000,\"maxTokens\":8192,\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com\"}],\"radius\":[{\"id\":\"rad-1\",\"name\":\"Rad 1\",\"reasoning\":false,\"input\":[\"text\"],\"supportedLevels\":[\"off\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":8192,\"maxTokens\":4096}],\"typesafe\":[]}"
+    std.sys.Fs.write("${dir}/schema-data/model-catalog.json", std.bytes.of_str(catalog))?
+    std.sys.Fs.write("${dir}/schema-data/model-levels.json", std.bytes.of_str("{\"anthropic\":{\"claude-base\":[\"off\",\"low\",\"high\"]}}"))?
+    std.sys.Fs.write("${dir}/schema-data/settings-defaults.json", std.bytes.of_str("{\"version\":1,\"factory\":{\"version\":1,\"agent\":{\"workerRequestConcurrency\":8},\"general\":{\"autoUpdate\":true},\"dictation\":{\"engine\":\"deepgram\",\"language\":\"en\",\"customBaseUrl\":\"\",\"customModel\":\"\",\"groqModel\":\"whisper-large-v3-turbo\"},\"appearance\":{\"theme\":\"default\",\"background\":null,\"colors\":{},\"fontFamily\":null,\"proseFontSize\":16,\"codeLigatures\":false,\"sessionNameSerif\":true,\"compactSessionList\":false,\"transcriptMaxWidth\":null,\"adaptiveQuestions\":true,\"mdRendering\":{\"headingWeight\":900,\"boldColor\":null,\"italicColor\":null},\"expandByDefault\":{\"userThinking\":true,\"why\":false,\"agentThinking\":false}},\"graph\":{\"enabled\":true,\"rendering\":true,\"extractionChunkTokens\":4096},\"compaction\":{\"thresholdTokens\":150000,\"includeReasoning\":false}},\"modelSlots\":[\"strong\",\"cheap\",\"vision\"],\"backgroundModelRoles\":[\"researcher\",\"demoBuilder\",\"visualMaker\",\"extractor\",\"auditor\",\"sideQuestion\"],\"roleSlot\":{\"prober\":\"strong\",\"teacher\":\"strong\",\"researcher\":\"cheap\",\"demoBuilder\":\"cheap\",\"extractor\":\"cheap\",\"auditor\":\"cheap\",\"visualMaker\":\"vision\",\"pdfReader\":\"vision\",\"sideQuestion\":\"strong\"},\"disclosures\":{\"userThinking\":{\"expandByDefault\":true,\"action\":\"toggle-user-thinking\",\"label\":\"Your thinking\"},\"why\":{\"expandByDefault\":false,\"action\":\"toggle-why\",\"label\":\"Why explanations\"},\"agentThinking\":{\"expandByDefault\":false,\"action\":\"toggle-agent-thinking\",\"label\":\"Agent thinking\"}},\"defaultThinkingOrder\":[\"medium\",\"low\",\"high\",\"minimal\",\"xhigh\",\"max\"],\"cacheRetentions\":[\"none\",\"short\",\"long\"],\"transcriptWidth\":{\"minRem\":46,\"maxRem\":120,\"stepRem\":2},\"extractionChunkTokensFloor\":500,\"compactionThresholdFloor\":32000}"))?
+    std.sys.Fs.write("${dir}/auth.json", std.bytes.of_str("{\"ANTHROPIC_API_KEY\":\"fake-anthropic-key-12345\"}"))?
+}
+
+priv fn cw_paths(dir: str) -> core.Paths {
+    core.Paths {
+        root: dir.clone(),
+        data: "${dir}/data",
+        settings_file: "${dir}/data/settings.json",
+        prompts_override_dir: "${dir}/data/prompts",
+        themes_dir: "${dir}/data/themes",
+        auth_file: "${dir}/auth.json",
+        prompts_dir: "${dir}/prompts",
+        shared_data_dir: "${dir}/schema-data",
+    }
+}
+
+priv fn cw_http_reply(status: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn cw_accept_read(listener: std.os.Fd) -> Option<(std.os.Fd, str)> needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    let req: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(req.view_of()).contains("\r\n\r\n") {
+        let n = try { std.sys.Net.recv(peer, mut req)? } catch {
+            e => {
+                std.sys.Net.close_quiet(move peer)
+                fail e
+            },
+        }
+        if n == 0u64 {
+            std.sys.Net.close_quiet(move peer)
+            return .None
+        }
+    }
+    .Some((move peer, std.text.from_utf8_lossy(req.view_of())))
+}
+
+priv fn cw_response_body(res: http.Response) -> str {
+    match res.body {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_lossy(v),
+        .SizedEmpty(_) => "",
+    }
+}
+
+priv fn cw_drain_done(host: view CatalogHost, expected: u64) -> Vec<CatalogDone> needs { std.tasks.Tasks } {
+    let out: Vec<CatalogDone> = Vec.new()
+    for _ in 0u64..1000u64 {
+        while true {
+            match host.done.try_recv() {
+                .Ok(v) => out.push(v),
+                .Err(_) => break,
+            }
+        }
+        if out.len() >= expected { return out }
+        try { std.tasks.sleep(std.time.millis(5i64))? } catch { std.tasks.Cancelled { .. } => return out }
+    }
+    out
+}
+
+test "catalog worker coalesces concurrent POST /api/models, updates cache and GET/boot/settings" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+            let tmp = std.r#test.TempDir.with_prefix("cw_coalesce")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            cw_setup(dir)?
+            let paths = cw_paths(dir)
+            let endpoint = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?
+            defer std.sys.Net.close_quiet(move endpoint)
+            let fake_port = std.sys.Net.local_port(endpoint)?
+            let base_url = "http://127.0.0.1:${fake_port}/api/models/providers"
+
+            let key_store = core.key_store_new()?
+            defer core.key_store_close(move key_store)
+            core.key_store_init_env(key_store, paths)
+            let data_lock = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner(move data_lock) }
+            let cache = model_catalog_cache_new()
+            defer model_catalog_cache_close(move cache)
+            let host = catalog_host_new()
+            defer catalog_host_close(move host)
+            let poller = std.sys.Poll.open()?
+            let waker = poller.waker(std.sys.WAKE_TOKEN)?
+            defer {
+                std.sys.Waker.release(move waker)
+                let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+            }
+
+            let body = "[{\"id\":\"claude-alpha\",\"name\":\"Claude Alpha\",\"api\":\"anthropic-messages\",\"baseUrl\":\"https://api.anthropic.com\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":null,\"max\":\"max\"},\"input\":[\"text\",\"image\"],\"cost\":{\"input\":5,\"output\":25,\"cacheRead\":0.5,\"cacheWrite\":6.25},\"contextWindow\":200000,\"maxTokens\":64000,\"compat\":{\"forceAdaptiveThinking\":true}}]"
+            let reply = cw_http_reply("200 OK", body)
+            let config = AccessConfig {
+                url_host: "127.0.0.1:3001",
+                scheme: "http",
+                allowed_hosts: "",
+                desktop_server: false,
+                desktop_api_secret: .None,
+            }
+            let headers = [Header { name: "host", value: "127.0.0.1:3001" }]
+            let c1 = http.ConnId { slot: 1u32, gen: 1u32 }
+            let c2 = http.ConnId { slot: 2u32, gen: 1u32 }
+            let c3 = http.ConnId { slot: 3u32, gen: 1u32 }
+
+            scope {
+                let worker = fork { run_catalog_worker_with_client(paths, data_lock, key_store, cache, host, waker) }
+                defer {
+                    catalog_host_shutdown(host)
+                    std.tasks.Task.join_ok(move worker)
+                }
+                // First request starts the fetch; second and third coalesce.
+                let r1 = catalog_defer_with_target(paths, data_lock, key_store, cache, host, c1, config, http.Method.Post, "/api/models", headers, b"", base_url, 2000u64)
+                let r2 = catalog_defer_with_target(paths, data_lock, key_store, cache, host, c2, config, http.Method.Post, "/api/models", headers, b"", base_url, 2000u64)
+                assert r1 is .Some(.Queued)
+                assert r2 is .Some(.Queued)
+                // Waiter c3 disconnects before completion.
+                let r3 = catalog_defer_with_target(paths, data_lock, key_store, cache, host, c3, config, http.Method.Post, "/api/models", headers, b"", base_url, 2000u64)
+                assert r3 is .Some(.Queued)
+                catalog_cancel(host, c3.raw())
+
+                // Fake server receives exactly ONE request.
+                match cw_accept_read(endpoint)? {
+                    .Some { value: (peer, req_text) } => {
+                        defer std.sys.Net.close_quiet(move peer)
+                        assert req_text.starts_with("GET /api/models/providers/anthropic?types=chat HTTP/1.1")
+                        std.sys.Net.send(peer, std.bytes.of_str(reply).view_of())?
+                    },
+                    .None => assert false,
+                }
+
+                let finished = cw_drain_done(host, 2u64)
+                assert finished.len() == 2u64
+                for item in finished {
+                    assert item.response.status == 200u16
+                    std.test.assert_eq_str("cc", item.response.header("cache-control") ?? "", "no-store")
+                    let txt = cw_response_body(item.response)
+                    assert txt.contains("\"outcome\":\"updated\"")
+                    assert txt.contains("\"id\":\"claude-alpha\"")
+                }
+
+                // Subsequent GET /api/models returns claude-alpha sorted before claude-base.
+                let get_res = match models_route_response_cached(paths, data_lock, key_store, cache, http.Method.Get, "/api/models") {
+                    .Some { value } => value,
+                    .None => { assert false; http.Response.empty(0u16) },
+                }
+                assert get_res.status == 200u16
+                let get_txt = cw_response_body(get_res)
+                assert get_txt.contains("\"id\":\"claude-alpha\"")
+                assert get_txt.contains("\"supportedLevels\":[\"minimal\",\"low\",\"medium\",\"high\",\"max\"]")
+                let idx_alpha = get_txt.find("claude-alpha") ?? 999999u64
+                let idx_base = get_txt.find("claude-base") ?? 0u64
+                assert idx_alpha < idx_base
+
+                // connection_model_levels sees the refreshed model too (for boot/settings).
+                let levels = connection_model_levels(paths, key_store, .None)
+                match core.supported_levels(levels, "anthropic", "claude-alpha") {
+                    .Some { value } => assert value.len() == 5u64,
+                    .None => assert false,
+                }
+
+                // Second refresh with identical shard -> unchanged.
+                let r4 = catalog_defer_with_target(paths, data_lock, key_store, cache, host, c1, config, http.Method.Post, "/api/models", headers, b"", base_url, 2000u64)
+                assert r4 is .Some(.Queued)
+                match cw_accept_read(endpoint)? {
+                    .Some { value: (peer, _) } => {
+                        defer std.sys.Net.close_quiet(move peer)
+                        std.sys.Net.send(peer, std.bytes.of_str(reply).view_of())?
+                    },
+                    .None => assert false,
+                }
+                let unchanged = cw_drain_done(host, 1u64)
+                assert unchanged.len() == 1u64
+                assert cw_response_body(unchanged[0].response.clone()).contains("\"outcome\":\"unchanged\"")
+
+                // Upstream 500 -> 502 with Cache-Control: no-store.
+                let r5 = catalog_defer_with_target(paths, data_lock, key_store, cache, host, c1, config, http.Method.Post, "/api/models", headers, b"", base_url, 2000u64)
+                assert r5 is .Some(.Queued)
+                match cw_accept_read(endpoint)? {
+                    .Some { value: (peer, _) } => {
+                        defer std.sys.Net.close_quiet(move peer)
+                        std.sys.Net.send(peer, std.bytes.of_str(cw_http_reply("500 Internal Server Error", "{}")).view_of())?
+                    },
+                    .None => assert false,
+                }
+                let err_res = cw_drain_done(host, 1u64)
+                assert err_res.len() == 1u64
+                assert err_res[0].response.status == 502u16
+                std.test.assert_eq_str("err cc", err_res[0].response.header("cache-control") ?? "", "no-store")
+                std.test.assert_eq_str("err body", cw_response_body(err_res[0].response.clone()), "{\"error\":\"Model catalog refresh failed\"}")
+            }
+        }
+    }
+}
+
+test "catalog worker shutdown cancels an in-flight refresh promptly" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Disabled } {
+            std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+            let tmp = std.r#test.TempDir.with_prefix("cw_stop")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            cw_setup(dir)?
+            let paths = cw_paths(dir)
+            let endpoint = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+            defer std.sys.Net.close_quiet(move endpoint)
+            let fake_port = std.sys.Net.local_port(endpoint)?
+            let base_url = "http://127.0.0.1:${fake_port}/api/models/providers"
+
+            let key_store = core.key_store_new()?
+            defer core.key_store_close(move key_store)
+            core.key_store_init_env(key_store, paths)
+            let data_lock = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner(move data_lock) }
+            let cache = model_catalog_cache_new()
+            defer model_catalog_cache_close(move cache)
+            let host = catalog_host_new()
+            defer catalog_host_close(move host)
+            let poller = std.sys.Poll.open()?
+            let waker = poller.waker(std.sys.WAKE_TOKEN)?
+            defer {
+                std.sys.Waker.release(move waker)
+                let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+            }
+
+            let config = AccessConfig {
+                url_host: "127.0.0.1:3001",
+                scheme: "http",
+                allowed_hosts: "",
+                desktop_server: false,
+                desktop_api_secret: .None,
+            }
+            let headers = [Header { name: "host", value: "127.0.0.1:3001" }]
+            let c1 = http.ConnId { slot: 1u32, gen: 1u32 }
+            scope {
+                let worker = fork { run_catalog_worker_with_client(paths, data_lock, key_store, cache, host, waker) }
+                defer {
+                    catalog_host_shutdown(host)
+                    std.tasks.Task.join_ok(move worker)
+                }
+                let r1 = catalog_defer_with_target(paths, data_lock, key_store, cache, host, c1, config, http.Method.Post, "/api/models", headers, b"", base_url, 10_000u64)
+                assert r1 is .Some(.Queued)
+                match cw_accept_read(endpoint)? {
+                    .Some { value: (peer, _) } => {
+                        defer std.sys.Net.close_quiet(move peer)
+                        catalog_host_shutdown(host)
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}

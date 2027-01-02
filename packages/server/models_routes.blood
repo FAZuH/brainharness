@@ -12,12 +12,24 @@ priv struct CatalogProviderRow {
     key_present: bool,
 }
 
+priv struct ModelCatalogCacheInner {
+    bundled: Option<core.ModelCatalog>,
+    builtins: Option<core.RemoteCatalogBuiltins>,
+    remote: Option<core.RemoteModelCatalog>,
+}
+
 pub struct ModelCatalogCache {
-    inner: std.sync.Mutex<Option<core.ModelCatalog>>,
+    inner: std.sync.Mutex<ModelCatalogCacheInner>,
 }
 
 pub fn model_catalog_cache_new() -> ModelCatalogCache {
-    ModelCatalogCache { inner: std.sync.Mutex.new<Option<core.ModelCatalog>>(.None) }
+    ModelCatalogCache {
+        inner: std.sync.Mutex.new(ModelCatalogCacheInner {
+            bundled: .None,
+            builtins: .None,
+            remote: .None,
+        }),
+    }
 }
 
 pub fn model_catalog_cache_close(move cache: ModelCatalogCache) {
@@ -25,27 +37,80 @@ pub fn model_catalog_cache_close(move cache: ModelCatalogCache) {
     let _ = std.sync.Mutex.into_inner(move inner)
 }
 
+priv fn model_catalog_cache_builtins(cache: ModelCatalogCache, shared_data_dir: str) -> core.RemoteCatalogBuiltins needs { std.sys.Fs } {
+    let cached: Option<core.RemoteCatalogBuiltins> = cache.inner.with { mut slot =>
+        slot.builtins.clone()
+    }
+    match cached {
+        .Some { value } => return value,
+        .None => {},
+    }
+    let loaded = core.load_remote_catalog_builtins(shared_data_dir)
+    cache.inner.with { mut slot =>
+        match slot.builtins {
+            .Some { value } => value.clone(),
+            .None => {
+                slot.builtins = .Some(loaded.clone())
+                loaded
+            },
+        }
+    }
+}
+
+priv fn model_catalog_cache_remote(cache: ModelCatalogCache, paths: core.Paths) -> core.RemoteModelCatalog needs { std.sys.Fs } {
+    let cached: Option<core.RemoteModelCatalog> = cache.inner.with { mut slot =>
+        slot.remote.clone()
+    }
+    match cached {
+        .Some { value } => return value,
+        .None => {},
+    }
+    let builtins = model_catalog_cache_builtins(cache, paths.shared_data_dir)
+    let loaded = core.restore_remote_model_catalog(paths.data, builtins)
+    cache.inner.with { mut slot =>
+        match slot.remote {
+            .Some { value } => value.clone(),
+            .None => {
+                slot.remote = .Some(loaded.clone())
+                loaded
+            },
+        }
+    }
+}
+
+priv fn model_catalog_cache_apply_remote(cache: ModelCatalogCache, move remote: core.RemoteModelCatalog) {
+    cache.inner.with { mut slot =>
+        slot.remote = .Some(remote)
+    }
+}
+
 priv fn model_catalog_cache_get(cache: ModelCatalogCache, shared_data_dir: str) -> core.ModelCatalog needs { std.sys.Fs } {
-    let cached: Option<core.ModelCatalog> = std.sync.Mutex.with<Option<core.ModelCatalog>, Option<core.ModelCatalog>>(cache.inner, |mut slot: Option<core.ModelCatalog>| -> Option<core.ModelCatalog> {
-        slot.clone()
-    })
+    let cached: Option<core.ModelCatalog> = cache.inner.with { mut slot =>
+        slot.bundled.clone()
+    }
     match cached {
         .Some { value } => return value,
         .None => {},
     }
     let loaded = core.load_model_catalog(shared_data_dir)
-    std.sync.Mutex.with<Option<core.ModelCatalog>, core.ModelCatalog>(cache.inner, |mut slot: Option<core.ModelCatalog>| -> core.ModelCatalog {
-        match slot {
+    cache.inner.with { mut slot =>
+        match slot.bundled {
             .Some { value } => value.clone(),
             .None => {
-                slot = .Some(loaded.clone())
+                slot.bundled = .Some(loaded.clone())
                 loaded
             },
         }
-    })
+    }
 }
 
-// ─── Unimplemented network / CLI / OAuth seams ───────────────────────────────
+priv fn model_catalog_cache_merged(cache: ModelCatalogCache, paths: core.Paths) -> core.ModelCatalog needs { std.sys.Fs } {
+    let bundled = model_catalog_cache_get(cache, paths.shared_data_dir)
+    let remote = model_catalog_cache_remote(cache, paths)
+    core.remote_catalog_merge_into_catalog(bundled, remote)
+}
+
+// ─── Unimplemented OAuth seams ───────────────────────────────────────────────
 // These match the old server's gates and return disconnected/unavailable until
 // the corresponding subsystems are approved and implemented.
 
@@ -57,8 +122,10 @@ priv fn native_subscription_connected_seam(_provider_id: str) -> bool {
     false
 }
 
-priv fn refresh_model_catalog_seam() -> Result<str, str> {
-    .Err("Remote model catalog refresh over the network is not implemented")
+priv fn models_refresh_failed_response() -> http.Response {
+    let o = std.json.object()
+    o.push("error", core.json_str(MODEL_CATALOG_REFRESH_FAILED_MSG))
+    models_json_response(502u16, o.finish())
 }
 
 // ─── Sorting helpers ─────────────────────────────────────────────────────────
@@ -81,9 +148,18 @@ priv fn byte_compare_str(a: str, b: str) -> Ordering {
 // ─── Catalog helpers ─────────────────────────────────────────────────────────
 
 priv fn is_refreshable_builtin_provider(id: str) -> bool {
-    // Matches old TS remote-model-catalog.ts: radius has refreshModels and
-    // typesafe has an empty builtin model list.
-    id != "radius" && id != "typesafe"
+    core.is_refreshable_builtin_provider(id)
+}
+
+priv fn refreshable_configured_providers(paths: core.Paths, key_store: core.KeyStore, builtins: core.RemoteCatalogBuiltins) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    for info in core.auth_provider_keys() {
+        if !core.remote_builtins_has(builtins, info.id) { continue }
+        if provider_env_key_present(paths, key_store, info) {
+            out.push(info.id.clone())
+        }
+    }
+    out
 }
 
 priv fn provider_env_key_present(paths: core.Paths, key_store: core.KeyStore, info: core.AuthProviderInfo) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -99,6 +175,11 @@ priv fn provider_env_key_present(paths: core.Paths, key_store: core.KeyStore, in
 // The old server registers `custom` with its models only while the endpoint is ready.
 priv fn connection_model_levels(paths: core.Paths, key_store: core.KeyStore, record: Option<std.json.Value>) -> core.ModelLevels needs { std.sys.Fs, std.sys.Env } {
     let levels = core.load_model_levels(paths.shared_data_dir)
+    if core.path_exists(std.path.join(paths.data, core.MODEL_CATALOG_FILE_NAME)) {
+        let builtins = core.load_remote_catalog_builtins(paths.shared_data_dir)
+        let remote = core.restore_remote_model_catalog(paths.data, builtins)
+        levels = core.remote_catalog_merge_into_levels(levels, remote)
+    }
     cli_model_levels(paths, key_store, mut levels)
     if !core.custom_provider_ready(paths, key_store, record, true) { return levels }
     let dictation = load_dictation_or_empty(paths.shared_data_dir)
@@ -303,35 +384,37 @@ priv fn get_models_response(paths: core.Paths, data_lock: view std.sync.Mutex<()
     models_json_response(200u16, payload)
 }
 
+priv fn models_no_providers_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, model_catalog: core.ModelCatalog) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let catalog = std.sync.Mutex.with<(), std.json.Value>(data_lock, |mut _u: ()| -> std.json.Value {
+        build_model_catalog_http_json(paths, key_store, model_catalog)
+    })
+    let o = std.json.object()
+    o.push("outcome", core.json_str("no-providers"))
+    o.push("catalog", catalog)
+    models_json_response(200u16, o.finish())
+}
+
+priv fn models_refresh_ok_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, model_catalog: core.ModelCatalog, outcome: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let catalog = std.sync.Mutex.with<(), std.json.Value>(data_lock, |mut _u: ()| -> std.json.Value {
+        build_model_catalog_http_json(paths, key_store, model_catalog)
+    })
+    let o = std.json.object()
+    o.push("outcome", core.json_str(outcome))
+    o.push("catalog", catalog)
+    models_json_response(200u16, o.finish())
+}
+
 priv fn post_models_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, model_catalog: core.ModelCatalog) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let configured = std.sync.Mutex.with<(), bool>(data_lock, |mut _u: ()| -> bool {
         has_refreshable_configured_provider(paths, key_store)
     })
     if !configured {
-        let catalog = std.sync.Mutex.with<(), std.json.Value>(data_lock, |mut _u: ()| -> std.json.Value {
-            build_model_catalog_http_json(paths, key_store, model_catalog)
-        })
-        let o = std.json.object()
-        o.push("outcome", core.json_str("no-providers"))
-        o.push("catalog", catalog)
-        return models_json_response(200u16, o.finish())
+        return models_no_providers_response(paths, data_lock, key_store, model_catalog)
     }
-    match refresh_model_catalog_seam() {
-        .Ok { value: outcome } => {
-            let catalog = std.sync.Mutex.with<(), std.json.Value>(data_lock, |mut _u: ()| -> std.json.Value {
-                build_model_catalog_http_json(paths, key_store, model_catalog)
-            })
-            let o = std.json.object()
-            o.push("outcome", core.json_str(outcome))
-            o.push("catalog", catalog)
-            models_json_response(200u16, o.finish())
-        },
-        .Err { .. } => {
-            let o = std.json.object()
-            o.push("error", core.json_str(MODEL_CATALOG_REFRESH_FAILED_MSG))
-            models_json_response(502u16, o.finish())
-        },
-    }
+    // Synchronous fallback never performs network work on the server loop.
+    // The live server intercepts POST /api/models through catalog_defer +
+    // run_catalog_worker.
+    models_refresh_failed_response()
 }
 
 pub fn models_route_response(paths: core.Paths, data_lock: view std.sync.Mutex<()>, key_store: core.KeyStore, model_catalog: core.ModelCatalog, method: http.Method, path: str) -> Option<http.Response> needs { std.sys.Fs, std.sys.Env } {
@@ -355,12 +438,19 @@ pub fn models_route_response_cached(paths: core.Paths, data_lock: view std.sync.
     let collapsed = collapse_slashes(path)
     if collapsed == "/api/models" {
         if method is http.Method.Get || method is http.Method.Head {
-            let model_catalog = model_catalog_cache_get(catalog_cache, paths.shared_data_dir)
+            let model_catalog = model_catalog_cache_merged(catalog_cache, paths)
             return .Some(get_models_response(paths, data_lock, key_store, model_catalog))
         }
         if method is http.Method.Post {
-            let model_catalog = model_catalog_cache_get(catalog_cache, paths.shared_data_dir)
-            return .Some(post_models_response(paths, data_lock, key_store, model_catalog))
+            let builtins = model_catalog_cache_builtins(catalog_cache, paths.shared_data_dir)
+            let providers = std.sync.Mutex.with<(), Vec<str>>(data_lock, |mut _u: ()| -> Vec<str> {
+                refreshable_configured_providers(paths, key_store, builtins)
+            })
+            let model_catalog = model_catalog_cache_merged(catalog_cache, paths)
+            if providers.len() == 0u64 {
+                return .Some(models_no_providers_response(paths, data_lock, key_store, model_catalog))
+            }
+            return .Some(models_refresh_failed_response())
         }
         return .Some(http.Response.empty(404u16))
     }

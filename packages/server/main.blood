@@ -958,6 +958,7 @@ priv struct ServerState {
     sub_store: core.SubscriptionStore,
     price_catalog: core.PriceCatalog,
     model_catalog_cache: ModelCatalogCache,
+    catalog: CatalogHost,
     stt: SttHost,
     live: LiveHub,
     session_query_busy: std.sync.Shared<std.sync.Atomic<u32>>,
@@ -971,6 +972,7 @@ priv fn server_state_new(move paths: core.Paths) -> ServerState needs { std.sys.
         sub_store: core.subscription_store_new(),
         price_catalog: core.load_price_catalog(),
         model_catalog_cache: model_catalog_cache_new(),
+        catalog: catalog_host_new(),
         stt: stt_host_new(),
         live: live_hub_new(),
         session_query_busy: std.sync.Shared.new_atomic<u32>(0u32),
@@ -978,8 +980,9 @@ priv fn server_state_new(move paths: core.Paths) -> ServerState needs { std.sys.
 }
 
 priv fn server_state_close(move state: ServerState) {
-    let ServerState { paths, data_lock, job_runtime, sub_store, price_catalog, model_catalog_cache, stt, live, session_query_busy } = move state
+    let ServerState { paths, data_lock, job_runtime, sub_store, price_catalog, model_catalog_cache, catalog, stt, live, session_query_busy } = move state
     std.sync.Shared.release_atomic<u32>(move session_query_busy)
+    catalog_host_close(move catalog)
     stt_host_close(move stt)
     let _ = paths
     let _ = price_catalog
@@ -1190,6 +1193,21 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
                 }
             }
         }
+        if catalog_host_enabled(state.catalog) && wire.head.method is http.Method.Post {
+            let config = config_from_env()
+            config.url_host = url_host.clone()
+            config.scheme = scheme.clone()
+            match catalog_defer(state.paths, state.data_lock, key_store, state.model_catalog_cache, state.catalog, id, config, wire.head.method, path, headers, body_bytes) {
+                .Some { value } => match value {
+                    .Queued => return stt_await_reply(mut tx),
+                    .Reply { response } => {
+                        http.write_response(mut tx, response, date, close, http.BodyMode.Full)
+                        return http.StreamAction.Respond
+                    },
+                },
+                .None => {},
+            }
+        }
         if stt_host_enabled(state.stt) {
             let config = config_from_env()
             config.url_host = url_host.clone()
@@ -1246,6 +1264,7 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
 
     fn on_stream_close(id: http.ConnId, _reason: http.StreamCloseReason) {
         event_streams_remove(streams, id.raw())
+        catalog_cancel(state.catalog, id.raw())
         stt_cancel(state.stt, id.raw())
         live_detach(state.live, id.raw())
         side_chat_detach(state.job_runtime.side, id.raw())
@@ -1478,6 +1497,16 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
         // Runs before the scope joins the workers.
         defer compaction_host_shutdown(state.job_runtime.compaction)
         if TurnRunner.ready() { compaction_host_enable(state.job_runtime.compaction) }
+        let catalog_workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..CATALOG_RUNNERS {
+            catalog_workers.push_linear(fork {
+                run_catalog_worker(state.paths, state.data_lock, key_store, state.model_catalog_cache, state.catalog, waker)
+            })
+        }
+        defer catalog_workers.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
+        // Runs before the scope joins the workers.
+        defer catalog_host_shutdown(state.catalog)
+        catalog_host_enable(state.catalog)
         let uploads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0u64..STT_RUNNERS {
             uploads.push_linear(fork { run_stt_worker(state.stt, waker) })
@@ -1541,6 +1570,7 @@ priv fn serve_loop(listener: std.os.Fd, watcher: std.sys.SignalWatcher, addr: u3
             for chunk in chunks {
                 live_deliver(state.live, chunk, now.ms)
             }
+            catalog_flush(mut reactor, transport, state.catalog, now)
             stt_flush(mut reactor, transport, state.stt, now)
             live_flush_due(state.live, now.ms)
             let _ = live_write(state.live, mut reactor, transport, now.ms)

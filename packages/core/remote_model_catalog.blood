@@ -1,0 +1,1483 @@
+namespace core
+
+// Remote pi.dev model catalog refresh and validated local snapshot overlay.
+// Port of old TS packages/server/src/runtime/remote-model-catalog.ts.
+// All JSON strings use the internal form of jsonx.blood.
+
+pub const REMOTE_MODEL_CATALOG_BASE_URL: str = "https://pi.dev/api/models/providers"
+pub const REMOTE_MODEL_CATALOG_MAX_SHARD_BYTES: u64 = 2_097_152u64
+pub const REMOTE_MODEL_CATALOG_MAX_SNAPSHOT_BYTES: u64 = 8_388_608u64
+pub const REMOTE_MODEL_CATALOG_MAX_SHARD_ROWS: u64 = 2_000u64
+pub const REMOTE_MODEL_CATALOG_TIMEOUT_MS: u64 = 10_000u64
+pub const MODEL_CATALOG_FILE_NAME: str = "model-catalog.json"
+
+const REMOTE_CATALOG_READ_CHUNK: u64 = 16_384u64
+const REMOTE_CATALOG_MAX_CONCURRENCY: u64 = 8u64
+const REMOTE_CATALOG_MAX_RATE: f64 = 1_000_000.0
+const REMOTE_CATALOG_MAX_TOKENS: f64 = 100_000_000.0
+const REMOTE_CATALOG_MAX_BYTES_LIMIT: f64 = 1_073_741_824.0
+const REMOTE_CATALOG_MAX_IMAGE_DIM: f64 = 8_192.0
+const REMOTE_CATALOG_MAX_IMAGE_COUNT: f64 = 10_000.0
+const REMOTE_CATALOG_MAX_CACHE_SECONDS: f64 = 2_592_000.0
+const REMOTE_CATALOG_MAX_TIERS: u64 = 8u64
+
+pub enum RemoteCatalogError {
+    InvalidCatalog,
+    InvalidModel,
+    InvalidRoute,
+    InvalidIdentity,
+    UnsupportedSampling,
+    InvalidCompat,
+    UnsupportedTemplate,
+    TooManyRows,
+    SnapshotTooLarge,
+    ShardTooLarge,
+    Timeout,
+    RequestFailed,
+    Cancelled,
+    IoError,
+}
+
+pub struct RemoteCatalogBuiltins {
+    pub order: Vec<str>,
+    known_ids: std.Map<str, std.Set<str>>,
+    baselines: std.Map<str, Vec<std.json.Value>>,
+    baseline_models: std.Map<str, Vec<Model>>,
+}
+
+pub struct RemoteModelCatalog {
+    // Ordered list of (provider, validated row objects) preserving Map insertion order.
+    pub providers: Vec<(str, Vec<std.json.Value>)>,
+}
+
+pub fn empty_remote_model_catalog() -> RemoteModelCatalog {
+    RemoteModelCatalog { providers: Vec.new() }
+}
+
+pub fn is_refreshable_builtin_provider(id: str) -> bool {
+    // Matches old TS remote-model-catalog.ts: radius has refreshModels and
+    // typesafe has an empty builtin model list.
+    id != "radius" && id != "typesafe"
+}
+
+pub fn load_remote_catalog_builtins(shared_data_dir: str) -> RemoteCatalogBuiltins needs { std.sys.Fs } {
+    let order: Vec<str> = Vec.new()
+    let known_ids: std.Map<str, std.Set<str>> = std.Map.new<str, std.Set<str>>()
+    let baselines: std.Map<str, Vec<std.json.Value>> = std.Map.new<str, Vec<std.json.Value>>()
+    let baseline_models: std.Map<str, Vec<Model>> = std.Map.new<str, Vec<Model>>()
+    let root = match read_json_file(std.path.join(shared_data_dir, MODEL_CATALOG_FILE_NAME)) {
+        .Ok { value } => value,
+        _ => return RemoteCatalogBuiltins { order, known_ids, baselines, baseline_models },
+    }
+    for info in auth_provider_keys() {
+        if !is_refreshable_builtin_provider(info.id) { continue }
+        let raw_list = match obj_get(root, info.id) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        if !raw_list.is_array() { continue }
+        let rows = json_items(raw_list)
+        if rows.len() == 0u64 { continue }
+        let ids: std.Set<str> = std.Set.new<str>()
+        let route_rows: Vec<std.json.Value> = Vec.new()
+        let parsed_models: Vec<Model> = Vec.new()
+        for row in rows {
+            if !row.is_object() { continue }
+            match obj_get_str(row, "id") {
+                .Some { value: id } => {
+                    let _ = ids.insert(id)
+                },
+                .None => continue,
+            }
+            let api = obj_get_str(row, "api") ?? ""
+            let base_url = obj_get_str(row, "baseUrl") ?? ""
+            if api.len() > 0u64 && base_url.len() > 0u64 {
+                route_rows.push(row.clone())
+                let m = parse_model(row_without_supported_levels(row))
+                if m.api.is_some() {
+                    m.provider = info.id.clone()
+                    parsed_models.push(m)
+                }
+            }
+        }
+        if ids.len() == 0u64 { continue }
+        order.push(info.id.clone())
+        known_ids.insert(info.id.clone(), ids)
+        baselines.insert(info.id.clone(), route_rows)
+        baseline_models.insert(info.id.clone(), parsed_models)
+    }
+    RemoteCatalogBuiltins { order, known_ids, baselines, baseline_models }
+}
+
+pub fn remote_builtins_has(builtins: RemoteCatalogBuiltins, provider: str) -> bool {
+    builtins.known_ids.contains(provider)
+}
+
+fn row_without_supported_levels(row: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    for e in object_entries(row) {
+        if e.0 != "supportedLevels" {
+            o.push(e.0.clone(), e.1.clone())
+        }
+    }
+    o.finish()
+}
+
+// ─── Strict JSON/Zod helpers ─────────────────────────────────────────────────
+
+priv fn rmc_has_key(obj: std.json.Value, key: str) -> bool {
+    obj_get(obj, key).is_some()
+}
+
+priv fn rmc_finite_num(v: std.json.Value) -> Option<f64> {
+    match v.as_f64() {
+        .Some { value } => if std.f64.is_finite(value) { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn rmc_int_in(v: std.json.Value, lo: f64, hi: f64) -> Option<std.json.Value> {
+    let n = match rmc_finite_num(v) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if n < lo || n > hi { return .None }
+    let t = n.to_i64().to_f64()
+    if t != n { return .None }
+    .Some(v.clone())
+}
+
+priv fn rmc_pos_int_max(v: std.json.Value, hi: f64) -> Option<std.json.Value> {
+    rmc_int_in(v, 1.0, hi)
+}
+
+priv fn rmc_pos_num_max(v: std.json.Value, hi: f64) -> Option<std.json.Value> {
+    let n = match rmc_finite_num(v) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if n <= 0.0 || n > hi { return .None }
+    .Some(v.clone())
+}
+
+priv fn rmc_rate(v: std.json.Value) -> Option<std.json.Value> {
+    let n = match rmc_finite_num(v) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if n < 0.0 || n > REMOTE_CATALOG_MAX_RATE { return .None }
+    .Some(v.clone())
+}
+
+priv fn rmc_is_ascii_word(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8) ||
+    (b >= 0x41u8 && b <= 0x5au8) ||
+    (b >= 0x61u8 && b <= 0x7au8) ||
+    b == 0x5fu8
+}
+
+priv fn rmc_is_id_char(b: u8) -> bool {
+    rmc_is_ascii_word(b) || b == 0x2eu8 || b == 0x7eu8 || b == 0x3au8 || b == 0x40u8 || b == 0x2du8
+}
+
+// Regex: /^[\w.~:@-]+(?:\/[\w.~:@-]+)*$/ and no segment is "." or ".."
+priv fn rmc_valid_id(s: str) -> bool {
+    let ulen = js_utf16_len(s)
+    if ulen == 0u64 || ulen > 256u64 { return false }
+    let bytes: [u8] = s
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == 0x2fu8 {
+            if i == seg_start { return false }
+            let seg = s[seg_start..i]
+            if seg == "." || seg == ".." { return false }
+            seg_start = i + 1u64
+        } else if !rmc_is_id_char(b) {
+            return false
+        }
+        i += 1u64
+    }
+    if seg_start == bytes.len { return false }
+    let last = s[seg_start..bytes.len]
+    if last == "." || last == ".." { return false }
+    true
+}
+
+// Regex: /^[^\x00-\x1f\x7f]*$/ on trimmed string (1..=256 UTF-16 code units).
+priv fn rmc_valid_name(raw: str) -> Option<str> {
+    let trimmed = settings_js_trim(raw)
+    let ulen = js_utf16_len(trimmed)
+    if ulen == 0u64 || ulen > 256u64 { return .None }
+    let bytes: [u8] = trimmed
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b < 0x20u8 || b == 0x7fu8 { return .None }
+    }
+    .Some(trimmed)
+}
+
+// Regex: /^[\w-]*$/, max 32 UTF-16 code units.
+priv fn rmc_valid_thinking_val(s: str) -> bool {
+    let ulen = js_utf16_len(s)
+    if ulen > 32u64 { return false }
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if !rmc_is_ascii_word(b) && b != 0x2du8 { return false }
+    }
+    true
+}
+
+priv fn rmc_parse_thinking_map(v: std.json.Value) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    let keys: [str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    let o = std.json.object()
+    for i in 0..7u64 {
+        let k = keys[i]
+        match obj_get(v, k) {
+            .None => {},
+            .Some { value } => {
+                if value.is_null() {
+                    o.push(k.clone(), json_null())
+                } else {
+                    match value_as_str(value) {
+                        .Some { value: s } => {
+                            if !rmc_valid_thinking_val(s) { return .None }
+                            o.push(k.clone(), json_istr(s))
+                        },
+                        .None => return .None,
+                    }
+                }
+            },
+        }
+    }
+    .Some(o.finish())
+}
+
+priv fn rmc_parse_input(v: std.json.Value) -> Option<std.json.Value> {
+    if !v.is_array() { return .None }
+    let items = json_items(v)
+    if items.len() < 1u64 || items.len() > 2u64 { return .None }
+    let has_text = false
+    let has_image = false
+    let out: Vec<std.json.Value> = Vec.new()
+    for item in items {
+        let s = match value_as_str(item) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        if s == "text" {
+            if has_text { return .None }
+            has_text = true
+            out.push(json_istr("text"))
+        } else if s == "image" {
+            if has_image { return .None }
+            has_image = true
+            out.push(json_istr("image"))
+        } else {
+            return .None
+        }
+    }
+    if !has_text { return .None }
+    .Some(json_list(out))
+}
+
+priv fn rmc_check_strict_keys(obj: std.json.Value, allowed: [str]) -> bool {
+    for e in object_entries(obj) {
+        let ok = false
+        for i in 0..allowed.len {
+            if e.0 == allowed[i] {
+                ok = true
+                break
+            }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn rmc_parse_resize(v: std.json.Value) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    let allowed: [str; 4] = ["maxWidth", "maxHeight", "maxBytes", "jpegQuality"]
+    if !rmc_check_strict_keys(v, allowed) { return .None }
+    let o = std.json.object()
+    match obj_get(v, "maxWidth") {
+        .Some { value } => match rmc_pos_int_max(value, REMOTE_CATALOG_MAX_IMAGE_DIM) {
+            .Some { value: n } => o.push("maxWidth", n),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(v, "maxHeight") {
+        .Some { value } => match rmc_pos_int_max(value, REMOTE_CATALOG_MAX_IMAGE_DIM) {
+            .Some { value: n } => o.push("maxHeight", n),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(v, "maxBytes") {
+        .Some { value } => match rmc_pos_int_max(value, REMOTE_CATALOG_MAX_BYTES_LIMIT) {
+            .Some { value: n } => o.push("maxBytes", n),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(v, "jpegQuality") {
+        .Some { value } => match rmc_int_in(value, 1.0, 100.0) {
+            .Some { value: n } => o.push("jpegQuality", n),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    .Some(o.finish())
+}
+
+priv fn rmc_parse_input_images(v: std.json.Value) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    let allowed: [str; 3] = ["maxPerMessage", "maxPerRequest", "resize"]
+    if !rmc_check_strict_keys(v, allowed) { return .None }
+    let o = std.json.object()
+    match obj_get(v, "maxPerMessage") {
+        .Some { value } => match rmc_pos_int_max(value, REMOTE_CATALOG_MAX_IMAGE_COUNT) {
+            .Some { value: n } => o.push("maxPerMessage", n),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(v, "maxPerRequest") {
+        .Some { value } => match rmc_pos_int_max(value, REMOTE_CATALOG_MAX_IMAGE_COUNT) {
+            .Some { value: n } => o.push("maxPerRequest", n),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(v, "resize") {
+        .Some { value } => match rmc_parse_resize(value) {
+            .Some { value: r } => o.push("resize", r),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    .Some(o.finish())
+}
+
+priv fn rmc_parse_input_limits(v: std.json.Value) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    let allowed: [str; 2] = ["maxRequestBytes", "images"]
+    if !rmc_check_strict_keys(v, allowed) { return .None }
+    let o = std.json.object()
+    match obj_get(v, "maxRequestBytes") {
+        .Some { value } => match rmc_pos_int_max(value, REMOTE_CATALOG_MAX_BYTES_LIMIT) {
+            .Some { value: n } => o.push("maxRequestBytes", n),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(v, "images") {
+        .Some { value } => match rmc_parse_input_images(value) {
+            .Some { value: imgs } => o.push("images", imgs),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    .Some(o.finish())
+}
+
+priv fn rmc_parse_prompt_cache(v: std.json.Value) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    let allowed: [str; 2] = ["short", "long"]
+    if !rmc_check_strict_keys(v, allowed) { return .None }
+    let o = std.json.object()
+    match obj_get(v, "short") {
+        .Some { value } => match rmc_pos_num_max(value, REMOTE_CATALOG_MAX_CACHE_SECONDS) {
+            .Some { value: n } => o.push("short", n),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    match obj_get(v, "long") {
+        .Some { value } => match rmc_pos_num_max(value, REMOTE_CATALOG_MAX_CACHE_SECONDS) {
+            .Some { value: n } => o.push("long", n),
+            .None => return .None,
+        },
+        .None => {},
+    }
+    .Some(o.finish())
+}
+
+priv fn rmc_parse_rates_fields(v: std.json.Value, mut o: std.json.ObjectBuilder) -> bool {
+    let keys: [str; 4] = ["input", "output", "cacheRead", "cacheWrite"]
+    for i in 0..4u64 {
+        let k = keys[i]
+        let raw = match obj_get(v, k) {
+            .Some { value } => value,
+            .None => return false,
+        }
+        match rmc_rate(raw) {
+            .Some { value } => o.push(k.clone(), value),
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn rmc_parse_cost(v: std.json.Value) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    let o = std.json.object()
+    if !rmc_parse_rates_fields(v, mut o) { return .None }
+    match obj_get(v, "tiers") {
+        .Some { value } => {
+            if !value.is_array() { return .None }
+            let items = json_items(value)
+            if items.len() > REMOTE_CATALOG_MAX_TIERS { return .None }
+            let out: Vec<std.json.Value> = Vec.new()
+            for item in items {
+                if !item.is_object() { return .None }
+                let to = std.json.object()
+                if !rmc_parse_rates_fields(item, mut to) { return .None }
+                let above = match obj_get(item, "inputTokensAbove") {
+                    .Some { value: a } => match rmc_pos_int_max(a, REMOTE_CATALOG_MAX_TOKENS) {
+                        .Some { value: n } => n,
+                        .None => return .None,
+                    },
+                    .None => return .None,
+                }
+                to.push("inputTokensAbove", above)
+                out.push(to.finish())
+            }
+            o.push("tiers", json_list(out))
+        },
+        .None => {},
+    }
+    .Some(o.finish())
+}
+
+// ─── Deep strict equality (for chatTemplateArgs / chatTemplateKwargs) ───────
+
+priv fn rmc_json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value: av } => b.as_bool() == .Some(av),
+        .Number { value: av } => match b {
+            .Number { value: bv } => {
+                let af = match rmc_finite_num(a) { .Some { value } => value, .None => return av.text == bv.text }
+                let bf = match rmc_finite_num(b) { .Some { value } => value, .None => return false }
+                if af != bf { return false }
+                if af == 0.0 { return (1.0 / af) == (1.0 / bf) }
+                true
+            },
+            _ => false,
+        },
+        .Str { value: av } => match b {
+            .Str { value: bv } => av == bv,
+            _ => false,
+        },
+        .List { .. } => {
+            if !b.is_array() { return false }
+            let ai = json_items(a)
+            let bi = json_items(b)
+            if ai.len() != bi.len() { return false }
+            for i in 0..ai.len() {
+                if !rmc_json_eq(ai[i].clone(), bi[i].clone()) { return false }
+            }
+            true
+        },
+        .Object { .. } => {
+            if !b.is_object() { return false }
+            let ae = object_entries(a)
+            let be = object_entries(b)
+            if ae.len() != be.len() { return false }
+            for e in ae {
+                match obj_get(b, e.0) {
+                    .Some { value: bv } => if !rmc_json_eq(e.1, bv) { return false },
+                    .None => return false,
+                }
+            }
+            true
+        },
+    }
+}
+
+priv fn rmc_opt_json_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match a {
+        .None => b.is_none(),
+        .Some { value: av } => match b {
+            .None => false,
+            .Some { value: bv } => rmc_json_eq(av, bv),
+        },
+    }
+}
+
+// ─── Compat validation (per transport, exact Zod strictObject order) ─────────
+
+priv fn rmc_push_opt_bool(claims: std.json.Value, key: str, mut o: std.json.ObjectBuilder) -> bool {
+    match obj_get(claims, key) {
+        .None => true,
+        .Some { value } => match value.as_bool() {
+            .Some { value: b } => {
+                o.push(key.clone(), json_bool(b))
+                true
+            },
+            .None => false,
+        },
+    }
+}
+
+priv fn rmc_push_opt_enum(claims: std.json.Value, key: str, allowed: [str], mut o: std.json.ObjectBuilder) -> bool {
+    match obj_get(claims, key) {
+        .None => true,
+        .Some { value } => match value_as_str(value) {
+            .Some { value: s } => {
+                let ok = false
+                for i in 0..allowed.len {
+                    if s == allowed[i] {
+                        ok = true
+                        break
+                    }
+                }
+                if !ok { return false }
+                o.push(key.clone(), json_istr(s))
+                true
+            },
+            .None => false,
+        },
+    }
+}
+
+priv fn rmc_is_ignored_compat_key(k: str) -> bool {
+    k == "openRouterRouting" ||
+    k == "vercelGatewayRouting" ||
+    k == "allowedFallbackModels" ||
+    k == "chatTemplateArgs" ||
+    k == "chatTemplateKwargs"
+}
+
+priv fn rmc_compat_claims(raw: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    for e in object_entries(raw) {
+        if !rmc_is_ignored_compat_key(e.0) {
+            o.push(e.0.clone(), e.1.clone())
+        }
+    }
+    o.finish()
+}
+
+priv fn rmc_parse_common_openai_compat(claims: std.json.Value, mut o: std.json.ObjectBuilder) -> bool {
+    let aff: [str; 3] = ["openai", "openai-nosession", "openrouter"]
+    let cache_mode: [str; 3] = ["auto", "enabled", "disabled"]
+    rmc_push_opt_bool(claims, "supportsDeveloperRole", mut o) &&
+    rmc_push_opt_bool(claims, "supportsMidConvoSystemMessages", mut o) &&
+    rmc_push_opt_bool(claims, "supportsStrictMode", mut o) &&
+    rmc_push_opt_bool(claims, "supportsOpenAIGrammarTools", mut o) &&
+    rmc_push_opt_bool(claims, "supportsLongCacheRetention", mut o) &&
+    rmc_push_opt_enum(claims, "sessionAffinityFormat", aff, mut o) &&
+    rmc_push_opt_enum(claims, "promptCacheKeyMode", cache_mode, mut o)
+}
+
+priv fn rmc_checked_completions_compat(claims: std.json.Value, raw: std.json.Value, baselines: Vec<std.json.Value>) -> Result<std.json.Value, RemoteCatalogError> {
+    let allowed: [str; 26] = [
+        "supportsDeveloperRole", "supportsMidConvoSystemMessages", "supportsStrictMode",
+        "supportsOpenAIGrammarTools", "supportsLongCacheRetention", "sessionAffinityFormat",
+        "promptCacheKeyMode", "supportsStore", "supportsReasoningEffort", "supportsUsageInStreaming",
+        "supportsFinishReason", "requiresToolResultName", "requiresAssistantAfterToolResult",
+        "requiresNonNullAssistantContent", "requiresToolsWithToolHistory", "requiresThinkingAsText",
+        "requiresReasoningContentOnAssistantMessages", "maxTokensField", "thinkingFormat",
+        "zaiToolStream", "supportsThinkingTokenBudget", "supportsMidConvoToolAdditions",
+        "sendSessionAffinityHeaders", "thinkingTokenBudgetField", "cacheControlFormat", "vllmPriority",
+    ]
+    if !rmc_check_strict_keys(claims, allowed) { return .Err(RemoteCatalogError.InvalidCompat) }
+    let o = std.json.object()
+    if !rmc_parse_common_openai_compat(claims, mut o) { return .Err(RemoteCatalogError.InvalidCompat) }
+    let max_tokens_fields: [str; 2] = ["max_tokens", "max_completion_tokens"]
+    let thinking_formats: [str; 11] = [
+        "openai", "openrouter", "deepseek", "together", "baseten", "zai",
+        "qwen", "chat-template", "qwen-chat-template", "string-thinking", "ant-ling",
+    ]
+    let budget_fields: [str; 3] = ["thinking_token_budget", "thinking_budget", "thinking_budget_tokens"]
+    let cache_ctrl: [str; 1] = ["anthropic"]
+    let ok =
+        rmc_push_opt_bool(claims, "supportsStore", mut o) &&
+        rmc_push_opt_bool(claims, "supportsReasoningEffort", mut o) &&
+        rmc_push_opt_bool(claims, "supportsUsageInStreaming", mut o) &&
+        rmc_push_opt_bool(claims, "supportsFinishReason", mut o) &&
+        rmc_push_opt_bool(claims, "requiresToolResultName", mut o) &&
+        rmc_push_opt_bool(claims, "requiresAssistantAfterToolResult", mut o) &&
+        rmc_push_opt_bool(claims, "requiresNonNullAssistantContent", mut o) &&
+        rmc_push_opt_bool(claims, "requiresToolsWithToolHistory", mut o) &&
+        rmc_push_opt_bool(claims, "requiresThinkingAsText", mut o) &&
+        rmc_push_opt_bool(claims, "requiresReasoningContentOnAssistantMessages", mut o) &&
+        rmc_push_opt_enum(claims, "maxTokensField", max_tokens_fields, mut o) &&
+        rmc_push_opt_enum(claims, "thinkingFormat", thinking_formats, mut o) &&
+        rmc_push_opt_bool(claims, "zaiToolStream", mut o) &&
+        rmc_push_opt_bool(claims, "supportsThinkingTokenBudget", mut o) &&
+        rmc_push_opt_bool(claims, "supportsMidConvoToolAdditions", mut o) &&
+        rmc_push_opt_bool(claims, "sendSessionAffinityHeaders", mut o) &&
+        rmc_push_opt_enum(claims, "thinkingTokenBudgetField", budget_fields, mut o) &&
+        rmc_push_opt_enum(claims, "cacheControlFormat", cache_ctrl, mut o)
+    if !ok { return .Err(RemoteCatalogError.InvalidCompat) }
+    match obj_get(claims, "vllmPriority") {
+        .Some { value } => match rmc_int_in(value, -1000.0, 1000.0) {
+            .Some { value: n } => o.push("vllmPriority", n),
+            .None => return .Err(RemoteCatalogError.InvalidCompat),
+        },
+        .None => {},
+    }
+    let thinking_fmt = obj_get_str(claims, "thinkingFormat")
+    let raw_args = obj_get(raw, "chatTemplateArgs")
+    let raw_kwargs = obj_get(raw, "chatTemplateKwargs")
+    let needs_template = thinking_fmt == .Some("baseten") || thinking_fmt == .Some("chat-template") || raw_args.is_some() || raw_kwargs.is_some()
+    if !needs_template {
+        return .Ok(o.finish())
+    }
+    for base in baselines {
+        if obj_get_str(base, "api") != .Some("openai-completions") { continue }
+        let base_compat = match obj_get_obj(base, "compat") {
+            .Some { value } => value,
+            .None => std.json.Value.Null,
+        }
+        let base_fmt: Option<str> = if base_compat.is_object() { obj_get_str(base_compat, "thinkingFormat") } else { .None }
+        let base_args: Option<std.json.Value> = if base_compat.is_object() { obj_get(base_compat, "chatTemplateArgs") } else { .None }
+        let base_kwargs: Option<std.json.Value> = if base_compat.is_object() { obj_get(base_compat, "chatTemplateKwargs") } else { .None }
+        if base_fmt == thinking_fmt && rmc_opt_json_eq(base_args.clone(), raw_args.clone()) && rmc_opt_json_eq(base_kwargs.clone(), raw_kwargs.clone()) {
+            match base_args {
+                .Some { value } => o.push("chatTemplateArgs", value),
+                .None => {},
+            }
+            match base_kwargs {
+                .Some { value } => o.push("chatTemplateKwargs", value),
+                .None => {},
+            }
+            return .Ok(o.finish())
+        }
+    }
+    .Err(RemoteCatalogError.UnsupportedTemplate)
+}
+
+priv fn rmc_checked_compat(api: str, baselines: Vec<std.json.Value>, raw_opt: Option<std.json.Value>) -> Result<Option<std.json.Value>, RemoteCatalogError> {
+    let raw = match raw_opt {
+        .Some { value } => value,
+        .None => return .Ok(.None),
+    }
+    if !raw.is_object() { return .Err(RemoteCatalogError.InvalidCompat) }
+    let claims = rmc_compat_claims(raw)
+    if api == "openai-completions" {
+        return .Ok(.Some(rmc_checked_completions_compat(claims, raw, baselines)?))
+    }
+    if rmc_has_key(raw, "chatTemplateArgs") || rmc_has_key(raw, "chatTemplateKwargs") {
+        return .Err(RemoteCatalogError.UnsupportedTemplate)
+    }
+    if api == "openai-responses" || api == "azure-openai-responses" || api == "openai-codex-responses" {
+        let allowed: [str; 13] = [
+            "supportsDeveloperRole", "supportsMidConvoSystemMessages", "supportsStrictMode",
+            "supportsOpenAIGrammarTools", "supportsLongCacheRetention", "sessionAffinityFormat",
+            "promptCacheKeyMode", "supportsAdditionalTools", "supportsToolSearch",
+            "supportsExplicitPromptCacheMode", "supportsMidConvoEffort", "supportsMaxOutputTokens",
+            "supportsReasoningEffort",
+        ]
+        if !rmc_check_strict_keys(claims, allowed) { return .Err(RemoteCatalogError.InvalidCompat) }
+        let o = std.json.object()
+        let ok =
+            rmc_parse_common_openai_compat(claims, mut o) &&
+            rmc_push_opt_bool(claims, "supportsAdditionalTools", mut o) &&
+            rmc_push_opt_bool(claims, "supportsToolSearch", mut o) &&
+            rmc_push_opt_bool(claims, "supportsExplicitPromptCacheMode", mut o) &&
+            rmc_push_opt_bool(claims, "supportsMidConvoEffort", mut o) &&
+            rmc_push_opt_bool(claims, "supportsMaxOutputTokens", mut o) &&
+            rmc_push_opt_bool(claims, "supportsReasoningEffort", mut o)
+        if !ok { return .Err(RemoteCatalogError.InvalidCompat) }
+        return .Ok(.Some(o.finish()))
+    }
+    if api == "anthropic-messages" {
+        let allowed: [str; 13] = [
+            "forceAdaptiveThinking", "supportsTemperature", "supportsEagerToolInputStreaming",
+            "supportsCacheControlOnTools", "supportsLongCacheRetention", "sendSessionAffinityHeaders",
+            "sessionAffinityFormat", "allowEmptySignature", "supportsStrictTools",
+            "supportsMidConvoEffort", "supportsMidConvoSystemMessages", "supportsMidConvoToolChanges",
+            "supportsMessageThreads",
+        ]
+        if !rmc_check_strict_keys(claims, allowed) { return .Err(RemoteCatalogError.InvalidCompat) }
+        let or_aff: [str; 1] = ["openrouter"]
+        let o = std.json.object()
+        let ok =
+            rmc_push_opt_bool(claims, "forceAdaptiveThinking", mut o) &&
+            rmc_push_opt_bool(claims, "supportsTemperature", mut o) &&
+            rmc_push_opt_bool(claims, "supportsEagerToolInputStreaming", mut o) &&
+            rmc_push_opt_bool(claims, "supportsCacheControlOnTools", mut o) &&
+            rmc_push_opt_bool(claims, "supportsLongCacheRetention", mut o) &&
+            rmc_push_opt_bool(claims, "sendSessionAffinityHeaders", mut o) &&
+            rmc_push_opt_enum(claims, "sessionAffinityFormat", or_aff, mut o) &&
+            rmc_push_opt_bool(claims, "allowEmptySignature", mut o) &&
+            rmc_push_opt_bool(claims, "supportsStrictTools", mut o) &&
+            rmc_push_opt_bool(claims, "supportsMidConvoEffort", mut o) &&
+            rmc_push_opt_bool(claims, "supportsMidConvoSystemMessages", mut o) &&
+            rmc_push_opt_bool(claims, "supportsMidConvoToolChanges", mut o) &&
+            rmc_push_opt_bool(claims, "supportsMessageThreads", mut o)
+        if !ok { return .Err(RemoteCatalogError.InvalidCompat) }
+        return .Ok(.Some(o.finish()))
+    }
+    if api == "mistral-conversations" {
+        let allowed: [str; 2] = ["supportsMidConvoSystemMessages", "supportsStrictMode"]
+        if !rmc_check_strict_keys(claims, allowed) { return .Err(RemoteCatalogError.InvalidCompat) }
+        let o = std.json.object()
+        let ok =
+            rmc_push_opt_bool(claims, "supportsMidConvoSystemMessages", mut o) &&
+            rmc_push_opt_bool(claims, "supportsStrictMode", mut o)
+        if !ok { return .Err(RemoteCatalogError.InvalidCompat) }
+        return .Ok(.Some(o.finish()))
+    }
+    if api == "google-generative-ai" || api == "google-vertex" {
+        let allowed: [str; 1] = ["supportsStrictMode"]
+        if !rmc_check_strict_keys(claims, allowed) { return .Err(RemoteCatalogError.InvalidCompat) }
+        let o = std.json.object()
+        if !rmc_push_opt_bool(claims, "supportsStrictMode", mut o) { return .Err(RemoteCatalogError.InvalidCompat) }
+        return .Ok(.Some(o.finish()))
+    }
+    if api == "bedrock-converse-stream" {
+        let allowed: [str; 2] = ["supportsStrictMode", "supportsReasoningReplay"]
+        if !rmc_check_strict_keys(claims, allowed) { return .Err(RemoteCatalogError.InvalidCompat) }
+        let o = std.json.object()
+        let ok =
+            rmc_push_opt_bool(claims, "supportsStrictMode", mut o) &&
+            rmc_push_opt_bool(claims, "supportsReasoningReplay", mut o)
+        if !ok { return .Err(RemoteCatalogError.InvalidCompat) }
+        return .Ok(.Some(o.finish()))
+    }
+    if object_entries(claims).len() > 0u64 { return .Err(RemoteCatalogError.InvalidCompat) }
+    .Ok(.None)
+}
+
+// ─── Catalog envelope & row validation ───────────────────────────────────────
+
+pub fn catalog_rows_from_json(body: std.json.Value) -> Result<Vec<std.json.Value>, RemoteCatalogError> {
+    let rows: Vec<std.json.Value> = if body.is_array() {
+        json_items(body)
+    } else if body.is_object() {
+        match obj_get(body, "models") {
+            .Some { value } => {
+                if !value.is_array() { return .Err(RemoteCatalogError.InvalidCatalog) }
+                json_items(value)
+            },
+            .None => {
+                let out: Vec<std.json.Value> = Vec.new()
+                for e in object_entries(body) {
+                    out.push(e.1.clone())
+                }
+                out
+            },
+        }
+    } else {
+        return .Err(RemoteCatalogError.InvalidCatalog)
+    }
+    if rows.len() > REMOTE_MODEL_CATALOG_MAX_SHARD_ROWS {
+        return .Err(RemoteCatalogError.InvalidCatalog)
+    }
+    for row in rows {
+        if !row.is_object() || obj_get_str(row, "id").is_none() {
+            return .Err(RemoteCatalogError.InvalidCatalog)
+        }
+    }
+    .Ok(rows)
+}
+
+priv fn rmc_check_empty_sampling(row: std.json.Value, key: str) -> bool {
+    match obj_get(row, key) {
+        .None => true,
+        .Some { value } => value.is_object() && object_entries(value).len() == 0u64,
+    }
+}
+
+pub fn checked_remote_models(builtins: RemoteCatalogBuiltins, provider: str, rows: Vec<std.json.Value>) -> Result<Vec<std.json.Value>, RemoteCatalogError> {
+    let known = match builtins.known_ids.lookup(provider) {
+        .Some { value } => value,
+        .None => return .Ok(Vec.new()),
+    }
+    let baseline_rows = builtins.baselines.lookup(provider) ?? Vec.new<std.json.Value>()
+    let seen: std.Set<str> = std.Set.new<str>()
+    let out: Vec<std.json.Value> = Vec.new()
+    for row in rows {
+        if !row.is_object() { return .Err(RemoteCatalogError.InvalidModel) }
+        let id = match obj_get_str(row, "id") {
+            .Some { value } => value,
+            .None => return .Err(RemoteCatalogError.InvalidModel),
+        }
+        let row_type = obj_get(row, "type")
+        let row_type_str: Option<str> = match row_type {
+            .Some { value } => value_as_str(value),
+            .None => .None,
+        }
+        if row_type_str == .Some("image") || row_type_str == .Some("classifier") || known.contains(id) {
+            continue
+        }
+        let api = match obj_get_str(row, "api") {
+            .Some { value } => if value.len() > 0u64 { value } else { return .Err(RemoteCatalogError.InvalidRoute) },
+            .None => return .Err(RemoteCatalogError.InvalidRoute),
+        }
+        let base_url = match obj_get_str(row, "baseUrl") {
+            .Some { value } => if value.len() > 0u64 { value } else { return .Err(RemoteCatalogError.InvalidRoute) },
+            .None => return .Err(RemoteCatalogError.InvalidRoute),
+        }
+        let routes: Vec<std.json.Value> = Vec.new()
+        for base in baseline_rows {
+            if obj_get_str(base, "api") == .Some(api.clone()) && obj_get_str(base, "baseUrl") == .Some(base_url.clone()) {
+                routes.push(base.clone())
+            }
+        }
+        if routes.len() == 0u64 { continue }
+        let route = routes[0].clone()
+        let route_api = obj_get_str(route, "api") ?? ""
+        let route_base = obj_get_str(route, "baseUrl") ?? ""
+
+        // Validate rowSchema fields.
+        if row_type.is_some() && row_type_str != .Some("chat") {
+            return .Err(RemoteCatalogError.InvalidModel)
+        }
+        if !rmc_valid_id(id) {
+            return .Err(RemoteCatalogError.InvalidModel)
+        }
+        let name = match obj_get_str(row, "name") {
+            .Some { value } => match rmc_valid_name(value) {
+                .Some { value: trimmed } => trimmed,
+                .None => return .Err(RemoteCatalogError.InvalidModel),
+            },
+            .None => return .Err(RemoteCatalogError.InvalidModel),
+        }
+        let reasoning = match obj_get_bool(row, "reasoning") {
+            .Some { value } => value,
+            .None => return .Err(RemoteCatalogError.InvalidModel),
+        }
+        let thinking_map: Option<std.json.Value> = match obj_get(row, "thinkingLevelMap") {
+            .None => .None,
+            .Some { value } => match rmc_parse_thinking_map(value) {
+                .Some { value: m } => .Some(m),
+                .None => return .Err(RemoteCatalogError.InvalidModel),
+            },
+        }
+        let input = match obj_get(row, "input") {
+            .Some { value } => match rmc_parse_input(value) {
+                .Some { value: inp } => inp,
+                .None => return .Err(RemoteCatalogError.InvalidModel),
+            },
+            .None => return .Err(RemoteCatalogError.InvalidModel),
+        }
+        let input_limits: Option<std.json.Value> = match obj_get(row, "inputLimits") {
+            .None => .None,
+            .Some { value } => match rmc_parse_input_limits(value) {
+                .Some { value: lim } => .Some(lim),
+                .None => return .Err(RemoteCatalogError.InvalidModel),
+            },
+        }
+        let prompt_cache: Option<std.json.Value> = match obj_get(row, "promptCache") {
+            .None => .None,
+            .Some { value } => match rmc_parse_prompt_cache(value) {
+                .Some { value: pc } => .Some(pc),
+                .None => return .Err(RemoteCatalogError.InvalidModel),
+            },
+        }
+        let cost = match obj_get(row, "cost") {
+            .Some { value } => match rmc_parse_cost(value) {
+                .Some { value: c } => c,
+                .None => return .Err(RemoteCatalogError.InvalidModel),
+            },
+            .None => return .Err(RemoteCatalogError.InvalidModel),
+        }
+        let context_window = match obj_get(row, "contextWindow") {
+            .Some { value } => match rmc_pos_int_max(value, REMOTE_CATALOG_MAX_TOKENS) {
+                .Some { value: n } => n,
+                .None => return .Err(RemoteCatalogError.InvalidModel),
+            },
+            .None => return .Err(RemoteCatalogError.InvalidModel),
+        }
+        let max_tokens = match obj_get(row, "maxTokens") {
+            .Some { value } => match rmc_pos_int_max(value, REMOTE_CATALOG_MAX_TOKENS) {
+                .Some { value: n } => n,
+                .None => return .Err(RemoteCatalogError.InvalidModel),
+            },
+            .None => return .Err(RemoteCatalogError.InvalidModel),
+        }
+
+        // Identity checks.
+        match obj_get(row, "provider") {
+            .None => {},
+            .Some { value } => if value_as_str(value) != .Some(provider.clone()) {
+                return .Err(RemoteCatalogError.InvalidIdentity)
+            },
+        }
+        if seen.contains(id) {
+            return .Err(RemoteCatalogError.InvalidIdentity)
+        }
+        if route_api == "google-generative-ai" && id.contains(":") {
+            return .Err(RemoteCatalogError.InvalidIdentity)
+        }
+
+        // Sampling parameter rejection.
+        if !rmc_check_empty_sampling(row, "samplingParams") || !rmc_check_empty_sampling(row, "samplingParamsByThinkingLevel") {
+            return .Err(RemoteCatalogError.UnsupportedSampling)
+        }
+
+        // Compat validation.
+        let compat = rmc_checked_compat(route_api, routes, obj_get(row, "compat"))?
+
+        // Build output object in exact Zod rowSchema + override key order.
+        let o = std.json.object()
+        if row_type.is_some() {
+            o.push("type", json_istr("chat"))
+        }
+        o.push("name", json_istr(name))
+        o.push("reasoning", json_bool(reasoning))
+        match thinking_map {
+            .Some { value } => o.push("thinkingLevelMap", value),
+            .None => {},
+        }
+        o.push("input", input)
+        match input_limits {
+            .Some { value } => o.push("inputLimits", value),
+            .None => {},
+        }
+        match prompt_cache {
+            .Some { value } => o.push("promptCache", value),
+            .None => {},
+        }
+        o.push("cost", cost)
+        o.push("contextWindow", context_window)
+        o.push("maxTokens", max_tokens)
+        o.push("id", json_istr(id))
+        o.push("provider", json_istr(provider))
+        o.push("api", json_istr(route_api))
+        o.push("baseUrl", json_istr(route_base))
+        match obj_get(route, "headers") {
+            .Some { value } => if !value.is_null() {
+                o.push("headers", value)
+            },
+            .None => {},
+        }
+        match compat {
+            .Some { value } => o.push("compat", value),
+            .None => {},
+        }
+        let _ = seen.insert(id)
+        out.push(o.finish())
+    }
+    .Ok(out)
+}
+
+pub fn validate_remote_catalog_rows(builtins: RemoteCatalogBuiltins, provider: str, body: std.json.Value) -> Result<Vec<std.json.Value>, RemoteCatalogError> {
+    let rows = catalog_rows_from_json(body)?
+    checked_remote_models(builtins, provider, rows)
+}
+
+// ─── Snapshot encode / restore / lookup / merge ──────────────────────────────
+
+pub fn encode_remote_model_catalog(snapshot: RemoteModelCatalog) -> str {
+    let providers = std.json.object()
+    for entry in snapshot.providers {
+        providers.push(entry.0.clone(), json_list(entry.1.clone()))
+    }
+    let root = std.json.object()
+    root.push("version", json_u64(1u64))
+    root.push("providers", providers.finish())
+    write_json_compact(root.finish())
+}
+
+pub fn restore_remote_model_catalog(data_dir: str, builtins: RemoteCatalogBuiltins) -> RemoteModelCatalog needs { std.sys.Fs } {
+    let file = std.path.join(data_dir, MODEL_CATALOG_FILE_NAME)
+    let st = try { std.sys.Fs.stat(file)? } catch { std.sys.IoError { .. } => return empty_remote_model_catalog() }
+    if !(st.kind is std.sys.FileKind.File) || st.len > REMOTE_MODEL_CATALOG_MAX_SNAPSHOT_BYTES {
+        return empty_remote_model_catalog()
+    }
+    let saved = match read_json_file(file) {
+        .Ok { value } => value,
+        _ => return empty_remote_model_catalog(),
+    }
+    if !saved.is_object() { return empty_remote_model_catalog() }
+    if obj_get_f64(saved, "version") != .Some(1.0) { return empty_remote_model_catalog() }
+    let providers_obj = match obj_get_obj(saved, "providers") {
+        .Some { value } => value,
+        .None => return empty_remote_model_catalog(),
+    }
+    let out: Vec<(str, Vec<std.json.Value>)> = Vec.new()
+    for provider in builtins.order {
+        let raw = match obj_get(providers_obj, provider) {
+            .Some { value } => value,
+            .None => continue,
+        }
+        if !raw.is_array() { continue }
+        let rows = match catalog_rows_from_json(raw) {
+            .Ok { value } => value,
+            .Err { .. } => return empty_remote_model_catalog(),
+        }
+        let models = match checked_remote_models(builtins, provider, rows) {
+            .Ok { value } => value,
+            .Err { .. } => return empty_remote_model_catalog(),
+        }
+        if models.len() > 0u64 {
+            out.push((provider.clone(), models))
+        }
+    }
+    RemoteModelCatalog { providers: out }
+}
+
+pub fn remote_catalog_rows_for(snapshot: RemoteModelCatalog, provider: str) -> Vec<std.json.Value> {
+    for entry in snapshot.providers {
+        if entry.0 == provider {
+            return entry.1.clone()
+        }
+    }
+    Vec.new()
+}
+
+pub fn remote_catalog_find_model(snapshot: RemoteModelCatalog, provider: str, id: str) -> Option<Model> {
+    for row in remote_catalog_rows_for(snapshot, provider) {
+        if obj_get_str(row, "id") != .Some(id.clone()) { continue }
+        let m = parse_model(row)
+        if m.api.is_none() { return .None }
+        m.provider = provider.clone()
+        return .Some(m)
+    }
+    .None
+}
+
+pub fn remote_catalog_entry_of(provider: str, row: std.json.Value) -> Option<CatalogModelEntry> {
+    let id = match obj_get_str(row, "id") { .Some { value } => value, .None => return .None }
+    let name = match obj_get_str(row, "name") { .Some { value } => value, .None => return .None }
+    let reasoning = match obj_get_bool(row, "reasoning") { .Some { value } => value, .None => return .None }
+    let input = match obj_get(row, "input") {
+        .Some { value } => match parse_str_list(value) { .Some { value } => value, .None => return .None },
+        .None => return .None,
+    }
+    let cost_raw = match obj_get_obj(row, "cost") {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let cost_in = match obj_get(cost_raw, "input") { .Some { value } => value, .None => return .None }
+    let cost_out = match obj_get(cost_raw, "output") { .Some { value } => value, .None => return .None }
+    let cost_cr = match obj_get(cost_raw, "cacheRead") { .Some { value } => value, .None => return .None }
+    let cost_cw = match obj_get(cost_raw, "cacheWrite") { .Some { value } => value, .None => return .None }
+    if cost_in.as_f64().is_none() || cost_out.as_f64().is_none() || cost_cr.as_f64().is_none() || cost_cw.as_f64().is_none() {
+        return .None
+    }
+    let co = std.json.object()
+    co.push("input", cost_in)
+    co.push("output", cost_out)
+    co.push("cacheRead", cost_cr)
+    co.push("cacheWrite", cost_cw)
+    let context_window = match obj_get(row, "contextWindow") {
+        .Some { value } => if value.as_f64().is_some() { value } else { return .None },
+        .None => return .None,
+    }
+    let max_tokens = match obj_get(row, "maxTokens") {
+        .Some { value } => if value.as_f64().is_some() { value } else { return .None },
+        .None => return .None,
+    }
+    let model = parse_model(row)
+    let supported_levels = model_thinking_levels(model)
+    .Some(CatalogModelEntry {
+        id,
+        name,
+        provider: provider.clone(),
+        reasoning,
+        input,
+        supported_levels,
+        cost: .Some(co.finish()),
+        context_window,
+        max_tokens,
+    })
+}
+
+pub fn remote_catalog_merge_into_catalog(base: ModelCatalog, snapshot: RemoteModelCatalog) -> ModelCatalog {
+    if snapshot.providers.len() == 0u64 { return base.clone() }
+    let providers = base.providers.clone()
+    for entry in snapshot.providers {
+        let provider = entry.0.clone()
+        let existing = providers.lookup(provider) ?? Vec.new<CatalogModelEntry>()
+        let seen: std.Set<str> = std.Set.new<str>()
+        for m in existing {
+            let _ = seen.insert(m.id.clone())
+        }
+        let added = false
+        for row in entry.1 {
+            match remote_catalog_entry_of(provider, row) {
+                .Some { value: dto } => {
+                    if !seen.contains(dto.id) {
+                        let _ = seen.insert(dto.id.clone())
+                        existing.push(dto)
+                        added = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        if added {
+            existing.sort_by { a, b => locale_compare_str(a.id, b.id) }
+            providers.insert(provider, existing)
+        }
+    }
+    ModelCatalog { providers }
+}
+
+pub fn remote_catalog_merge_into_levels(levels: ModelLevels, snapshot: RemoteModelCatalog) -> ModelLevels {
+    if snapshot.providers.len() == 0u64 { return levels.clone() }
+    let providers = levels.providers.clone()
+    for entry in snapshot.providers {
+        let provider = entry.0.clone()
+        let models = providers.lookup(provider) ?? std.Map.new<str, Vec<str>>()
+        let changed = false
+        for row in entry.1 {
+            let id = match obj_get_str(row, "id") {
+                .Some { value } => value,
+                .None => continue,
+            }
+            if models.contains(id) { continue }
+            let model = parse_model(row)
+            models.insert(id, model_thinking_levels(model))
+            changed = true
+        }
+        if changed {
+            providers.insert(provider, models)
+        }
+    }
+    ModelLevels { providers }
+}
+
+// ─── URI encoding and bounded HTTP shard fetch ───────────────────────────────
+
+priv fn rmc_is_uri_unreserved(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5au8) ||
+    (b >= 0x61u8 && b <= 0x7au8) ||
+    (b >= 0x30u8 && b <= 0x39u8) ||
+    b == 0x2du8 || b == 0x5fu8 || b == 0x2eu8 || b == 0x21u8 ||
+    b == 0x7eu8 || b == 0x2au8 || b == 0x27u8 || b == 0x28u8 || b == 0x29u8
+}
+
+priv fn rmc_hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 0x30u8 + n } else { 0x41u8 + (n - 10u8) }
+}
+
+pub fn encode_uri_component_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if rmc_is_uri_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x25u8)
+            out.push_byte(rmc_hex_upper(b >> 4u8))
+            out.push_byte(rmc_hex_upper(b & 0x0fu8))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rmc_header_exceeds(headers: http.ClientHeaders, limit: u64) -> bool {
+    let raw = match headers.get("content-length") {
+        .Some(v) => v.trim(),
+        .None => return false,
+    }
+    if raw.len() == 0u64 { return false }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(raw)?) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .Some { value } => std.f64.is_finite(value) && value > limit.to_f64(),
+        .None => false,
+    }
+}
+
+priv fn rmc_map_client_error(err: http.ClientError) -> RemoteCatalogError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => RemoteCatalogError.Timeout,
+            http.RequestError.Cancelled => RemoteCatalogError.Cancelled,
+            _ => RemoteCatalogError.RequestFailed,
+        },
+        http.ClientError.Response { kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { .. } => RemoteCatalogError.ShardTooLarge,
+            _ => RemoteCatalogError.RequestFailed,
+        },
+    }
+}
+
+pub fn fetch_remote_catalog_shard(
+    base_url: str,
+    builtins: RemoteCatalogBuiltins,
+    provider: str,
+    timeout_ms: u64,
+) -> Result<Vec<std.json.Value>, RemoteCatalogError> needs { http.Client } {
+    let trimmed = if base_url.ends_with("/") { base_url[0..base_url.len() - 1u64].clone() } else { base_url.clone() }
+    let url = "${trimmed}/${encode_uri_component_ascii(provider)}?types=chat"
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            idle_ms: timeout_ms,
+            total_ms: timeout_ms,
+        })
+        .with_max_response_bytes(REMOTE_MODEL_CATALOG_MAX_SHARD_BYTES)
+    req = try { req.with_header("accept", "application/json")? } catch {
+        _ => return .Err(RemoteCatalogError.RequestFailed),
+    }
+    let opened = try { http.Client.open(req)? } catch {
+        err => return .Err(rmc_map_client_error(err)),
+    }
+    let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    if status < 200u16 || status >= 300u16 {
+        http.Client.close_body_quiet(move body)
+        if status == 404u16 || status == 501u16 {
+            return .Ok(Vec.new())
+        }
+        return .Err(RemoteCatalogError.RequestFailed)
+    }
+    if rmc_header_exceeds(headers, REMOTE_MODEL_CATALOG_MAX_SHARD_BYTES) {
+        http.Client.close_body_quiet(move body)
+        return .Err(RemoteCatalogError.ShardTooLarge)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done = false
+    let err_out: Option<RemoteCatalogError> = .None
+    while !done {
+        try {
+            let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, REMOTE_CATALOG_READ_CHUNK)?
+            if chunk.data.len() > REMOTE_MODEL_CATALOG_MAX_SHARD_BYTES - buf.len() {
+                err_out = .Some(RemoteCatalogError.ShardTooLarge)
+                done = true
+            } else {
+                buf.push_bytes(chunk.data.view_of())
+                done = chunk.done
+            }
+        } catch {
+            err => {
+                err_out = .Some(rmc_map_client_error(err))
+                done = true
+            },
+        }
+    }
+    http.Client.close_body_quiet(move body)
+    match err_out {
+        .Some { value } => return .Err(value),
+        .None => {},
+    }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let parsed = match parse_json(text) {
+        .Some { value } => value,
+        .None => return .Err(RemoteCatalogError.InvalidCatalog),
+    }
+    validate_remote_catalog_rows(builtins, provider, parsed)
+}
+
+// ─── Concurrent refresh with shared deadline ─────────────────────────────────
+
+priv struct ShardFetchState {
+    next_idx: u64,
+    failed: Option<RemoteCatalogError>,
+    results: Vec<Option<Vec<std.json.Value>>>,
+}
+
+priv fn rmc_fetch_worker(
+    base_url: str,
+    builtins: RemoteCatalogBuiltins,
+    providers: Vec<str>,
+    timeout_ms: u64,
+    state: view std.sync.Mutex<ShardFetchState>,
+    stop: std.tasks.CancelToken,
+) needs { http.Client, std.tasks.Tasks } {
+    while !stop.is_cancelled() {
+        let idx_opt: Option<u64> = state.with { mut st =>
+            if st.failed.is_some() || st.next_idx >= providers.len() {
+                .None
+            } else {
+                let i = st.next_idx
+                st.next_idx += 1u64
+                .Some(i)
+            }
+        }
+        let idx = match idx_opt {
+            .Some { value } => value,
+            .None => return,
+        }
+        let provider = providers[idx].clone()
+        let res = fetch_remote_catalog_shard(base_url, builtins, provider, timeout_ms)
+        match res {
+            .Ok { value } => {
+                state.with { mut st =>
+                    let slot = st.results.items.slice_mut(idx, idx + 1u64)
+                    slot[0] = .Some(value)
+                }
+            },
+            .Err { error } => {
+                state.with { mut st =>
+                    if st.failed.is_none() {
+                        st.failed = .Some(error)
+                    }
+                }
+                return
+            },
+        }
+    }
+}
+
+priv fn rmc_wait_until_failed_or_done(
+    state: view std.sync.Mutex<ShardFetchState>,
+    done_tok: std.tasks.CancelToken,
+    timeout_ms: u64,
+) -> Option<RemoteCatalogError> needs { std.tasks.Tasks } {
+    let elapsed_ms: u64 = 0u64
+    let step_ms: u64 = 20u64
+    while !done_tok.is_cancelled() {
+        let failed = state.with { mut st => st.failed.clone() }
+        if failed.is_some() { return failed }
+        if elapsed_ms >= timeout_ms { return .Some(RemoteCatalogError.Timeout) }
+        let sleep_ms = std.num.min<u64>(step_ms, timeout_ms - elapsed_ms)
+        if done_tok.wait_timeout(sleep_ms * 1_000_000u64) {
+            return .None
+        }
+        elapsed_ms += sleep_ms
+    }
+    .None
+}
+
+priv fn rmc_merge_provider_rows(existing: Vec<std.json.Value>, incoming: Vec<std.json.Value>) -> Result<Vec<std.json.Value>, RemoteCatalogError> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let index_by_id: std.Map<str, u64> = std.Map.new<str, u64>()
+    for row in existing {
+        let id = match obj_get_str(row, "id") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        if !index_by_id.contains(id) {
+            index_by_id.insert(id, out.len())
+            out.push(row.clone())
+        }
+    }
+    for row in incoming {
+        let id = match obj_get_str(row, "id") {
+            .Some { value } => value,
+            .None => continue,
+        }
+        match index_by_id.lookup(id) {
+            .Some { value: idx } => {
+                let prev = out[idx].clone()
+                if obj_get_str(prev, "api") == obj_get_str(row, "api") && obj_get_str(prev, "baseUrl") == obj_get_str(row, "baseUrl") {
+                    let slot = out.items.slice_mut(idx, idx + 1u64)
+                    slot[0] = row.clone()
+                }
+            },
+            .None => {
+                index_by_id.insert(id, out.len())
+                out.push(row.clone())
+            },
+        }
+    }
+    if out.len() > REMOTE_MODEL_CATALOG_MAX_SHARD_ROWS {
+        return .Err(RemoteCatalogError.TooManyRows)
+    }
+    .Ok(out)
+}
+
+priv fn rmc_snapshot_with(mut snapshot: RemoteModelCatalog, provider: str, move models: Vec<std.json.Value>) {
+    for i in 0..snapshot.providers.len() {
+        if snapshot.providers[i].0 == provider {
+            let slot = snapshot.providers.items.slice_mut(i, i + 1u64)
+            slot[0] = (provider.clone(), models)
+            return
+        }
+    }
+    snapshot.providers.push((provider.clone(), models))
+}
+
+priv fn rmc_run_workers(
+    base_url: str,
+    builtins: RemoteCatalogBuiltins,
+    providers: Vec<str>,
+    timeout_ms: u64,
+    worker_count: u64,
+    state: view std.sync.Mutex<ShardFetchState>,
+    stop_tok: std.tasks.CancelToken,
+    done_src: view std.tasks.CancelSource,
+) needs { http.Client, std.tasks.Tasks } {
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..worker_count {
+            workers.push_linear(fork {
+                rmc_fetch_worker(base_url, builtins, providers, timeout_ms, state, stop_tok)
+            })
+        }
+        workers.drain_with { move w => std.tasks.Task.join_ok(move w) }
+    }
+    done_src.cancel()
+}
+
+pub fn refresh_remote_model_catalog(
+    data_dir: str,
+    builtins: RemoteCatalogBuiltins,
+    current: RemoteModelCatalog,
+    providers: Vec<str>,
+    base_url: str,
+    timeout_ms: u64,
+) -> Result<(str, RemoteModelCatalog), RemoteCatalogError> needs { std.sys.Fs, http.Client, std.tasks.Tasks } {
+    if providers.len() == 0u64 {
+        return .Ok(("no-providers", current.clone()))
+    }
+    let init_results: Vec<Option<Vec<std.json.Value>>> = Vec.new()
+    for _ in 0..providers.len() {
+        init_results.push(.None)
+    }
+    let state = std.sync.Mutex.new(ShardFetchState {
+        next_idx: 0u64,
+        failed: .None,
+        results: init_results,
+    })
+    let done_src = std.tasks.CancelSource.new()
+    let worker_count = std.num.min<u64>(providers.len(), REMOTE_CATALOG_MAX_CONCURRENCY)
+    scope {
+        let stop_tok = std.tasks.scope_token()
+        race {
+            rmc_run_workers(base_url, builtins, providers, timeout_ms, worker_count, state, stop_tok, done_src),
+            {
+                match rmc_wait_until_failed_or_done(state, done_src.token(), timeout_ms) {
+                    .Some { value } => {
+                        state.with { mut st =>
+                            if st.failed.is_none() {
+                                st.failed = .Some(value)
+                            }
+                        }
+                        stop_tok.cancel()
+                    },
+                    .None => {},
+                }
+            },
+        }
+    }
+    std.tasks.CancelSource.close(move done_src)
+    let final_state = std.sync.Mutex.into_inner(move state)
+    match final_state.failed {
+        .Some { value } => return .Err(value),
+        .None => {},
+    }
+    let next_snap = RemoteModelCatalog { providers: current.providers.clone() }
+    for i in 0..providers.len() {
+        let models = match final_state.results[i].clone() {
+            .Some { value } => value,
+            .None => return .Err(RemoteCatalogError.RequestFailed),
+        }
+        if models.len() == 0u64 { continue }
+        let provider = providers[i].clone()
+        let prev = remote_catalog_rows_for(next_snap, provider)
+        let merged = rmc_merge_provider_rows(prev, models)?
+        rmc_snapshot_with(mut next_snap, provider, merged)
+    }
+    let prev_text = encode_remote_model_catalog(current)
+    let next_text = encode_remote_model_catalog(next_snap)
+    if next_text == prev_text {
+        return .Ok(("unchanged", current.clone()))
+    }
+    if next_text.len() > REMOTE_MODEL_CATALOG_MAX_SNAPSHOT_BYTES {
+        return .Err(RemoteCatalogError.SnapshotTooLarge)
+    }
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+        write_file_atomic(std.path.join(data_dir, MODEL_CATALOG_FILE_NAME), next_text)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(RemoteCatalogError.IoError),
+    }
+    .Ok(("updated", next_snap))
+}
