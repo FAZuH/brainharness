@@ -1,8 +1,8 @@
 namespace core
 
 // `grep_sessions` over the saved chats, and the `query_sessions` declaration.
-// Plugin questions and problems are left out. Blood has no SQL engine, so
-// `query_sessions` only checks the statement and hands it to its executor.
+// Plugin questions and problems are left out. The query executor is in
+// `session_query.blood`.
 
 const SESSION_MAX_FILE_BYTES: u64 = 33_554_432u64
 const SESSION_MAX_RESULT_BYTES: u64 = 32_768u64
@@ -18,56 +18,6 @@ pub fn register_grep_sessions_tool(mut registry: ToolRegistry) -> std.Result<(),
 
 pub fn register_query_sessions_tool(mut registry: ToolRegistry) -> std.Result<(), str> {
     register_tool(mut registry, "query_sessions", QUERY_SESSIONS_TOOL_DESCRIPTION, QUERY_SESSIONS_TOOL_SCHEMA, ExecutionMode.Sequential)
-}
-
-// --- query_sessions ---
-
-// Skips the white space and comments SQLite allows before a statement.
-fn sql_start(sql: str) -> u64 {
-    let at: u64 = 0u64
-    while at < sql.len() {
-        let c = sql.byte(at)
-        let rest = sql[at..sql.len()].clone()
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12u8 {
-            at += 1u64
-        } else if rest.starts_with("\u{FEFF}") {
-            at += 3u64
-        } else if rest.starts_with("--") {
-            at = sql.find_from("\n", at + 2u64) catch { NotFound => sql.len() - 1u64 }
-            at += 1u64
-        } else if rest.starts_with("/*") {
-            at = sql.find_from("*/", at + 2u64) catch { NotFound => sql.len() - 2u64 }
-            at += 2u64
-        } else {
-            break
-        }
-    }
-    at
-}
-
-fn starts_with_keyword(sql: str, at: u64, keyword: str) -> bool {
-    if at + keyword.len() > sql.len() { return false }
-    for i in 0..keyword.len() {
-        if std.text.ascii_upper(sql.byte(at + i)) != keyword.byte(i) { return false }
-    }
-    let end = at + keyword.len()
-    if end == sql.len() { return true }
-    let next = sql.byte(end)
-    !(next == '_' || (next >= '0' && next <= '9') || (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z'))
-}
-
-/// `execute` receives a statement that starts with `SELECT` or `WITH`. It has
-/// to enforce read-only access and its own time, memory and output bounds.
-pub fn run_query_sessions_tool(args: std.json.Value, execute: (str) -> ToolReturn) -> ToolReturn {
-    let sql = arg_str(args, "sql")
-    if sql.contains("\0") || sql.len() > SESSION_MAX_SQL_BYTES {
-        return fs_failed("SQL must be text of at most 16384 UTF-8 bytes")
-    }
-    let at = sql_start(sql)
-    if !starts_with_keyword(sql, at, "SELECT") && !starts_with_keyword(sql, at, "WITH") {
-        return fs_failed("Expected one read-only SQLite SELECT or WITH statement")
-    }
-    execute(sql)
 }
 
 // --- saved evidence ---
@@ -88,6 +38,32 @@ struct EvidenceRow {
     /// Empty for an event.
     thread_id: str,
     texts: Vec<EvidenceText>,
+    message_id: str,
+    at_ms: Option<i64>,
+    text: Option<str>,
+    context: Option<str>,
+    tool: Option<str>,
+    call_id: Option<str>,
+    node_id: Option<str>,
+    question_type: Option<str>,
+    pose_message_index: Option<u64>,
+    pose_part_index: Option<u64>,
+    options_json: Option<str>,
+    choices_json: Option<str>,
+    other_text: Option<str>,
+    thinking: Option<str>,
+    reading_thinking: Option<str>,
+    correct: Option<bool>,
+    dont_know: Option<bool>,
+    dismissed: Option<bool>,
+    confidence: Option<i64>,
+    reveal_text: Option<str>,
+    outcome: Option<str>,
+    rung: Option<str>,
+    miss_class: Option<str>,
+    anchor_message_id: Option<str>,
+    anchor_part_id: Option<str>,
+    anchor_block_index: Option<i64>,
 }
 
 struct SessionEvidence {
@@ -96,7 +72,25 @@ struct SessionEvidence {
 }
 
 fn evidence_row(message_index: u64, part_index: u64, kind: str) -> EvidenceRow {
-    EvidenceRow { message_index, part_index, kind: kind.clone(), thread_id: "", texts: Vec.new() }
+    EvidenceRow {
+        message_index, part_index, kind: kind.clone(), thread_id: "", texts: Vec.new(),
+        message_id: "", at_ms: .None, text: .None, context: .None, tool: .None, call_id: .None,
+        node_id: .None, question_type: .None, pose_message_index: .None, pose_part_index: .None,
+        options_json: .None, choices_json: .None, other_text: .None, thinking: .None,
+        reading_thinking: .None, correct: .None, dont_know: .None, dismissed: .None,
+        confidence: .None, reveal_text: .None, outcome: .None, rung: .None, miss_class: .None,
+        anchor_message_id: .None, anchor_part_id: .None, anchor_block_index: .None,
+    }
+}
+
+fn ev_position(mut row: EvidenceRow, message: std.json.Value, message_index: u64, part_index: u64) {
+    row.message_index = message_index
+    row.part_index = part_index
+    row.message_id = json_get_plain(message, "id") ?? ""
+    row.at_ms = match obj_get(message, "timestamp") {
+        .Some { value } => json_safe_int(value),
+        .None => .None,
+    }
 }
 
 fn add_text(mut row: EvidenceRow, field: str, text: Option<str>) {
@@ -109,6 +103,16 @@ fn add_labels(mut row: EvidenceRow, field: str, labels: Vec<str>) {
     }
 }
 
+fn ev_set_text(mut row: EvidenceRow, field: str, value: Option<str>) {
+    if field == "text" { row.text = value.clone() }
+    else if field == "context" { row.context = value.clone() }
+    else if field == "other_text" { row.other_text = value.clone() }
+    else if field == "thinking" { row.thinking = value.clone() }
+    else if field == "reading_thinking" { row.reading_thinking = value.clone() }
+    else if field == "reveal_text" { row.reveal_text = value.clone() }
+    add_text(mut row, field, value)
+}
+
 // A string with something in it besides white space.
 fn ev_text(value: std.json.Value, key: str) -> Option<str> {
     let found: str = match json_get_plain(value, key) {
@@ -117,6 +121,30 @@ fn ev_text(value: std.json.Value, key: str) -> Option<str> {
     }
     if js_trim(found).is_empty() { return .None }
     .Some(found)
+}
+
+// A string value in internal form, for JSON serialization that must keep lone
+// surrogates as escapes.
+fn ev_text_istr(value: std.json.Value, key: str) -> Option<str> {
+    match json_get_istr(value, key) {
+        .Some { value: s } => {
+            if js_trim(decode_internal_str(s)).is_empty() { .None } else { .Some(s.clone()) }
+        },
+        .None => .None,
+    }
+}
+
+fn ev_value_text(value: Option<std.json.Value>) -> Option<str> {
+    match value {
+        .Some { value: v } => match v {
+            .Str { value: s } => {
+                let plain = decode_internal_str(s)
+                if js_trim(plain).is_empty() { .None } else { .Some(plain) }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
 }
 
 fn ev_object(value: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -224,21 +252,105 @@ fn pair_calls(messages: Vec<std.json.Value>) -> Occurrences {
     Occurrences { calls, positions }
 }
 
-fn rendered_labels(value: std.json.Value, key: str) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
+struct ChoiceEntry {
+    /// Internal string form, for JSON serialization.
+    label: str,
+    index: Option<i64>,
+    /// Internal string form, or a plain ASCII letter.
+    letter: Option<str>,
+}
+
+fn saved_option_order(saved: std.json.Value) -> Option<std.json.Value> {
+    let mapping: std.json.Value = match obj_get_obj(saved, "optionOrder") {
+        .Some { value } => value.clone(),
+        .None => return .None,
+    }
+    for entry in object_entries(mapping) {
+        if json_safe_int(entry.1) is .None { return .None }
+    }
+    .Some(mapping)
+}
+
+fn rendered_choices(value: std.json.Value, key: str, order: Option<std.json.Value>) -> Vec<ChoiceEntry> {
+    let out: Vec<ChoiceEntry> = Vec.new()
+    let order_value: std.json.Value = order ?? std.json.Value.Null
     for saved in ev_items(value, key) {
         if value_as_str(saved) is .Some(raw) {
-            let label: str = decode_internal_str(raw)
-            if !js_trim(label).is_empty() { out.push(label) }
-        } else if ev_text(saved, "label") is .Some(label) {
-            out.push(label.clone())
+            if !js_trim(decode_internal_str(raw)).is_empty() {
+                out.push(ChoiceEntry { label: raw.clone(), index: .None, letter: .None })
+            }
+            continue
         }
+        if !saved.is_object() { continue }
+        let label: str = match ev_text_istr(saved, "label") {
+            .Some { value } => value.clone(),
+            .None => continue,
+        }
+        let index: Option<i64> = match obj_get(saved, "index") {
+            .Some { value } => json_safe_int(value),
+            .None => .None,
+        }
+        let letter: Option<str> = match ev_text_istr(saved, "letter") {
+            .Some { value } => .Some(value.clone()),
+            .None => match index {
+                .Some { value: n } => if n > 0i64 && n <= 26i64 { displayed_option_letter(order_value, n.to_u64()) } else { .None },
+                .None => .None,
+            },
+        }
+        out.push(ChoiceEntry { label, index, letter })
     }
     out
 }
 
+fn choice_labels(entries: Vec<ChoiceEntry>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for entry in entries { out.push(decode_internal_str(entry.label)) }
+    out
+}
+
+fn choices_json_text(entries: Vec<ChoiceEntry>) -> Option<str> {
+    if entries.is_empty() { return .None }
+    let items: Vec<std.json.Value> = Vec.new()
+    for entry in entries {
+        let fields: Vec<(str, std.json.Value)> = Vec.new()
+        fields.push(("label", json_istr(entry.label)))
+        match entry.index {
+            .Some { value: n } => fields.push(("index", std.json.Value.from_i64(n))),
+            .None => {},
+        }
+        match entry.letter {
+            .Some { value: letter } => fields.push(("letter", json_istr(letter))),
+            .None => {},
+        }
+        items.push(json_object(fields))
+    }
+    .Some(write_json_compact(json_list(items)))
+}
+
+fn labels_json_text(labels: Vec<str>) -> str {
+    let items: Vec<std.json.Value> = Vec.new()
+    for label in labels {
+        let fields: Vec<(str, std.json.Value)> = Vec.new()
+        fields.push(("label", json_istr(label)))
+        items.push(json_object(fields))
+    }
+    write_json_compact(json_list(items))
+}
+
+fn normalize_quiz_type_value(raw: std.json.Value) -> Option<str> {
+    let text: str = match raw {
+        .Str { value } => decode_internal_str(value),
+        _ => return .None,
+    }
+    let v = strip_model_value_debris(text)
+    if v == "predict" { .Some("predict") } else if v == "check" { .Some("check") } else { .None }
+}
+
 fn is_error_result(result: std.json.Value) -> bool {
-    obj_get_bool(result, "isError") ?? false
+    match obj_get(result, "isError") {
+        .Some { value } => nm_is_truthy(value),
+        .None => false,
+    }
 }
 
 struct QuestionRows {
@@ -273,14 +385,49 @@ fn question_rows(messages: Vec<std.json.Value>, call: CallOccurrence, block: std
     }
     if question.is_empty() { return .None }
     let pose = evidence_row(call.owner, part, "question")
-    add_text(mut pose, "text", .Some(question))
-    if input is .Some(parsed) {
-        add_text(mut pose, "context", ev_text(parsed, "details"))
-        if obj_get(parsed, "options") is .Some(options) {
-            let labels: Vec<str> = Vec.new()
-            for pair in normalize_options_pairs(options) { labels.push(decode_internal_str(pair.0)) }
-            add_labels(mut pose, "options_json", labels)
-        }
+    ev_position(mut pose, messages[call.owner].clone(), call.owner, part)
+    pose.tool = .Some(call.name.clone())
+    pose.call_id = .Some(call.id.clone())
+    pose.node_id = ev_text(args, "nodeId")
+    ev_set_text(mut pose, "text", .Some(question))
+    let type_raw: Option<std.json.Value> = match input {
+        .Some { value } => {
+            if json_has(value, "type") {
+                obj_get(value, "type")
+            } else {
+                match saved {
+                    .Some { value: details } => obj_get(details, "questionType"),
+                    .None => .None,
+                }
+            }
+        },
+        .None => match saved {
+            .Some { value: details } => obj_get(details, "questionType"),
+            .None => .None,
+        },
+    }
+    match type_raw {
+        .Some { value: raw } => pose.question_type = normalize_quiz_type_value(raw),
+        .None => {},
+    }
+    match input {
+        .Some { value: parsed } => {
+            ev_set_text(mut pose, "context", ev_text(parsed, "details"))
+            match obj_get_list(parsed, "options") {
+                .Some { value: options } => {
+                    if list_len(options) > 0u64 {
+                        let labels: Vec<str> = Vec.new()
+                        for pair in normalize_options_pairs(options) { labels.push(pair.0.clone()) }
+                        pose.options_json = .Some(labels_json_text(labels.clone()))
+                        let plain: Vec<str> = Vec.new()
+                        for label in labels { plain.push(decode_internal_str(label)) }
+                        add_labels(mut pose, "options_json", plain)
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
     }
     let result_index: u64 = match call.result {
         .Some { value } => value,
@@ -291,9 +438,19 @@ fn question_rows(messages: Vec<std.json.Value>, call: CallOccurrence, block: std
         .None => return .Some(QuestionRows { pose, answer: .None }),
     }
     let answer = evidence_row(result_index, 0u64, "answer")
-    if obj_get_bool(details, "dismissed") == .Some(true) { return .Some(QuestionRows { pose, answer: .Some(answer) }) }
+    ev_position(mut answer, messages[result_index].clone(), result_index, 0u64)
+    answer.tool = .Some(call.name.clone())
+    answer.call_id = .Some(call.id.clone())
+    answer.pose_message_index = .Some(call.owner)
+    answer.pose_part_index = .Some(part)
+    if obj_get_bool(details, "dismissed") == .Some(true) {
+        answer.dismissed = .Some(true)
+        return .Some(QuestionRows { pose, answer: .Some(answer) })
+    }
+    let order: Option<std.json.Value> = saved_option_order(details)
     let text = ev_text(details, "text")
-    let choices = rendered_labels(details, "answers")
+    let option_entries = rendered_choices(details, "options", order)
+    let choice_entries = rendered_choices(details, "answers", order)
     let other = ev_text(details, "other")
     let thinking_key: str = match obj_get(details, "thinking") {
         .Some { value } => if value is .Null { "note" } else { "thinking" },
@@ -302,25 +459,55 @@ fn question_rows(messages: Vec<std.json.Value>, call: CallOccurrence, block: std
     let thinking = ev_text(details, thinking_key)
     let reading = ev_text(details, "readingThinking")
     let dont_know = obj_get_bool(details, "dontKnow")
-    let graded = expected == "quiz" && dont_know != .Some(true) && obj_get_bool(details, "correct") is .Some(_)
-    let recorded = text is .Some(_) || !choices.is_empty() || other is .Some(_) || thinking is .Some(_) || reading is .Some(_)
-        || dont_know == .Some(true) || graded || ev_text(details, "answeredAt") is .Some(_)
-    if !recorded { return .Some(QuestionRows { pose, answer: .None }) }
-    let parsed_input: std.json.Value = input ?? std.json.Value.Null
-    let reveal: Option<str> = if expected == "quiz" {
-        if json_has(parsed_input, "explanation") { ev_text(parsed_input, "explanation") } else { ev_text(details, "explanation") }
-    } else if expected == "explain" {
-        if json_has(parsed_input, "correctAnswer") { ev_text(parsed_input, "correctAnswer") } else { ev_text(details, "committed") }
+    let dont_know_true = match obj_get(details, "dontKnow") {
+        .Some { value } => match value {
+            .Bool { value: b } => b,
+            _ => false,
+        },
+        .None => false,
+    }
+    let graded = expected == "quiz" && !dont_know_true
+    let correct: Option<bool> = if graded { obj_get_bool(details, "correct") } else { .None }
+    let confidence: Option<i64> = if graded {
+        match obj_get(details, "confidence") {
+            .Some { value } => json_safe_int(value),
+            .None => .None,
+        }
     } else {
         .None
     }
-    add_text(mut answer, "text", text)
-    add_labels(mut answer, "options_json", rendered_labels(details, "options"))
-    add_labels(mut answer, "choices_json", choices)
-    add_text(mut answer, "other_text", other)
-    add_text(mut answer, "thinking", thinking)
-    add_text(mut answer, "reading_thinking", reading)
-    add_text(mut answer, "reveal_text", reveal)
+    let dismissed = obj_get_bool(details, "dismissed")
+    let recorded = text is .Some(_) || !choice_entries.is_empty() || other is .Some(_) || thinking is .Some(_) || reading is .Some(_)
+        || dont_know == .Some(true) || correct is .Some(_) || ev_text(details, "answeredAt") is .Some(_)
+    if !recorded { return .Some(QuestionRows { pose, answer: .None }) }
+    let reveal: Option<str> = if expected == "quiz" {
+        let raw: Option<std.json.Value> = match input {
+            .Some { value: parsed } => if json_has(parsed, "explanation") { obj_get(parsed, "explanation") } else { obj_get(details, "explanation") },
+            .None => obj_get(details, "explanation"),
+        }
+        ev_value_text(raw)
+    } else if expected == "explain" {
+        let raw: Option<std.json.Value> = match input {
+            .Some { value: parsed } => if json_has(parsed, "correctAnswer") { obj_get(parsed, "correctAnswer") } else { obj_get(details, "committed") },
+            .None => obj_get(details, "committed"),
+        }
+        ev_value_text(raw)
+    } else {
+        .None
+    }
+    ev_set_text(mut answer, "text", text)
+    answer.options_json = choices_json_text(option_entries.clone())
+    add_labels(mut answer, "options_json", choice_labels(option_entries))
+    answer.choices_json = choices_json_text(choice_entries.clone())
+    add_labels(mut answer, "choices_json", choice_labels(choice_entries))
+    ev_set_text(mut answer, "other_text", other)
+    ev_set_text(mut answer, "thinking", thinking)
+    ev_set_text(mut answer, "reading_thinking", reading)
+    ev_set_text(mut answer, "reveal_text", reveal)
+    answer.correct = correct
+    answer.dont_know = dont_know
+    answer.dismissed = dismissed
+    answer.confidence = confidence
     .Some(QuestionRows { pose, answer: .Some(answer) })
 }
 
@@ -344,7 +531,7 @@ fn clean_call(messages: Vec<std.json.Value>, call: CallOccurrence, block: std.js
     !native_pose_blocked(owner, tail.view_of())
 }
 
-fn side_rows(record: std.json.Value) -> Option<Vec<EvidenceRow>> {
+fn side_rows(record: std.json.Value) -> Option<Vec<EvidenceRow>> needs { std.sys.Clock } {
     let out: Vec<EvidenceRow> = Vec.new()
     if obj_get(record, "sideChats") is .None { return .Some(out) }
     if obj_get_list(record, "sideChats") is .None { return .None }
@@ -356,9 +543,13 @@ fn side_rows(record: std.json.Value) -> Option<Vec<EvidenceRow>> {
         }
         if obj_get_list(thread, "messages") is .None || ids.contains(id) { return .None }
         ids.insert(id.clone())
+        let anchor: std.json.Value = obj_get(thread, "anchor") ?? std.json.Value.Null
         let entries = ev_items(thread, "messages")
         for index in 0..entries.len() {
-            if ev_text(entries[index], "id") is .None { return .None }
+            let message_id: str = match ev_text(entries[index], "id") {
+                .Some { value } => value.clone(),
+                .None => return .None,
+            }
             let text: str = match json_get_plain(entries[index], "text") {
                 .Some { value } => value.clone(),
                 .None => return .None,
@@ -370,7 +561,21 @@ fn side_rows(record: std.json.Value) -> Option<Vec<EvidenceRow>> {
             }
             let row = evidence_row(index, 0u64, role)
             row.thread_id = id.clone()
-            add_text(mut row, "text", .Some(text))
+            row.message_id = message_id
+            row.at_ms = match obj_get(entries[index], "at") {
+                .Some { value } => match value {
+                    .Str { value: s } => ev_date_parse_ms(decode_internal_str(s)),
+                    _ => .None,
+                },
+                .None => .None,
+            }
+            row.anchor_message_id = ev_text(anchor, "messageId")
+            row.anchor_part_id = ev_text(anchor, "partId")
+            row.anchor_block_index = match obj_get(anchor, "blockIndex") {
+                .Some { value } => json_safe_int(value),
+                .None => .None,
+            }
+            ev_set_text(mut row, "text", .Some(text))
             out.push(row)
         }
     }
@@ -380,11 +585,13 @@ fn side_rows(record: std.json.Value) -> Option<Vec<EvidenceRow>> {
 struct ActivePose {
     call_id: str,
     solution: Option<str>,
+    owner: u64,
+    part: u64,
 }
 
 /// The learner-facing evidence of one saved chat, in authored order; `None`
 /// when the record is malformed.
-fn project_session_evidence(record: std.json.Value) -> Option<SessionEvidence> {
+fn project_session_evidence(record: std.json.Value) -> Option<SessionEvidence> needs { std.sys.Clock } {
     let messages = ev_items(record, "messages")
     let identities: std.Set<str> = std.Set.new()
     for message in messages {
@@ -415,7 +622,8 @@ fn project_session_evidence(record: std.json.Value) -> Option<SessionEvidence> {
             if json_get_plain(message, "content") is .Some(content) {
                 if !js_trim(content).is_empty() {
                     let row = evidence_row(index, 0u64, "learner_text")
-                    add_text(mut row, "text", .Some(content.clone()))
+                    ev_position(mut row, message.clone(), index, 0u64)
+                    ev_set_text(mut row, "text", .Some(content.clone()))
                     events.push(row)
                 }
                 continue
@@ -425,7 +633,8 @@ fn project_session_evidence(record: std.json.Value) -> Option<SessionEvidence> {
                 if json_get_plain(parts[part], "type") != .Some("text") { continue }
                 if ev_text(parts[part], "text") is .Some(text) {
                     let row = evidence_row(index, part, "learner_text")
-                    add_text(mut row, "text", .Some(text.clone()))
+                    ev_position(mut row, message.clone(), index, part)
+                    ev_set_text(mut row, "text", .Some(text.clone()))
                     events.push(row)
                 }
             }
@@ -436,7 +645,8 @@ fn project_session_evidence(record: std.json.Value) -> Option<SessionEvidence> {
                 if json_get_plain(block, "type") == .Some("text") {
                     if ev_text(block, "text") is .Some(text) {
                         let row = evidence_row(index, part, "tutor_text")
-                        add_text(mut row, "text", .Some(text.clone()))
+                        ev_position(mut row, message.clone(), index, part)
+                        ev_set_text(mut row, "text", .Some(text.clone()))
                         events.push(row)
                         continue
                     }
@@ -460,7 +670,10 @@ fn project_session_evidence(record: std.json.Value) -> Option<SessionEvidence> {
                     if ev_text(args, "message") is .Some(prose) {
                         if !failed {
                             let row = evidence_row(index, part, "tutor_text")
-                            add_text(mut row, "text", .Some(prose.clone()))
+                            ev_position(mut row, message.clone(), index, part)
+                            row.tool = .Some(name.clone())
+                            row.call_id = .Some(paired.calls[at].id.clone())
+                            ev_set_text(mut row, "text", .Some(prose.clone()))
                             events.push(row)
                         }
                     }
@@ -495,8 +708,21 @@ fn project_session_evidence(record: std.json.Value) -> Option<SessionEvidence> {
                     // The dismiss marker already records the skip.
                     if dismissed && json_get_plain(message, "provider") == .Some("synthetic") && json_get_plain(message, "model") == .Some("synthetic-conclude") { continue }
                     let row = evidence_row(result_index, 0u64, "outcome")
+                    ev_position(mut row, messages[result_index].clone(), result_index, 0u64)
+                    row.tool = .Some(name.clone())
+                    row.call_id = .Some(paired.calls[at].id.clone())
+                    row.outcome = outcome.clone()
+                    match active {
+                        .Some { value: pose } => {
+                            row.pose_message_index = .Some(pose.owner)
+                            row.pose_part_index = .Some(pose.part)
+                        },
+                        .None => {},
+                    }
                     if !dismissed {
-                        add_text(mut row, "text", ev_text(args, "verdict"))
+                        ev_set_text(mut row, "text", ev_text(args, "verdict"))
+                        row.rung = ev_text(args, "rung")
+                        row.miss_class = ev_text(args, "missClass")
                         let solution: Option<str> = match active {
                             .Some { value } => value.solution.clone(),
                             .None => .None,
@@ -505,7 +731,9 @@ fn project_session_evidence(record: std.json.Value) -> Option<SessionEvidence> {
                             .Some { value } => .Some(value.clone()),
                             .None => ev_text(args, "solutionReveal"),
                         }
-                        add_text(mut row, "reveal_text", reveal)
+                        ev_set_text(mut row, "reveal_text", reveal)
+                    } else {
+                        row.dismissed = .Some(true)
                     }
                     result_rows.insert(result_index, row)
                     active = .None
@@ -516,9 +744,17 @@ fn project_session_evidence(record: std.json.Value) -> Option<SessionEvidence> {
                     .Some { value } => value.clone(),
                     .None => continue,
                 }
-                active = .Some(ActivePose { call_id: paired.calls[at].id.clone(), solution: ev_text(args, "modelSolution") })
+                active = .Some(ActivePose {
+                    call_id: paired.calls[at].id.clone(),
+                    solution: ev_text(args, "modelSolution"),
+                    owner: index,
+                    part,
+                })
                 let row = evidence_row(index, part, "problem")
-                add_text(mut row, "text", .Some(statement))
+                ev_position(mut row, message.clone(), index, part)
+                row.tool = .Some(name.clone())
+                row.call_id = .Some(paired.calls[at].id.clone())
+                ev_set_text(mut row, "text", .Some(statement))
                 events.push(row)
             }
         } else if role == "toolResult" {
@@ -529,17 +765,40 @@ fn project_session_evidence(record: std.json.Value) -> Option<SessionEvidence> {
             if custom == "practice-thinking" {
                 if ev_text(details, "text") is .Some(text) {
                     let row = evidence_row(index, 0u64, "work")
-                    add_text(mut row, "text", .Some(text.clone()))
+                    ev_position(mut row, message.clone(), index, 0u64)
+                    match active {
+                        .Some { value: pose } => {
+                            if ev_text(details, "problemCallId") is .Some(call_id) && pose.call_id == call_id {
+                                row.pose_message_index = .Some(pose.owner)
+                                row.pose_part_index = .Some(pose.part)
+                            }
+                        },
+                        .None => {},
+                    }
+                    ev_set_text(mut row, "text", .Some(text.clone()))
                     events.push(row)
                 }
             } else if custom == "problem-dismissed" {
                 if ev_text(details, "problemCallId") is .Some(call_id) {
-                    events.push(evidence_row(index, 0u64, "outcome"))
+                    let row = evidence_row(index, 0u64, "outcome")
+                    ev_position(mut row, message.clone(), index, 0u64)
+                    row.outcome = .Some("dismissed")
+                    row.dismissed = .Some(true)
                     let posed = match active {
                         .Some { value } => value.call_id == call_id,
                         .None => false,
                     }
+                    match active {
+                        .Some { value: pose } => {
+                            if posed {
+                                row.pose_message_index = .Some(pose.owner)
+                                row.pose_part_index = .Some(pose.part)
+                            }
+                        },
+                        .None => {},
+                    }
                     if posed { active = .None }
+                    events.push(row)
                 }
             }
         }
@@ -737,7 +996,11 @@ fn scan_rows(mut search: SessionSearch, id: str, title: Excerpt, rows: Vec<Evide
 }
 
 struct SavedSession {
+    id: str,
     title: str,
+    kind: str,
+    created_at: str,
+    updated_at: str,
     evidence: SessionEvidence,
 }
 
@@ -750,15 +1013,367 @@ fn is_session_id(id: str) -> bool {
     true
 }
 
-fn is_saved_time(text: str) -> bool {
-    try {
-        let _ = std.time.parse_rfc3339(text)?
-        true
-    } catch { std.Malformed { .. } => false }
+// ---- Date.parse-compatible timestamps for saved metadata ----
+
+fn ev_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn ev_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+fn ev_parse_uint(s: str, at: u64, count: u64) -> Option<i64> {
+    if at + count > s.len { return .None }
+    let v: i64 = 0i64
+    for i in 0..count {
+        let b = s.byte(at + i)
+        if !ev_digit(b) { return .None }
+        v = v * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(v)
+}
+
+fn ev_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = y - if m <= 2i64 { 1i64 } else { 0i64 }
+    let era = std.i64.div_floor(yy, 400i64)
+    let yoe = yy - era * 400i64
+    let mp = m + if m > 2i64 { -3i64 } else { 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+fn ev_valid_ms(ms: i64) -> bool {
+    ms >= -8640000000000000i64 && ms <= 8640000000000000i64
+}
+
+fn ev_zone_offset_secs(utc_ms: i64) -> i64 needs { std.sys.Clock } {
+    let cycle = 146097i64 * 86400000i64
+    let probe_ms: i64 = if utc_ms >= -9223372036854i64 && utc_ms <= 9223372036854i64 {
+        utc_ms
+    } else {
+        let r = ((utc_ms % cycle) + cycle) % cycle
+        if r > 9223372036854i64 { r - cycle } else { r }
+    }
+    let ts = std.time.Timestamp { ns: probe_ms * 1000000i64 }
+    try { std.sys.Clock.zone_offset(ts)? } catch { std.sys.IoError { .. } => 0i64 }
+}
+
+fn ev_local_to_utc_ms(wall_ms: i64) -> i64 needs { std.sys.Clock } {
+    let off1 = ev_zone_offset_secs(wall_ms)
+    let guess1 = wall_ms - off1 * 1000i64
+    let off2 = ev_zone_offset_secs(guess1)
+    if off2 == off1 { guess1 } else { wall_ms - off2 * 1000i64 }
+}
+
+fn ev_make_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, ms: i64) -> i64 {
+    let days = ev_days_from_civil(year, month, 1i64) + (day - 1i64)
+    days * 86400000i64 + hour * 3600000i64 + minute * 60000i64 + second * 1000i64 + ms
+}
+
+struct EvTime {
+    hour: i64,
+    minute: i64,
+    second: i64,
+    ms: i64,
+    at: u64,
+}
+
+fn ev_parse_time(s: str, start: u64) -> Option<EvTime> {
+    let hour: i64 = match ev_parse_uint(s, start, 2u64) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    let pos = start + 2u64
+    if pos >= s.len || s.byte(pos) != 58u8 { return .None }
+    pos += 1u64
+    let minute: i64 = match ev_parse_uint(s, pos, 2u64) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    pos += 2u64
+    let second: i64 = 0i64
+    let ms: i64 = 0i64
+    if pos < s.len && s.byte(pos) == 58u8 {
+        pos += 1u64
+        second = match ev_parse_uint(s, pos, 2u64) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        pos += 2u64
+        if pos < s.len && s.byte(pos) == 46u8 {
+            pos += 1u64
+            let digits: u64 = 0u64
+            let d0: i64 = 0i64
+            let d1: i64 = 0i64
+            let d2: i64 = 0i64
+            while pos < s.len && ev_digit(s.byte(pos)) {
+                let d = (s.byte(pos) - 48u8).to_i64()
+                if digits == 0u64 { d0 = d } else if digits == 1u64 { d1 = d } else if digits == 2u64 { d2 = d }
+                digits += 1u64
+                pos += 1u64
+            }
+            if digits == 0u64 { return .None }
+            ms = d0 * 100i64 + d1 * 10i64 + d2
+        }
+    }
+    if minute < 0i64 || minute > 59i64 || second < 0i64 || second > 59i64 || hour < 0i64 || hour > 24i64 { return .None }
+    if hour == 24i64 && (minute != 0i64 || second != 0i64 || ms != 0i64) { return .None }
+    .Some(EvTime { hour, minute, second, ms, at: pos })
+}
+
+fn ev_parse_offset(s: str, start: u64) -> Option<(i64, u64)> {
+    if start >= s.len { return .None }
+    let neg = s.byte(start) == 45u8
+    let pos = start + 1u64
+    let hh: i64 = match ev_parse_uint(s, pos, 2u64) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    pos += 2u64
+    let mm: i64 = if pos < s.len && s.byte(pos) == 58u8 {
+        pos += 1u64
+        let v: i64 = match ev_parse_uint(s, pos, 2u64) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        pos += 2u64
+        v
+    } else {
+        let v: i64 = match ev_parse_uint(s, pos, 2u64) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        pos += 2u64
+        v
+    }
+    if hh > 23i64 || mm > 59i64 { return .None }
+    let secs = hh * 3600i64 + mm * 60i64
+    .Some((if neg { -secs } else { secs }, pos))
+}
+
+fn ev_finish_time(s: str, pos: u64, year: i64, month: i64, day: i64, time: EvTime) -> Option<i64> needs { std.sys.Clock } {
+    let n = s.len
+    let offset: Option<i64> = .None
+    if pos == n {
+        offset = .None
+    } else {
+        let c = s.byte(pos)
+        if c == 90u8 || c == 122u8 {
+            if pos + 1u64 != n { return .None }
+            offset = .Some(0i64)
+        } else if c == 43u8 || c == 45u8 {
+            let parsed = match ev_parse_offset(s, pos) {
+                .Some { value } => value,
+                .None => return .None,
+            }
+            if parsed.1 != n { return .None }
+            offset = .Some(parsed.0)
+        } else {
+            return .None
+        }
+    }
+    let wall = ev_make_ms(year, month, day, time.hour, time.minute, time.second, time.ms)
+    let utc: i64 = match offset {
+        .Some { value: off } => wall - off * 1000i64,
+        .None => ev_local_to_utc_ms(wall),
+    }
+    if !ev_valid_ms(utc) { return .None }
+    .Some(utc)
+}
+
+fn ev_month_name(token: str) -> Option<i64> {
+    if token.len < 3u64 { return .None }
+    let a = std.text.ascii_lower(token.byte(0))
+    let b = std.text.ascii_lower(token.byte(1))
+    let c = std.text.ascii_lower(token.byte(2))
+    if a == 'j' && b == 'a' && c == 'n' { return .Some(1i64) }
+    if a == 'f' && b == 'e' && c == 'b' { return .Some(2i64) }
+    if a == 'm' && b == 'a' && c == 'r' { return .Some(3i64) }
+    if a == 'a' && b == 'p' && c == 'r' { return .Some(4i64) }
+    if a == 'm' && b == 'a' && c == 'y' { return .Some(5i64) }
+    if a == 'j' && b == 'u' && c == 'n' { return .Some(6i64) }
+    if a == 'j' && b == 'u' && c == 'l' { return .Some(7i64) }
+    if a == 'a' && b == 'u' && c == 'g' { return .Some(8i64) }
+    if a == 's' && b == 'e' && c == 'p' { return .Some(9i64) }
+    if a == 'o' && b == 'c' && c == 't' { return .Some(10i64) }
+    if a == 'n' && b == 'o' && c == 'v' { return .Some(11i64) }
+    if a == 'd' && b == 'e' && c == 'c' { return .Some(12i64) }
+    .None
+}
+
+fn ev_parse_month_name(s: str) -> Option<i64> needs { std.sys.Clock } {
+    let n = s.len
+    let pos: u64 = 0u64
+    while pos < n && ev_alpha(s.byte(pos)) { pos += 1u64 }
+    if pos == 0u64 { return .None }
+    let month: i64 = match ev_month_name(s[0u64..pos].clone()) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    while pos < n && s.byte(pos) == 32u8 { pos += 1u64 }
+    if pos >= n || !ev_digit(s.byte(pos)) { return .None }
+    let day: i64 = (s.byte(pos) - 48u8).to_i64()
+    pos += 1u64
+    if pos < n && ev_digit(s.byte(pos)) {
+        day = day * 10i64 + (s.byte(pos) - 48u8).to_i64()
+        pos += 1u64
+    }
+    if day < 1i64 || day > 31i64 { return .None }
+    while pos < n && (s.byte(pos) == 32u8 || s.byte(pos) == 44u8) { pos += 1u64 }
+    let year: i64 = match ev_parse_uint(s, pos, 4u64) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    pos += 4u64
+    let time = EvTime { hour: 0i64, minute: 0i64, second: 0i64, ms: 0i64, at: pos }
+    if pos < n {
+        let c = s.byte(pos)
+        if c != 32u8 && c != 84u8 && c != 116u8 { return .None }
+        pos += 1u64
+        time = match ev_parse_time(s, pos) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+    }
+    ev_finish_time(s, time.at, year, month, day, time)
+}
+
+fn ev_parse_legacy(s: str) -> Option<i64> needs { std.sys.Clock } {
+    let n = s.len
+    if n == 0u64 { return .None }
+    if ev_alpha(s.byte(0)) { return ev_parse_month_name(s) }
+    let year: i64 = match ev_parse_uint(s, 0u64, 4u64) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    if n < 8u64 { return .None }
+    if s.byte(4u64) != 45u8 && s.byte(4u64) != 47u8 { return .None }
+    let pos: u64 = 5u64
+    if !ev_digit(s.byte(pos)) { return .None }
+    let month: i64 = (s.byte(pos) - 48u8).to_i64()
+    pos += 1u64
+    if pos < n && ev_digit(s.byte(pos)) {
+        month = month * 10i64 + (s.byte(pos) - 48u8).to_i64()
+        pos += 1u64
+    }
+    if pos >= n || (s.byte(pos) != 45u8 && s.byte(pos) != 47u8) { return .None }
+    pos += 1u64
+    if pos >= n || !ev_digit(s.byte(pos)) { return .None }
+    let day: i64 = (s.byte(pos) - 48u8).to_i64()
+    pos += 1u64
+    if pos < n && ev_digit(s.byte(pos)) {
+        day = day * 10i64 + (s.byte(pos) - 48u8).to_i64()
+        pos += 1u64
+    }
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 { return .None }
+    let time = EvTime { hour: 0i64, minute: 0i64, second: 0i64, ms: 0i64, at: pos }
+    if pos < n {
+        let c = s.byte(pos)
+        if c != 32u8 && c != 84u8 && c != 116u8 { return .None }
+        pos += 1u64
+        time = match ev_parse_time(s, pos) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+    }
+    ev_finish_time(s, time.at, year, month, day, time)
+}
+
+fn ev_date_parse_ms(s: str) -> Option<i64> needs { std.sys.Clock } {
+    let n = s.len
+    if n == 0u64 { return .None }
+    let pos: u64 = 0u64
+    let year: i64 = 0i64
+    let standard = false
+    let first = s.byte(0u64)
+    if (first == 43u8 || first == 45u8) && n >= 8u64 && s.byte(7u64) == 45u8 {
+        let digits: i64 = match ev_parse_uint(s, 1u64, 6u64) {
+            .Some { value } => value,
+            .None => return .None,
+        }
+        year = if first == 45u8 { -digits } else { digits }
+        pos = 8u64
+        standard = true
+    } else if n >= 4u64 {
+        match ev_parse_uint(s, 0u64, 4u64) {
+            .Some { value } => {
+                year = value
+                pos = 4u64
+                standard = true
+            },
+            .None => {},
+        }
+    }
+    if !standard { return ev_parse_legacy(s) }
+    if pos == n {
+        let ms = ev_make_ms(year, 1i64, 1i64, 0i64, 0i64, 0i64, 0i64)
+        if !ev_valid_ms(ms) { return .None }
+        return .Some(ms)
+    }
+    if pos + 1u64 == n && (s.byte(pos) | 32u8) == 122u8 {
+        let ms = ev_make_ms(year, 1i64, 1i64, 0i64, 0i64, 0i64, 0i64)
+        if !ev_valid_ms(ms) { return .None }
+        return .Some(ms)
+    }
+    if s.byte(pos) != 45u8 { return ev_parse_legacy(s) }
+    let mpos = pos + 1u64
+    let month: i64 = match ev_parse_uint(s, mpos, 2u64) {
+        .Some { value } => value,
+        .None => return ev_parse_legacy(s),
+    }
+    if month < 1i64 || month > 12i64 { return .None }
+    let p = mpos + 2u64
+    if p == n {
+        let ms = ev_make_ms(year, month, 1i64, 0i64, 0i64, 0i64, 0i64)
+        if !ev_valid_ms(ms) { return .None }
+        return .Some(ms)
+    }
+    if p + 1u64 == n && (s.byte(p) | 32u8) == 122u8 {
+        let ms = ev_make_ms(year, month, 1i64, 0i64, 0i64, 0i64, 0i64)
+        if !ev_valid_ms(ms) { return .None }
+        return .Some(ms)
+    }
+    if s.byte(p) != 45u8 { return .None }
+    let dpos = p + 1u64
+    let day: i64 = match ev_parse_uint(s, dpos, 2u64) {
+        .Some { value } => value,
+        .None => return ev_parse_legacy(s),
+    }
+    if day < 1i64 || day > 31i64 { return .None }
+    p = dpos + 2u64
+    if p == n {
+        let ms = ev_make_ms(year, month, day, 0i64, 0i64, 0i64, 0i64)
+        if !ev_valid_ms(ms) { return .None }
+        return .Some(ms)
+    }
+    let c = s.byte(p)
+    if c == 90u8 || c == 122u8 {
+        if p + 1u64 != n { return .None }
+        let ms = ev_make_ms(year, month, day, 0i64, 0i64, 0i64, 0i64)
+        if !ev_valid_ms(ms) { return .None }
+        return .Some(ms)
+    }
+    if c != 84u8 && c != 116u8 && c != 32u8 { return .None }
+    p += 1u64
+    let time: EvTime = match ev_parse_time(s, p) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    ev_finish_time(s, time.at, year, month, day, time)
+}
+
+fn ev_as_iso(value: Option<str>) -> Option<str> needs { std.sys.Clock } {
+    let raw: str = match value {
+        .Some { value } => value.clone(),
+        .None => return .None,
+    }
+    let ms: i64 = match ev_date_parse_ms(raw) {
+        .Some { value } => value,
+        .None => return .None,
+    }
+    try { .Some(iso_from_ms(ms)?) } catch { std.Malformed { .. } => .None }
 }
 
 // The record of one chat file; `None` counts it as skipped.
-fn read_saved_session(path: str, id: str) -> Option<SavedSession> needs { std.sys.Fs } {
+fn read_saved_session(path: str, id: str) -> Option<SavedSession> needs { std.sys.Fs, std.sys.Clock } {
     let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, SESSION_MAX_FILE_BYTES)? } catch {
         std.sys.IoError { .. } => return .None,
     }
@@ -773,20 +1388,45 @@ fn read_saved_session(path: str, id: str) -> Option<SavedSession> needs { std.sy
         .Some { value } => value.clone(),
         .None => return .None,
     }
-    if obj_get(record, "version") is .Some(_) {
-        let version: f64 = obj_get_f64(record, "version") ?? 0.0
-        if version != 1.0 && version != CURRENT_CHAT_VERSION.to_f64() { return .None }
+    if obj_get(record, "version") is .Some { value: version_value } {
+        let version: Option<i64> = json_safe_int(version_value)
+        match version {
+            .Some { value } => if value < 1i64 || value > CURRENT_CHAT_VERSION.to_i64() { return .None },
+            .None => return .None,
+        }
     }
-    if obj_get(record, "kind") is .Some(_) {
-        let kind: str = json_get_plain(record, "kind") ?? ""
-        if kind != "teach" && kind != "practice" { return .None }
+    let kind: str = match obj_get(record, "kind") {
+        .Some { value } => match value {
+            .Str { value: raw } => {
+                let k = decode_internal_str(raw)
+                if k != "teach" && k != "practice" { return .None }
+                k
+            },
+            _ => return .None,
+        },
+        .None => "teach".clone(),
     }
-    if !is_saved_time(json_get_plain(record, "createdAt") ?? "") || !is_saved_time(json_get_plain(record, "updatedAt") ?? "") { return .None }
+    let created_raw: Option<str> = match json_get_plain(record, "createdAt") {
+        .Some { value } => .Some(value.clone()),
+        .None => return .None,
+    }
+    let updated_raw: Option<str> = match json_get_plain(record, "updatedAt") {
+        .Some { value } => .Some(value.clone()),
+        .None => return .None,
+    }
+    let created_at: str = match ev_as_iso(created_raw) {
+        .Some { value } => value.clone(),
+        .None => return .None,
+    }
+    let updated_at: str = match ev_as_iso(updated_raw) {
+        .Some { value } => value.clone(),
+        .None => return .None,
+    }
     let evidence: SessionEvidence = match project_session_evidence(record) {
         .Some { value } => value.clone(),
         .None => return .None,
     }
-    .Some(SavedSession { title, evidence })
+    .Some(SavedSession { id: id.clone(), title, kind, created_at, updated_at, evidence })
 }
 
 fn search_compile(args: std.json.Value) -> std.Result<Regex, str> {

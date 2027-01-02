@@ -17,10 +17,6 @@ fn ts_error(result: ToolReturn) -> str {
     json_get_plain(first, "text") ?? ""
 }
 
-fn ts_ran(sql: str) -> ToolReturn {
-    ToolReturn.Json { value: json_str(sql) }
-}
-
 test "grep_sessions finds what the old search found" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.with_prefix("toolsessions")?
@@ -30,12 +26,7 @@ test "grep_sessions finds what the old search found" {
         assert ts_text(none).contains("\"sessions\":0")
         let fixture = tf_fixture("sessions.json")?
         let expected = tf_fixture("sessions-expected.json")?
-        let chats = chats_dir(base)
-        std.sys.Fs.make_dir_all(chats)?
-        for chat in json_items(obj_get(fixture, "chats") ?? std.json.Value.Null) {
-            let id = tf_plain(chat, "id")
-            std.sys.write_text(std.path.join(chats, "$id.json"), write_json_compact(chat))?
-        }
+        ts_write_chats(base, fixture)?
         let index: u64 = 0u64
         for args in json_items(obj_get(fixture, "cases") ?? std.json.Value.Null) {
             let want = list_at(expected, index) ?? std.json.Value.Null
@@ -52,15 +43,89 @@ test "grep_sessions finds what the old search found" {
     }
 }
 
-test "session tools register and query_sessions passes on only SELECT or WITH" {
-    let registry = ToolRegistry.new()
-    assert register_grep_sessions_tool(mut registry) is .Ok(_)
-    assert register_query_sessions_tool(mut registry) is .Ok(_)
-    assert registry.has("grep_sessions") && registry.has("query_sessions")
-    for sql in ["SELECT 1", "  -- c\n /* d */ with x as (select 1) select * from x"] {
-        assert ts_error(run_query_sessions_tool(tf_args("sql", sql), ts_ran)) == ""
+fn ts_write_chats(base: str, fixture: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let chats = chats_dir(base)
+    std.sys.Fs.make_dir_all(chats)?
+    for chat in json_items(obj_get(fixture, "chats") ?? std.json.Value.Null) {
+        let id = tf_plain(chat, "id")
+        std.sys.write_text(std.path.join(chats, "$id.json"), write_json_compact(chat))?
     }
-    for sql in ["DELETE FROM events", "PRAGMA table_info(events)", "SELECTX", "/* SELECT", "", "SELECT\0"] {
-        assert ts_error(run_query_sessions_tool(tf_args("sql", sql), ts_ran)) != ""
+}
+
+test "query_sessions matches the old query engine" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("querysessions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let empty = run_query_sessions_tool(base, tf_args("sql", "SELECT 1 AS one"))
+        assert ts_text(empty).contains("\"coverage\":{\"sessions\":0,\"skipped\":0,\"complete\":true}")
+        let fixture = tf_fixture("sessions.json")?
+        let expected = tf_fixture("queries-expected.json")?
+        ts_write_chats(base, fixture)?
+        let index: u64 = 0u64
+        for query in json_items(obj_get(fixture, "queries") ?? std.json.Value.Null) {
+            let sql: str = match query {
+                .Str { value } => decode_internal_str(value),
+                _ => "",
+            }
+            let want = list_at(expected, index) ?? std.json.Value.Null
+            let result = run_query_sessions_tool(base, tf_args("sql", sql))
+            let case = sql
+            if obj_get(want, "error") is .Some(_) {
+                std.test.assert_eq_str("case $index $case", ts_error(result), tf_plain(want, "error"))
+            } else {
+                std.test.assert_eq_str("case $index $case", ts_text(result), tf_plain(want, "text"))
+            }
+            index += 1u64
+        }
+        assert index == list_len(expected)
+    }
+}
+
+test "query_sessions refuses unsupported SQLite features clearly" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("querylimits")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        for sql in [
+            "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n<3) SELECT n FROM x",
+            "SELECT * FROM events RIGHT JOIN sessions ON sessions.session_id=events.session_id",
+            "SELECT * FROM events FULL JOIN sessions ON sessions.session_id=events.session_id",
+            "SELECT * FROM events NATURAL JOIN sessions",
+            "SELECT json_group_array(text) FROM events",
+            "SELECT json_group_object('a', text) FROM events",
+            "SELECT json_pretty('{}')",
+            "SELECT jsonb('{}')",
+            "SELECT group_concat(text ORDER BY message_index) FROM events",
+            "SELECT string_agg(text, ',' ORDER BY message_index) FROM events",
+            "SELECT session_id FROM events e WHERE EXISTS (SELECT 1 FROM events x WHERE x.session_id=e.session_id AND x.message_index=e.message_index+1)",
+            "SELECT * FROM json_each",
+            "SELECT * FROM main.json_each('[1]')",
+        ] {
+            let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql)))
+            assert message.contains("not supported") || message.contains("not authorized")
+            assert message != "Tool not found"
+        }
+    }
+}
+
+test "session tools register and query_sessions passes on only SELECT or WITH" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("querytool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let registry = ToolRegistry.new()
+        assert register_grep_sessions_tool(mut registry) is .Ok(_)
+        assert register_query_sessions_tool(mut registry) is .Ok(_)
+        assert registry.has("grep_sessions") && registry.has("query_sessions")
+        for sql in ["SELECT 1", "  -- c\n /* d */ with x as (select 1) select * from x"] {
+            assert ts_error(run_query_sessions_tool(base, tf_args("sql", sql))) == ""
+        }
+        for sql in ["DELETE FROM events", "PRAGMA table_info(events)", "SELECTX", "/* SELECT", ""] {
+            assert ts_error(run_query_sessions_tool(base, tf_args("sql", sql))) != ""
+        }
+        assert ts_error(run_query_sessions_tool(base, tf_args("sql", "SELECT\0"))) == "SQL must be text of at most 16384 UTF-8 bytes"
+        let huge = "SELECT 1${tf_repeat(" ", 20000)}"
+        assert ts_error(run_query_sessions_tool(base, tf_args("sql", huge))) == "SQL must be text of at most 16384 UTF-8 bytes"
     }
 }

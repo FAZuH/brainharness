@@ -1,39 +1,872 @@
 {
 	"chats": [
 		{
-			"id": "chat_a", "title": "Calculus", "createdAt": "2026-01-02T03:04:05.000Z", "updatedAt": "2026-01-03T03:04:05.000Z",
+			"id": "chat_a",
+			"title": "Calculus",
+			"createdAt": "2026-01-02T03:04:05.000Z",
+			"updatedAt": "2026-01-03T03:04:05.000Z",
 			"messages": [
-				{ "id": "m1", "role": "user", "content": "Explain the chain rule 😀 please", "timestamp": 1 },
-				{ "id": "m2", "role": "assistant", "content": [
-					{ "type": "thinking", "thinking": "chain hidden" },
-					{ "type": "text", "text": "The chain rule composes derivatives." },
-					{ "type": "toolCall", "id": "t1", "name": "quiz", "arguments": { "question": "What is the chain rule?", "details": "context chain", "options": [{ "label": "f'(g)g' chain", "value": "a" }, { "label": "other chain", "value": "b" }], "correctAnswer": "a", "explanation": "Because chain.", "type": "check", "nodeId": "n" } }
-				], "timestamp": 2 },
-				{ "id": "m3", "role": "toolResult", "toolName": "quiz", "toolCallId": "t1", "isError": false, "content": [], "details": { "kind": "quiz", "questionText": "What is the chain rule?", "answers": [{ "label": "other chain", "index": 2 }], "thinking": "I guessed chain", "correct": false, "options": [{ "label": "f'(g)g' chain", "index": 1 }] }, "timestamp": 3 },
-				{ "id": "m4", "role": "assistant", "content": [{ "type": "toolCall", "id": "t2", "name": "problem", "arguments": { "statement": "Differentiate sin(x^2) by the chain rule", "modelSolution": "2x cos chain" } }], "timestamp": 4 },
-				{ "id": "m5", "role": "toolResult", "toolName": "problem", "toolCallId": "t2", "isError": false, "content": [], "timestamp": 5 },
-				{ "id": "m6", "role": "custom", "customType": "practice-thinking", "details": { "problemCallId": "t2", "text": "outer then inner chain" }, "timestamp": 6 },
-				{ "id": "m7", "role": "assistant", "content": [{ "type": "toolCall", "id": "t3", "name": "conclude", "arguments": { "verdict": "Good chain work", "outcome": "solved" } }], "timestamp": 7 },
-				{ "id": "m8", "role": "toolResult", "toolName": "conclude", "toolCallId": "t3", "isError": false, "content": [], "timestamp": 8 },
-				{ "id": "m9", "role": "assistant", "stopReason": "aborted", "content": [{ "type": "toolCall", "id": "t4", "name": "problem", "arguments": { "statement": "aborted chain" } }], "timestamp": 9 }
+				{
+					"id": "m1",
+					"role": "user",
+					"content": "Explain the chain rule 😀 please",
+					"timestamp": 1
+				},
+				{
+					"id": "m2",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "chain hidden"
+						},
+						{
+							"type": "text",
+							"text": "The chain rule composes derivatives."
+						},
+						{
+							"type": "toolCall",
+							"id": "t1",
+							"name": "quiz",
+							"arguments": {
+								"question": "What is the chain rule?",
+								"details": "context chain",
+								"options": [
+									{
+										"label": "f'(g)g' chain",
+										"value": "a"
+									},
+									{
+										"label": "other chain",
+										"value": "b"
+									}
+								],
+								"correctAnswer": "a",
+								"explanation": "Because chain.",
+								"type": "check",
+								"nodeId": "n"
+							}
+						}
+					],
+					"timestamp": 2
+				},
+				{
+					"id": "m3",
+					"role": "toolResult",
+					"toolName": "quiz",
+					"toolCallId": "t1",
+					"isError": false,
+					"content": [],
+					"details": {
+						"kind": "quiz",
+						"questionText": "What is the chain rule?",
+						"answers": [
+							{
+								"label": "other chain",
+								"index": 2
+							}
+						],
+						"thinking": "I guessed chain",
+						"correct": false,
+						"options": [
+							{
+								"label": "f'(g)g' chain",
+								"index": 1
+							}
+						]
+					},
+					"timestamp": 3
+				},
+				{
+					"id": "m4",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "toolCall",
+							"id": "t2",
+							"name": "problem",
+							"arguments": {
+								"statement": "Differentiate sin(x^2) by the chain rule",
+								"modelSolution": "2x cos chain"
+							}
+						}
+					],
+					"timestamp": 4
+				},
+				{
+					"id": "m5",
+					"role": "toolResult",
+					"toolName": "problem",
+					"toolCallId": "t2",
+					"isError": false,
+					"content": [],
+					"timestamp": 5
+				},
+				{
+					"id": "m6",
+					"role": "custom",
+					"customType": "practice-thinking",
+					"details": {
+						"problemCallId": "t2",
+						"text": "outer then inner chain"
+					},
+					"timestamp": 6
+				},
+				{
+					"id": "m7",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "toolCall",
+							"id": "t3",
+							"name": "conclude",
+							"arguments": {
+								"verdict": "Good chain work",
+								"outcome": "solved"
+							}
+						}
+					],
+					"timestamp": 7
+				},
+				{
+					"id": "m8",
+					"role": "toolResult",
+					"toolName": "conclude",
+					"toolCallId": "t3",
+					"isError": false,
+					"content": [],
+					"timestamp": 8
+				},
+				{
+					"id": "m9",
+					"role": "assistant",
+					"stopReason": "aborted",
+					"content": [
+						{
+							"type": "toolCall",
+							"id": "t4",
+							"name": "problem",
+							"arguments": {
+								"statement": "aborted chain"
+							}
+						}
+					],
+					"timestamp": 9
+				}
 			],
 			"sideChats": [
-				{ "id": "s1", "anchor": { "messageId": "m2" }, "messages": [
-					{ "id": "s1a", "role": "user", "text": "side chain question", "at": "2026-01-02T03:04:05.000Z" },
-					{ "id": "s1b", "role": "assistant", "text": "a side answer" }
-				] }
+				{
+					"id": "s1",
+					"anchor": {
+						"messageId": "m2"
+					},
+					"messages": [
+						{
+							"id": "s1a",
+							"role": "user",
+							"text": "side chain question",
+							"at": "2026-01-02T03:04:05.000Z"
+						},
+						{
+							"id": "s1b",
+							"role": "assistant",
+							"text": "a side answer"
+						}
+					]
+				}
 			]
 		},
-		{ "id": "chat_b", "title": "Long chain", "createdAt": "2026-02-02T00:00:00.000Z", "updatedAt": "2026-02-02T00:00:00.000Z",
-			"messages": [{ "id": "u", "role": "user", "content": [{ "type": "text", "text": "0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 NEEDLE 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789" }] }] },
-		{ "id": "chat_c", "title": "Broken", "createdAt": "2026-02-02T00:00:00.000Z", "updatedAt": "2026-02-02T00:00:00.000Z", "messages": [{ "role": "user", "content": "chain" }] }
+		{
+			"id": "chat_b",
+			"title": "Long chain",
+			"createdAt": "2026-02-02T00:00:00.000Z",
+			"updatedAt": "2026-02-02T00:00:00.000Z",
+			"messages": [
+				{
+					"id": "u",
+					"role": "user",
+					"content": [
+						{
+							"type": "text",
+							"text": "0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 NEEDLE 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789"
+						}
+					]
+				}
+			]
+		},
+		{
+			"id": "chat_c",
+			"title": "Broken",
+			"createdAt": "2026-02-02T00:00:00.000Z",
+			"updatedAt": "2026-02-02T00:00:00.000Z",
+			"messages": [
+				{
+					"role": "user",
+					"content": "chain"
+				}
+			]
+		},
+		{
+			"id": "chat_p",
+			"title": "Practice derivatives",
+			"kind": "practice",
+			"version": 2,
+			"createdAt": "2026-01-02T03:04:05.000Z",
+			"updatedAt": "2026-01-03T03:04:05.000Z",
+			"messages": [
+				{
+					"id": "p1",
+					"role": "user",
+					"content": "Practice the chain rule",
+					"timestamp": 100
+				},
+				{
+					"id": "p2",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "text",
+							"text": "Let's start with a problem."
+						},
+						{
+							"type": "toolCall",
+							"id": "pc1",
+							"name": "problem",
+							"arguments": {
+								"statement": "Differentiate cos(x^2)",
+								"modelSolution": "-2x sin(x^2)"
+							}
+						}
+					],
+					"timestamp": 101
+				},
+				{
+					"id": "p3",
+					"role": "toolResult",
+					"toolName": "problem",
+					"toolCallId": "pc1",
+					"isError": false,
+					"content": [],
+					"timestamp": 102
+				},
+				{
+					"id": "p4",
+					"role": "custom",
+					"customType": "practice-thinking",
+					"details": {
+						"problemCallId": "pc1",
+						"text": "I used the chain rule"
+					},
+					"timestamp": 103
+				},
+				{
+					"id": "p5",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "toolCall",
+							"id": "pq1",
+							"name": "quiz",
+							"arguments": {
+								"question": "Derivative of sin(x^2)?",
+								"details": "Use the chain rule",
+								"options": [
+									{
+										"label": "2x cos(x^2)",
+										"value": "a"
+									},
+									{
+										"label": "cos(2x)",
+										"value": "b"
+									}
+								],
+								"correctAnswer": "a",
+								"explanation": "Chain rule.",
+								"type": "check",
+								"nodeId": "n2"
+							}
+						}
+					],
+					"timestamp": 104
+				},
+				{
+					"id": "p6",
+					"role": "toolResult",
+					"toolName": "quiz",
+					"toolCallId": "pq1",
+					"isError": false,
+					"content": [],
+					"details": {
+						"kind": "quiz",
+						"questionText": "Derivative of sin(x^2)?",
+						"text": "Because the derivative of x^2 is 2x.",
+						"answers": [
+							{
+								"label": "2x cos(x^2)",
+								"index": 1
+							}
+						],
+						"options": [
+							{
+								"label": "2x cos(x^2)",
+								"index": 1
+							},
+							{
+								"label": "cos(2x)",
+								"index": 2
+							}
+						],
+						"optionOrder": {
+							"A": 1,
+							"B": 0
+						},
+						"other": "extra notes",
+						"thinking": "apply chain rule",
+						"readingThinking": "read the hint",
+						"correct": true,
+						"confidence": 80,
+						"explanation": "Chain rule.",
+						"answeredAt": "2026-01-02T03:04:05.000Z"
+					},
+					"timestamp": 105
+				},
+				{
+					"id": "p7",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "text",
+							"text": "Good work."
+						},
+						{
+							"type": "toolCall",
+							"id": "pp2",
+							"name": "problem",
+							"arguments": {
+								"statement": "Differentiate tan(x)",
+								"modelSolution": "sec^2(x)"
+							}
+						},
+						{
+							"type": "toolCall",
+							"id": "pc2",
+							"name": "conclude",
+							"arguments": {
+								"verdict": "Solved",
+								"outcome": "solved",
+								"rung": "hint2",
+								"missClass": "sign"
+							}
+						}
+					],
+					"timestamp": 106
+				},
+				{
+					"id": "p8",
+					"role": "toolResult",
+					"toolName": "problem",
+					"toolCallId": "pp2",
+					"isError": false,
+					"content": [],
+					"timestamp": 107
+				},
+				{
+					"id": "p9",
+					"role": "toolResult",
+					"toolName": "conclude",
+					"toolCallId": "pc2",
+					"isError": false,
+					"content": [],
+					"timestamp": 108
+				},
+				{
+					"id": "p10",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "toolCall",
+							"id": "pq2",
+							"name": "quiz",
+							"arguments": {
+								"question": "Skipped question?",
+								"details": "skip",
+								"options": [
+									{
+										"label": "yes",
+										"value": "y"
+									},
+									{
+										"label": "no",
+										"value": "n"
+									}
+								],
+								"correctAnswer": "y",
+								"explanation": "Yes.",
+								"type": "predict",
+								"nodeId": "n3"
+							}
+						}
+					],
+					"timestamp": 109
+				},
+				{
+					"id": "p11",
+					"role": "toolResult",
+					"toolName": "quiz",
+					"toolCallId": "pq2",
+					"isError": false,
+					"content": [],
+					"details": {
+						"kind": "quiz",
+						"questionText": "Skipped question?",
+						"dismissed": true
+					},
+					"timestamp": 110
+				},
+				{
+					"id": "p12",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "toolCall",
+							"id": "pe1",
+							"name": "explain",
+							"arguments": {
+								"question": "Why does the chain rule work?",
+								"correctAnswer": "It composes rates.",
+								"details": "free recall",
+								"type": "predict",
+								"nodeId": "n4"
+							}
+						}
+					],
+					"timestamp": 111
+				},
+				{
+					"id": "p13",
+					"role": "toolResult",
+					"toolName": "explain",
+					"toolCallId": "pe1",
+					"isError": false,
+					"content": [],
+					"details": {
+						"kind": "explain",
+						"questionText": "Why does the chain rule work?",
+						"text": "Because rates compose.",
+						"thinking": "inner times outer",
+						"readingThinking": "recalled",
+						"confidence": 50,
+						"correct": true
+					},
+					"timestamp": 112
+				},
+				{
+					"id": "p14",
+					"role": "assistant",
+					"stopReason": "aborted",
+					"content": [
+						{
+							"type": "toolCall",
+							"id": "px1",
+							"name": "problem",
+							"arguments": {
+								"statement": "Aborted problem"
+							}
+						}
+					],
+					"timestamp": 113
+				}
+			],
+			"sideChats": [
+				{
+					"id": "t1",
+					"anchor": {
+						"messageId": "p2",
+						"partId": "pc1",
+						"blockIndex": 0
+					},
+					"messages": [
+						{
+							"id": "t1a",
+							"role": "user",
+							"text": "What is a derivative?",
+							"at": "2026-01-02T03:04:05.000Z"
+						},
+						{
+							"id": "t1b",
+							"role": "assistant",
+							"text": "A rate of change.",
+							"at": "2026-01-02T03:05:05+0530"
+						},
+						{
+							"id": "t1c",
+							"role": "user",
+							"text": "pending side",
+							"at": "bad date",
+							"pending": true
+						}
+					]
+				},
+				{
+					"id": "t2",
+					"messages": [
+						{
+							"id": "t2a",
+							"role": "assistant",
+							"text": "second thread",
+							"at": "not a date"
+						}
+					]
+				}
+			]
+		},
+		{
+			"id": "chat_q",
+			"title": "Teach variants",
+			"createdAt": "2026-01-04T00:00:00.000Z",
+			"updatedAt": "2026-01-04T00:00:00.000Z",
+			"messages": [
+				{
+					"id": "q1",
+					"role": "user",
+					"content": [
+						{
+							"type": "text",
+							"text": "First part"
+						},
+						{
+							"type": "image",
+							"data": "x",
+							"mimeType": "image/png"
+						},
+						{
+							"type": "text",
+							"text": "Second part"
+						}
+					],
+					"timestamp": 200
+				},
+				{
+					"id": "q2",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "toolCall",
+							"id": "qq1",
+							"name": "quiz",
+							"arguments": {
+								"question": "What is 2+2?",
+								"details": "simple",
+								"options": [
+									{
+										"label": "4",
+										"value": "4"
+									},
+									{
+										"label": "5",
+										"value": "5"
+									}
+								],
+								"correctAnswer": "4",
+								"explanation": "Arithmetic.",
+								"type": "check",
+								"nodeId": "n1"
+							}
+						}
+					],
+					"timestamp": 201
+				},
+				{
+					"id": "q3",
+					"role": "toolResult",
+					"toolName": "quiz",
+					"toolCallId": "qq1",
+					"isError": false,
+					"content": [],
+					"details": {
+						"kind": "quiz",
+						"questionText": "What is 2+2?",
+						"dontKnow": true
+					},
+					"timestamp": 202
+				},
+				{
+					"id": "q4",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "toolCall",
+							"id": "qe1",
+							"name": "explain",
+							"arguments": {
+								"question": "Why is the sky blue?",
+								"correctAnswer": "Rayleigh scattering.",
+								"type": "predict",
+								"nodeId": "n2"
+							}
+						}
+					],
+					"timestamp": 203
+				},
+				{
+					"id": "q5",
+					"role": "toolResult",
+					"toolName": "explain",
+					"toolCallId": "qe1",
+					"isError": false,
+					"content": [],
+					"details": {},
+					"timestamp": 204
+				},
+				{
+					"id": "q6",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "toolCall",
+							"id": "qs1",
+							"name": "send_to_user",
+							"arguments": {
+								"message": "Here is a hint."
+							}
+						}
+					],
+					"timestamp": 205
+				},
+				{
+					"id": "q7",
+					"role": "toolResult",
+					"toolName": "send_to_user",
+					"toolCallId": "qs1",
+					"isError": false,
+					"content": [],
+					"timestamp": 206
+				},
+				{
+					"id": "q8",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "toolCall",
+							"id": "qs2",
+							"name": "send_to_user",
+							"arguments": {
+								"message": "Failed hint."
+							}
+						}
+					],
+					"timestamp": 207
+				},
+				{
+					"id": "q9",
+					"role": "toolResult",
+					"toolName": "send_to_user",
+					"toolCallId": "qs2",
+					"isError": true,
+					"content": [],
+					"timestamp": 208
+				}
+			]
+		},
+		{
+			"id": "chat_date",
+			"title": "Date formats",
+			"createdAt": "2026-02-03",
+			"updatedAt": "2026-01-02T03:04:05+0530",
+			"messages": [
+				{
+					"id": "d1",
+					"role": "user",
+					"content": "date check",
+					"timestamp": 300
+				}
+			]
+		},
+		{
+			"id": "chat_long",
+			"title": "Long text",
+			"createdAt": "2026-03-01T00:00:00.000Z",
+			"updatedAt": "2026-03-01T00:00:00.000Z",
+			"messages": [
+				{
+					"id": "l1",
+					"role": "user",
+					"content": "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL END",
+					"timestamp": 400
+				},
+				{
+					"id": "l2",
+					"role": "assistant",
+					"content": [
+						{
+							"type": "text",
+							"text": "short"
+						}
+					],
+					"timestamp": 401
+				}
+			]
+		},
+		{
+			"id": "chat_skip_kind",
+			"title": "Skip kind",
+			"kind": "free",
+			"createdAt": "2026-01-01T00:00:00.000Z",
+			"updatedAt": "2026-01-01T00:00:00.000Z",
+			"messages": []
+		},
+		{
+			"id": "chat_skip_version",
+			"title": "Skip version",
+			"version": 3,
+			"createdAt": "2026-01-01T00:00:00.000Z",
+			"updatedAt": "2026-01-01T00:00:00.000Z",
+			"messages": []
+		},
+		{
+			"id": "chat_skip_date",
+			"title": "Skip date",
+			"createdAt": "not a date",
+			"updatedAt": "2026-01-01T00:00:00.000Z",
+			"messages": []
+		},
+		{
+			"id": "chat_skip_side",
+			"title": "Skip side",
+			"createdAt": "2026-01-01T00:00:00.000Z",
+			"updatedAt": "2026-01-01T00:00:00.000Z",
+			"messages": [],
+			"sideChats": "oops"
+		},
+		{
+			"id": "chat_skip_dup",
+			"title": "Skip duplicate",
+			"createdAt": "2026-01-01T00:00:00.000Z",
+			"updatedAt": "2026-01-01T00:00:00.000Z",
+			"messages": [
+				{
+					"id": "dup",
+					"role": "user",
+					"content": "a"
+				},
+				{
+					"id": "dup",
+					"role": "user",
+					"content": "b"
+				}
+			]
+		},
+		{
+			"id": "bad name",
+			"title": "Bad file name",
+			"createdAt": "2026-01-01T00:00:00.000Z",
+			"updatedAt": "2026-01-01T00:00:00.000Z",
+			"messages": []
+		}
 	],
 	"cases": [
-		{ "pattern": "chain" },
-		{ "pattern": "CHAIN", "ignoreCase": true, "context": 1, "limit": 4 },
-		{ "pattern": "chain", "session_id": "chat_a", "context": 2 },
-		{ "pattern": "NEEDLE" },
-		{ "pattern": "f'(g)", "literal": true },
-		{ "pattern": "(" }
+		{
+			"pattern": "chain"
+		},
+		{
+			"pattern": "CHAIN",
+			"ignoreCase": true,
+			"context": 1,
+			"limit": 4
+		},
+		{
+			"pattern": "chain",
+			"session_id": "chat_a",
+			"context": 2
+		},
+		{
+			"pattern": "NEEDLE"
+		},
+		{
+			"pattern": "f'(g)",
+			"literal": true
+		},
+		{
+			"pattern": "("
+		}
+	],
+	"queries": [
+		"SELECT * FROM sessions ORDER BY session_id",
+		"SELECT session_id,title,kind,created_at,updated_at FROM sessions WHERE kind='practice' ORDER BY session_id",
+		"SELECT * FROM events WHERE session_id='chat_a' ORDER BY message_index,part_index",
+		"SELECT * FROM events WHERE session_id='chat_p' ORDER BY message_index,part_index",
+		"SELECT * FROM events WHERE session_id='chat_q' ORDER BY message_index,part_index",
+		"SELECT * FROM side_messages ORDER BY session_id,thread_id,message_index",
+		"SELECT s.title,a.session_id,q.text AS question,a.at_ms,a.text AS answer,a.choices_json,a.thinking FROM events a JOIN events q ON q.session_id=a.session_id AND q.message_index=a.pose_message_index AND q.part_index=a.pose_part_index JOIN sessions s ON s.session_id=a.session_id WHERE a.kind='answer' AND a.dismissed IS NOT 1 AND (a.text IS NOT NULL OR a.choices_json IS NOT NULL OR a.thinking IS NOT NULL) AND q.text LIKE '%chain rule%' ORDER BY a.at_ms DESC LIMIT 10;",
+		"SELECT a.session_id, a.at_ms, q.message_index AS posed_at, a.message_index AS answered_at, a.correct, a.confidence, a.thinking, (SELECT count(*) FROM events p WHERE p.session_id=q.session_id AND p.kind='tutor_text' AND p.message_index<q.message_index AND p.text LIKE '%chain%') AS prior_cues, (SELECT count(*) FROM side_messages t WHERE t.session_id=a.session_id AND t.role='assistant' AND t.at_ms < a.at_ms) AS prior_side_replies FROM events a JOIN events q ON q.session_id=a.session_id AND q.message_index=a.pose_message_index AND q.part_index=a.pose_part_index WHERE a.kind='answer' AND q.text LIKE '%chain rule%' ORDER BY a.at_ms",
+		"WITH kinds AS (SELECT kind, count(*) AS n FROM events GROUP BY kind) SELECT kind, n FROM kinds ORDER BY n DESC, kind",
+		"SELECT e.session_id, e.kind, s.title FROM events e LEFT JOIN sessions s ON s.session_id = e.session_id WHERE e.session_id='chat_p' ORDER BY e.message_index, e.part_index",
+		"SELECT * FROM events CROSS JOIN sessions WHERE events.session_id='chat_q' AND sessions.session_id='chat_q' ORDER BY events.message_index LIMIT 5",
+		"SELECT s.session_id, e.kind FROM sessions s, events e WHERE s.session_id=e.session_id AND s.kind='practice' ORDER BY e.session_id, e.message_index, e.part_index",
+		"SELECT key, value, type, atom FROM json_each((SELECT options_json FROM events WHERE session_id='chat_p' AND kind='question' AND options_json IS NOT NULL LIMIT 1)) ORDER BY key",
+		"SELECT fullkey, path, type, value FROM json_tree((SELECT choices_json FROM events WHERE session_id='chat_p' AND kind='answer' AND choices_json IS NOT NULL LIMIT 1)) ORDER BY fullkey",
+		"SELECT json_extract(options_json, '$[0].label') AS first, json_array_length(options_json) AS n, json_type(options_json) AS t FROM events WHERE session_id='chat_p' AND kind='question' ORDER BY message_index",
+		"SELECT kind, count(*) AS n, min(message_index) AS first, max(message_index) AS last, group_concat(DISTINCT kind) AS kinds FROM events WHERE session_id='chat_p' GROUP BY kind HAVING count(*) > 0 ORDER BY kind",
+		"SELECT message_index, kind, row_number() OVER (PARTITION BY kind ORDER BY message_index) AS rn, lag(text) OVER (ORDER BY message_index) AS prev FROM events WHERE session_id='chat_p' ORDER BY message_index, part_index",
+		"SELECT session_id, substr(title, 1, 8) AS short, lower(title) AS low, upper(kind) AS up FROM sessions WHERE title GLOB '*chain*' OR title LIKE '%chain%' ORDER BY session_id",
+		"SELECT CAST('123' AS INTEGER) AS i, CAST('abc' AS REAL) AS r, typeof(NULL) AS t, unicode('😀') AS u, length('😀') AS l, octet_length('😀') AS b, printf('%05d', 42) AS p",
+		"SELECT date('2026-01-02T03:04:05.000Z') AS d, datetime('2026-01-02T03:04:05.000Z') AS dt, strftime('%Y-%m', '2026-01-02T03:04:05.000Z') AS ym, julianday('2026-01-02') AS jd, unixepoch('2026-01-02T00:00:00.000Z') AS ue",
+		"SELECT text FROM events WHERE session_id='chat_long' ORDER BY message_index, part_index",
+		"SELECT l.text, e.kind FROM events l, events e WHERE l.session_id='chat_long' ORDER BY e.session_id, e.message_index, e.part_index",
+		"SELECT a.session_id, b.session_id FROM events a, events b ORDER BY a.session_id, a.message_index, a.part_index, b.session_id, b.message_index, b.part_index",
+		"SELECT zeroblob(5000) AS b, x'00ff10' AS small, CAST('é😀' AS BLOB) AS t",
+		"SELECT 1.0 AS a, 0.1 AS b, 1e300 AS c, -0.0 AS d, 9007199254740993 AS big, -9007199254740991 AS safe",
+		"SELECT 'it''s' AS q, char(55296) AS lone, CAST(x'ff' AS TEXT) AS bad, 'a' || char(0) || 'b' AS nul",
+		"SELECT * FROM sqlite_master",
+		"SELECT * FROM pragma_table_info('events')",
+		"SELECT * FROM dbstat",
+		"SELECT sqlite_version()",
+		"SELECT soundex('x')",
+		"SELECT load_extension('x')",
+		"SELECT 1; SELECT 2",
+		"DELETE FROM events",
+		"PRAGMA table_info(events)",
+		"SELECT foo FROM events",
+		"SELECT * FROM nope",
+		"SELECT text FROM events WHERE text MATCH 'chain'",
+		"SELECT 'a' REGEXP 'b'",
+		"SELECT jsonb('{}')",
+		"SELECT * FROM temp.events",
+		"SELECT count(*) FROM sqlite_master",
+		"SELECT \"type\" FROM \"sqlite_master\"",
+		"SELECT * FROM [sqlite_master]",
+		"SELECT * FROM `sqlite_master`",
+		"SELECT * FROM main.\"sqlite_master\"",
+		"SELECT * FROM \"events\" ORDER BY session_id, message_index, part_index LIMIT 1",
+		"SELECT \"sqlite_version\"()",
+		"SELECT SQLITE_VERSION()",
+		"SELECT Soundex('x')",
+		"SELECT key, value, type, atom, parent, fullkey, path FROM json_each('[1,2]') ORDER BY key",
+		"SELECT key, value, type, atom, parent, fullkey, path FROM \"json_each\"('[1,2]') ORDER BY key",
+		"SELECT 1 -- trailing comment",
+		"/* c */ SeLeCt 1 AS one; -- done",
+		"SELECT '; DELETE FROM events' AS s",
+		"SELECT 1 /* ; */ AS one",
+		"WITH x AS (SELECT * FROM sqlite_master) SELECT * FROM x",
+		"SELECT * FROM events e JOIN sqlite_master s ON 1=1",
+		"SELECT * FROM \"pragma_table_info\"('events')",
+		"WITH x AS (SELECT 1) DELETE FROM events",
+		"WITH x AS (SELECT 1) INSERT INTO events(session_id,message_index,part_index,message_id,kind) VALUES ('a',0,0,'m','x')",
+		"WITH x AS (SELECT 1) VALUES (1)",
+		"SELECT * FROM sqlite_schema",
+		"SELECT * FROM temp.sqlite_temp_master",
+		"SELECT 1; /* x */ SELECT 2",
+		"SELECT xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx FROM events",
+		"SELECT ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff()",
+		"WITH events AS (SELECT 1 AS x) SELECT * FROM events",
+		"WITH sqlite_master AS (SELECT 1 AS x) SELECT * FROM sqlite_master",
+		"WITH \"x\" AS (SELECT 1 AS x) SELECT * FROM \"x\"",
+		"SELECT * FROM EVENTS WHERE session_id='chat_date'",
+		"SELECT * FROM pragma_table_xinfo",
+		"SELECT foo FROM sqlite_master",
+		"SELECT 1 FROM sqlite_master WHERE type='table'",
+		"SELECT * FROM pragma_nope",
+		"SELECT 1 AS é",
+		"SELECT \"é\" FROM (SELECT 1 AS \"é\")"
 	]
 }

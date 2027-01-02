@@ -1,0 +1,1312 @@
+namespace core
+
+// SQLite query screening and execution over the saved-session evidence
+// projection. bsqlite has no authorizer, so this file tokenizes the statement
+// and refuses anything the old read-only surface denied before handing a
+// screened SELECT to bsqlite.
+
+const SQ_MAX_SQL_BYTES: u64 = 16_384u64
+const SQ_MAX_ROWS: u64 = 100u64
+const SQ_MAX_CELL_BYTES: u64 = 2_048u64
+const SQ_MAX_RESULT_BYTES: u64 = 32_768u64
+const SQ_MAX_EVIDENCE_BYTES: u64 = 67_108_864u64
+const SQ_DEADLINE_MS: u64 = 5_000u64
+const SQ_SAFE_INT: i64 = 9_007_199_254_740_991i64
+
+const SQ_WHITELIST: str = "|abs|avg|ceil|ceiling|char|coalesce|concat|concat_ws|count|cume_dist|date|datetime|dense_rank|exp|first_value|floor|format|glob|group_concat|hex|if|ifnull|iif|instr|julianday|lag|last_value|lead|length|like|likelihood|likely|ln|log|log10|log2|lower|ltrim|max|min|mod|nth_value|ntile|nullif|octet_length|percent_rank|pow|power|printf|quote|radians|random|randomblob|rank|replace|round|row_number|rtrim|sign|sin|sinh|sqrt|strftime|string_agg|substr|substring|sum|tan|tanh|time|timediff|total|trim|trunc|typeof|unicode|unixepoch|unlikely|unhex|upper|zeroblob|acos|acosh|asin|asinh|atan|atan2|atanh|cos|cosh|degrees|pi|json|json_array|json_array_length|json_error_position|json_extract|json_group_array|json_group_object|json_insert|json_object|json_patch|json_pretty|json_quote|json_remove|json_replace|json_set|json_type|json_valid|"
+
+const SQ_UNSUPPORTED_WHITELIST: str = "|json_group_array|json_group_object|json_pretty|"
+
+const SQ_DENIED_KNOWN: str = "|sqlite_version|sqlite_source_id|sqlite_compileoption_used|sqlite_compileoption_get|changes|total_changes|last_insert_rowid|load_extension|match|bm25|highlight|snippet|offsets|fts5|fts5_source_id|rtreecheck|geopoly_area|geopoly_bbox|geopoly_blob|geopoly_ccw|geopoly_contains_point|geopoly_convex_hull|geopoly_distance|geopoly_envelope|geopoly_equals|geopoly_fully_within|geopoly_geometry|geopoly_intersection|geopoly_is_closed|geopoly_is_empty|geopoly_is_filled|geopoly_json|geopoly_length|geopoly_overlap|geopoly_perimeter|geopoly_regular|geopoly_svg|geopoly_union|geopoly_within|geopoly_xform|geopoly_version|jsonb|jsonb_array|jsonb_extract|jsonb_insert|jsonb_object|jsonb_patch|jsonb_remove|jsonb_replace|jsonb_set|jsonb_group_array|jsonb_group_object|"
+
+const SQ_AGGREGATES: str = "|avg|count|group_concat|max|min|string_agg|sum|total|json_group_array|json_group_object|"
+
+const SQ_SYNTAX_CALL: str = "|cast|case|in|exists|values|select|from|where|having|on|and|or|not|when|then|else|as|using|order|group|by|limit|offset|union|except|intersect|distinct|all|over|filter|partition|rows|range|between|like|glob|is|collate|with|recursive|asc|desc|nulls|first|last|preceding|following|current|row|ties|no|others|exclude|window|join|left|right|full|inner|outer|cross|natural|indexed|do|returning|table|materialized|isnull|notnull|escape|binary|nocase|rtrim|"
+
+const SQ_KEYWORDS: str = "|select|from|where|group|by|having|order|limit|offset|union|except|intersect|all|distinct|values|with|recursive|as|not|materialized|asc|desc|nulls|first|last|over|partition|rows|range|preceding|following|current|row|between|when|then|else|end|case|cast|exists|in|is|null|true|false|and|or|isnull|notnull|like|glob|escape|collate|filter|window|indexed|ties|no|others|exclude|do|returning|table|join|left|right|full|inner|outer|cross|natural|on|using|into|set|insert|update|delete|replace|create|drop|alter|pragma|attach|detach|explain|analyze|vacuum|begin|commit|rollback|savepoint|release|"
+
+const SQ_BASE_COLUMNS: str = "|session_id|title|kind|created_at|updated_at|message_index|part_index|message_id|at_ms|text|context|tool|call_id|node_id|question_type|pose_message_index|pose_part_index|options_json|choices_json|other_text|thinking|reading_thinking|correct|dont_know|dismissed|confidence|reveal_text|outcome|rung|miss_class|thread_id|role|anchor_message_id|anchor_part_id|anchor_block_index|key|value|type|atom|id|parent|fullkey|path|json|root|"
+
+@derive(Copy, std.Eq)
+enum SqKind { Word, String, Number, Punct, Other }
+
+struct SqToken {
+    kind: SqKind,
+    text: str,
+    upper: str,
+    quoted: bool,
+    start: u64,
+    end: u64,
+}
+
+fn sq_ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+fn sq_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn sq_upper(s: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..s.len() {
+        out.push_byte(sq_ascii_upper_byte(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn sq_lower(s: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..s.len() {
+        out.push_byte(sq_ascii_lower_byte(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn sq_word_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8 || b >= 0x80u8
+}
+
+fn sq_word_continue(b: u8) -> bool {
+    sq_word_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+fn sq_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn sq_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn sq_push_token(mut out: Vec<SqToken>, kind: SqKind, text: str, quoted: bool, start: u64, end: u64) {
+    out.push(SqToken { kind: kind.clone(), text: text.clone(), upper: sq_upper(text), quoted, start, end })
+}
+
+fn sq_tokenize(sql: str) -> Vec<SqToken> {
+    let out: Vec<SqToken> = Vec.new()
+    let n: u64 = sql.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = sql.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+            i += 1u64
+            continue
+        }
+        if b == 0xefu8 && i + 2u64 < n && sql.byte(i + 1u64) == 0xbbu8 && sql.byte(i + 2u64) == 0xbfu8 {
+            i += 3u64
+            continue
+        }
+        if b == 45u8 && i + 1u64 < n && sql.byte(i + 1u64) == 45u8 {
+            i += 2u64
+            while i < n && sql.byte(i) != 10u8 { i += 1u64 }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && sql.byte(i + 1u64) == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(sql.byte(i) == 42u8 && sql.byte(i + 1u64) == 47u8) { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        let start: u64 = i
+        if b == 39u8 {
+            i += 1u64
+            while i < n {
+                if sql.byte(i) == 39u8 {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == 39u8 { i += 2u64 } else { i += 1u64; break }
+                } else { i += 1u64 }
+            }
+            sq_push_token(mut out, SqKind.String, "", false, start, i)
+            continue
+        }
+        if b == 34u8 || b == 96u8 {
+            let quote: u8 = b
+            let text: Vec<u8> = Vec.new()
+            i += 1u64
+            while i < n {
+                let c: u8 = sql.byte(i)
+                if c == quote {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == quote {
+                        text.push_byte(quote)
+                        i += 2u64
+                    } else { i += 1u64; break }
+                } else { text.push_byte(c); i += 1u64 }
+            }
+            sq_push_token(mut out, SqKind.Word, std.text.from_utf8_lossy(text), true, start, i)
+            continue
+        }
+        if b == 91u8 {
+            let text: Vec<u8> = Vec.new()
+            i += 1u64
+            while i < n && sql.byte(i) != 93u8 {
+                text.push_byte(sql.byte(i))
+                i += 1u64
+            }
+            if i < n { i += 1u64 }
+            sq_push_token(mut out, SqKind.Word, std.text.from_utf8_lossy(text), true, start, i)
+            continue
+        }
+        if sq_digit(b) || (b == 46u8 && i + 1u64 < n && sq_digit(sql.byte(i + 1u64))) {
+            if b == 48u8 && i + 1u64 < n && (sql.byte(i + 1u64) == 120u8 || sql.byte(i + 1u64) == 88u8) {
+                i += 2u64
+                while i < n && sq_hex_digit(sql.byte(i)) { i += 1u64 }
+            } else {
+                if b == 46u8 { i += 1u64 }
+                while i < n && sq_digit(sql.byte(i)) { i += 1u64 }
+                if i < n && sql.byte(i) == 46u8 {
+                    i += 1u64
+                    while i < n && sq_digit(sql.byte(i)) { i += 1u64 }
+                }
+                if i < n && (sql.byte(i) == 101u8 || sql.byte(i) == 69u8) {
+                    let save: u64 = i
+                    i += 1u64
+                    if i < n && (sql.byte(i) == 43u8 || sql.byte(i) == 45u8) { i += 1u64 }
+                    if i < n && sq_digit(sql.byte(i)) {
+                        while i < n && sq_digit(sql.byte(i)) { i += 1u64 }
+                    } else {
+                        i = save
+                    }
+                }
+            }
+            sq_push_token(mut out, SqKind.Number, sql[start..i].clone(), false, start, i)
+            continue
+        }
+        if sq_word_start(b) {
+            i += 1u64
+            while i < n && sq_word_continue(sql.byte(i)) { i += 1u64 }
+            sq_push_token(mut out, SqKind.Word, sql[start..i].clone(), false, start, i)
+            continue
+        }
+        if b == 40u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 46u8 || b == 42u8 {
+            i += 1u64
+            sq_push_token(mut out, SqKind.Punct, sql[start..i].clone(), false, start, i)
+            continue
+        }
+        i += 1u64
+        sq_push_token(mut out, SqKind.Other, sql[start..i].clone(), false, start, i)
+    }
+    out
+}
+
+fn sq_is_punct(t: SqToken, p: str) -> bool {
+    if !(t.kind is SqKind.Punct) { return false }
+    t.text == p
+}
+
+fn sq_is_word(t: SqToken, kw: str) -> bool {
+    if !(t.kind is SqKind.Word) || t.quoted { return false }
+    t.upper == kw
+}
+
+fn sq_name_in(list: str, name: str) -> bool {
+    if name.contains("|") { return false }
+    list.contains("|${name}|")
+}
+
+fn sq_known_column(name: str) -> bool {
+    sq_name_in(SQ_BASE_COLUMNS, sq_lower(name))
+}
+
+fn sq_match_paren(tokens: Vec<SqToken>, open: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let i: u64 = open
+    while i < tokens.len() {
+        let t = tokens[i]
+        if sq_is_punct(t, "(") { depth += 1u64 }
+        else if sq_is_punct(t, ")") {
+            if depth > 0u64 { depth -= 1u64 }
+            if depth == 0u64 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn sq_pragma_first_col(lower: str) -> Option<str> {
+    if lower == "pragma_table_info" || lower == "pragma_table_xinfo" { return .Some("cid") }
+    if lower == "pragma_index_list" { return .Some("seq") }
+    if lower == "pragma_index_info" || lower == "pragma_index_xinfo" { return .Some("seqno") }
+    if lower == "pragma_foreign_key_list" { return .Some("id") }
+    if lower == "pragma_foreign_key_check" { return .Some("table") }
+    if lower == "pragma_integrity_check" { return .Some("integrity_check") }
+    if lower == "pragma_quick_check" { return .Some("quick_check") }
+    if lower == "pragma_page_count" { return .Some("page_count") }
+    if lower == "pragma_page_size" { return .Some("page_size") }
+    if lower == "pragma_freelist_count" { return .Some("freelist_count") }
+    if lower == "pragma_database_list" { return .Some("seq") }
+    if lower == "pragma_table_list" { return .Some("schema") }
+    if lower == "pragma_collation_list" { return .Some("seq") }
+    if lower == "pragma_function_list" { return .Some("name") }
+    if lower == "pragma_module_list" { return .Some("name") }
+    if lower == "pragma_pragma_list" { return .Some("name") }
+    if lower == "pragma_compile_options" { return .Some("compile_options") }
+    if lower == "pragma_journal_mode" { return .Some("journal_mode") }
+    if lower == "pragma_auto_vacuum" { return .Some("auto_vacuum") }
+    if lower == "pragma_cache_size" { return .Some("cache_size") }
+    if lower == "pragma_encoding" { return .Some("encoding") }
+    if lower == "pragma_user_version" { return .Some("user_version") }
+    if lower == "pragma_schema_version" { return .Some("schema_version") }
+    if lower == "pragma_application_id" { return .Some("application_id") }
+    if lower == "pragma_data_version" { return .Some("data_version") }
+    if lower == "pragma_foreign_keys" { return .Some("foreign_keys") }
+    if lower == "pragma_secure_delete" { return .Some("secure_delete") }
+    if lower == "pragma_temp_store" { return .Some("temp_store") }
+    if lower == "pragma_locking_mode" { return .Some("locking_mode") }
+    if lower == "pragma_synchronous" { return .Some("synchronous") }
+    if lower == "pragma_wal_checkpoint" { return .Some("busy") }
+    .None
+}
+
+fn sq_denied_columns(relation: str) -> str {
+    if relation == "sqlite_master" || relation == "temp.sqlite_temp_master" {
+        return "|type|name|tbl_name|rootpage|sql|"
+    }
+    if relation == "dbstat" {
+        return "|name|path|pageno|pagetype|ncell|payload|unused|mx_payload|pgoffset|pgsize|"
+    }
+    if relation == "pragma_table_info" { return "|cid|name|type|notnull|dflt_value|pk|" }
+    if relation == "pragma_table_xinfo" { return "|cid|name|type|notnull|dflt_value|pk|hidden|" }
+    if relation == "pragma_index_list" { return "|seq|name|unique|origin|partial|" }
+    if relation == "pragma_index_info" { return "|seqno|cid|name|" }
+    if relation == "pragma_index_xinfo" { return "|seqno|cid|name|desc|coll|key|" }
+    if relation == "pragma_foreign_key_list" { return "|id|seq|table|from|to|on_update|on_delete|match|" }
+    if relation == "pragma_foreign_key_check" { return "|table|rowid|parent|fkid|" }
+    if relation == "pragma_table_list" { return "|schema|name|type|ncol|wr|strict|" }
+    if relation == "pragma_function_list" { return "|name|builtin|type|enc|narg|flags|" }
+    if relation == "pragma_module_list" { return "|name|" }
+    if relation == "pragma_pragma_list" { return "|name|" }
+    if relation == "pragma_collation_list" { return "|seq|name|" }
+    if relation == "pragma_database_list" { return "|seq|name|file|" }
+    if relation == "pragma_compile_options" { return "|compile_options|" }
+    if relation == "pragma_integrity_check" { return "|integrity_check|" }
+    if relation == "pragma_quick_check" { return "|quick_check|" }
+    if relation == "pragma_page_count" { return "|page_count|" }
+    if relation == "pragma_page_size" { return "|page_size|" }
+    if relation == "pragma_freelist_count" { return "|freelist_count|" }
+    if relation.starts_with("pragma_") {
+        match sq_pragma_first_col(relation) {
+            .Some { value: first } => return "|${first}|",
+            .None => return "|",
+        }
+    }
+    "|"
+}
+
+fn sq_first_column(cols: str) -> str {
+    let rest: str = cols[1u64..cols.len()].clone()
+    let at = rest.find("|") catch { NotFound => return rest.clone() }
+    rest[0u64..at].clone()
+}
+
+// Finds the SELECT that owns a FROM table reference (nearest at the same paren depth).
+fn sq_owner_select(tokens: Vec<SqToken>, table_index: u64) -> Option<u64> {
+    let depth: i64 = 0i64
+    let j: i64 = table_index.to_i64() - 1i64
+    while j >= 0i64 {
+        let t = tokens[j.to_u64()]
+        if sq_is_punct(t, ")") { depth += 1i64 }
+        else if sq_is_punct(t, "(") {
+            if depth > 0i64 { depth -= 1i64 }
+        } else if depth == 0i64 && sq_is_word(t, "SELECT") {
+            return .Some(j.to_u64())
+        }
+        j -= 1i64
+    }
+    .None
+}
+
+fn sq_owner_from(tokens: Vec<SqToken>, select_index: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let j: u64 = select_index + 1u64
+    while j < tokens.len() {
+        let t = tokens[j]
+        if sq_is_punct(t, "(") { depth += 1u64 }
+        else if sq_is_punct(t, ")") { if depth > 0u64 { depth -= 1u64 } }
+        else if depth == 0u64 && sq_is_word(t, "FROM") { return .Some(j) }
+        j += 1u64
+    }
+    .None
+}
+
+fn sq_word_is_alias_context(tokens: Vec<SqToken>, index: u64) -> bool {
+    if index == 0u64 { return false }
+    sq_is_word(tokens[index - 1u64], "AS")
+}
+
+// Builds the old authorizer-style denial for a table the old surface refused.
+fn sq_denied_table_error(tokens: Vec<SqToken>, table_index: u64, display: str, relation: str) -> str {
+    let cols: str = sq_denied_columns(relation)
+    let first: str = sq_first_column(cols)
+    let owner: Option<u64> = sq_owner_select(tokens, table_index)
+    let owner_index: u64 = match owner {
+        .Some { value } => value,
+        .None => 0u64,
+    }
+    let from_index: u64 = match sq_owner_from(tokens, owner_index) {
+        .Some { value } => value,
+        .None => tokens.len(),
+    }
+    // A top-level `*` in the select list expands to the relation's first column.
+    let depth: u64 = 0u64
+    let j: u64 = owner_index + 1u64
+    while j < from_index {
+        let t = tokens[j]
+        if sq_is_punct(t, "(") { depth += 1u64 }
+        else if sq_is_punct(t, ")") { if depth > 0u64 { depth -= 1u64 } }
+        else if depth == 0u64 && sq_is_punct(t, "*") {
+            return "access to ${display}.${first} is prohibited"
+        }
+        j += 1u64
+    }
+    // First explicit known column in the select list.
+    j = owner_index + 1u64
+    while j < from_index {
+        let t = tokens[j]
+        if t.kind is SqKind.Word && !sq_word_is_alias_context(tokens, j) {
+            if j + 2u64 < tokens.len() && sq_is_punct(tokens[j + 1u64], ".") && tokens[j + 2u64].kind is SqKind.Word {
+                let col_t = tokens[j + 2u64]
+                let col_lower = sq_lower(col_t.text)
+                if sq_name_in(cols, col_lower) {
+                    return "access to ${display}.${col_lower} is prohibited"
+                }
+                if !sq_name_in(SQ_KEYWORDS, col_lower) && !sq_known_column(col_lower) && !col_t.quoted {
+                    return "no such column: ${col_t.text}"
+                }
+                j += 3u64
+                continue
+            }
+            let lower = sq_lower(t.text)
+            if sq_name_in(cols, lower) {
+                return "access to ${display}.${lower} is prohibited"
+            }
+            let next_is_call = j + 1u64 < tokens.len() && sq_is_punct(tokens[j + 1u64], "(")
+            if !next_is_call && !sq_name_in(SQ_KEYWORDS, lower) && !sq_name_in(SQ_WHITELIST, lower) && !sq_known_column(lower) && !t.quoted {
+                return "no such column: ${t.text}"
+            }
+        }
+        j += 1u64
+    }
+    // Otherwise any referenced known column elsewhere in the query.
+    for k in 0..tokens.len() {
+        let t = tokens[k]
+        if t.kind is SqKind.Word && !sq_word_is_alias_context(tokens, k) {
+            let lower = sq_lower(t.text)
+            if sq_name_in(cols, lower) {
+                return "access to ${display}.${lower} is prohibited"
+            }
+        }
+    }
+    "not authorized"
+}
+
+fn sq_table_error(name: str, schema: str, tokens: Vec<SqToken>, table_index: u64, ctes: std.Set<str>) -> Option<str> {
+    let lower = sq_lower(name)
+    let schema_lower = sq_lower(schema)
+    if !schema.is_empty() && schema_lower != "main" {
+        if schema_lower == "temp" {
+            if lower == "sqlite_temp_master" || lower == "sqlite_temp_schema" {
+                return .Some(sq_denied_table_error(tokens, table_index, "temp.sqlite_temp_master", "temp.sqlite_temp_master"))
+            }
+            return .Some("no such table: ${schema}.${name}")
+        }
+        return .Some("no such table: ${schema}.${name}")
+    }
+    if ctes.contains(lower) { return .None }
+    if lower == "json_each" || lower == "json_tree" {
+        if schema_lower == "main" {
+            return .Some("Schema-qualified json_each/json_tree table functions are not supported by this SQLite engine; write ${lower}(...) without a schema")
+        }
+        if !(table_index + 1u64 < tokens.len() && sq_is_punct(tokens[table_index + 1u64], "(")) {
+            return .Some("Argument-less json_each/json_tree table functions are not supported by this SQLite engine; pass a JSON argument")
+        }
+        return .None
+    }
+    if lower == "sessions" || lower == "events" || lower == "side_messages" { return .None }
+    if lower == "sqlite_master" || lower == "sqlite_schema" {
+        return .Some(sq_denied_table_error(tokens, table_index, "sqlite_master", "sqlite_master"))
+    }
+    if lower == "sqlite_temp_master" || lower == "sqlite_temp_schema" {
+        return .Some(sq_denied_table_error(tokens, table_index, "temp.sqlite_temp_master", "temp.sqlite_temp_master"))
+    }
+    if lower == "dbstat" {
+        return .Some(sq_denied_table_error(tokens, table_index, "dbstat", "dbstat"))
+    }
+    if lower.starts_with("pragma_") {
+        match sq_pragma_first_col(lower) {
+            .Some { value: _first } => return .Some(sq_denied_table_error(tokens, table_index, lower, lower)),
+            .None => return .Some("no such table: ${name}"),
+        }
+    }
+    .Some("no such table: ${name}")
+}
+
+fn sq_join_unsupported(tokens: Vec<SqToken>, i: u64) -> bool {
+    let j: u64 = i + 1u64
+    while j < tokens.len() {
+        let t = tokens[j]
+        if t.kind is SqKind.Word && !t.quoted {
+            if t.upper == "JOIN" { return true }
+            if t.upper == "OUTER" || t.upper == "INNER" || t.upper == "LEFT" || t.upper == "RIGHT" || t.upper == "FULL" || t.upper == "CROSS" || t.upper == "NATURAL" {
+                j += 1u64
+                continue
+            }
+        }
+        return false
+    }
+    false
+}
+
+fn sq_screen_tables(tokens: Vec<SqToken>, ctes: std.Set<str>) -> Option<str> {
+    let from_stack: Vec<bool> = Vec.new()
+    from_stack.push(false)
+    let depth: u64 = 0u64
+    let expect_table: bool = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let t = tokens[i]
+        if sq_is_punct(t, "(") {
+            expect_table = false
+            depth += 1u64
+            from_stack.push(false)
+            i += 1u64
+            continue
+        }
+        if sq_is_punct(t, ")") {
+            expect_table = false
+            if depth > 0u64 {
+                depth -= 1u64
+                let _ = from_stack.pop() catch { NotFound => false }
+            }
+            i += 1u64
+            continue
+        }
+        if sq_is_punct(t, ",") {
+            if expect_table { expect_table = false }
+            else if from_stack[depth] { expect_table = true }
+            i += 1u64
+            continue
+        }
+        if sq_is_punct(t, ";") { i += 1u64; continue }
+        if t.kind is SqKind.Word {
+            if !t.quoted {
+                let up = t.upper
+                if up == "FROM" {
+                    from_stack[depth] = true
+                    expect_table = true
+                    i += 1u64
+                    continue
+                }
+                if up == "JOIN" {
+                    from_stack[depth] = true
+                    expect_table = true
+                    i += 1u64
+                    continue
+                }
+                if up == "WHERE" || up == "GROUP" || up == "HAVING" || up == "ORDER" || up == "LIMIT" || up == "UNION" || up == "EXCEPT" || up == "INTERSECT" || up == "WINDOW" || up == "RETURNING" || up == "VALUES" {
+                    from_stack[depth] = false
+                    expect_table = false
+                    i += 1u64
+                    continue
+                }
+                if up == "RIGHT" || up == "FULL" || up == "NATURAL" {
+                    if sq_join_unsupported(tokens.clone(), i) {
+                        return .Some("RIGHT, FULL and NATURAL joins are not supported by this SQLite engine; use LEFT, INNER, CROSS or comma joins")
+                    }
+                    i += 1u64
+                    continue
+                }
+            }
+            if expect_table {
+                expect_table = false
+                let schema: str = ""
+                let name: str = t.text.clone()
+                let name_index: u64 = i
+                if i + 2u64 < tokens.len() && sq_is_punct(tokens[i + 1u64], ".") && tokens[i + 2u64].kind is SqKind.Word {
+                    schema = t.text.clone()
+                    name = tokens[i + 2u64].text.clone()
+                    name_index = i + 2u64
+                }
+                match sq_table_error(name, schema, tokens.clone(), name_index, ctes.clone()) {
+                    .Some { value: message } => return .Some(message),
+                    .None => {},
+                }
+                i += 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn sq_call_has_order_by(tokens: Vec<SqToken>, open: u64) -> bool {
+    let close: u64 = match sq_match_paren(tokens.clone(), open) {
+        .Some { value } => value,
+        .None => return false,
+    }
+    let depth: u64 = 0u64
+    let j: u64 = open + 1u64
+    while j < close {
+        let t = tokens[j]
+        if sq_is_punct(t, "(") { depth += 1u64 }
+        else if sq_is_punct(t, ")") { if depth > 0u64 { depth -= 1u64 } }
+        else if depth == 0u64 && sq_is_word(t, "ORDER") && j + 1u64 < close && sq_is_word(tokens[j + 1u64], "BY") {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+fn sq_screen_functions(tokens: Vec<SqToken>, tvf_indices: Vec<u64>) -> Option<str> {
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.kind is SqKind.Word {
+            let lower = sq_lower(t.text)
+            let next_call = i + 1u64 < tokens.len() && sq_is_punct(tokens[i + 1u64], "(")
+            if next_call && !sq_name_in(SQ_SYNTAX_CALL, lower) {
+                if lower == "json_each" || lower == "json_tree" {
+                    let allowed = false
+                    for index in tvf_indices {
+                        if index == i { allowed = true }
+                    }
+                    if !allowed { return .Some("no such function: ${t.text}") }
+                } else if sq_name_in(SQ_WHITELIST, lower) {
+                    if sq_name_in(SQ_UNSUPPORTED_WHITELIST, lower) {
+                        return .Some("Function ${t.text} is not supported by this SQLite engine; use group_concat, json_object or json_array instead")
+                    }
+                    if sq_name_in(SQ_AGGREGATES, lower) && sq_call_has_order_by(tokens.clone(), i + 1u64) {
+                        return .Some("ORDER BY inside aggregate functions is not supported by this SQLite engine; sort the rows in a subquery instead")
+                    }
+                } else if lower == "jsonb" || lower.starts_with("jsonb_") {
+                    return .Some("not authorized to use function: ${t.text}")
+                } else if sq_name_in(SQ_DENIED_KNOWN, lower) {
+                    return .Some("not authorized to use function: ${t.text}")
+                } else {
+                    return .Some("no such function: ${t.text}")
+                }
+            } else if !t.quoted && !next_call && (t.upper == "MATCH" || t.upper == "REGEXP") {
+                let prev_ok: bool = i > 0u64 && {
+                    let p = tokens[i - 1u64]
+                    if p.kind is SqKind.Word && !p.quoted && sq_name_in(SQ_KEYWORDS, sq_lower(p.text)) { false }
+                    else if p.kind is SqKind.Other || (p.kind is SqKind.Punct && (p.text == "(" || p.text == "," || p.text == "*")) { false }
+                    else { true }
+                }
+                if prev_ok {
+                    if t.upper == "MATCH" { return .Some("not authorized to use function: ${t.text}") }
+                    return .Some("no such function: ${t.text}")
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn sq_parse_with(tokens: Vec<SqToken>) -> (std.Set<str>, Option<str>) {
+    let ctes: std.Set<str> = std.Set.new()
+    if tokens.len() == 0u64 || !sq_is_word(tokens[0], "WITH") { return (ctes, .None) }
+    let i: u64 = 1u64
+    if i < tokens.len() && sq_is_word(tokens[i], "RECURSIVE") {
+        return (ctes, .Some("Recursive CTEs (WITH RECURSIVE) are not supported by this SQLite engine; use a non-recursive WITH or split the query"))
+    }
+    while i < tokens.len() {
+        if tokens[i].kind != SqKind.Word { break }
+        ctes.insert(sq_lower(tokens[i].text))
+        i += 1u64
+        if i < tokens.len() && sq_is_punct(tokens[i], "(") {
+            match sq_match_paren(tokens.clone(), i) {
+                .Some { value: close } => i = close + 1u64,
+                .None => break,
+            }
+        }
+        if !(i < tokens.len() && sq_is_word(tokens[i], "AS")) { break }
+        i += 1u64
+        if i < tokens.len() && sq_is_word(tokens[i], "NOT") { i += 1u64 }
+        if i < tokens.len() && sq_is_word(tokens[i], "MATERIALIZED") { i += 1u64 }
+        if !(i < tokens.len() && sq_is_punct(tokens[i], "(")) { break }
+        match sq_match_paren(tokens.clone(), i) {
+            .Some { value: close } => i = close + 1u64,
+            .None => break,
+        }
+        if i < tokens.len() && sq_is_punct(tokens[i], ",") {
+            i += 1u64
+            continue
+        }
+        break
+    }
+    if i < tokens.len() && tokens[i].kind is SqKind.Word && !tokens[i].quoted {
+        let up = tokens[i].upper
+        if up == "INSERT" || up == "UPDATE" || up == "DELETE" || up == "REPLACE" {
+            return (ctes, .Some("not authorized"))
+        }
+    }
+    (ctes, .None)
+}
+
+fn sq_screen(sql: str) -> Option<str> {
+    if sql.contains("\0") || sql.len() > SQ_MAX_SQL_BYTES {
+        return .Some("SQL must be text of at most 16384 UTF-8 bytes")
+    }
+    let tokens: Vec<SqToken> = sq_tokenize(sql)
+    if tokens.len() == 0u64 { return .Some("Expected one read-only SQLite SELECT or WITH statement") }
+    let first = tokens[0]
+    if !(sq_is_word(first, "SELECT") || sq_is_word(first, "WITH")) {
+        return .Some("Expected one read-only SQLite SELECT or WITH statement")
+    }
+    // One statement only; a trailing semicolon and comments are allowed.
+    let depth: u64 = 0u64
+    let ended: bool = false
+    for t in tokens {
+        if ended { return .Some("Expected just one SQL statement") }
+        if sq_is_punct(t, ";") {
+            if depth == 0u64 { ended = true }
+        } else if sq_is_punct(t, "(") { depth += 1u64 }
+        else if sq_is_punct(t, ")") { if depth > 0u64 { depth -= 1u64 } }
+    }
+    let parsed = sq_parse_with(tokens.clone())
+    let ctes = parsed.0
+    match parsed.1 {
+        .Some { value: message } => return .Some(message),
+        .None => {},
+    }
+    // Collect json_each/json_tree calls that appear as FROM/JOIN table sources.
+    let tvf_indices: Vec<u64> = Vec.new()
+    let depth2: u64 = 0u64
+    let from_stack: Vec<bool> = Vec.new()
+    from_stack.push(false)
+    let expect_table: bool = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let t = tokens[i]
+        if sq_is_punct(t, "(") {
+            expect_table = false
+            depth2 += 1u64
+            from_stack.push(false)
+            i += 1u64
+            continue
+        }
+        if sq_is_punct(t, ")") {
+            expect_table = false
+            if depth2 > 0u64 {
+                depth2 -= 1u64
+                let _ = from_stack.pop() catch { NotFound => false }
+            }
+            i += 1u64
+            continue
+        }
+        if sq_is_punct(t, ",") {
+            if expect_table { expect_table = false }
+            else if from_stack[depth2] { expect_table = true }
+            i += 1u64
+            continue
+        }
+        if t.kind is SqKind.Word {
+            if !t.quoted {
+                if t.upper == "FROM" || t.upper == "JOIN" {
+                    from_stack[depth2] = true
+                    expect_table = true
+                    i += 1u64
+                    continue
+                }
+                if t.upper == "WHERE" || t.upper == "GROUP" || t.upper == "HAVING" || t.upper == "ORDER" || t.upper == "LIMIT" || t.upper == "UNION" || t.upper == "EXCEPT" || t.upper == "INTERSECT" || t.upper == "WINDOW" || t.upper == "RETURNING" || t.upper == "VALUES" {
+                    from_stack[depth2] = false
+                    expect_table = false
+                    i += 1u64
+                    continue
+                }
+            }
+            if expect_table {
+                expect_table = false
+                let lower = sq_lower(t.text)
+                if lower == "json_each" || lower == "json_tree" {
+                    tvf_indices.push(i)
+                } else if i + 2u64 < tokens.len() && sq_is_punct(tokens[i + 1u64], ".") && tokens[i + 2u64].kind is SqKind.Word {
+                    let named = sq_lower(tokens[i + 2u64].text)
+                    if named == "json_each" || named == "json_tree" {
+                        tvf_indices.push(i + 2u64)
+                    }
+                }
+                i += 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    match sq_screen_tables(tokens.clone(), ctes) {
+        .Some { value: message } => return .Some(message),
+        .None => {},
+    }
+    sq_screen_functions(tokens, tvf_indices)
+}
+
+// --- query error mapping ---
+
+fn sq_slice_400(s: str) -> str {
+    if s.len() <= 400u64 { return s.clone() }
+    let out: str = ""
+    let units: u64 = 0u64
+    for c in std.text.chars(s) {
+        let u: u64 = if c > 0xffffu32 { 2u64 } else { 1u64 }
+        if units + u > 400u64 { break }
+        std.text.push_scalar(mut out, c)
+        units += u
+    }
+    out
+}
+
+fn sq_near_error(sql: str, at: u64) -> str {
+    let tokens = sq_tokenize(sql)
+    let chosen: Option<str> = .None
+    for t in tokens {
+        if t.start >= at || (t.start < at && t.end > at) {
+            chosen = .Some(t.text.clone())
+            break
+        }
+    }
+    match chosen {
+        .Some { value: tok } => {
+            if tok.is_empty() { "incomplete input".clone() } else { "near \"${tok}\": syntax error" }
+        },
+        .None => "incomplete input".clone(),
+    }
+}
+
+fn sq_unknown_column(sql: str) -> Option<str> {
+    let tokens = sq_tokenize(sql)
+    if tokens.len() == 0u64 || sq_is_word(tokens[0], "WITH") { return .None }
+    let aliases: std.Set<str> = std.Set.new()
+    for i in 0..tokens.len() {
+        if tokens[i].kind is SqKind.Word && !tokens[i].quoted && tokens[i].upper == "AS" && i + 1u64 < tokens.len() && tokens[i + 1u64].kind is SqKind.Word {
+            aliases.insert(sq_lower(tokens[i + 1u64].text))
+        }
+    }
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.kind is SqKind.Word {
+            let lower = sq_lower(t.text)
+            if !t.quoted && sq_name_in(SQ_KEYWORDS, lower) { i += 1u64; continue }
+            if i > 0u64 && sq_is_word(tokens[i - 1u64], "AS") { i += 1u64; continue }
+            if i + 1u64 < tokens.len() && sq_is_punct(tokens[i + 1u64], "(") { i += 1u64; continue }
+            if i + 2u64 < tokens.len() && sq_is_punct(tokens[i + 1u64], ".") && tokens[i + 2u64].kind is SqKind.Word {
+                let col = tokens[i + 2u64]
+                let cl = sq_lower(col.text)
+                if sq_known_column(cl) || (!col.quoted && sq_name_in(SQ_KEYWORDS, cl)) {
+                    i += 3u64
+                    continue
+                }
+                return .Some(col.text.clone())
+            }
+            if i > 0u64 && sq_is_punct(tokens[i - 1u64], ".") { i += 1u64; continue }
+            if lower == "sessions" || lower == "events" || lower == "side_messages" || lower == "json_each" || lower == "json_tree" || lower == "main" || lower == "temp" {
+                i += 1u64
+                continue
+            }
+            if aliases.contains(lower) { i += 1u64; continue }
+            if sq_known_column(lower) { i += 1u64; continue }
+            if sq_name_in(SQ_WHITELIST, lower) || sq_name_in(SQ_DENIED_KNOWN, lower) { i += 1u64; continue }
+            return .Some(t.text.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn sq_sql_error(e: bsqlite.Error, sql: str) -> str {
+    let message: str = match e {
+        .NotFound => match sq_unknown_column(sql) {
+            .Some { value: name } => "no such column: ${name}",
+            .None => "no such column".clone(),
+        },
+        .Ambiguous => "ambiguous column name".clone(),
+        .Unsupported => "This SQL feature is not supported by this SQLite engine; supported: non-recursive SELECT/WITH, LEFT/INNER/CROSS/comma joins, aggregates without ORDER BY inside, unqualified json_each/json_tree table functions, and plain per-row correlated SELECT projections".clone(),
+        .Sql { at } => sq_near_error(sql, at),
+        .Usage => "Expected just one SQL statement".clone(),
+        .ResourceLimit => "Query exceeds the resource limit".clone(),
+        .IntegerOverflow => "integer overflow".clone(),
+        .Constraint => "constraint failed".clone(),
+        .Busy => "database is locked".clone(),
+        .Io => "Could not prepare saved session evidence".clone(),
+        _ => bsqlite.error_text(e).clone(),
+    }
+    sq_slice_400(message)
+}
+
+// --- evidence database ---
+
+const SQ_SCHEMA: str = "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT, WITHOUT ROWID; CREATE TABLE events (session_id TEXT NOT NULL, message_index INTEGER NOT NULL, part_index INTEGER NOT NULL, message_id TEXT NOT NULL, at_ms INTEGER, kind TEXT NOT NULL, text TEXT, context TEXT, tool TEXT, call_id TEXT, node_id TEXT, question_type TEXT, pose_message_index INTEGER, pose_part_index INTEGER, options_json TEXT, choices_json TEXT, other_text TEXT, thinking TEXT, reading_thinking TEXT, correct INTEGER, dont_know INTEGER, dismissed INTEGER, confidence INTEGER, reveal_text TEXT, outcome TEXT, rung TEXT, miss_class TEXT, PRIMARY KEY (session_id, message_index, part_index)) STRICT, WITHOUT ROWID; CREATE TABLE side_messages (session_id TEXT NOT NULL, thread_id TEXT NOT NULL, message_index INTEGER NOT NULL, message_id TEXT NOT NULL, at_ms INTEGER, role TEXT NOT NULL, text TEXT NOT NULL, anchor_message_id TEXT, anchor_part_id TEXT, anchor_block_index INTEGER, PRIMARY KEY (session_id, thread_id, message_index)) STRICT, WITHOUT ROWID;"
+
+const SQ_INSERT_SESSION: str = "INSERT INTO sessions VALUES (?, ?, ?, ?, ?)"
+const SQ_INSERT_EVENT: str = "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+const SQ_INSERT_SIDE: str = "INSERT INTO side_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
+fn sq_opt_text(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some { value: s } => bsqlite.OwnedVal.text(s),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+fn sq_opt_int(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some { value: n } => bsqlite.OwnedVal.Int(n),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+fn sq_opt_u64(v: Option<u64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some { value: n } => bsqlite.OwnedVal.Int(n.to_i64()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+fn sq_opt_bool(v: Option<bool>) -> bsqlite.OwnedVal {
+    match v {
+        .Some { value: b } => bsqlite.OwnedVal.Int(if b { 1i64 } else { 0i64 }),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+fn sq_opt_len(v: Option<str>) -> u64 {
+    match v {
+        .Some { value: s } => s.len(),
+        .None => 0u64,
+    }
+}
+
+fn sq_event_values(id: str, row: EvidenceRow) -> (Vec<bsqlite.OwnedVal>, u64) {
+    let size: u64 = 128u64 + id.len() + row.message_id.len() + row.kind.len()
+        + sq_opt_len(row.text) + sq_opt_len(row.context) + sq_opt_len(row.tool) + sq_opt_len(row.call_id)
+        + sq_opt_len(row.node_id) + sq_opt_len(row.question_type) + sq_opt_len(row.options_json)
+        + sq_opt_len(row.choices_json) + sq_opt_len(row.other_text) + sq_opt_len(row.thinking)
+        + sq_opt_len(row.reading_thinking) + sq_opt_len(row.reveal_text) + sq_opt_len(row.outcome)
+        + sq_opt_len(row.rung) + sq_opt_len(row.miss_class)
+    let out: Vec<bsqlite.OwnedVal> = Vec.new()
+    out.push(bsqlite.OwnedVal.text(id))
+    out.push(bsqlite.OwnedVal.Int(row.message_index.to_i64()))
+    out.push(bsqlite.OwnedVal.Int(row.part_index.to_i64()))
+    out.push(bsqlite.OwnedVal.text(row.message_id))
+    out.push(sq_opt_int(row.at_ms))
+    out.push(bsqlite.OwnedVal.text(row.kind))
+    out.push(sq_opt_text(row.text))
+    out.push(sq_opt_text(row.context))
+    out.push(sq_opt_text(row.tool))
+    out.push(sq_opt_text(row.call_id))
+    out.push(sq_opt_text(row.node_id))
+    out.push(sq_opt_text(row.question_type))
+    out.push(sq_opt_u64(row.pose_message_index))
+    out.push(sq_opt_u64(row.pose_part_index))
+    out.push(sq_opt_text(row.options_json))
+    out.push(sq_opt_text(row.choices_json))
+    out.push(sq_opt_text(row.other_text))
+    out.push(sq_opt_text(row.thinking))
+    out.push(sq_opt_text(row.reading_thinking))
+    out.push(sq_opt_bool(row.correct))
+    out.push(sq_opt_bool(row.dont_know))
+    out.push(sq_opt_bool(row.dismissed))
+    out.push(sq_opt_int(row.confidence))
+    out.push(sq_opt_text(row.reveal_text))
+    out.push(sq_opt_text(row.outcome))
+    out.push(sq_opt_text(row.rung))
+    out.push(sq_opt_text(row.miss_class))
+    (out, size)
+}
+
+fn sq_side_values(id: str, row: EvidenceRow) -> (Vec<bsqlite.OwnedVal>, u64) {
+    let text: Option<str> = match row.text {
+        .Some { value: s } => .Some(s.clone()),
+        .None => .Some("".clone()),
+    }
+    let size: u64 = 64u64 + id.len() + row.thread_id.len() + row.message_id.len() + row.kind.len()
+        + sq_opt_len(text) + sq_opt_len(row.anchor_message_id) + sq_opt_len(row.anchor_part_id)
+    let out: Vec<bsqlite.OwnedVal> = Vec.new()
+    out.push(bsqlite.OwnedVal.text(id))
+    out.push(bsqlite.OwnedVal.text(row.thread_id))
+    out.push(bsqlite.OwnedVal.Int(row.message_index.to_i64()))
+    out.push(bsqlite.OwnedVal.text(row.message_id))
+    out.push(sq_opt_int(row.at_ms))
+    out.push(bsqlite.OwnedVal.text(row.kind))
+    out.push(sq_opt_text(text))
+    out.push(sq_opt_text(row.anchor_message_id))
+    out.push(sq_opt_text(row.anchor_part_id))
+    out.push(sq_opt_int(row.anchor_block_index))
+    (out, size)
+}
+
+fn sq_bind_row(mut st: bsqlite.Statement, row: Vec<bsqlite.OwnedVal>) -> Option<bsqlite.Error> {
+    for i in 0..row.len() {
+        let _ = try {
+            bsqlite.Statement.bind(mut st, (i + 1u64).to_u32(), row[i].clone())?
+        } catch { e => return .Some(e) }
+    }
+    .None
+}
+
+fn sq_insert_batch(mut db: bsqlite.Database, sql: str, rows: Vec<Vec<bsqlite.OwnedVal>>) -> Option<bsqlite.Error> needs { std.sys.Fs } {
+    let st: bsqlite.Statement = try {
+        bsqlite.Database.prepare(mut db, sql)?
+    } catch { e => return .Some(e) }
+    let failed: Option<bsqlite.Error> = .None
+    for row in rows {
+        if failed is .Some(_) { break }
+        match sq_bind_row(mut st, row) {
+            .Some { value: e } => failed = .Some(e),
+            .None => {
+                let _ = try {
+                    bsqlite.Statement.step(mut st, mut db)?
+                } catch {
+                    e => {
+                        failed = .Some(e)
+                        break
+                    },
+                }
+                let _ = try {
+                    bsqlite.Statement.reset(mut st, mut db)?
+                } catch {
+                    e => {
+                        failed = .Some(e)
+                        break
+                    },
+                }
+            },
+        }
+    }
+    let finish: Option<bsqlite.Error> = match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => .None,
+        .Failed(e) => .Some(e),
+        .WrongOwner(still) => {
+            bsqlite.internal.release_statement(move still)
+            .Some(.Usage)
+        },
+    }
+    match failed {
+        .Some { value: e } => .Some(e),
+        .None => finish,
+    }
+}
+
+struct SqLoad {
+    sessions: u64,
+    skipped: u64,
+}
+
+fn sq_load(mut db: bsqlite.Database, data_dir: str, deadline_ns: u64) -> std.Result<SqLoad, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let chats = chats_dir(data_dir)
+    let found = try { std.sys.Fs.stat(chats)? } catch {
+        e => if e.kind is std.sys.IoKind.NotFound {
+            return .Ok(SqLoad { sessions: 0u64, skipped: 0u64 })
+        } else {
+            return .Err("Could not load saved session evidence")
+        },
+    }
+    if !(found.kind is std.sys.FileKind.Dir) { return .Err("Could not load saved session evidence") }
+    let entries = try { std.sys.Fs.list(chats)? } catch { e => return .Err("Could not load saved session evidence") }
+    let ids: Vec<str> = Vec.new()
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        ids.push(entry.name[0u64..(entry.name.len() - 5u64)].clone())
+    }
+    ids.sort()
+
+    let begin_err: Option<bsqlite.Error> = try {
+        let _ = bsqlite.Database.exec(mut db, "BEGIN")?
+        .None
+    } catch { e => .Some(e) }
+    if begin_err is .Some(_) { return .Err("Could not prepare saved session evidence") }
+
+    let sessions: u64 = 0u64
+    let skipped: u64 = 0u64
+    let evidence_bytes: u64 = 0u64
+    for id in ids {
+        if std.tasks.scope_cancelled() { return .Err("Session query cancelled") }
+        if std.sys.Clock.now() > deadline_ns { return .Err("Session query timed out") }
+        let saved: Option<SavedSession> = if is_session_id(id) { read_saved_session(std.path.join(chats, "$id.json"), id) } else { .None }
+        let session: SavedSession = match saved {
+            .Some { value } => value.clone(),
+            .None => {
+                skipped += 1u64
+                continue
+            },
+        }
+        sessions += 1u64
+        let session_rows: Vec<Vec<bsqlite.OwnedVal>> = Vec.new()
+        let srow: Vec<bsqlite.OwnedVal> = Vec.new()
+        srow.push(bsqlite.OwnedVal.text(session.id))
+        srow.push(bsqlite.OwnedVal.text(session.title))
+        srow.push(bsqlite.OwnedVal.text(session.kind))
+        srow.push(bsqlite.OwnedVal.text(session.created_at))
+        srow.push(bsqlite.OwnedVal.text(session.updated_at))
+        session_rows.push(srow)
+        let event_rows: Vec<Vec<bsqlite.OwnedVal>> = Vec.new()
+        for row in session.evidence.events {
+            let built = sq_event_values(session.id, row)
+            evidence_bytes += built.1
+            event_rows.push(built.0)
+        }
+        let side_rows: Vec<Vec<bsqlite.OwnedVal>> = Vec.new()
+        for row in session.evidence.side_messages {
+            let built = sq_side_values(session.id, row)
+            evidence_bytes += built.1
+            side_rows.push(built.0)
+        }
+        if evidence_bytes > SQ_MAX_EVIDENCE_BYTES { return .Err("Could not load saved session evidence") }
+        if sq_insert_batch(mut db, SQ_INSERT_SESSION, session_rows) is .Some(_) { return .Err("Could not load saved session evidence") }
+        if event_rows.len() > 0u64 && sq_insert_batch(mut db, SQ_INSERT_EVENT, event_rows) is .Some(_) { return .Err("Could not load saved session evidence") }
+        if side_rows.len() > 0u64 && sq_insert_batch(mut db, SQ_INSERT_SIDE, side_rows) is .Some(_) { return .Err("Could not load saved session evidence") }
+    }
+    let commit_err: Option<bsqlite.Error> = try {
+        let _ = bsqlite.Database.exec(mut db, "COMMIT")?
+        .None
+    } catch { e => .Some(e) }
+    if commit_err is .Some(_) { return .Err("Could not prepare saved session evidence") }
+    .Ok(SqLoad { sessions, skipped })
+}
+
+// --- query execution ---
+
+fn sq_scalar_bytes(cp: u32) -> u64 {
+    if cp < 0x80u32 { 1u64 } else if cp < 0x800u32 { 2u64 } else if cp < 0x10000u32 { 3u64 } else { 4u64 }
+}
+
+fn sq_text_cell(text: str) -> (std.json.Value, bool) {
+    let total: u64 = text.len()
+    if total <= SQ_MAX_CELL_BYTES { return (json_pstr(text), false) }
+    let prefix: str = ""
+    let used: u64 = 0u64
+    for c in std.text.chars(text) {
+        let n: u64 = sq_scalar_bytes(c)
+        if used + n > SQ_MAX_CELL_BYTES { break }
+        std.text.push_scalar(mut prefix, c)
+        used += n
+    }
+    let fields: Vec<(str, std.json.Value)> = Vec.new()
+    fields.push(("textPrefix", json_pstr(prefix)))
+    fields.push(("omittedBytes", json_u64(total - used)))
+    (json_object(fields), true)
+}
+
+fn sq_hex_lower(bytes: Vec<u8>, count: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out: Vec<u8> = Vec.new()
+    for i in 0..count {
+        let b: u8 = bytes[i]
+        out.push_byte(digits.byte((b / 16u8).to_u64()))
+        out.push_byte(digits.byte((b % 16u8).to_u64()))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn sq_blob_cell(bytes: Vec<u8>) -> (std.json.Value, bool) {
+    let total: u64 = bytes.len()
+    let kept: u64 = std.num.min<u64>(total, SQ_MAX_CELL_BYTES / 2u64)
+    let hex = sq_hex_lower(bytes, kept)
+    let fields: Vec<(str, std.json.Value)> = Vec.new()
+    fields.push(("hexPrefix", json_pstr(hex)))
+    fields.push(("omittedBytes", json_u64(total - kept)))
+    (json_object(fields), kept < total)
+}
+
+fn sq_int_cell(n: i64) -> std.json.Value {
+    if n >= -SQ_SAFE_INT && n <= SQ_SAFE_INT { return std.json.Value.from_i64(n) }
+    let fields: Vec<(str, std.json.Value)> = Vec.new()
+    fields.push(("integer", json_pstr("${n}")))
+    json_object(fields)
+}
+
+fn sq_real_cell(f: f64) -> std.json.Value {
+    if !std.f64.is_finite(f) {
+        let name: str = if std.f64.is_nan(f) { "NaN" } else if f > 0.0 { "Infinity" } else { "-Infinity" }
+        let fields: Vec<(str, std.json.Value)> = Vec.new()
+        fields.push(("real", json_pstr(name)))
+        return json_object(fields)
+    }
+    std.json.Value.from_f64(f)
+}
+
+fn sq_cell(cell: bsqlite.OwnedVal) -> (std.json.Value, bool) {
+    match cell {
+        .Null => (std.json.Value.Null, false),
+        .Int(n) => (sq_int_cell(n), false),
+        .Real(f) => (sq_real_cell(f), false),
+        .Text(bytes) => sq_text_cell(std.text.from_utf8_lossy(bytes.view_of())),
+        .Blob(bytes) => sq_blob_cell(bytes),
+    }
+}
+
+struct SqRow {
+    items: Vec<std.json.Value>,
+    truncated: bool,
+}
+
+fn sq_read_columns(st: bsqlite.Statement, col_count: u64, sql: str) -> std.Result<Vec<std.json.Value>, str> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..col_count {
+        let name: str = try {
+            std.text.from_utf8_lossy(bsqlite.Statement.column_name(st, i.to_u32())?)
+        } catch { e => return .Err(sq_sql_error(e, sql)) }
+        out.push(json_pstr(name))
+    }
+    .Ok(out)
+}
+
+fn sq_read_row(st: bsqlite.Statement, col_count: u64, sql: str) -> std.Result<SqRow, str> {
+    let items: Vec<std.json.Value> = Vec.new()
+    let truncated: bool = false
+    for c in 0..col_count {
+        let cell: bsqlite.OwnedVal = try {
+            bsqlite.Statement.column(st, c.to_u32())?.to_owned()
+        } catch { e => return .Err(sq_sql_error(e, sql)) }
+        let built = sq_cell(cell)
+        if built.1 { truncated = true }
+        items.push(built.0)
+    }
+    .Ok(SqRow { items, truncated })
+}
+
+fn sq_step(mut st: bsqlite.Statement, mut db: bsqlite.Database, sql: str) -> std.Result<bool, str> needs { std.sys.Fs } {
+    let stepped: bsqlite.StepResult = try {
+        bsqlite.Statement.step(mut st, mut db)?
+    } catch { e => return .Err(sq_sql_error(e, sql)) }
+    if stepped is .Done { return .Ok(false) }
+    .Ok(true)
+}
+
+fn sq_body(columns: Vec<std.json.Value>, rows: Vec<std.json.Value>, tr_rows: bool, tr_cells: bool, tr_bytes: bool, sessions: u64, skipped: u64) -> std.json.Value {
+    let truncated_fields: Vec<(str, std.json.Value)> = Vec.new()
+    truncated_fields.push(("rows", json_bool(tr_rows)))
+    truncated_fields.push(("cells", json_bool(tr_cells)))
+    truncated_fields.push(("bytes", json_bool(tr_bytes)))
+    let coverage_fields: Vec<(str, std.json.Value)> = Vec.new()
+    coverage_fields.push(("sessions", json_u64(sessions)))
+    coverage_fields.push(("skipped", json_u64(skipped)))
+    coverage_fields.push(("complete", json_bool(skipped == 0u64)))
+    let fields: Vec<(str, std.json.Value)> = Vec.new()
+    fields.push(("columns", json_list(columns)))
+    fields.push(("rows", json_list(rows)))
+    fields.push(("truncated", json_object(truncated_fields)))
+    fields.push(("coverage", json_object(coverage_fields)))
+    json_object(fields)
+}
+
+fn sq_run_query(mut db: bsqlite.Database, sql: str, load: SqLoad, deadline_ns: u64) -> std.Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let st: bsqlite.Statement = try {
+        bsqlite.Database.prepare(mut db, sql)?
+    } catch { e => return .Err(sq_sql_error(e, sql)) }
+    let col_count: u64 = bsqlite.Statement.column_count(st).to_u64()
+    let columns_result = sq_read_columns(st, col_count, sql)
+    let columns: Vec<std.json.Value> = match columns_result {
+        .Ok { value } => value.clone(),
+        .Err { error } => {
+            match bsqlite.Statement.finish(move st, mut db) {
+                .Closed => {},
+                .Failed(_) => {},
+                .WrongOwner(still) => bsqlite.internal.release_statement(move still),
+            }
+            return .Err(error)
+        },
+    }
+    let rows_list: Vec<std.json.Value> = Vec.new()
+    let tr_rows: bool = false
+    let tr_cells: bool = false
+    let tr_bytes: bool = false
+    let bytes: u64 = write_json_compact(sq_body(columns.clone(), Vec.new<std.json.Value>(), false, false, false, load.sessions, load.skipped)).len()
+    let outcome_err: Option<str> = .None
+    if bytes > SQ_MAX_RESULT_BYTES {
+        outcome_err = .Some("Result column names are too large; use shorter aliases or select fewer columns")
+    }
+    let row_count: u64 = 0u64
+    while outcome_err is .None {
+        if std.tasks.scope_cancelled() {
+            outcome_err = .Some("Session query cancelled")
+            break
+        }
+        if std.sys.Clock.now() > deadline_ns {
+            outcome_err = .Some("Session query timed out")
+            break
+        }
+        let step_result = sq_step(mut st, mut db, sql)
+        let has_row: bool = match step_result {
+            .Ok { value } => value,
+            .Err { error } => {
+                outcome_err = .Some(error.clone())
+                break
+            },
+        }
+        if !has_row { break }
+        if row_count >= SQ_MAX_ROWS {
+            tr_rows = true
+            break
+        }
+        let row_result = sq_read_row(st, col_count, sql)
+        let row: SqRow = match row_result {
+            .Ok { value } => value.clone(),
+            .Err { error } => {
+                outcome_err = .Some(error.clone())
+                break
+            },
+        }
+        let row_value = json_list(row.items.clone())
+        let row_bytes: u64 = write_json_compact(row_value.clone()).len() + if row_count > 0u64 { 1u64 } else { 0u64 }
+        if bytes + row_bytes > SQ_MAX_RESULT_BYTES {
+            tr_bytes = true
+            break
+        }
+        rows_list.push(row_value)
+        if row.truncated { tr_cells = true }
+        bytes += row_bytes
+        row_count += 1u64
+    }
+    let finish: Option<bsqlite.Error> = match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => .None,
+        .Failed(e) => .Some(e),
+        .WrongOwner(still) => {
+            bsqlite.internal.release_statement(move still)
+            .Some(.Usage)
+        },
+    }
+    match outcome_err {
+        .Some { value: message } => return .Err(message),
+        .None => {},
+    }
+    match finish {
+        .Some { value: e } => return .Err(sq_sql_error(e, sql)),
+        .None => {},
+    }
+    .Ok(sq_body(columns, rows_list, tr_rows, tr_cells, tr_bytes, load.sessions, load.skipped))
+}
+
+pub fn run_query_sessions_tool(data_dir: str, args: std.json.Value) -> ToolReturn needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let sql = arg_str(args, "sql")
+    match sq_screen(sql) {
+        .Some { value: message } => return fs_failed(sq_slice_400(message)),
+        .None => {},
+    }
+    let deadline_ns = std.sys.Clock.now() + SQ_DEADLINE_MS * 1_000_000u64
+    let key: std.crypto.SipKey = try {
+        std.crypto.SipKey.random()?
+    } catch { e => return fs_failed("Could not prepare saved session evidence") }
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_memory_rw_with_key(key)?
+    } catch { e => return fs_failed("Could not prepare saved session evidence") }
+    defer bsqlite.Database.close(move db)
+    let _ = try {
+        bsqlite.Database.seed_random(mut db)?
+    } catch { e => return fs_failed("Could not prepare saved session evidence") }
+    bsqlite.Database.set_clock_wall_ns(mut db, std.sys.Clock.wall().ns)
+    let zone: i64 = try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => 0i64 }
+    bsqlite.Database.set_zone_offset_s(mut db, zone)
+    let schema_err: Option<bsqlite.Error> = try {
+        let _ = bsqlite.Database.exec(mut db, SQ_SCHEMA)?
+        .None
+    } catch { e => .Some(e) }
+    if schema_err is .Some(_) { return fs_failed("Could not prepare saved session evidence") }
+    let load: SqLoad = match sq_load(mut db, data_dir, deadline_ns) {
+        .Ok { value } => value.clone(),
+        .Err { error } => return fs_failed(error),
+    }
+    match sq_run_query(mut db, sql, load, deadline_ns) {
+        .Ok { value } => ToolReturn.Json { value },
+        .Err { error } => fs_failed(error),
+    }
+}
