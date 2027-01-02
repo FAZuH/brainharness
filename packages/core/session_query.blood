@@ -105,11 +105,11 @@ fn sq_lower(s: str) -> str {
 }
 
 fn sq_word_start(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8 || b >= 0x80u8
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 0x80u8
 }
 
 fn sq_word_continue(b: u8) -> bool {
-    sq_word_start(b) || (b >= 48u8 && b <= 57u8)
+    sq_word_start(b) || (b >= 48u8 && b <= 57u8) || b == 36u8
 }
 
 fn sq_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
@@ -122,12 +122,19 @@ fn sq_push_token(mut out: Vec<SqToken>, kind: SqKind, text: str, quoted: bool, s
     out.push(SqToken { kind: kind.clone(), text: text.clone(), upper: sq_upper(text), quoted, start, end })
 }
 
-fn sq_tokenize(sql: str) -> Vec<SqToken> {
+fn sq_tokenize(sql: str) -> Option<Vec<SqToken>> {
+    let raw: [u8] = sql
+    let valid: bool = try {
+        let _checked: str = std.text.from_utf8_slice(raw)?
+        true
+    } catch { std.Malformed { .. } => false }
+    if !valid { return .None }
     let out: Vec<SqToken> = Vec.new()
     let n: u64 = sql.len()
     let i: u64 = 0u64
     while i < n {
         let b: u8 = sql.byte(i)
+        if b == 0u8 { return .None }
         if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
             i += 1u64
             continue
@@ -143,45 +150,83 @@ fn sq_tokenize(sql: str) -> Vec<SqToken> {
         }
         if b == 47u8 && i + 1u64 < n && sql.byte(i + 1u64) == 42u8 {
             i += 2u64
-            while i + 1u64 < n && !(sql.byte(i) == 42u8 && sql.byte(i + 1u64) == 47u8) { i += 1u64 }
-            if i + 1u64 < n { i += 2u64 } else { i = n }
+            let closed: bool = false
+            while i + 1u64 < n {
+                if sql.byte(i) == 42u8 && sql.byte(i + 1u64) == 47u8 {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed { return .None }
             continue
         }
         let start: u64 = i
         if b == 39u8 {
+            let text: Vec<u8> = Vec.new()
             i += 1u64
+            let closed: bool = false
             while i < n {
-                if sql.byte(i) == 39u8 {
-                    if i + 1u64 < n && sql.byte(i + 1u64) == 39u8 { i += 2u64 } else { i += 1u64; break }
-                } else { i += 1u64 }
+                let c: u8 = sql.byte(i)
+                if c == 39u8 {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == 39u8 {
+                        text.push_byte(39u8)
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        closed = true
+                        break
+                    }
+                } else {
+                    text.push_byte(c)
+                    i += 1u64
+                }
             }
-            sq_push_token(mut out, SqKind.String, "", false, start, i)
+            if !closed { return .None }
+            sq_push_token(mut out, SqKind.String, std.text.from_utf8_lossy(text), false, start, i)
             continue
         }
         if b == 34u8 || b == 96u8 {
             let quote: u8 = b
             let text: Vec<u8> = Vec.new()
             i += 1u64
+            let closed: bool = false
             while i < n {
                 let c: u8 = sql.byte(i)
                 if c == quote {
                     if i + 1u64 < n && sql.byte(i + 1u64) == quote {
                         text.push_byte(quote)
                         i += 2u64
-                    } else { i += 1u64; break }
-                } else { text.push_byte(c); i += 1u64 }
+                    } else {
+                        i += 1u64
+                        closed = true
+                        break
+                    }
+                } else {
+                    text.push_byte(c)
+                    i += 1u64
+                }
             }
+            if !closed { return .None }
             sq_push_token(mut out, SqKind.Word, std.text.from_utf8_lossy(text), true, start, i)
             continue
         }
         if b == 91u8 {
             let text: Vec<u8> = Vec.new()
             i += 1u64
-            while i < n && sql.byte(i) != 93u8 {
-                text.push_byte(sql.byte(i))
+            let closed: bool = false
+            while i < n {
+                let c: u8 = sql.byte(i)
+                if c == 93u8 {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                text.push_byte(c)
                 i += 1u64
             }
-            if i < n { i += 1u64 }
+            if !closed { return .None }
             sq_push_token(mut out, SqKind.Word, std.text.from_utf8_lossy(text), true, start, i)
             continue
         }
@@ -216,15 +261,16 @@ fn sq_tokenize(sql: str) -> Vec<SqToken> {
             sq_push_token(mut out, SqKind.Word, sql[start..i].clone(), false, start, i)
             continue
         }
-        if b == 40u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 46u8 || b == 42u8 {
+        if b == 40u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 46u8 || b == 42u8
+            || b == 43u8 || b == 45u8 || b == 47u8 || b == 37u8 || b == 61u8 || b == 60u8
+            || b == 62u8 || b == 33u8 || b == 126u8 || b == 38u8 || b == 124u8 {
             i += 1u64
             sq_push_token(mut out, SqKind.Punct, sql[start..i].clone(), false, start, i)
             continue
         }
-        i += 1u64
-        sq_push_token(mut out, SqKind.Other, sql[start..i].clone(), false, start, i)
+        return .None
     }
-    out
+    .Some { value: out }
 }
 
 fn sq_is_punct(t: SqToken, p: str) -> bool {
@@ -468,47 +514,38 @@ fn sq_match_paren_end(tokens: Vec<SqToken>, open: u64, end: u64) -> Option<u64> 
     .None
 }
 
-fn sq_table_error(name: str, schema: str, tokens: Vec<SqToken>, table_index: u64, ctes: Vec<str>) -> Option<str> {
+fn sq_table_error(name: str, schema: str, ctes: Vec<str>) -> Option<str> {
     let lower = sq_lower(name)
     let schema_lower = sq_lower(schema)
     if !schema.is_empty() && schema_lower != "main" {
-        if schema_lower == "temp" {
-            if lower == "sqlite_temp_master" || lower == "sqlite_temp_schema" {
-                return .Some(sq_denied_table_error(tokens, table_index, "temp.sqlite_temp_master", "temp.sqlite_temp_master"))
-            }
-            return .Some("no such table: ${schema}.${name}")
-        }
         return .Some("no such table: ${schema}.${name}")
     }
     // Only an unqualified reference can resolve to a CTE; `main.x` always names
     // a real table in the main schema.
     if schema.is_empty() && sq_ctes_has(ctes, lower) { return .None }
-    if lower == "json_each" || lower == "json_tree" {
-        if schema_lower == "main" {
-            return .Some("Schema-qualified json_each/json_tree table functions are not supported by this SQLite engine; write ${lower}(...) without a schema")
-        }
-        if !(table_index + 1u64 < tokens.len() && sq_is_punct(tokens[table_index + 1u64], "(")) {
-            return .Some("Argument-less json_each/json_tree table functions are not supported by this SQLite engine; pass a JSON argument")
-        }
-        return .None
-    }
+    if lower == "json_each" || lower == "json_tree" { return .None }
     if lower == "sessions" || lower == "events" || lower == "side_messages" { return .None }
+    .Some("no such table: ${name}")
+}
+
+fn sq_blocked_table_error(tokens: Vec<SqToken>, table_index: u64, text: str) -> str {
+    let lower = sq_lower(text)
     if lower == "sqlite_master" || lower == "sqlite_schema" {
-        return .Some(sq_denied_table_error(tokens, table_index, "sqlite_master", "sqlite_master"))
+        return sq_denied_table_error(tokens, table_index, "sqlite_master", "sqlite_master")
     }
     if lower == "sqlite_temp_master" || lower == "sqlite_temp_schema" {
-        return .Some(sq_denied_table_error(tokens, table_index, "temp.sqlite_temp_master", "temp.sqlite_temp_master"))
+        return sq_denied_table_error(tokens, table_index, "temp.sqlite_temp_master", "temp.sqlite_temp_master")
     }
     if lower == "dbstat" {
-        return .Some(sq_denied_table_error(tokens, table_index, "dbstat", "dbstat"))
+        return sq_denied_table_error(tokens, table_index, "dbstat", "dbstat")
     }
     if lower.starts_with("pragma_") {
         match sq_pragma_first_col(lower) {
-            .Some { value: _first } => return .Some(sq_denied_table_error(tokens, table_index, lower, lower)),
-            .None => return .Some("no such table: ${name}"),
+            .Some { value: _first } => return sq_denied_table_error(tokens, table_index, lower, lower),
+            .None => return "no such table: ${text}".clone(),
         }
     }
-    .Some("no such table: ${name}")
+    "no such table: ${text}".clone()
 }
 
 fn sq_join_unsupported(tokens: Vec<SqToken>, i: u64) -> bool {
@@ -527,7 +564,7 @@ fn sq_join_unsupported(tokens: Vec<SqToken>, i: u64) -> bool {
     false
 }
 
-fn sq_scan_query_tokens(tokens: Vec<SqToken>, start: u64, end: u64, ctes: Vec<str>, mut tvf_indices: Vec<u64>, init_from: bool, init_expect: bool) -> Option<str> {
+fn sq_scan_query_tokens(tokens: Vec<SqToken>, start: u64, end: u64, ctes: Vec<str>, init_from: bool, init_expect: bool) -> Option<str> {
     let from_active = init_from
     let expect_table = init_expect
     let i: u64 = start
@@ -541,17 +578,17 @@ fn sq_scan_query_tokens(tokens: Vec<SqToken>, start: u64, end: u64, ctes: Vec<st
             let inner_start: u64 = i + 1u64
             let inner_end: u64 = if close > inner_start { close } else { inner_start }
             if inner_start < inner_end && (sq_is_word(tokens[inner_start], "SELECT") || sq_is_word(tokens[inner_start], "WITH")) {
-                match sq_scan_statement(tokens.clone(), inner_start, inner_end, ctes.clone(), mut tvf_indices) {
+                match sq_scan_statement(tokens.clone(), inner_start, inner_end, ctes.clone()) {
                     .Some { value: message } => return .Some(message),
                     .None => {},
                 }
             } else if expect_table {
-                match sq_scan_query_tokens(tokens.clone(), inner_start, inner_end, ctes.clone(), mut tvf_indices, true, true) {
+                match sq_scan_query_tokens(tokens.clone(), inner_start, inner_end, ctes.clone(), true, true) {
                     .Some { value: message } => return .Some(message),
                     .None => {},
                 }
             } else {
-                match sq_scan_query_tokens(tokens.clone(), inner_start, inner_end, ctes.clone(), mut tvf_indices, false, false) {
+                match sq_scan_query_tokens(tokens.clone(), inner_start, inner_end, ctes.clone(), false, false) {
                     .Some { value: message } => return .Some(message),
                     .None => {},
                 }
@@ -608,11 +645,7 @@ fn sq_scan_query_tokens(tokens: Vec<SqToken>, start: u64, end: u64, ctes: Vec<st
                     name = tokens[i + 2u64].text.clone()
                     name_index = i + 2u64
                 }
-                let lower = sq_lower(name)
-                if lower == "json_each" || lower == "json_tree" {
-                    tvf_indices.push(name_index)
-                }
-                match sq_table_error(name, schema, tokens.clone(), name_index, ctes.clone()) {
+                match sq_table_error(name, schema, ctes.clone()) {
                     .Some { value: message } => return .Some(message),
                     .None => {},
                 }
@@ -625,7 +658,7 @@ fn sq_scan_query_tokens(tokens: Vec<SqToken>, start: u64, end: u64, ctes: Vec<st
     .None
 }
 
-fn sq_scan_statement(tokens: Vec<SqToken>, start: u64, end: u64, outer_ctes: Vec<str>, mut tvf_indices: Vec<u64>) -> Option<str> {
+fn sq_scan_statement(tokens: Vec<SqToken>, start: u64, end: u64, outer_ctes: Vec<str>) -> Option<str> {
     if start >= end { return .None }
     if sq_is_word(tokens[start], "WITH") {
         let visible: Vec<str> = sq_ctes_copy(outer_ctes)
@@ -655,7 +688,7 @@ fn sq_scan_statement(tokens: Vec<SqToken>, start: u64, end: u64, outer_ctes: Vec
             }
             let body_start: u64 = open + 1u64
             let body_end: u64 = if close > body_start { close } else { body_start }
-            match sq_scan_statement(tokens.clone(), body_start, body_end, visible.clone(), mut tvf_indices) {
+            match sq_scan_statement(tokens.clone(), body_start, body_end, visible.clone()) {
                 .Some { value: message } => return .Some(message),
                 .None => {},
             }
@@ -674,9 +707,9 @@ fn sq_scan_statement(tokens: Vec<SqToken>, start: u64, end: u64, outer_ctes: Vec
                 return .Some("not authorized")
             }
         }
-        return sq_scan_query_tokens(tokens, i, end, visible, mut tvf_indices, false, false)
+        return sq_scan_query_tokens(tokens, i, end, visible, false, false)
     }
-    sq_scan_query_tokens(tokens, start, end, outer_ctes, mut tvf_indices, false, false)
+    sq_scan_query_tokens(tokens, start, end, outer_ctes, false, false)
 }
 
 fn sq_call_has_order_by(tokens: Vec<SqToken>, open: u64) -> bool {
@@ -698,7 +731,7 @@ fn sq_call_has_order_by(tokens: Vec<SqToken>, open: u64) -> bool {
     false
 }
 
-fn sq_screen_functions(tokens: Vec<SqToken>, tvf_indices: Vec<u64>) -> Option<str> {
+fn sq_screen_functions(tokens: Vec<SqToken>) -> Option<str> {
     let i: u64 = 0u64
     while i < tokens.len() {
         let t = tokens[i]
@@ -707,15 +740,8 @@ fn sq_screen_functions(tokens: Vec<SqToken>, tvf_indices: Vec<u64>) -> Option<st
             let next_call = i + 1u64 < tokens.len() && sq_is_punct(tokens[i + 1u64], "(")
             if next_call && !sq_name_in(SQ_SYNTAX_CALL, lower) {
                 if lower == "json_each" || lower == "json_tree" {
-                    let allowed = false
-                    for index in tvf_indices {
-                        if index == i { allowed = true }
-                    }
-                    if !allowed { return .Some("no such function: ${t.text}") }
+                    // Table-function position and schema checks run in sq_screen_tokens.
                 } else if sq_name_in(SQ_WHITELIST, lower) {
-                    if sq_name_in(SQ_UNSUPPORTED_WHITELIST, lower) {
-                        return .Some("Function ${t.text} is not supported by this SQLite engine; use group_concat, json_object or json_array instead")
-                    }
                     if sq_name_in(SQ_AGGREGATES, lower) && sq_call_has_order_by(tokens.clone(), i + 1u64) {
                         return .Some("ORDER BY inside aggregate functions is not supported by this SQLite engine; sort the rows in a subquery instead")
                     }
@@ -744,11 +770,49 @@ fn sq_screen_functions(tokens: Vec<SqToken>, tvf_indices: Vec<u64>) -> Option<st
     .None
 }
 
+fn sq_screen_tokens(tokens: Vec<SqToken>) -> Option<str> {
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.kind is SqKind.Word || t.kind is SqKind.String {
+            let lower = sq_lower(t.text)
+            if lower == "jsonb" || lower.starts_with("jsonb_") {
+                return .Some("not authorized to use function: ${t.text}")
+            }
+            if sq_name_in(SQ_DENIED_KNOWN, lower) {
+                return .Some("not authorized to use function: ${t.text}")
+            }
+            if sq_name_in(SQ_UNSUPPORTED_WHITELIST, lower) {
+                return .Some("Function ${t.text} is not supported by this SQLite engine; use group_concat, json_object or json_array instead")
+            }
+            if lower.starts_with("sqlite_") || lower.starts_with("pragma_") || lower == "dbstat" {
+                return .Some(sq_blocked_table_error(tokens.clone(), i, t.text.clone()))
+            }
+            if t.kind is SqKind.Word && (lower == "json_each" || lower == "json_tree") {
+                let next_call: bool = i + 1u64 < tokens.len() && sq_is_punct(tokens[i + 1u64], "(")
+                if !next_call {
+                    let is_alias: bool = i > 0u64 && sq_is_word(tokens[i - 1u64], "AS")
+                    if !is_alias {
+                        return .Some("Argument-less json_each/json_tree table functions are not supported by this SQLite engine; pass a JSON argument")
+                    }
+                } else if i > 0u64 && sq_is_punct(tokens[i - 1u64], ".") {
+                    return .Some("Schema-qualified json_each/json_tree table functions are not supported by this SQLite engine; write ${lower}(...) without a schema")
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
 fn sq_screen(sql: str) -> Option<str> {
     if sql.contains("\0") || sql.len() > SQ_MAX_SQL_BYTES {
         return .Some("SQL must be text of at most 16384 UTF-8 bytes")
     }
-    let tokens: Vec<SqToken> = sq_tokenize(sql)
+    let tokens: Vec<SqToken> = match sq_tokenize(sql) {
+        .Some { value } => value,
+        .None => return .Some("unrecognized token"),
+    }
     if tokens.len() == 0u64 { return .Some("Expected one read-only SQLite SELECT or WITH statement") }
     let first = tokens[0]
     if !(sq_is_word(first, "SELECT") || sq_is_word(first, "WITH")) {
@@ -764,13 +828,16 @@ fn sq_screen(sql: str) -> Option<str> {
         } else if sq_is_punct(t, "(") { depth += 1u64 }
         else if sq_is_punct(t, ")") { if depth > 0u64 { depth -= 1u64 } }
     }
-    let tvf_indices: Vec<u64> = Vec.new()
-    let ctes: Vec<str> = Vec.new()
-    match sq_scan_statement(tokens.clone(), 0u64, tokens.len(), ctes, mut tvf_indices) {
+    match sq_screen_tokens(tokens.clone()) {
         .Some { value: message } => return .Some(message),
         .None => {},
     }
-    sq_screen_functions(tokens, tvf_indices)
+    let ctes: Vec<str> = Vec.new()
+    match sq_scan_statement(tokens.clone(), 0u64, tokens.len(), ctes) {
+        .Some { value: message } => return .Some(message),
+        .None => {},
+    }
+    sq_screen_functions(tokens)
 }
 
 // --- query error mapping ---
@@ -789,7 +856,10 @@ fn sq_slice_400(s: str) -> str {
 }
 
 fn sq_near_error(sql: str, at: u64) -> str {
-    let tokens = sq_tokenize(sql)
+    let tokens: Vec<SqToken> = match sq_tokenize(sql) {
+        .Some { value } => value,
+        .None => Vec.new(),
+    }
     let chosen: Option<str> = .None
     for t in tokens {
         if t.start >= at || (t.start < at && t.end > at) {
@@ -806,7 +876,10 @@ fn sq_near_error(sql: str, at: u64) -> str {
 }
 
 fn sq_unknown_column(sql: str) -> Option<str> {
-    let tokens = sq_tokenize(sql)
+    let tokens: Vec<SqToken> = match sq_tokenize(sql) {
+        .Some { value } => value,
+        .None => return .None,
+    }
     if tokens.len() == 0u64 || sq_is_word(tokens[0], "WITH") { return .None }
     let aliases: std.Set<str> = std.Set.new()
     for i in 0..tokens.len() {

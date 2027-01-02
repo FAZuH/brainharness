@@ -204,7 +204,7 @@
 		"text": "{\"columns\":[\"x\"],\"rows\":[[1]],\"truncated\":{\"rows\":false,\"cells\":false,\"bytes\":false},\"coverage\":{\"sessions\":6,\"skipped\":7,\"complete\":false}}"
 	},
 	{
-		"text": "{\"columns\":[\"x\"],\"rows\":[[1]],\"truncated\":{\"rows\":false,\"cells\":false,\"bytes\":false},\"coverage\":{\"sessions\":6,\"skipped\":7,\"complete\":false}}"
+		"error": "access to sqlite_master.type is prohibited"
 	},
 	{
 		"text": "{\"columns\":[\"x\"],\"rows\":[[1]],\"truncated\":{\"rows\":false,\"cells\":false,\"bytes\":false},\"coverage\":{\"sessions\":6,\"skipped\":7,\"complete\":false}}"

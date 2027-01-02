@@ -339,7 +339,7 @@ fn ts_env_wrapper(base: str, worker: str, name: str) -> (str, str) needs { std.s
     (wrapper, envfile)
 }
 
-test "query_sessions screening respects CTE scope and schema qualification" {
+test "query_sessions screening rejects blocked names in any CTE or schema position" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("querycte")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -358,19 +358,114 @@ test "query_sessions screening respects CTE scope and schema qualification" {
             "SELECT * FROM (sqlite_master)",
             "WITH sqlite_master AS (SELECT 1 AS x) SELECT * FROM (main.sqlite_master)",
             "WITH sqlite_master AS (SELECT 1 AS x) SELECT * FROM main.\"sqlite_master\"",
+            "WITH sqlite_master AS (SELECT 1 AS x) SELECT * FROM sqlite_master",
+            "WITH sqlite_master AS (SELECT 1 AS x), a AS (SELECT * FROM sqlite_master) SELECT * FROM a",
+            "WITH sqlite_master AS (SELECT 1 AS x) SELECT * FROM \"sqlite_master\"",
+            "SELECT name FROM (SELECT 1) AS values, sqlite_master",
         ] {
             let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker))
             assert message.contains("prohibited") || message.contains("not authorized")
             assert message != "Tool not found"
         }
-        let shadow = run_query_sessions_tool(base, tf_args("sql", "WITH sqlite_master AS (SELECT 1 AS x) SELECT * FROM sqlite_master"), busy, worker)
-        assert ts_text(shadow).contains("\"rows\":[[1]]")
-        let chained = run_query_sessions_tool(base, tf_args("sql", "WITH sqlite_master AS (SELECT 1 AS x), a AS (SELECT * FROM sqlite_master) SELECT * FROM a"), busy, worker)
-        assert ts_text(chained).contains("\"rows\":[[1]]")
         let nested = run_query_sessions_tool(base, tf_args("sql", "WITH x AS (SELECT 1 AS v) SELECT v FROM (WITH y AS (SELECT v FROM x) SELECT v FROM y)"), busy, worker)
         assert ts_text(nested).contains("\"rows\":[[1]]")
-        let quoted = run_query_sessions_tool(base, tf_args("sql", "WITH sqlite_master AS (SELECT 1 AS x) SELECT * FROM \"sqlite_master\""), busy, worker)
-        assert ts_text(quoted).contains("\"rows\":[[1]]")
+    }
+}
+
+test "query_sessions rejects blocked names and functions in any position or alias form" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("queryblocked")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let worker = ts_build_worker(base)?
+        let busy = sq_busy_new()
+        defer sq_busy_close(move busy)
+        let blocked = ["sqlite_master", "sqlite_schema", "sqlite_temp_master", "dbstat", "pragma_table_info", "pragma_nope"]
+        let forms = ["@N@", "\"@N@\"", "[@N@]", "`@N@`", "'@N@'"]
+        let positions = [
+            "SELECT * FROM @N@",
+            "SELECT 1 AS @N@ FROM events",
+            "SELECT name FROM (SELECT 1) AS values, @N@",
+            "SELECT name FROM (SELECT 1) AS where, @N@",
+            "SELECT name FROM (SELECT 1) AS group, @N@",
+            "SELECT name FROM (SELECT 1) AS order, @N@",
+            "SELECT name FROM (SELECT 1) AS limit, @N@",
+            "SELECT name FROM (SELECT 1) AS window, @N@",
+            "SELECT name FROM (SELECT 1) AS returning, @N@",
+            "SELECT name FROM (SELECT 1) AS having, @N@",
+            "SELECT name FROM (SELECT 1) AS on, @N@",
+            "SELECT name FROM (SELECT 1) AS join, @N@",
+            "WITH @N@ AS (SELECT 1 AS x) SELECT * FROM x",
+            "WITH x AS (SELECT * FROM @N@) SELECT * FROM x",
+            "SELECT * FROM events JOIN @N@ ON 1=1",
+            "SELECT 1 WHERE @N@ = 1",
+        ]
+        for name in blocked {
+            for form in forms {
+                for position in positions {
+                    let sql = position.replace("@N@", form.replace("@N@", name))
+                    let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker))
+                    if message == "" { std.test.assert_eq_str(sql, message, "expected an error") }
+                    assert message != "Tool not found"
+                }
+            }
+        }
+        let functions = ["sqlite_version", "load_extension", "jsonb", "jsonb_object", "json_group_array", "json_pretty", "match"]
+        let function_positions = [
+            "SELECT @F@() FROM events",
+            "SELECT 1 AS @F@ FROM events",
+            "SELECT 'a' FROM events WHERE text @F@ 'a'",
+            "WITH @F@ AS (SELECT 1 AS x) SELECT * FROM @F@",
+            "SELECT @F@ FROM events",
+            "SELECT \"@F@\"() FROM events",
+        ]
+        for name in functions {
+            for form in forms {
+                for position in function_positions {
+                    let sql = position.replace("@F@", form.replace("@N@", name))
+                    let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker))
+                    if message == "" { std.test.assert_eq_str(sql, message, "expected an error") }
+                    assert message != "Tool not found"
+                }
+            }
+        }
+    }
+}
+
+test "query_sessions refuses tokens it cannot tokenise like SQLite" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("querytoken")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let worker = ts_build_worker(base)?
+        let busy = sq_busy_new()
+        defer sq_busy_close(move busy)
+        for sql in [
+            "SELECT 'sqlite_master",
+            "SELECT \"sqlite_master",
+            "SELECT [sqlite_master",
+            "SELECT `sqlite_master",
+            "SELECT * FROM sqlite_master /* unterminated",
+            "SELECT * FROM 'sqlite''_master'",
+            "SELECT * FROM sqlite_/**/master",
+            "SELECT * FROM sqlite_master\u{00a0}",
+            "SELECT * FROM\u{00a0}sqlite_master",
+            "SELECT * FROM \u{feff}sqlite_master",
+            "SELECT * FROM sqlite_master\u{feff}",
+            "SELECT \u{000b} 1",
+            "SELECT * FROM [sqlite_master]]",
+            "SELECT * FROM \"sqlite\"\"_master\"",
+            "SELECT ?",
+            "SELECT :name",
+        ] {
+            let message = ts_error(run_query_sessions_tool(base, tf_args("sql", sql), busy, worker))
+            assert message != ""
+            assert message != "Tool not found"
+        }
+        let comment = run_query_sessions_tool(base, tf_args("sql", "SELECT * FROM/*x*/sqlite_master"), busy, worker)
+        assert ts_error(comment).contains("prohibited")
+        let line_comment = run_query_sessions_tool(base, tf_args("sql", "SELECT 1 -- comment"), busy, worker)
+        assert ts_text(line_comment).contains("\"rows\":[[1]]")
     }
 }
 
