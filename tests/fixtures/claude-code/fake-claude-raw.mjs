@@ -43,7 +43,7 @@ const mcpConfig = JSON.parse(readFileSync(mcpConfigFile, "utf8")).mcpServers.lea
 const systemPromptFile = argValue("--system-prompt-file");
 if (process.env.FAKE_CLAUDE_ARGS_OUT) {
 	const picked = {};
-	for (const key of ["MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "FAKE_CLAUDE_VERSION"]) {
+	for (const key of ["MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "FAKE_CLAUDE_VERSION", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]) {
 		picked[key] = process.env[key] ?? null;
 	}
 	writeFileSync(process.env.FAKE_CLAUDE_ARGS_OUT, JSON.stringify({

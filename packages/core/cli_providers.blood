@@ -133,21 +133,24 @@ pub fn antigravity_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 
 // ─── The child process ───────────────────────────────────────────────────────
 
-/// The environment a vendor CLI gets: never the desktop capability, and under
-/// LH_IGNORE_ENV_KEYS none of the key names this server manages. Keys from
-/// auth.json are never in the process environment, so they cannot leak here.
+/// The environment a vendor CLI gets: never the desktop capability. Under
+/// LH_IGNORE_ENV_KEYS no managed key name at all (old initAuthEnv deleted
+/// them from the process before externalCliEnv ran); otherwise only file-only
+/// keys the store reflected (old externalCliEnv removed fill-gap names), so
+/// launch-environment credentials stay with the external CLI.
 pub fn cli_child_env(paths: Paths, agy: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let hidden: std.Set<str> = std.Set.new<str>()
     let _ = hidden.insert("LH_DESKTOP_API_SECRET")
     let _ = hidden.insert("LH_DESKTOP_SERVER")
     if agy { let _ = hidden.insert("AGY_CLI_DISABLE_AUTO_UPDATE") }
-    // Only keys the key store reflected from the auth file are hidden; launch
-    // environment credentials belong to the external CLI (old externalCliEnv).
-    let ignored = env_keys_ignored()
-    let file_vars = read_auth_vars(paths)
-    for name in file_vars.keys_view() {
-        if name == CUSTOM_AUTH_BINDING { continue }
-        if ignored || std.sys.Env.var(name).is_none() { let _ = hidden.insert(name.clone()) }
+    if env_keys_ignored() {
+        for name in managed_auth_env_names(paths) { let _ = hidden.insert(name.clone()) }
+    } else {
+        let file_vars = read_auth_vars(paths)
+        for name in file_vars.keys_view() {
+            if name == CUSTOM_AUTH_BINDING { continue }
+            if std.sys.Env.var(name).is_none() { let _ = hidden.insert(name.clone()) }
+        }
     }
     let out: Vec<str> = Vec.new()
     let server_dir = cli_server_dir()

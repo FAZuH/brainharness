@@ -125,31 +125,69 @@ test "claude version probe returns although a grandchild holds the output pipe" 
     }
 }
 
-test "child environment drops the desktop capability and auth-file keys only" {
+test "child environment hides managed keys under ignore and file-only keys otherwise" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Fs.make_dir_all("/data")?
         let paths = clip_paths("/data")
         let auth = std.json.object()
         auth.push("DEEPSEEK_API_KEY", json_str("file-only-key"))
+        auth.push("TAVILY_API_KEY", json_str("file-shadowed-key"))
         let _ = std.sys.Fs.write(paths.auth_file.clone(), std.bytes.of_str(write_json_compact(auth.finish())))?
         std.sys.Env.Test.set("LH_DESKTOP_API_SECRET", "secret")
         std.sys.Env.Test.set("LH_DESKTOP_SERVER", "1")
         std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
         std.sys.Env.Test.set("OPENAI_API_KEY", "sk-synthetic")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-synthetic")
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "sk-deepseek-synthetic")
+        std.sys.Env.Test.set("DEEPSEEK_SEARCH_API_KEY", "search-synthetic")
+        std.sys.Env.Test.set("CUSTOM_OPENAI_API_KEY", "custom-synthetic")
+        std.sys.Env.Test.set("TAVILY_API_KEY", "env-tavily")
         std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", "/cfg")
 
         let env = cli_child_env(paths.clone(), true)
 
         assert !env.contains("LH_DESKTOP_API_SECRET=secret")
         assert !env.contains("LH_DESKTOP_SERVER=1")
-        assert !env.contains("DEEPSEEK_API_KEY=file-only-key")
-        assert env.contains("OPENAI_API_KEY=sk-synthetic")
+        assert !env.contains("DEEPSEEK_API_KEY=sk-deepseek-synthetic")
+        assert !env.contains("OPENAI_API_KEY=sk-synthetic")
+        assert !env.contains("ANTHROPIC_API_KEY=sk-ant-synthetic")
+        assert !env.contains("DEEPSEEK_SEARCH_API_KEY=search-synthetic")
+        assert !env.contains("CUSTOM_OPENAI_API_KEY=custom-synthetic")
+        assert !env.contains("TAVILY_API_KEY=env-tavily")
         assert env.contains("CLAUDE_CONFIG_DIR=/cfg")
         assert env.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true")
         std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
         let env2 = cli_child_env(paths.clone(), true)
         assert !env2.contains("DEEPSEEK_API_KEY=file-only-key")
+        assert env2.contains("DEEPSEEK_API_KEY=sk-deepseek-synthetic")
         assert env2.contains("OPENAI_API_KEY=sk-synthetic")
+        assert env2.contains("ANTHROPIC_API_KEY=sk-ant-synthetic")
+        assert env2.contains("DEEPSEEK_SEARCH_API_KEY=search-synthetic")
+        assert env2.contains("CUSTOM_OPENAI_API_KEY=custom-synthetic")
+        assert env2.contains("TAVILY_API_KEY=env-tavily")
+        assert env2.contains("CLAUDE_CONFIG_DIR=/cfg")
+    }
+}
+
+test "CLI detection probes hide managed keys only when env keys are ignored" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-probe-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        clip_env(dir)
+        std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-synthetic")
+        let body = "if [ \"$$1\" = --version ]; then\nif [ -n \"$$ANTHROPIC_API_KEY\" ]; then echo leaked > \"$dir/seen.txt\"; else echo hidden > \"$dir/seen.txt\"; fi\necho '2.1.259 (Claude Code)'\nexit 0\nfi"
+        let binary = clip_script(dir.clone(), "claude", body)?
+        let catalog = cli_catalog_new()
+        defer cli_catalog_close(move catalog)
+        let ignored = claude_installation(catalog, cli_system(clip_paths(dir.clone()), false), [binary.clone()])
+        std.test.assert_eq_str("ignored state", ignored.status.state, "meets-minimum")
+        std.test.assert_eq_str("ignored env", std.sys.Fs.read_text("$dir/seen.txt")?, "hidden\n")
+        std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
+        let normal = claude_installation(catalog, cli_system(clip_paths(dir.clone()), false), [binary])
+        std.test.assert_eq_str("normal state", normal.status.state, "meets-minimum")
+        std.test.assert_eq_str("normal env", std.sys.Fs.read_text("$dir/seen.txt")?, "leaked\n")
     }
 }
 

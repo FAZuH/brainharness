@@ -354,6 +354,47 @@ test "claude code reuses a parked process after its tool result returns" {
     }
 }
 
+test "claude code launch hides managed keys under ignore and keeps launch env otherwise" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {
+            let tmp = std.r#test.TempDir.with_prefix("claude-code-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir: str = std.r#test.TempDir.path(tmp)
+            cc_env(dir.clone())
+            let _ = cc_claude_wrapper(dir.clone())?
+            let _ = cc_scenario(dir.clone(), "scenario.jsonl", ["{\"fake\":\"text\",\"text\":\"ok\"}"])?
+            std.sys.Env.Test.set("FAKE_CLAUDE_SCENARIO", "$dir/scenario.jsonl")
+            std.sys.Env.Test.set("FAKE_CLAUDE_ARGS_OUT", "$dir/args.json")
+            std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-synthetic")
+            std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-synthetic")
+            std.sys.Env.Test.set("LH_IGNORE_ENV_KEYS", "1")
+            let host = claude_host_new(cc_paths(dir.clone()))
+            let request = cc_request(cc_model(), [cc_user("hi")], [], .None, .None)
+            let (events, _, _) = provide { Llm.Live, ClaudeHost.Live(host) } { cc_drain(request) }
+            assert events.ends_with("done stop 1")
+            let args = cc_read(dir.clone(), "args.json")?
+            let env = match obj_get_obj(args, "env") {
+                .Some { value: v } => v,
+                .None => std.json.Value.Null,
+            }
+            assert (json_get_plain(env.clone(), "ANTHROPIC_API_KEY") ?? "") == ""
+            assert (json_get_plain(env.clone(), "OPENAI_API_KEY") ?? "") == ""
+            std.sys.Env.Test.unset("LH_IGNORE_ENV_KEYS")
+            let host2 = claude_host_new(cc_paths(dir.clone()))
+            let request2 = cc_request(cc_model(), [cc_user("hi")], [], .None, .None)
+            let (events2, _, _) = provide { Llm.Live, ClaudeHost.Live(host2) } { cc_drain(request2) }
+            assert events2.ends_with("done stop 1")
+            let args2 = cc_read(dir, "args.json")?
+            let env2 = match obj_get_obj(args2, "env") {
+                .Some { value: v } => v,
+                .None => std.json.Value.Null,
+            }
+            assert (json_get_plain(env2.clone(), "ANTHROPIC_API_KEY") ?? "") == "sk-ant-synthetic"
+            assert (json_get_plain(env2.clone(), "OPENAI_API_KEY") ?? "") == "sk-openai-synthetic"
+        }
+    }
+}
+
 test "claude code aborts a running turn and cleans up its child and folders" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { http.Client.Reactor(transport_client_config(EndpointTrust.Configured)), tls.Disabled } {

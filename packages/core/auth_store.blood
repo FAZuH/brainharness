@@ -723,21 +723,9 @@ fn is_managed_name(name: str, file_vars: std.Map<str, str>) -> bool {
     name != CUSTOM_AUTH_BINDING && (is_writable_auth_key(name) || file_vars.contains(name))
 }
 
-fn effective_env_var(name: str, real_env: std.Set<str>, fill_gap: std.Map<str, str>) -> Option<str> needs { std.sys.Env } {
-    if !env_keys_ignored() && real_env.contains(name) {
-        return match std.sys.Env.var(name) {
-            .Some { value } => .Some(encode_plain_str(value)),
-            .None => .None,
-        }
-    }
-    fill_gap.lookup(name)
-}
-
-pub fn key_store_init_env(store: KeyStore, paths: Paths) needs { std.sys.Fs, std.sys.Env } {
-    let already = std.sync.Mutex.with<KeyStoreInner, bool>(store.inner, |mut st: KeyStoreInner| -> bool {
-        st.initialized
-    })
-    if already { return }
+/// Every env-var name the key system manages: auth.json keys (not the custom
+/// binding), curated auth keys, provider env vars and the custom endpoint key.
+pub fn managed_auth_env_names(paths: Paths) -> Vec<str> needs { std.sys.Fs } {
     let file_vars = read_auth_vars(paths)
     let managed: Vec<str> = Vec.new()
     let managed_seen: std.Set<str> = std.Set.new<str>()
@@ -763,6 +751,26 @@ pub fn key_store_init_env(store: KeyStore, paths: Paths) needs { std.sys.Fs, std
         let _ = managed_seen.insert(CUSTOM_PROVIDER_ENV_VAR.clone())
         managed.push(CUSTOM_PROVIDER_ENV_VAR.clone())
     }
+    managed
+}
+
+fn effective_env_var(name: str, real_env: std.Set<str>, fill_gap: std.Map<str, str>) -> Option<str> needs { std.sys.Env } {
+    if !env_keys_ignored() && real_env.contains(name) {
+        return match std.sys.Env.var(name) {
+            .Some { value } => .Some(encode_plain_str(value)),
+            .None => .None,
+        }
+    }
+    fill_gap.lookup(name)
+}
+
+pub fn key_store_init_env(store: KeyStore, paths: Paths) needs { std.sys.Fs, std.sys.Env } {
+    let already = std.sync.Mutex.with<KeyStoreInner, bool>(store.inner, |mut st: KeyStoreInner| -> bool {
+        st.initialized
+    })
+    if already { return }
+    let file_vars = read_auth_vars(paths)
+    let managed = managed_auth_env_names(paths)
     let ignored = env_keys_ignored()
     std.sync.Mutex.with<KeyStoreInner, ()>(store.inner, |mut st: KeyStoreInner| -> () {
         if st.initialized { return }
