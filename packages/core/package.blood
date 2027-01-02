@@ -2,7 +2,7 @@ Package {
     name: "core"
     version: "0.9.3"
     entry: "core.main"
-    ffi: Ffi { symbols: ["setrlimit"] }
+    ffi: Ffi { symbols: ["setrlimit", "alarm"] }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

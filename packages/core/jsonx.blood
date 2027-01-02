@@ -300,6 +300,17 @@ pub fn json_object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
 }
 
 pub fn encode_internal_str(s: str) -> str {
+    let scan: u64 = 0u64
+    let total: u64 = s.len
+    while scan < total {
+        if s.byte(scan) == 0xeeu8 { break }
+        scan += 1u64
+    }
+    if scan == total {
+        let copy: str = ""
+        copy.push(s)
+        return copy
+    }
     let out: str = ""
     let pending_e000 = false
     for c in std.text.chars(s) {
@@ -334,6 +345,17 @@ pub fn encode_internal_str(s: str) -> str {
 // Plain text is valid UTF-8 (no lone surrogates), so only literal U+E000 needs
 // doubling. Use this at every boundary where plain text enters the internal form.
 pub fn encode_plain_str(s: str) -> str {
+    let scan: u64 = 0u64
+    let total: u64 = s.len
+    while scan < total {
+        if s.byte(scan) == 0xeeu8 { break }
+        scan += 1u64
+    }
+    if scan == total {
+        let copy: str = ""
+        copy.push(s)
+        return copy
+    }
     let out: str = ""
     for c in std.text.chars(s) {
         if c == 0xe000u32 {
@@ -347,6 +369,17 @@ pub fn encode_plain_str(s: str) -> str {
 }
 
 pub fn decode_internal_str(s: str) -> str {
+    let scan: u64 = 0u64
+    let total: u64 = s.len
+    while scan < total {
+        if s.byte(scan) >= 0x80u8 { break }
+        scan += 1u64
+    }
+    if scan == total {
+        let copy: str = ""
+        copy.push(s)
+        return copy
+    }
     let out: str = ""
     let bytes: [u8] = s
     let i: u64 = 0u64
@@ -415,6 +448,18 @@ fn push_surrogate_sentinel(mut out: str, cp: u32) {
 }
 
 fn encode_lone_surrogates(text: str) -> str {
+    let scan: u64 = 0u64
+    let total: u64 = text.len
+    while scan < total {
+        let b: u8 = text.byte(scan)
+        if b == 0x5cu8 || b == 0xeeu8 { break }
+        scan += 1u64
+    }
+    if scan == total {
+        let copy: str = ""
+        copy.push(text)
+        return copy
+    }
     let out: str = ""
     let n: u64 = text.len
     let i: u64 = 0u64
@@ -500,6 +545,23 @@ fn encode_lone_surrogates(text: str) -> str {
 }
 
 pub fn write_json_string(s: str) -> str {
+    let scan: u64 = 0u64
+    let total: u64 = s.len
+    let plain: bool = true
+    while scan < total {
+        let b: u8 = s.byte(scan)
+        if b < 0x20u8 || b == 0x22u8 || b == 0x5cu8 || b >= 0x80u8 {
+            plain = false
+            break
+        }
+        scan += 1u64
+    }
+    if plain {
+        let out: str = "\""
+        out.push(s)
+        out.push("\"")
+        return out
+    }
     let out: str = "\""
     let bytes: [u8] = s
     let i: u64 = 0u64
