@@ -17,6 +17,7 @@ enum SideRunPhase {
 }
 
 struct SideRun {
+    run_id: u64,
     chat_id: str,
     thread_id: str,
     answer_id: str,
@@ -25,13 +26,13 @@ struct SideRun {
     updated_at: str,
     operation_id: Option<str>,
     conns: Vec<u64>,
-    thread: std.json.Value,
     phase: SideRunPhase,
     stop_requested: bool,
 }
 
 struct SideCancel {
     key: str,
+    run_id: u64,
     source: std.tasks.CancelSource,
 }
 
@@ -57,6 +58,7 @@ struct SideDrain {
 enum SideChatWork {
     Run {
         key: str,
+        run_id: u64,
         chat_id: str,
         thread_id: str,
         answer_id: str,
@@ -82,6 +84,8 @@ struct SideHostState {
     enabled: bool,
     closing: bool,
     waiting: u64,
+    next_run_id: u64,
+    queue: Vec<SideChatWork>,
     runs: std.Map<str, SideRun>,
     cancels: Vec<SideCancel>,
     conns: std.Map<u64, SideConn>,
@@ -89,19 +93,21 @@ struct SideHostState {
 }
 
 pub struct SideChatHost {
-    jobs: std.sync.Channel<SideChatWork>,
+    wake: std.sync.Channel<()>,
     done: std.sync.Channel<SideDone>,
     state: std.sync.Mutex<SideHostState>,
 }
 
 pub fn side_chat_host_new() -> SideChatHost {
     SideChatHost {
-        jobs: std.sync.Channel.new<SideChatWork>(SIDE_CHAT_QUEUE_CAPACITY),
+        wake: std.sync.Channel.unbounded<()>(),
         done: std.sync.Channel.unbounded<SideDone>(),
         state: std.sync.Mutex.new(SideHostState {
             enabled: false,
             closing: false,
             waiting: 0u64,
+            next_run_id: 1u64,
+            queue: Vec.new<SideChatWork>(),
             runs: std.Map.new<str, SideRun>(),
             cancels: Vec.new<SideCancel>(),
             conns: std.Map.new<u64, SideConn>(),
@@ -111,13 +117,13 @@ pub fn side_chat_host_new() -> SideChatHost {
 }
 
 pub fn side_chat_host_close(move host: SideChatHost) {
-    let SideChatHost { jobs, done, state } = move host
-    std.sync.Channel.release(move jobs)
+    let SideChatHost { wake, done, state } = move host
+    std.sync.Channel.release(move wake)
     std.sync.Channel.release(move done)
     let st = std.sync.Mutex.into_inner(move state)
-    let SideHostState { enabled: _, closing: _, waiting: _, runs, cancels, conns: _, flushing: _ } = st
+    let SideHostState { enabled: _, closing: _, waiting: _, next_run_id: _, queue: _, runs, cancels, conns: _, flushing: _ } = st
     cancels.drain_with { move entry => {
-        let SideCancel { key: _, source } = move entry
+        let SideCancel { key: _, run_id: _, source } = move entry
         std.tasks.CancelSource.close(move source)
     } }
     let _ = runs
@@ -141,8 +147,16 @@ pub fn side_chat_host_shutdown(host: view SideChatHost) {
         for i in 0..st.cancels.len() {
             st.cancels.view_of()[i].source.cancel()
         }
+        while st.queue.len() > 0u64 {
+            let work = try { st.queue.remove(0u64)? } catch { std.NotFound { .. } => break }
+            if st.waiting > 0u64 { st.waiting -= 1u64 }
+            match work {
+                SideChatWork.Run { key, run_id, .. } => side_run_finish_locked(mut st, key, run_id, ""),
+                SideChatWork.Deferred { .. } => {},
+            }
+        }
     }
-    std.sync.Channel.close(host.jobs)
+    std.sync.Channel.close(host.wake)
 }
 
 enum SideQueueSlot {
@@ -172,37 +186,79 @@ pub enum SideChatDeferResult {
     Closing,
 }
 
-pub fn side_chat_defer(host: view SideChatHost, conn: http.ConnId, chat_id: str, input: SideAskInput) -> SideChatDeferResult {
-    match side_reserve_waiting(host) {
-        SideQueueSlot.Closing => return SideChatDeferResult.Closing,
-        SideQueueSlot.Full => return SideChatDeferResult.Full,
-        SideQueueSlot.Reserved => {},
+priv fn side_work_matches(work: SideChatWork, key: str, run_id: u64) -> bool {
+    match work {
+        SideChatWork.Run { key: wk, run_id: wr, .. } => wk == key && wr == run_id,
+        SideChatWork.Deferred { .. } => false,
     }
-    let work = SideChatWork.Deferred { conn, chat_id: chat_id.clone(), input: input.clone() }
-    match host.jobs.try_send(move work) {
-        .Ok(_) => SideChatDeferResult.Queued,
-        .Err { error } => {
-            side_release_waiting(host)
-            match error {
-                .Closed { .. } => SideChatDeferResult.Closing,
-                .Full { .. } => SideChatDeferResult.Full,
-            }
+}
+
+priv fn side_remove_queued_run_locked(mut st: SideHostState, key: str, run_id: u64) -> bool {
+    let found: Option<u64> = .None
+    for i in 0..st.queue.len() {
+        if side_work_matches(st.queue[i], key, run_id) {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .Some { value: idx } => {
+            let ok = try {
+                let _ = st.queue.remove(idx)?
+                true
+            } catch { std.NotFound { .. } => false }
+            if ok && st.waiting > 0u64 { st.waiting -= 1u64 }
+            ok
         },
+        .None => false,
+    }
+}
+
+pub fn side_chat_defer(host: view SideChatHost, conn: http.ConnId, chat_id: str, input: SideAskInput) -> SideChatDeferResult {
+    host.state.with { mut st =>
+        if st.closing { return SideChatDeferResult.Closing }
+        if st.waiting >= SIDE_CHAT_QUEUE_CAPACITY { return SideChatDeferResult.Full }
+        st.waiting += 1u64
+        st.queue.push(SideChatWork.Deferred { conn, chat_id: chat_id.clone(), input: input.clone() })
+        let _ = host.wake.try_send(())
+        SideChatDeferResult.Queued
     }
 }
 
 /// Queues a registered run. On failure rolls the registration back and returns
 /// the HTTP refusal to write instead of a stream.
-pub fn side_chat_enqueue(host: view SideChatHost, key: str, move work: SideChatWork) -> Option<http.Response> {
-    match host.jobs.try_send(move work) {
-        .Ok(_) => .None,
-        .Err { error } => {
-            side_start_rollback(host, key)
-            match error {
-                .Closed { .. } => .Some { value: error_response(503u16, "The server is shutting down.") },
-                .Full { .. } => .Some { value: error_response(503u16, "Too many side answers are queued. Try again shortly.") },
+enum SideEnqueueOutcome {
+    Queued,
+    Dropped,
+    Closing,
+}
+
+pub fn side_chat_enqueue(host: view SideChatHost, key: str, run_id: u64, work: SideChatWork) -> Option<http.Response> {
+    let outcome: SideEnqueueOutcome = host.state.with { mut st =>
+        if st.closing {
+            side_start_rollback_locked(mut st, key, run_id)
+            SideEnqueueOutcome.Closing
+        } else {
+            let still_queued = match st.runs.lookup(key) {
+                .Some { value } => value.run_id == run_id && (value.phase is SideRunPhase.Queued),
+                .None => false,
             }
+            if !still_queued {
+                if st.waiting > 0u64 { st.waiting -= 1u64 }
+                SideEnqueueOutcome.Dropped
+            } else {
+                st.queue.push(work.clone())
+                SideEnqueueOutcome.Queued
+            }
+        }
+    }
+    match outcome {
+        SideEnqueueOutcome.Queued => {
+            let _ = host.wake.try_send(())
+            .None
         },
+        SideEnqueueOutcome.Dropped => .None,
+        SideEnqueueOutcome.Closing => .Some { value: error_response(503u16, "The server is shutting down.") },
     }
 }
 
@@ -218,9 +274,9 @@ priv fn side_chat_send_reply(host: view SideChatHost, conn: http.ConnId, respons
 }
 
 
-priv fn side_cancel_index(cancels: [SideCancel], key: str) -> Option<u64> {
+priv fn side_cancel_index(cancels: [SideCancel], key: str, run_id: u64) -> Option<u64> {
     for i in 0..cancels.len() {
-        if cancels[i].key == key { return .Some { value: i } }
+        if cancels[i].key == key && cancels[i].run_id == run_id { return .Some { value: i } }
     }
     .None
 }
@@ -319,13 +375,13 @@ priv fn side_run_attach_existing(state: view std.sync.Mutex<SideHostState>, key:
         match st.runs.remove(key) {
             .Some { value: run_opt } => {
                 let run = run_opt
-                let SideRun { chat_id, thread_id, answer_id, model, text: run_text, updated_at, operation_id, conns, thread, phase, stop_requested } = move run
+                let SideRun { run_id, chat_id, thread_id, answer_id, model, text: run_text, updated_at, operation_id, conns, phase, stop_requested } = move run
                 let frames: str = ""
                 frames.push(side_thread_frame(thread_value))
                 frames.push(side_text_frame(run_text.clone()))
                 st.conns.insert(conn_id.raw(), SideConn { id: conn_id, out: frames, head_sent, closing: false, stalled: false })
                 conns.push(conn_id.raw())
-                let next = SideRun { chat_id, thread_id, answer_id, model, text: run_text, updated_at, operation_id, conns, thread, phase, stop_requested }
+                let next = SideRun { run_id, chat_id, thread_id, answer_id, model, text: run_text, updated_at, operation_id, conns, phase, stop_requested }
                 st.runs.insert(key.clone(), move next)
                 true
             },
@@ -346,19 +402,22 @@ priv fn side_run_start(
     move cancel: std.tasks.CancelSource,
     conn_id: http.ConnId,
     thread_value: std.json.Value,
-) -> bool {
-    let ok: bool = state.with { mut st =>
+) -> Option<u64> {
+    state.with { mut st =>
         if st.closing || st.runs.contains(key.clone()) {
             std.tasks.CancelSource.close(move cancel)
-            false
+            .None
         } else {
+            let run_id = st.next_run_id
+            st.next_run_id += 1u64
             let frames: str = ""
-            frames.push(side_thread_frame(thread_value.clone()))
+            frames.push(side_thread_frame(thread_value))
             frames.push(side_text_frame(""))
             st.conns.insert(conn_id.raw(), SideConn { id: conn_id, out: frames, head_sent: false, closing: false, stalled: false })
             let conns: Vec<u64> = Vec.new()
             conns.push(conn_id.raw())
             let next = SideRun {
+                run_id,
                 chat_id: chat_id_internal.clone(),
                 thread_id: thread_id_internal.clone(),
                 answer_id: answer_id.clone(),
@@ -367,24 +426,27 @@ priv fn side_run_start(
                 updated_at: updated_at.clone(),
                 operation_id: operation_id.clone(),
                 conns,
-                thread: thread_value.clone(),
                 phase: SideRunPhase.Queued,
                 stop_requested: false,
             }
             st.runs.insert(key.clone(), move next)
-            st.cancels.push(SideCancel { key: key.clone(), source: cancel })
-            true
+            st.cancels.push(SideCancel { key: key.clone(), run_id, source: cancel })
+            .Some(run_id)
         }
     }
-    ok
 }
 
-priv fn side_run_update_text(host: view SideChatHost, key: str, text: str, updated_at: str) -> bool {
+priv fn side_run_update_text(host: view SideChatHost, key: str, run_id: u64, text: str, updated_at: str) -> bool {
     host.state.with { mut st =>
         match st.runs.remove(key) {
             .Some { value: run_opt } => {
                 let run = run_opt
-                let SideRun { chat_id, thread_id, answer_id, model, text: old_text, updated_at: old_at, operation_id, conns, thread, phase, stop_requested } = move run
+                let SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text: old_text, updated_at: old_at, operation_id, conns, phase, stop_requested } = move run
+                if cur_id != run_id {
+                    let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text: old_text, updated_at: old_at, operation_id, conns, phase, stop_requested }
+                    st.runs.insert(key.clone(), move next)
+                    return false
+                }
                 let frame = side_text_frame(text.clone())
                 for ckey in conns.view_of() {
                     if st.conns.remove(ckey.clone()) is .Some { value: conn_opt } {
@@ -393,7 +455,7 @@ priv fn side_run_update_text(host: view SideChatHost, key: str, text: str, updat
                         st.conns.insert(ckey.clone(), conn)
                     }
                 }
-                let next = SideRun { chat_id, thread_id, answer_id, model, text: text.clone(), updated_at: updated_at.clone(), operation_id, conns, thread, phase, stop_requested }
+                let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text: text.clone(), updated_at: updated_at.clone(), operation_id, conns, phase, stop_requested }
                 st.runs.insert(key.clone(), move next)
                 true
             },
@@ -402,36 +464,45 @@ priv fn side_run_update_text(host: view SideChatHost, key: str, text: str, updat
     }
 }
 
-// Removes the run, closes its cancel handle and hands the terminal frame to
-// every connection still attached.
-priv fn side_run_finish(state: view std.sync.Mutex<SideHostState>, key: str, frame: str) {
-    state.with { mut st =>
-        match st.runs.remove(key) {
-            .Some { value: run_opt } => {
-                let run = run_opt
-                let SideRun { chat_id: _, thread_id: _, answer_id: _, model: _, text: _, updated_at: _, operation_id: _, conns, thread: _, phase: _, stop_requested: _ } = move run
-                match side_cancel_index(st.cancels.view_of(), key) {
-                    .Some { value: idx } => {
-                        let removed = try { st.cancels.swap_remove(idx)? } catch { std.NotFound { .. } => SideCancel { key: "", source: std.tasks.CancelSource.new() } }
-                        let SideCancel { key: _, source } = move removed
-                        std.tasks.CancelSource.close(move source)
+priv fn side_run_finish_locked(mut st: SideHostState, key: str, run_id: u64, frame: str) {
+    match st.runs.remove(key) {
+        .Some { value: run_opt } => {
+            let run = run_opt
+            let SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested } = move run
+            if cur_id != run_id {
+                let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested }
+                st.runs.insert(key.clone(), move next)
+                return
+            }
+            match side_cancel_index(st.cancels.view_of(), key, run_id) {
+                .Some { value: idx } => {
+                    let removed = try { st.cancels.swap_remove(idx)? } catch { std.NotFound { .. } => SideCancel { key: "", run_id: 0u64, source: std.tasks.CancelSource.new() } }
+                    let SideCancel { key: _, run_id: _, source } = move removed
+                    std.tasks.CancelSource.close(move source)
+                },
+                .None => {},
+            }
+            for ckey in conns {
+                match st.conns.remove(ckey) {
+                    .Some { value: conn_opt } => {
+                        let conn = conn_opt
+                        if !frame.is_empty() { side_append_out(mut conn, frame.clone()) }
+                        conn.closing = true
+                        st.conns.insert(ckey, conn)
                     },
                     .None => {},
                 }
-                for ckey in conns {
-                    match st.conns.remove(ckey) {
-                        .Some { value: conn_opt } => {
-                            let conn = conn_opt
-                            if !frame.is_empty() { side_append_out(mut conn, frame.clone()) }
-                            conn.closing = true
-                            st.conns.insert(ckey, conn)
-                        },
-                        .None => {},
-                    }
-                }
-            },
-            .None => {},
-        }
+            }
+        },
+        .None => {},
+    }
+}
+
+// Removes the run matching (key, run_id), closes its cancel handle and hands
+// the terminal frame to every connection still attached.
+priv fn side_run_finish(state: view std.sync.Mutex<SideHostState>, key: str, run_id: u64, frame: str) {
+    state.with { mut st =>
+        side_run_finish_locked(mut st, key, run_id, frame)
     }
 }
 
@@ -445,10 +516,10 @@ priv fn side_detach(host: view SideChatHost, raw_id: u64) {
                 match st.runs.remove(key) {
                     .Some { value: run_opt } => {
                         let run = run_opt
-                        let SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested } = move run
+                        let SideRun { run_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested } = move run
                         let rest: Vec<u64> = Vec.new()
                         for c in conns { if c != raw_id { rest.push(c) } }
-                        let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns: rest, thread, phase, stop_requested }
+                        let next = SideRun { run_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns: rest, phase, stop_requested }
                         st.runs.insert(key.clone(), move next)
                     },
                     .None => {},
@@ -462,6 +533,7 @@ enum SideStopResult {
     NotRunning,
     Signaled,
     Queued {
+        run_id: u64,
         chat_id: str,
         thread_id: str,
         answer_id: str,
@@ -472,23 +544,25 @@ enum SideStopResult {
 }
 
 priv fn side_run_claim_queued_stop(host: view SideChatHost, key: str) -> SideStopResult {
-    host.state.with { mut st =>
+    let (res, removed): (SideStopResult, bool) = host.state.with { mut st =>
         match st.runs.remove(key.clone()) {
             .Some { value: run_opt } => {
                 let run = run_opt
-                let SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested } = move run
+                let SideRun { run_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested } = move run
                 if phase is SideRunPhase.Settling {
                     let res = if stop_requested { SideStopResult.Signaled } else { SideStopResult.NotRunning }
-                    let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested }
+                    let next = SideRun { run_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested }
                     st.runs.insert(key.clone(), move next)
-                    return res
+                    return (res, false)
                 }
-                match side_cancel_index(st.cancels.view_of(), key) {
+                match side_cancel_index(st.cancels.view_of(), key, run_id) {
                     .Some { value: idx } => st.cancels.view_of()[idx].source.cancel(),
                     .None => {},
                 }
                 if (phase is SideRunPhase.Queued) && !stop_requested && !st.closing {
+                    let did_remove = side_remove_queued_run_locked(mut st, key, run_id)
                     let res = SideStopResult.Queued {
+                        run_id,
                         chat_id: chat_id.clone(),
                         thread_id: thread_id.clone(),
                         answer_id: answer_id.clone(),
@@ -496,17 +570,21 @@ priv fn side_run_claim_queued_stop(host: view SideChatHost, key: str) -> SideSto
                         request_id: operation_id.clone(),
                         text: text.clone(),
                     }
-                    let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase: SideRunPhase.Settling, stop_requested: true }
+                    let next = SideRun { run_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase: SideRunPhase.Settling, stop_requested: true }
                     st.runs.insert(key.clone(), move next)
-                    return res
+                    return (res, did_remove)
                 }
-                let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested: true }
+                let next = SideRun { run_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested: true }
                 st.runs.insert(key.clone(), move next)
-                SideStopResult.Signaled
+                (SideStopResult.Signaled, false)
             },
-            .None => SideStopResult.NotRunning,
+            .None => (SideStopResult.NotRunning, false),
         }
     }
+    if removed {
+        let _ = host.wake.try_recv()
+    }
+    res
 }
 
 priv fn side_chat_stop_all_host(host: view SideChatHost, chat_id_plain: str) {
@@ -520,22 +598,25 @@ priv fn side_chat_stop_all_host(host: view SideChatHost, chat_id_plain: str) {
             }
         }
         for key in keys {
-            match st.runs.remove(key.clone()) {
+            let target_run_id: Option<u64> = match st.runs.remove(key.clone()) {
                 .Some { value: run_opt } => {
                     let run = run_opt
-                    let SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested } = move run
+                    let SideRun { run_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested } = move run
                     let next_stop: bool = match phase {
                         SideRunPhase.Settling => stop_requested,
                         _ => true,
                     }
-                    let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested: next_stop }
+                    let next = SideRun { run_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested: next_stop }
                     st.runs.insert(key.clone(), move next)
+                    .Some(run_id)
                 },
-                .None => {},
+                .None => .None,
             }
-            match side_cancel_index(st.cancels.view_of(), key) {
-                .Some { value: idx } => st.cancels.view_of()[idx].source.cancel(),
-                .None => {},
+            if target_run_id is .Some { value: rid } {
+                match side_cancel_index(st.cancels.view_of(), key, rid) {
+                    .Some { value: idx } => st.cancels.view_of()[idx].source.cancel(),
+                    .None => {},
+                }
             }
         }
     }
@@ -544,33 +625,39 @@ priv fn side_chat_stop_all_host(host: view SideChatHost, chat_id_plain: str) {
 // The worker's atomic claim of the run before model work starts.
 enum SideRunBegin {
     Gone,
+    Stale,
     Claimed,
     Stopped { text: str },
     Running,
 }
 
-priv fn side_run_begin(host: view SideChatHost, key: str) -> SideRunBegin {
+priv fn side_run_begin(host: view SideChatHost, key: str, run_id: u64) -> SideRunBegin {
     host.state.with { mut st =>
         match st.runs.remove(key.clone()) {
             .Some { value: run_opt } => {
                 let run = run_opt
-                let SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested } = move run
+                let SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested } = move run
+                if cur_id != run_id {
+                    let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested }
+                    st.runs.insert(key.clone(), move next)
+                    return SideRunBegin.Stale
+                }
                 if st.closing {
-                    let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested }
+                    let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested }
                     st.runs.insert(key.clone(), move next)
                     return SideRunBegin.Gone
                 }
                 if phase is SideRunPhase.Settling {
-                    let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested }
+                    let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested }
                     st.runs.insert(key.clone(), move next)
                     return SideRunBegin.Claimed
                 }
                 if stop_requested {
-                    let next = SideRun { chat_id, thread_id, answer_id, model, text: text.clone(), updated_at, operation_id, conns, thread, phase: SideRunPhase.Settling, stop_requested }
+                    let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text: text.clone(), updated_at, operation_id, conns, phase: SideRunPhase.Settling, stop_requested }
                     st.runs.insert(key.clone(), move next)
                     return SideRunBegin.Stopped { text }
                 }
-                let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase: SideRunPhase.Streaming, stop_requested }
+                let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase: SideRunPhase.Streaming, stop_requested }
                 st.runs.insert(key.clone(), move next)
                 SideRunBegin.Running
             },
@@ -581,24 +668,30 @@ priv fn side_run_begin(host: view SideChatHost, key: str) -> SideRunBegin {
 
 enum SideSettleDecision {
     Abandon,
+    Stale,
     Save { outcome: SideOutcome },
 }
 
 // Stop and the provider outcome commit here: once Settling is set without a
 // prior stop request, a later stop answers 409 and the saved answer stays as is.
-priv fn side_run_begin_settle(host: view SideChatHost, key: str, outcome: SideOutcome) -> SideSettleDecision {
+priv fn side_run_begin_settle(host: view SideChatHost, key: str, run_id: u64, outcome: SideOutcome) -> SideSettleDecision {
     host.state.with { mut st =>
         match st.runs.remove(key.clone()) {
             .Some { value: run_opt } => {
                 let run = run_opt
-                let SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested } = move run
+                let SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested } = move run
+                if cur_id != run_id {
+                    let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested }
+                    st.runs.insert(key.clone(), move next)
+                    return SideSettleDecision.Stale
+                }
                 if st.closing {
-                    let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase, stop_requested }
+                    let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested }
                     st.runs.insert(key.clone(), move next)
                     return SideSettleDecision.Abandon
                 }
                 let effective: SideOutcome = if stop_requested { SideOutcome.Aborted } else { outcome }
-                let next = SideRun { chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, thread, phase: SideRunPhase.Settling, stop_requested }
+                let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase: SideRunPhase.Settling, stop_requested }
                 st.runs.insert(key.clone(), move next)
                 SideSettleDecision.Save { outcome: effective }
             },
@@ -607,37 +700,45 @@ priv fn side_run_begin_settle(host: view SideChatHost, key: str, outcome: SideOu
     }
 }
 
-priv fn side_run_take_cancel(host: view SideChatHost, key: str) -> Option<std.tasks.CancelSource> {
+priv fn side_run_take_cancel(host: view SideChatHost, key: str, run_id: u64) -> Option<std.tasks.CancelSource> {
     host.state.with { mut st =>
-        match side_cancel_index(st.cancels.view_of(), key) {
+        let active = match st.runs.lookup(key) {
+            .Some { value } => value.run_id == run_id,
+            .None => false,
+        }
+        if !active { return .None }
+        match side_cancel_index(st.cancels.view_of(), key, run_id) {
             .Some { value: idx } => .Some { value: st.cancels.view_of()[idx].source.share() },
             .None => .None,
         }
     }
 }
 
-priv fn side_start_rollback(host: view SideChatHost, key: str) {
-    host.state.with { mut st =>
-        match st.runs.remove(key.clone()) {
-            .Some { value: run_opt } => {
-                let run = run_opt
-                let SideRun { chat_id: _, thread_id: _, answer_id: _, model: _, text: _, updated_at: _, operation_id: _, conns, thread: _, phase: _, stop_requested: _ } = move run
+priv fn side_start_rollback_locked(mut st: SideHostState, key: str, run_id: u64) {
+    match st.runs.remove(key.clone()) {
+        .Some { value: run_opt } => {
+            let run = run_opt
+            let SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested } = move run
+            if cur_id != run_id {
+                let next = SideRun { run_id: cur_id, chat_id, thread_id, answer_id, model, text, updated_at, operation_id, conns, phase, stop_requested }
+                st.runs.insert(key.clone(), move next)
+            } else {
                 for ckey in conns {
                     let _ = st.conns.remove(ckey)
                 }
-            },
-            .None => {},
-        }
-        match side_cancel_index(st.cancels.view_of(), key) {
-            .Some { value: idx } => {
-                let removed = try { st.cancels.swap_remove(idx)? } catch { std.NotFound { .. } => SideCancel { key: "", source: std.tasks.CancelSource.new() } }
-                let SideCancel { key: _, source } = move removed
-                std.tasks.CancelSource.close(move source)
-            },
-            .None => {},
-        }
+            }
+        },
+        .None => {},
     }
-    side_release_waiting(host)
+    match side_cancel_index(st.cancels.view_of(), key, run_id) {
+        .Some { value: idx } => {
+            let removed = try { st.cancels.swap_remove(idx)? } catch { std.NotFound { .. } => SideCancel { key: "", run_id: 0u64, source: std.tasks.CancelSource.new() } }
+            let SideCancel { key: _, run_id: _, source } = move removed
+            std.tasks.CancelSource.close(move source)
+        },
+        .None => {},
+    }
+    if st.waiting > 0u64 { st.waiting -= 1u64 }
 }
 
 priv fn side_chat_answering_map(host: view SideChatHost, chat_id_plain: str) -> std.json.Value {
@@ -684,10 +785,10 @@ pub fn side_chat_stop_response_with_runtime(
     match side_run_claim_queued_stop(rt.side, key.clone()) {
         SideStopResult.NotRunning => return error_response(409u16, "No side answer is running"),
         SideStopResult.Signaled => {},
-        SideStopResult.Queued { chat_id: _, thread_id: tid_internal, answer_id, model, request_id, text } => {
+        SideStopResult.Queued { run_id, chat_id: _, thread_id: tid_internal, answer_id, model, request_id, text } => {
             let at_plain = core.iso_now()
             let answer = side_answer_value(answer_id.clone(), text, at_plain.clone(), model.clone(), request_id, SideOutcome.Aborted, .None)
-            side_settle(rt.side, paths, data_lock, key, id.clone(), tid_internal, answer, .None, answer_id, at_plain, model)
+            side_settle(rt.side, paths, data_lock, key, run_id, id.clone(), tid_internal, answer, .None, answer_id, at_plain, model)
             side_emit_changed_now(bus, id.clone(), core.EVENT_SIDE_CHATS_CHANGED)
             side_emit_changed_now(bus, id, core.EVENT_RECORD_CHANGED)
         },
@@ -926,7 +1027,7 @@ enum SideAskPlan {
 pub enum SideAskStart {
     Reply { response: http.Response },
     Attached,
-    Started { key: str, work: SideChatWork },
+    Started { key: str, run_id: u64, work: SideChatWork },
 }
 
 priv fn side_zero_usage() -> core.Usage {
@@ -1009,6 +1110,7 @@ priv fn side_concat_slots(slots: [str]) -> str {
 priv fn side_stream_model(
     host: view SideChatHost,
     key: str,
+    run_id: u64,
     chat_plain: str,
     target: core.TurnTarget,
     instructions: str,
@@ -1051,7 +1153,7 @@ priv fn side_stream_model(
                 let next = side_concat_slots(slots.view_of())
                 if next != full_text {
                     full_text = next.clone()
-                    side_run_update_text(host, key, next, core.encode_plain_str(core.iso_now()))
+                    side_run_update_text(host, key, run_id, next, core.encode_plain_str(core.iso_now()))
                     waker.wake()
                 }
             },
@@ -1061,7 +1163,7 @@ priv fn side_stream_model(
                 let next = side_concat_slots(slots.view_of())
                 if next != full_text {
                     full_text = next.clone()
-                    side_run_update_text(host, key, next, core.encode_plain_str(core.iso_now()))
+                    side_run_update_text(host, key, run_id, next, core.encode_plain_str(core.iso_now()))
                     waker.wake()
                 }
             },
@@ -1100,6 +1202,7 @@ priv fn side_stream_model(
 priv fn side_stream_answer(
     host: view SideChatHost,
     key: str,
+    run_id: u64,
     chat_plain: str,
     target: core.TurnTarget,
     instructions: str,
@@ -1109,7 +1212,7 @@ priv fn side_stream_answer(
 ) -> SideStreamResult needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, core.ClaudeHost } {
     let trust_target = target.clone()
     provide { http.Client.Reactor(core.transport_client_config(core.agent_trust(trust_target))), tls.Unaudited } {
-        provide { core.Llm.Live } { side_stream_model(host, key, chat_plain, target, instructions, turns, move token, waker) }
+        provide { core.Llm.Live } { side_stream_model(host, key, run_id, chat_plain, target, instructions, turns, move token, waker) }
     }
 }
 
@@ -1299,17 +1402,21 @@ priv fn side_ask_start_locked(
             let cancel = std.tasks.CancelSource.new()
             let shared = cancel.share()
             let chat_internal = core.encode_plain_str(chat_id_plain)
-            if !side_run_start(rt.side.state, key.clone(), chat_internal, thread_id_internal.clone(), answer_id.clone(), model.clone(), updated_at, request_id.clone(), move shared, conn, thread.clone()) {
-                std.tasks.CancelSource.close(move cancel)
-                if reserve_slot { side_release_waiting(rt.side) }
-                if side_chat_host_closing(rt.side) {
-                    return SideAskStart.Reply { response: error_response(503u16, "The server is shutting down.") }
-                }
-                return SideAskStart.Reply { response: error_response(409u16, "This side conversation is still being answered") }
+            let run_id = match side_run_start(rt.side.state, key.clone(), chat_internal, thread_id_internal.clone(), answer_id.clone(), model.clone(), updated_at, request_id.clone(), move shared, conn, thread.clone()) {
+                .Some { value } => value,
+                .None => {
+                    std.tasks.CancelSource.close(move cancel)
+                    if reserve_slot { side_release_waiting(rt.side) }
+                    if side_chat_host_closing(rt.side) {
+                        return SideAskStart.Reply { response: error_response(503u16, "The server is shutting down.") }
+                    }
+                    return SideAskStart.Reply { response: error_response(409u16, "This side conversation is still being answered") }
+                },
             }
             std.tasks.CancelSource.close(move cancel)
             let work = SideChatWork.Run {
                 key: key.clone(),
+                run_id,
                 chat_id: chat_id.clone(),
                 thread_id: thread_id_internal,
                 answer_id,
@@ -1319,7 +1426,7 @@ priv fn side_ask_start_locked(
                 instructions,
                 turns,
             }
-            SideAskStart.Started { key, work }
+            SideAskStart.Started { key, run_id, work }
         },
     }
 }
@@ -1566,6 +1673,7 @@ priv fn side_settle_locked(
     host: SideChatHost,
     paths: core.Paths,
     key: str,
+    run_id: u64,
     chat_plain: str,
     thread_id: str,
     answer: std.json.Value,
@@ -1625,7 +1733,7 @@ priv fn side_settle_locked(
     }
     // Finish the run under data_lock so a new ask cannot observe the saved
     // answer and still get 409 from a lingering run entry.
-    side_run_finish(host.state, key, frame)
+    side_run_finish(host.state, key, run_id, frame)
     true
 }
 
@@ -1634,6 +1742,7 @@ priv fn side_settle(
     paths: core.Paths,
     data_lock: view std.sync.Mutex<()>,
     key: str,
+    run_id: u64,
     chat_plain: str,
     thread_id: str,
     answer: std.json.Value,
@@ -1643,7 +1752,7 @@ priv fn side_settle(
     model: str,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let _ok: bool = std.sync.Mutex.with<(), bool>(data_lock, |mut _u: ()| -> bool {
-        side_settle_locked(host, paths.clone(), key, chat_plain, thread_id, answer.clone(), usage.clone(), answer_id, at_plain, model)
+        side_settle_locked(host, paths.clone(), key, run_id, chat_plain, thread_id, answer.clone(), usage.clone(), answer_id, at_plain, model)
     })
 }
 
@@ -1654,6 +1763,7 @@ priv fn side_settle_run(
     bus: core.EventBus,
     waker: view std.sys.Waker,
     key: str,
+    run_id: u64,
     chat_id: str,
     thread_id: str,
     answer_id: str,
@@ -1662,14 +1772,15 @@ priv fn side_settle_run(
     result: SideStreamResult,
     move cancel_share: std.tasks.CancelSource,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    match side_run_begin_settle(host, key.clone(), result.outcome.clone()) {
+    match side_run_begin_settle(host, key.clone(), run_id, result.outcome.clone()) {
+        SideSettleDecision.Stale => {},
         SideSettleDecision.Abandon => {
-            side_run_finish(host.state, key.clone(), "")
+            side_run_finish(host.state, key.clone(), run_id, "")
         },
         SideSettleDecision.Save { outcome } => {
             let at_plain = core.iso_now()
             let answer = side_answer_value(answer_id.clone(), result.text.clone(), at_plain.clone(), model.clone(), request_id, outcome, result.error_message.clone())
-            side_settle(host, paths, data_lock, key, chat_id.clone(), thread_id, answer, result.usage.clone(), answer_id, at_plain, model)
+            side_settle(host, paths, data_lock, key, run_id, chat_id.clone(), thread_id, answer, result.usage.clone(), answer_id, at_plain, model)
             side_emit_changed(bus, waker, chat_id.clone(), core.EVENT_SIDE_CHATS_CHANGED)
             side_emit_changed(bus, waker, chat_id, core.EVENT_RECORD_CHANGED)
         },
@@ -1684,6 +1795,7 @@ priv fn side_run_execute(
     bus: core.EventBus,
     waker: view std.sys.Waker,
     key: str,
+    run_id: u64,
     chat_id: str,
     thread_id: str,
     answer_id: str,
@@ -1693,30 +1805,30 @@ priv fn side_run_execute(
     instructions: str,
     turns: Vec<core.SideModelTurn>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, core.ClaudeHost } {
-    let cancel_share = match side_run_take_cancel(host, key.clone()) {
+    let cancel_share = match side_run_take_cancel(host, key.clone(), run_id) {
         .Some { value } => value,
         .None => return,
     }
-    match side_run_begin(host, key.clone()) {
+    match side_run_begin(host, key.clone(), run_id) {
         SideRunBegin.Gone => {
-            side_run_finish(host.state, key.clone(), "")
+            side_run_finish(host.state, key.clone(), run_id, "")
             std.tasks.CancelSource.close(move cancel_share)
         },
-        SideRunBegin.Claimed => {
+        SideRunBegin.Stale | SideRunBegin.Claimed => {
             std.tasks.CancelSource.close(move cancel_share)
         },
         SideRunBegin.Stopped { text } => {
             let result = SideStreamResult { text, outcome: SideOutcome.Aborted, error_message: .None, usage: .None }
-            side_settle_run(host, paths, data_lock, bus, waker, key, chat_id, thread_id, answer_id, model, request_id, result, cancel_share)
+            side_settle_run(host, paths, data_lock, bus, waker, key, run_id, chat_id, thread_id, answer_id, model, request_id, result, cancel_share)
         },
         SideRunBegin.Running => {
             let result: SideStreamResult = if cancel_share.is_cancelled() {
                 SideStreamResult { text: "", outcome: SideOutcome.Aborted, error_message: .None, usage: .None }
             } else {
                 let token = cancel_share.token()
-                side_stream_answer(host, key.clone(), chat_id.clone(), target, instructions, turns, move token, waker)
+                side_stream_answer(host, key.clone(), run_id, chat_id.clone(), target, instructions, turns, move token, waker)
             }
-            side_settle_run(host, paths, data_lock, bus, waker, key, chat_id, thread_id, answer_id, model, request_id, result, cancel_share)
+            side_settle_run(host, paths, data_lock, bus, waker, key, run_id, chat_id, thread_id, answer_id, model, request_id, result, cancel_share)
         },
     }
 }
@@ -1756,15 +1868,43 @@ priv fn side_ask_deferred_worker(
             waker.wake()
         },
         SideAskStart.Attached => waker.wake(),
-        SideAskStart.Started { key: _, work } => {
+        SideAskStart.Started { key: _, run_id: _, work } => {
             waker.wake()
             match work {
-                SideChatWork.Run { key, chat_id, thread_id, answer_id, model, request_id, target, instructions, turns } => {
-                    side_run_execute(host, paths, data_lock, bus, waker, key, chat_id, thread_id, answer_id, model, request_id, target, instructions, turns)
+                SideChatWork.Run { key, run_id, chat_id, thread_id, answer_id, model, request_id, target, instructions, turns } => {
+                    side_run_execute(host, paths, data_lock, bus, waker, key, run_id, chat_id, thread_id, answer_id, model, request_id, target, instructions, turns)
                 },
                 SideChatWork.Deferred { .. } => {},
             }
         },
+    }
+}
+
+priv fn side_pop_work(host: view SideChatHost) -> Option<SideChatWork> {
+    host.state.with { mut st =>
+        while st.queue.len() > 0u64 {
+            let work = try { st.queue.remove(0u64)? } catch { std.NotFound { .. } => return .None }
+            if st.waiting > 0u64 { st.waiting -= 1u64 }
+            if st.closing {
+                match work {
+                    SideChatWork.Run { key, run_id, .. } => side_run_finish_locked(mut st, key, run_id, ""),
+                    SideChatWork.Deferred { .. } => {},
+                }
+                continue
+            }
+            match work {
+                SideChatWork.Run { key, run_id, .. } => {
+                    let live = match st.runs.lookup(key) {
+                        .Some { value } => value.run_id == run_id && !(value.phase is SideRunPhase.Settling),
+                        .None => false,
+                    }
+                    if !live { continue }
+                },
+                SideChatWork.Deferred { .. } => {},
+            }
+            return .Some(work)
+        }
+        .None
     }
 }
 
@@ -1778,18 +1918,23 @@ pub fn run_side_chat_worker(
     waker: view std.sys.Waker,
 ) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, core.ClaudeHost } {
     while true {
-        let work = try { host.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        side_release_waiting(host)
+        let work = match side_pop_work(host) {
+            .Some { value } => value,
+            .None => {
+                try { host.wake.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+                continue
+            },
+        }
         if side_chat_host_closing(host) {
             match work {
-                SideChatWork.Run { key, .. } => side_run_finish(host.state, key, ""),
+                SideChatWork.Run { key, run_id, .. } => side_run_finish(host.state, key, run_id, ""),
                 SideChatWork.Deferred { .. } => {},
             }
             continue
         }
         match work {
-            SideChatWork.Run { key, chat_id, thread_id, answer_id, model, request_id, target, instructions, turns } => {
-                side_run_execute(host, paths.clone(), data_lock, bus, waker, key, chat_id, thread_id, answer_id, model, request_id, target, instructions, turns)
+            SideChatWork.Run { key, run_id, chat_id, thread_id, answer_id, model, request_id, target, instructions, turns } => {
+                side_run_execute(host, paths.clone(), data_lock, bus, waker, key, run_id, chat_id, thread_id, answer_id, model, request_id, target, instructions, turns)
             },
             SideChatWork.Deferred { conn, chat_id, input } => {
                 side_ask_deferred_worker(host, paths.clone(), data_lock, bus, rt, key_store, waker, conn, chat_id, input)

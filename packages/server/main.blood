@@ -1181,8 +1181,8 @@ priv layer ServerStreamApp(move url_host: str, move static_config: StaticConfig,
                         return http.StreamAction.Respond
                     },
                     SideAskStart.Attached => return side_chat_await_reply(mut tx),
-                    SideAskStart.Started { key, work } => {
-                        match side_chat_enqueue(state.job_runtime.side, key, move work) {
+                    SideAskStart.Started { key, run_id, work } => {
+                        match side_chat_enqueue(state.job_runtime.side, key, run_id, work) {
                             .None => return side_chat_await_reply(mut tx),
                             .Some { value: response } => {
                                 http.write_response(mut tx, response, date, close, http.BodyMode.Full)

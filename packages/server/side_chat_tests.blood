@@ -302,8 +302,11 @@ test "side_chat_snapshot appends a pending assistant message only for a running 
     let shared = source.share()
     std.tasks.CancelSource.close(move source)
     let thread_value = sc_json_val("{\"id\":\"side_c1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}]}")
-    assert side_run_start(host.state, key.clone(), chat_internal, core.encode_plain_str("side_c1"), core.encode_plain_str("ans1"), "custom:fake", core.encode_plain_str("2026-01-01T00:00:01.000Z"), .None, move shared, http.ConnId { slot: 1u32, gen: 1u32 }, thread_value)
-    assert side_run_update_text(host, key, "partial ", core.encode_plain_str("2026-01-01T00:00:02.000Z"))
+    let run_id = match side_run_start(host.state, key.clone(), chat_internal, core.encode_plain_str("side_c1"), core.encode_plain_str("ans1"), "custom:fake", core.encode_plain_str("2026-01-01T00:00:01.000Z"), .None, move shared, http.ConnId { slot: 1u32, gen: 1u32 }, thread_value) {
+        .Some { value } => value,
+        .None => { assert false; return },
+    }
+    assert side_run_update_text(host, key, run_id, "partial ", core.encode_plain_str("2026-01-01T00:00:02.000Z"))
 
     let snap = core.json_items(side_chat_snapshot(host, "chat_snap", saved))
     assert snap.len() == 2u64
@@ -368,7 +371,7 @@ test "side_chat_watch_attach reads fresh open state after mid-answer PATCH" {
             let shared = cancel.share()
             std.tasks.CancelSource.close(move cancel)
             let ask_conn = http.ConnId { slot: 1u32, gen: 1u32 }
-            assert side_run_start(rt.side.state, key, chat_internal, "side_w1", "ans_w1", "custom:fake", "2026-01-01T00:00:01.000Z", .None, move shared, ask_conn, sc_json_val(thread_open))
+            assert side_run_start(rt.side.state, key, chat_internal, "side_w1", "ans_w1", "custom:fake", "2026-01-01T00:00:01.000Z", .None, move shared, ask_conn, sc_json_val(thread_open)).is_some()
 
             let patched = side_chat_patch_response(paths, data_lock, bus, "chat_w1", "side_w1", "{\"open\":false}")
             assert patched.status == 200u16
@@ -410,14 +413,17 @@ test "side_chat_stop_response_with_runtime settles queued run immediately and pr
             let shared = cancel.share()
             std.tasks.CancelSource.close(move cancel)
             let ask_conn = http.ConnId { slot: 3u32, gen: 1u32 }
-            assert side_run_start(rt.side.state, key.clone(), chat_internal, "side_q1", "ans_q1", "custom:fake", "2026-01-01T00:00:01.000Z", .Some("req_q1"), move shared, ask_conn, sc_json_val(thread_json))
+            let run_id = match side_run_start(rt.side.state, key.clone(), chat_internal, "side_q1", "ans_q1", "custom:fake", "2026-01-01T00:00:01.000Z", .Some("req_q1"), move shared, ask_conn, sc_json_val(thread_json)) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
 
             // Stopping a queued ask settles it synchronously without waiting for a worker.
             let stopped = side_chat_stop_response_with_runtime(paths, data_lock, bus, rt, "chat_q1", "side_q1")
             assert stopped.status == 200u16
             std.test.assert_eq_str("stop body", ce_resp_text(stopped), "{\"ok\":true}")
             assert side_active_info(rt.side.state, key.clone()).is_none()
-            match side_run_take_cancel(rt.side, key.clone()) {
+            match side_run_take_cancel(rt.side, key.clone(), run_id) {
                 .Some { value: src } => {
                     std.tasks.CancelSource.close(move src)
                     assert false
@@ -454,10 +460,13 @@ test "side_chat_stop_response_with_runtime settles queued run immediately and pr
             let cancel2 = std.tasks.CancelSource.new()
             let shared2 = cancel2.share()
             std.tasks.CancelSource.close(move cancel2)
-            assert side_run_start(rt.side.state, key2.clone(), core.encode_plain_str("chat_q1"), "side_q2", "ans_q2", "custom:fake", "2026-01-01T00:00:02.000Z", .None, move shared2, http.ConnId { slot: 4u32, gen: 1u32 }, sc_json_val(thread_json))
+            let run_id2 = match side_run_start(rt.side.state, key2.clone(), core.encode_plain_str("chat_q1"), "side_q2", "ans_q2", "custom:fake", "2026-01-01T00:00:02.000Z", .None, move shared2, http.ConnId { slot: 4u32, gen: 1u32 }, sc_json_val(thread_json)) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
             assert side_run_claim_queued_stop(rt.side, key2.clone()) is SideStopResult.Queued { .. }
-            assert side_run_begin(rt.side, key2.clone()) is SideRunBegin.Claimed
-            side_run_finish(rt.side.state, key2, "")
+            assert side_run_begin(rt.side, key2.clone(), run_id2) is SideRunBegin.Claimed
+            side_run_finish(rt.side.state, key2, run_id2, "")
         }
     }
 }
@@ -482,10 +491,13 @@ test "side_settle finishes the run atomically with saving under data_lock" {
             let shared = cancel.share()
             std.tasks.CancelSource.close(move cancel)
             let ask_conn = http.ConnId { slot: 5u32, gen: 1u32 }
-            assert side_run_start(rt.side.state, key.clone(), chat_internal, "side_s1", "ans_s1", "custom:fake", "2026-01-01T00:00:01.000Z", .None, move shared, ask_conn, sc_json_val(thread_json))
+            let run_id = match side_run_start(rt.side.state, key.clone(), chat_internal, "side_s1", "ans_s1", "custom:fake", "2026-01-01T00:00:01.000Z", .None, move shared, ask_conn, sc_json_val(thread_json)) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
 
             let answer = side_answer_value("ans_s1", "done text", "2026-01-01T00:00:02.000Z", "custom:fake", .None, SideOutcome.Done, .None)
-            side_settle(rt.side, paths.clone(), data_lock, key.clone(), "chat_s1", "side_s1", answer, .None, "ans_s1", "2026-01-01T00:00:02.000Z", "custom:fake")
+            side_settle(rt.side, paths.clone(), data_lock, key.clone(), run_id, "chat_s1", "side_s1", answer, .None, "ans_s1", "2026-01-01T00:00:02.000Z", "custom:fake")
 
             let saved = core.get_chat(paths.data, "chat_s1") ?? core.ChatRecord { raw: core.json_null() }
             assert saved.side_chats()[0].messages().len() == 2u64
@@ -521,7 +533,7 @@ test "side_chat_watch_attach returns false for chat or thread deleted mid-answer
             let shared = cancel.share()
             std.tasks.CancelSource.close(move cancel)
             let ask_conn = http.ConnId { slot: 6u32, gen: 1u32 }
-            assert side_run_start(rt.side.state, key, chat_internal, "side_d1", "ans_d1", "custom:fake", "2026-01-01T00:00:01.000Z", .None, move shared, ask_conn, sc_json_val(thread_json))
+            assert side_run_start(rt.side.state, key, chat_internal, "side_d1", "ans_d1", "custom:fake", "2026-01-01T00:00:01.000Z", .None, move shared, ask_conn, sc_json_val(thread_json)).is_some()
 
             // Thread missing on disk -> watch does not attach, fallback responds 404.
             let watch_conn = http.ConnId { slot: 7u32, gen: 1u32 }
@@ -539,6 +551,254 @@ test "side_chat_watch_attach returns false for chat or thread deleted mid-answer
 
             let attached = rt.side.state.with { mut st => st.conns.contains(watch_conn.raw()) }
             assert !attached
+        }
+    }
+}
+
+priv fn sc_fake_target() -> core.TurnTarget {
+    core.TurnTarget {
+        provider: core.Provider { id: "openai", name: "openai", base_url: .None },
+        model: core.Model {
+            id: "m",
+            name: "m",
+            api: .Some(core.Api.OpenAIResponses),
+            provider: "openai",
+            base_url: "http://127.0.0.1:1/v1",
+            reasoning: .Some(true),
+            thinking_level_map: .None,
+            input: .None,
+            cost: .None,
+            context_window: 0.0,
+            max_tokens: 0.0,
+            headers: .None,
+            compat: .None,
+            rest: core.JsonRest.new(),
+        },
+        auth: core.Auth { api_key: .None, headers: Vec.new<(str, Option<str>)>(), base_url: .None },
+        level: core.ThinkingLevel.Off,
+        cache_retention: .None,
+    }
+}
+
+priv fn sc_make_work(key: str, run_id: u64, chat_id: str, thread_id: str, answer_id: str, request_id: Option<str>) -> SideChatWork {
+    SideChatWork.Run {
+        key: key.clone(),
+        run_id,
+        chat_id: chat_id.clone(),
+        thread_id: thread_id.clone(),
+        answer_id: answer_id.clone(),
+        model: "openai:m",
+        request_id: request_id.clone(),
+        target: sc_fake_target(),
+        instructions: "",
+        turns: Vec.new<core.SideModelTurn>(),
+    }
+}
+
+test "stale queued stop cannot hijack a subsequent ask on the same thread" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        sc_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let thread_json = "{\"id\":\"side_h1\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q1\",\"role\":\"user\",\"text\":\"Q1\"}]}"
+            let chat_json = "{\"version\":2,\"id\":\"chat_h1\",\"title\":\"H\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[],\"sideChats\":[${thread_json}]}"
+            std.sys.Fs.write("/data/chats/chat_h1.json", std.bytes.of_str(chat_json))?
+            let paths = core.resolve_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner<()>(move data_lock) }
+            let bus = core.new(8u64)
+            defer core.close(move bus)
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
+
+            let chat_internal = core.encode_plain_str("chat_h1")
+            let key = side_run_key(chat_internal.clone(), "side_h1")
+
+            // Enqueue ask #1, then stop it while queued.
+            assert side_reserve_waiting(rt.side) is SideQueueSlot.Reserved
+            let c1 = std.tasks.CancelSource.new()
+            let s1 = c1.share()
+            std.tasks.CancelSource.close(move c1)
+            let r1 = match side_run_start(rt.side.state, key.clone(), chat_internal.clone(), "side_h1", "ans_old", "openai:m", "2026-01-01T00:00:01.000Z", .Some("req_old"), move s1, http.ConnId { slot: 10u32, gen: 1u32 }, sc_json_val(thread_json)) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
+            assert side_chat_enqueue(rt.side, key.clone(), r1, sc_make_work(key.clone(), r1, "chat_h1", "side_h1", "ans_old", .Some("req_old"))).is_none()
+
+            let stopped = side_chat_stop_response_with_runtime(paths, data_lock, bus, rt, "chat_h1", "side_h1")
+            assert stopped.status == 200u16
+            let (qlen_after_stop, w_after_stop): (u64, u64) = rt.side.state.with { mut st => (st.queue.len(), st.waiting) }
+            assert qlen_after_stop == 0u64
+            assert w_after_stop == 0u64
+            assert rt.side.wake.len() == 0u64
+
+            // Enqueue ask #2 on the exact same (chat, thread).
+            assert side_reserve_waiting(rt.side) is SideQueueSlot.Reserved
+            let c2 = std.tasks.CancelSource.new()
+            let s2 = c2.share()
+            std.tasks.CancelSource.close(move c2)
+            let r2 = match side_run_start(rt.side.state, key.clone(), chat_internal, "side_h1", "ans_new", "openai:m", "2026-01-01T00:00:02.000Z", .Some("req_new"), move s2, http.ConnId { slot: 11u32, gen: 1u32 }, sc_json_val(thread_json)) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
+            assert r2 != r1
+            assert side_chat_enqueue(rt.side, key.clone(), r2, sc_make_work(key.clone(), r2, "chat_h1", "side_h1", "ans_new", .Some("req_new"))).is_none()
+
+            // Every run-state operation with stale run_id r1 must ignore r2 completely.
+            match side_run_take_cancel(rt.side, key.clone(), r1) {
+                .Some { value: src } => {
+                    std.tasks.CancelSource.close(move src)
+                    assert false
+                },
+                .None => {},
+            }
+            assert side_run_begin(rt.side, key.clone(), r1) is SideRunBegin.Stale
+            assert !side_run_update_text(rt.side, key.clone(), r1, "stale", "2026-01-01T00:00:03.000Z")
+            assert side_run_begin_settle(rt.side, key.clone(), r1, SideOutcome.Done) is SideSettleDecision.Stale
+            side_run_finish(rt.side.state, key.clone(), r1, "{\"type\":\"error\",\"error\":\"stale\"}\n")
+            let info = match side_active_info(rt.side.state, key.clone()) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
+            std.test.assert_eq_str("active answer preserved", info.answer_id, "ans_new")
+            std.test.assert_eq_str("active text preserved", info.text, "")
+
+            // Even if a stale r1 work item sits ahead of r2 (race between pop and stop),
+            // side_pop_work drops r1 and returns r2 with ans_new/req_new.
+            rt.side.state.with { mut st =>
+                st.waiting += 1u64
+                let old_first: Vec<SideChatWork> = Vec.new()
+                old_first.push(sc_make_work(key.clone(), r1, "chat_h1", "side_h1", "ans_old", .Some("req_old")))
+                for item in st.queue.view_of() { old_first.push(item.clone()) }
+                st.queue = old_first
+            }
+            let popped = match side_pop_work(rt.side) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
+            match popped {
+                SideChatWork.Run { run_id: pr, answer_id: pa, request_id: pq, .. } => {
+                    assert pr == r2
+                    std.test.assert_eq_str("popped answer", pa, "ans_new")
+                    assert pq == .Some("req_new")
+                },
+                SideChatWork.Deferred { .. } => assert false,
+            }
+            let w_after_pop: u64 = rt.side.state.with { mut st => st.waiting }
+            assert w_after_pop == 0u64
+
+            // r2 settles with ans_new and req_new; ans_old remains stopped.
+            let answer = side_answer_value("ans_new", "fresh answer", "2026-01-01T00:00:04.000Z", "openai:m", .Some("req_new"), SideOutcome.Done, .None)
+            side_settle(rt.side, paths.clone(), data_lock, key, r2, "chat_h1", "side_h1", answer, .None, "ans_new", "2026-01-01T00:00:04.000Z", "openai:m")
+            let saved = core.get_chat(paths.data, "chat_h1") ?? core.ChatRecord { raw: core.json_null() }
+            let msgs = saved.side_chats()[0].messages()
+            assert msgs.len() == 3u64
+            std.test.assert_eq_str("old id", core.obj_get_str(msgs[1].raw, "id") ?? "", "ans_old")
+            assert core.obj_get_bool(msgs[1].raw, "stopped") == .Some(true)
+            std.test.assert_eq_str("new id", core.obj_get_str(msgs[2].raw, "id") ?? "", "ans_new")
+            std.test.assert_eq_str("new req", core.obj_get_str(msgs[2].raw, "requestId") ?? "", "req_new")
+        }
+    }
+}
+
+test "repeated stop-then-ask cycles preserve the 64-slot queue and waiting count" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test } {
+        sc_test_env()
+        provide { std.sys.Process.Test, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data/chats")?
+            let threads_json: str = "["
+            for i in 0..SIDE_CHAT_QUEUE_CAPACITY {
+                if i > 0u64 { threads_json.push(",") }
+                threads_json.push("{\"id\":\"side_c${i}\",\"anchor\":{\"messageId\":\"a1\",\"partId\":\"a1-t0\",\"blockIndex\":0,\"blockText\":\"x\"},\"open\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"messages\":[{\"id\":\"q${i}\",\"role\":\"user\",\"text\":\"Q\"}]}")
+            }
+            threads_json.push("]")
+            let chat_json = "{\"version\":2,\"id\":\"chat_cyc\",\"title\":\"Cyc\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"teach\",\"messages\":[],\"sideChats\":${threads_json}}"
+            std.sys.Fs.write("/data/chats/chat_cyc.json", std.bytes.of_str(chat_json))?
+            let paths = core.resolve_paths()
+            let data_lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+            defer { let _ = std.sync.Mutex.into_inner<()>(move data_lock) }
+            let bus = core.new(8u64)
+            defer core.close(move bus)
+            let rt = job_runtime_new()
+            defer job_runtime_close(move rt)
+
+            let chat_internal = core.encode_plain_str("chat_cyc")
+            let dummy_thread = sc_json_val("{\"id\":\"side_c0\"}")
+            let dummy_input = match parse_side_ask_input(sc_json_val("{\"threadId\":\"side_c0\",\"text\":\"hi\"}")) {
+                .Ok { value } => value,
+                .Err { .. } => { assert false; return },
+            }
+
+            // Fill all 64 queue slots.
+            for i in 0..SIDE_CHAT_QUEUE_CAPACITY {
+                let tid = "side_c${i}"
+                let key = side_run_key(chat_internal.clone(), tid.clone())
+                assert side_reserve_waiting(rt.side) is SideQueueSlot.Reserved
+                let c = std.tasks.CancelSource.new()
+                let s = c.share()
+                std.tasks.CancelSource.close(move c)
+                let rid = match side_run_start(rt.side.state, key.clone(), chat_internal.clone(), tid.clone(), "init_${i}", "openai:m", "2026-01-01T00:00:01.000Z", .None, move s, http.ConnId { slot: (100u64 + i).to_u32(), gen: 1u32 }, dummy_thread.clone()) {
+                    .Some { value } => value,
+                    .None => { assert false; return },
+                }
+                assert side_chat_enqueue(rt.side, key.clone(), rid, sc_make_work(key, rid, "chat_cyc", tid, "init_${i}", .None)).is_none()
+            }
+
+            // 65th ask is refused while all 64 slots are occupied.
+            assert side_chat_defer(rt.side, http.ConnId { slot: 999u32, gen: 1u32 }, "chat_cyc", dummy_input.clone()) is SideChatDeferResult.Full
+
+            // 100 stop-then-ask cycles on slot 0 keep queue/waiting/wake at 64.
+            let last_rid: u64 = 0u64
+            for cycle in 0..100u64 {
+                let tid = "side_c0"
+                let key = side_run_key(chat_internal.clone(), tid)
+                let stopped = side_chat_stop_response_with_runtime(paths, data_lock, bus, rt, "chat_cyc", tid)
+                assert stopped.status == 200u16
+                let (qlen_mid, w_mid): (u64, u64) = rt.side.state.with { mut st => (st.queue.len(), st.waiting) }
+                assert qlen_mid == SIDE_CHAT_QUEUE_CAPACITY - 1u64
+                assert w_mid == SIDE_CHAT_QUEUE_CAPACITY - 1u64
+                assert side_reserve_waiting(rt.side) is SideQueueSlot.Reserved
+                let c = std.tasks.CancelSource.new()
+                let s = c.share()
+                std.tasks.CancelSource.close(move c)
+                let aid = "cyc_${cycle}"
+                let rid = match side_run_start(rt.side.state, key.clone(), chat_internal.clone(), tid, aid.clone(), "openai:m", "2026-01-01T00:00:02.000Z", .None, move s, http.ConnId { slot: (300u64 + cycle).to_u32(), gen: 1u32 }, dummy_thread.clone()) {
+                    .Some { value } => value,
+                    .None => { assert false; return },
+                }
+                last_rid = rid
+                assert side_chat_enqueue(rt.side, key.clone(), rid, sc_make_work(key, rid, "chat_cyc", tid, aid, .None)).is_none()
+            }
+
+            let (qlen_full, w_full): (u64, u64) = rt.side.state.with { mut st => (st.queue.len(), st.waiting) }
+            assert qlen_full == SIDE_CHAT_QUEUE_CAPACITY
+            assert w_full == SIDE_CHAT_QUEUE_CAPACITY
+            assert rt.side.wake.len() == SIDE_CHAT_QUEUE_CAPACITY
+            assert side_chat_defer(rt.side, http.ConnId { slot: 999u32, gen: 1u32 }, "chat_cyc", dummy_input) is SideChatDeferResult.Full
+            let t0_info = match side_active_info(rt.side.state, side_run_key(chat_internal.clone(), "side_c0")) {
+                .Some { value } => value,
+                .None => { assert false; return },
+            }
+            std.test.assert_eq_str("latest cycle answer", t0_info.answer_id, "cyc_99")
+            let t0_has_latest: bool = rt.side.state.with { mut st =>
+                match st.queue.get_view(st.queue.len() - 1u64) {
+                    .Some { value } => side_work_matches(value, side_run_key(chat_internal.clone(), "side_c0"), last_rid),
+                    .None => false,
+                }
+            }
+            assert t0_has_latest
+
+            // Stopping all 64 queued runs returns every counter to zero.
+            for i in 0..SIDE_CHAT_QUEUE_CAPACITY {
+                let stopped = side_chat_stop_response_with_runtime(paths, data_lock, bus, rt, "chat_cyc", "side_c${i}")
+                assert stopped.status == 200u16
+            }
+            let (q_end, w_end, r_end, c_end): (u64, u64, u64, u64) = rt.side.state.with { mut st => (st.queue.len(), st.waiting, st.runs.len(), st.cancels.len()) }
+            assert q_end == 0u64
+            assert w_end == 0u64
+            assert r_end == 0u64
+            assert c_end == 0u64
+            assert rt.side.wake.len() == 0u64
         }
     }
 }
